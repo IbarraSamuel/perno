@@ -1,0 +1,2861 @@
+"""Wave 4 Test Suite (`M4-T`): Channels, Asymmetric Hybrid Scheduler, & Heartbeat Compute."""
+
+from std.atomic import Atomic, Ordering, fence
+from std.collections import Array, List
+from std.builtin.rebind import downcast
+from std.memory import (
+    Allocation,
+    ImmOpaquePointer,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+    forget_deinit,
+)
+from std.sys import CompilationTarget, inlined_assembly
+from std.sys.compile import OptimizationLevel
+from std.testing import (
+    TestSuite,
+    assert_equal,
+    assert_false,
+    assert_true,
+)
+from std.time import sleep
+
+from perno.core.combinators import Just, JustError, Then
+from perno.core.error import IoError
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    TimerNode,
+    WorkerHandle,
+)
+from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
+from perno.core.waker import (
+    DoorbellHandle,
+    PARK_PARKED,
+    PARK_RUNNING,
+    PARK_WAKING,
+    ShardWaker,
+    TickPollHook,
+    WaitNode,
+)
+from perno.fiber.executor import FiberIo
+from perno.io.traits import IoGroup
+from perno.mem.clock import CalibratedClock
+from perno.mem.slab import SlabAllocator
+from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor.sim import SimProactor, Xoshiro256StarStar
+from perno.proactor.traits import ProactorConfig
+from perno.sched.heartbeat import (
+    ComputeCtx,
+    ComputeWorkerSlot,
+    HeartbeatMonitor,
+    join_pure,
+    join_recurse,
+    parallel_for_chunks,
+    parallel_for_pure,
+    parallel_reduce,
+    split_disjoint_mut,
+    verify_heartbeat_abi,
+)
+from perno.sched.ops import ScheduleOn, block_on
+from perno.sched.runtime import Runtime, RuntimeConfig
+from perno.sched.worker import (
+    COOP_BUDGET,
+    LIFO_STREAK_CAP,
+    CoreShard,
+    ParkState,
+)
+from perno.sync.channels import (
+    CoreMpscChannel,
+    CoreSpscChannel,
+    OneshotReceiver,
+    OneshotSender,
+    oneshot_channel,
+)
+from perno.sync.mpsc import VyukovMpscQueue
+from perno.sys.arch import cpu_relax
+from perno.sys.thread import (
+    QOS_CLASS_USER_INITIATED,
+    Thread,
+    detect_e_core_count,
+    detect_p_core_count,
+    set_current_thread_qos,
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# Shared Test Helpers
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _pin_keep_alive(p: ImmOpaquePointer[MutUntrackedOrigin]):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
+
+
+@inline(.always)
+def _pin_mut_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
+
+
+struct _CounterState(Defaultable, not Movable):
+    var count: Atomic[Int64]
+    var sum: Atomic[Int64]
+    var wake_calls: Atomic[Int64]
+
+    def __init__(out self):
+        self.count = Atomic[Int64](0)
+        self.sum = Atomic[Int64](0)
+        self.wake_calls = Atomic[Int64](0)
+
+
+def _count_wake_fn(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    var st = ctx.unsafe_bitcast[_CounterState]()
+    _ = st[].wake_calls.fetch_add[ordering=Ordering.relaxed](Int64(1))
+
+
+def _make_counting_doorbell(
+    mut park_state: Atomic[UInt8],
+    mut st: _CounterState,
+) -> DoorbellHandle:
+    return DoorbellHandle(
+        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin](),
+        _count_wake_fn,
+        Pointer(to=st)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+
+struct _ChannelMsg(Copyable, Movable, Send):
+    var sender_id: UInt32
+    var seq: UInt64
+    var checksum: UInt64
+
+    def __init__(out self, sender_id: UInt32, seq: UInt64):
+        self.sender_id = sender_id
+        self.seq = seq
+        self.checksum = (UInt64(sender_id) << 32) ^ (
+            seq * UInt64(0x9E3779B97F4A7C15)
+        )
+
+
+struct _SpscChanProducerArgs:
+    var chan: MutPointer[CoreSpscChannel[_ChannelMsg], MutUntrackedOrigin]
+    var count: UInt64
+    var wake_mode: Bool
+
+    def __init__(
+        out self,
+        chan: MutPointer[CoreSpscChannel[_ChannelMsg], MutUntrackedOrigin],
+        count: UInt64,
+        wake_mode: Bool,
+    ):
+        self.chan = chan
+        self.count = count
+        self.wake_mode = wake_mode
+
+
+def _spsc_chan_producer_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_SpscChanProducerArgs]()
+    var ch = a[].chan
+    var n = a[].count
+    var i: UInt64 = 0
+    while i < n:
+        var msg = _ChannelMsg(UInt32(1), i)
+        var ok: Bool
+        if a[].wake_mode:
+            ok = ch[].send_and_wake(msg^)
+        else:
+            ok = ch[].try_send(msg^)
+        if ok:
+            i += 1
+        else:
+            cpu_relax()
+    return arg
+
+
+# ===-----------------------------------------------------------------------===#
+# 1. Channel Tests: CoreSpscChannel, Oneshot, CoreMpscChannel
+# ===-----------------------------------------------------------------------===#
+
+
+def test_core_spsc_channel_single_and_multithread() raises:
+    var park_state = Atomic[UInt8](PARK_PARKED)
+    var st = _CounterState()
+    var doorbell = _make_counting_doorbell(park_state, st)
+    var sender_bits = Atomic[UInt64](0)
+
+    var ch_alloc = alloc(Layout[CoreSpscChannel[_ChannelMsg]](length=1))
+    var ch_ptr = ch_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    ch_ptr.unsafe_write(
+        CoreSpscChannel[_ChannelMsg](
+            doorbell.copy(),
+            Pointer(to=sender_bits).unsafe_origin_cast[MutUntrackedOrigin](),
+            UInt8(3),
+        )
+    )
+
+    try:
+        # Basic send_and_wake sets sender bit and rings parked doorbell once.
+        assert_true(ch_ptr[].send_and_wake(_ChannelMsg(UInt32(0), UInt64(42))))
+        assert_true(
+            (sender_bits.load[ordering=Ordering.acquire]() & (UInt64(1) << 3))
+            != 0
+        )
+        assert_equal(st.wake_calls.load[ordering=Ordering.acquire](), Int64(1))
+        assert_equal(park_state.load[ordering=Ordering.acquire](), PARK_WAKING)
+
+        # Pop and verify payload.
+        var got_opt = ch_ptr[].try_recv()
+        guard case .some(got) = got_opt else:
+            raise Error("expected message from CoreSpscChannel")
+        assert_equal(got.sender_id, UInt32(0))
+        assert_equal(got.seq, UInt64(42))
+        assert_true(ch_ptr[].try_recv() is None)
+
+        # Multi-threaded burst test (250,000 msgs)
+        comptime TOTAL_MSGS: UInt64 = 250_000
+        park_state.store[ordering=Ordering.release](PARK_RUNNING)
+        var args = _SpscChanProducerArgs(ch_ptr, TOTAL_MSGS, True)
+        var prod = Thread.spawn(
+            _spsc_chan_producer_entry,
+            Pointer(to=args)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        var expected: UInt64 = 0
+        while expected < TOTAL_MSGS:
+            if case .some(msg) = ch_ptr[].try_recv():
+                var expect_sum = (UInt64(1) << 32) ^ (
+                    expected * UInt64(0x9E3779B97F4A7C15)
+                )
+                assert_equal(msg.sender_id, UInt32(1))
+                assert_equal(msg.seq, expected)
+                assert_equal(msg.checksum, expect_sum)
+                expected += 1
+            else:
+                cpu_relax()
+
+        _ = prod.join()
+        assert_true(ch_ptr[].try_recv() is None)
+        _pin_mut_keep_alive(
+            Pointer(to=args)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=st)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=park_state)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=sender_bits)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    finally:
+        _ = ch_ptr.unsafe_take_pointee()
+        dealloc(ch_alloc^)
+
+
+struct _OneshotRaceArgs:
+    var tx_ptr: MutPointer[
+        Optional[OneshotSender[_ChannelMsg]], MutUntrackedOrigin
+    ]
+    var seq: UInt64
+    var delay_us: Float64
+
+    def __init__(
+        out self,
+        tx_ptr: MutPointer[
+            Optional[OneshotSender[_ChannelMsg]], MutUntrackedOrigin
+        ],
+        seq: UInt64,
+        delay_us: Float64 = 0.0,
+    ):
+        self.tx_ptr = tx_ptr
+        self.seq = seq
+        self.delay_us = delay_us
+
+
+def _oneshot_sender_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_OneshotRaceArgs]()
+    if a[].delay_us > 0.0:
+        sleep(a[].delay_us / 1_000_000.0)
+    if Bool(a[].tx_ptr[]):
+        var tx = a[].tx_ptr[].take()
+        tx^.send(_ChannelMsg(UInt32(7), a[].seq))
+    return arg
+
+
+def test_oneshot_channel_states_race_and_block_on() raises:
+    var park_state = Atomic[UInt8](PARK_PARKED)
+    var st = _CounterState()
+    var doorbell = _make_counting_doorbell(park_state, st)
+    var mpsc = VyukovMpscQueue()
+    var waker = ShardWaker(
+        Pointer(to=mpsc).unsafe_origin_cast[MutUntrackedOrigin](),
+        doorbell.copy(),
+    )
+
+    # Case 1: Send before receive
+    var (tx1, rx1) = oneshot_channel[_ChannelMsg](waker)
+    assert_true(rx1.try_recv() is None)
+    tx1^.send(_ChannelMsg(UInt32(1), UInt64(11)))
+    assert_true(rx1.is_ready())
+    var r1 = rx1.try_recv()
+    guard case .some(v1) = r1 else:
+        raise Error("expected oneshot value when sent before recv")
+    assert_equal(v1.seq, UInt64(11))
+
+    # Case 2: Receiver drops/closes before send (must not leak or crash)
+    var (tx2, rx2) = oneshot_channel[_ChannelMsg](waker)
+    rx2^.close()
+    tx2^.send(_ChannelMsg(UInt32(2), UInt64(22)))
+
+    # Case 3: Multi-thread concurrent oneshot race stress (2,000 rounds)
+    for round_idx in range(2_000):
+        park_state.store[ordering=Ordering.release](PARK_PARKED)
+        var (tx_raw, rx) = oneshot_channel[_ChannelMsg](waker)
+        var tx_opt = Optional[OneshotSender[_ChannelMsg]](tx_raw^)
+        var rargs = _OneshotRaceArgs(
+            Pointer(to=tx_opt).unsafe_origin_cast[MutUntrackedOrigin](),
+            UInt64(round_idx),
+        )
+        var th = Thread.spawn(
+            _oneshot_sender_entry,
+            Pointer(to=rargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        var spins = 0
+        while True:
+            if case .some(msg) = rx.try_recv():
+                assert_equal(msg.sender_id, UInt32(7))
+                assert_equal(msg.seq, UInt64(round_idx))
+                break
+            spins += 1
+            if spins > 20_000_000:
+                _ = th.join()
+                raise Error("oneshot race timed out waiting for value")
+            cpu_relax()
+
+        _ = th.join()
+        _pin_mut_keep_alive(
+            Pointer(to=rargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=tx_opt)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _ = rx^
+
+    # Case 4: OneshotReceiver as P2300 Sender awaited via CoreShard.block_on + ShardWaker
+    var idle_counter = Atomic[Int](0)
+    var shard = CoreShard[KqueueProactor](
+        shard_id=UInt16(0),
+        config=ProactorConfig(),
+        global_idle_workers=Pointer(to=idle_counter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ](),
+    )
+    var (tx4_raw, rx4) = oneshot_channel[_ChannelMsg](shard.waker())
+    var tx4_opt = Optional[OneshotSender[_ChannelMsg]](tx4_raw^)
+    var rargs4 = _OneshotRaceArgs(
+        Pointer(to=tx4_opt).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt64(777),
+        1000.0,  # 1 ms delay so block_on parks in kqueue before ShardWaker wakes it
+    )
+    var th4 = Thread.spawn(
+        _oneshot_sender_entry,
+        Pointer(to=rargs4)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var awaited = shard.block_on(rx4^)
+    _ = th4.join()
+    assert_equal(awaited.sender_id, UInt32(7))
+    assert_equal(awaited.seq, UInt64(777))
+    _pin_mut_keep_alive(
+        Pointer(to=rargs4)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_mut_keep_alive(
+        Pointer(to=tx4_opt)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = shard^
+
+    _pin_mut_keep_alive(
+        Pointer(to=st)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_mut_keep_alive(
+        Pointer(to=park_state)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = mpsc
+
+
+struct _MpscChanProducerArgs:
+    var chan: MutPointer[CoreMpscChannel[_ChannelMsg], MutUntrackedOrigin]
+    var producer_id: UInt32
+    var count: UInt64
+    var barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin]
+    var num_producers: UInt32
+
+    def __init__(
+        out self,
+        chan: MutPointer[CoreMpscChannel[_ChannelMsg], MutUntrackedOrigin],
+        producer_id: UInt32,
+        count: UInt64,
+        barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin],
+        num_producers: UInt32,
+    ):
+        self.chan = chan
+        self.producer_id = producer_id
+        self.count = count
+        self.barrier = barrier
+        self.num_producers = num_producers
+
+
+def _mpsc_chan_producer_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_MpscChanProducerArgs]()
+    _ = a[].barrier[].fetch_add[ordering=Ordering.acquire_release](UInt32(1))
+    while a[].barrier[].load[ordering=Ordering.acquire]() < a[].num_producers:
+        cpu_relax()
+
+    var i: UInt64 = 0
+    while i < a[].count:
+        var msg = _ChannelMsg(a[].producer_id, i)
+        if a[].chan[].send_and_wake(msg^):
+            i += 1
+        else:
+            cpu_relax()
+    return arg
+
+
+def test_core_mpsc_channel_multiproducer_and_slab_mode() raises:
+    comptime NUM_PRODUCERS: Int = 4
+    comptime MSGS_PER_PRODUCER: UInt64 = 25_000
+    comptime TOTAL_MSGS: Int = NUM_PRODUCERS * Int(MSGS_PER_PRODUCER)
+
+    var park_state = Atomic[UInt8](PARK_RUNNING)
+    var st = _CounterState()
+    var park_ptr = Pointer(to=park_state).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    _pin_mut_keep_alive(park_ptr.unsafe_bitcast[NoneType]())
+    _pin_mut_keep_alive(
+        Pointer(to=st)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var doorbell = _make_counting_doorbell(park_state, st)
+
+    var ch_alloc = alloc(Layout[CoreMpscChannel[_ChannelMsg]](length=1))
+    var ch_ptr = ch_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var db_ptr = Pointer(to=doorbell).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _mk_mpsc() {imm db_ptr} -> CoreMpscChannel[_ChannelMsg]:
+        return CoreMpscChannel[_ChannelMsg](db_ptr[].copy())
+
+    ch_ptr.unsafe_write(init_with=_mk_mpsc)
+
+    try:
+        # 1. Multi-producer stress on heap-allocated envelopes
+        var barrier = Atomic[UInt32](0)
+        var barrier_ptr = Pointer(to=barrier).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _pin_mut_keep_alive(barrier_ptr.unsafe_bitcast[NoneType]())
+        var args_list = List[_MpscChanProducerArgs](capacity=NUM_PRODUCERS)
+        for p in range(NUM_PRODUCERS):
+            args_list.append(
+                _MpscChanProducerArgs(
+                    ch_ptr,
+                    UInt32(p),
+                    MSGS_PER_PRODUCER,
+                    barrier_ptr,
+                    UInt32(NUM_PRODUCERS),
+                )
+            )
+        _pin_mut_keep_alive(
+            args_list.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+        var threads = List[Thread](capacity=NUM_PRODUCERS)
+        for p in range(NUM_PRODUCERS):
+            threads.append(
+                Thread.spawn(
+                    _mpsc_chan_producer_entry,
+                    Pointer(to=args_list[p])
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+            )
+
+        var seen_next = Array[UInt64, NUM_PRODUCERS](fill=UInt64(0))
+        var received = 0
+        var empty_spins = 0
+        while received < TOTAL_MSGS:
+            if case .some(msg) = ch_ptr[].try_recv():
+                var pid = Int(msg.sender_id)
+                assert_true(pid >= 0 and pid < NUM_PRODUCERS)
+                assert_equal(msg.seq, seen_next[pid])
+                var expect_sum = (UInt64(pid) << 32) ^ (
+                    msg.seq * UInt64(0x9E3779B97F4A7C15)
+                )
+                assert_equal(msg.checksum, expect_sum)
+                seen_next[pid] += 1
+                received += 1
+                empty_spins = 0
+            else:
+                empty_spins += 1
+                if empty_spins > 50_000_000:
+                    for i in range(NUM_PRODUCERS):
+                        _ = threads[i].join()
+                    raise Error("CoreMpscChannel test timed out")
+                cpu_relax()
+
+        for i in range(NUM_PRODUCERS):
+            _ = threads[i].join()
+
+        assert_true(ch_ptr[].try_recv() is None)
+        for p in range(NUM_PRODUCERS):
+            assert_equal(seen_next[p], MSGS_PER_PRODUCER)
+
+        # 2. Slab-backed send_slab / try_recv_slab path
+        var slab = SlabAllocator(shard_id=UInt16(0))
+        for i in range(128):
+            assert_true(
+                ch_ptr[].send_slab(slab, _ChannelMsg(UInt32(9), UInt64(i)))
+            )
+        for i in range(128):
+            var got = ch_ptr[].try_recv_slab(slab)
+            guard case .some(m) = got else:
+                raise Error("expected slab MPSC message")
+            assert_equal(m.sender_id, UInt32(9))
+            assert_equal(m.seq, UInt64(i))
+        assert_true(ch_ptr[].try_recv_slab(slab) is None)
+        _ = slab^
+
+        _ = args_list^
+        _pin_mut_keep_alive(
+            Pointer(to=barrier)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=st)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=park_state)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _ = doorbell^
+    finally:
+        ch_ptr.unsafe_deinit_pointee()
+        dealloc(ch_alloc^)
+
+
+# ===-----------------------------------------------------------------------===#
+# 2. CoreShard 9-Step Loop Tests (LIFO Streak=32, Coop=64, Wheel, PollHook)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _StepOrderCtx(Defaultable, not Movable):
+    var log: List[Int]
+    var tick_hook_calls: Int
+    var timer_fires: Int
+    var cancelled_timer_fires: Int
+
+    def __init__(out self):
+        self.log = List[Int]()
+        self.tick_hook_calls = 0
+        self.timer_fires = 0
+        self.cancelled_timer_fires = 0
+
+
+struct _TagTaskNode(not Movable):
+    var header: IntrusiveOpHeader
+    var ctx: MutPointer[_StepOrderCtx, MutUntrackedOrigin]
+    var tag: Int
+
+    def __init__(
+        out self,
+        ctx: MutPointer[_StepOrderCtx, MutUntrackedOrigin],
+        tag: Int,
+        cb: def(
+            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            mut WorkerHandle,
+            Int32,
+            UInt32,
+        ) thin -> None,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, cb, UInt32(tag))
+        self.ctx = ctx
+        self.tag = tag
+
+
+def _fifo_sentinel_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_TagTaskNode]()
+    node[].ctx[].log.append(node[].tag)
+    op[].state = OpStateCode.DONE
+
+
+def _coop_task_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_TagTaskNode]()
+    node[].ctx[].log.append(node[].tag)
+    op[].state = OpStateCode.DONE
+
+
+def _tick_poll_test_cb(
+    ctx_raw: MutOpaquePointer[MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+) -> Int:
+    var ctx = ctx_raw.unsafe_bitcast[_StepOrderCtx]()
+    ctx[].tick_hook_calls += 1
+    return 1
+
+
+def _wheel_timer_fire_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_TagTaskNode]()
+    node[].ctx[].timer_fires += 1
+    op[].state = OpStateCode.DONE
+
+
+def _wheel_timer_cancel_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_TagTaskNode]()
+    node[].ctx[].cancelled_timer_fires += 1
+    op[].state = OpStateCode.DONE
+
+
+struct _SelfLifoNode(not Movable):
+    var header: IntrusiveOpHeader
+    var ctx: MutPointer[_StepOrderCtx, MutUntrackedOrigin]
+    var remaining: Int
+    var step_num: Int
+
+    def __init__(
+        out self,
+        ctx: MutPointer[_StepOrderCtx, MutUntrackedOrigin],
+        remaining: Int,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, _self_lifo_cb, UInt32(0))
+        self.ctx = ctx
+        self.remaining = remaining
+        self.step_num = 0
+
+
+def _self_lifo_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_SelfLifoNode]()
+    node[].step_num += 1
+    node[].ctx[].log.append(node[].step_num)
+    if node[].remaining > 1:
+        node[].remaining -= 1
+        worker.push_lifo(op)
+    else:
+        node[].remaining = 0
+        op[].state = OpStateCode.DONE
+
+
+def test_core_shard_lifo_streak_32_coop_64_wheel_and_hook() raises:
+    assert_equal(LIFO_STREAK_CAP, UInt8(32))
+    assert_equal(COOP_BUDGET, 64)
+
+    var idle_counter = Atomic[Int](0)
+    var shard = CoreShard[SimProactor](
+        shard_id=UInt16(0),
+        config=ProactorConfig(),
+        global_idle_workers=Pointer(to=idle_counter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ](),
+    )
+
+    var ctx = _StepOrderCtx()
+    var ctx_ptr = Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_mut_keep_alive(ctx_ptr.unsafe_bitcast[NoneType]())
+
+    # Register TickPollHook
+    shard.set_tick_poll_hook(
+        TickPollHook(
+            _tick_poll_test_cb,
+            ctx_ptr.unsafe_bitcast[NoneType](),
+        )
+    )
+
+    # 1. LIFO streak cap = 32 anti-starvation test:
+    # Push 1 self-requeueing LIFO task (40 iterations) + 1 FIFO sentinel (tag 9999).
+    var lifo_node = _SelfLifoNode(ctx_ptr, 40)
+    var fifo_node = _TagTaskNode(ctx_ptr, 9999, _fifo_sentinel_cb)
+    var lifo_ptr = Pointer(to=lifo_node).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var fifo_ptr = Pointer(to=fifo_node).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    _pin_mut_keep_alive(lifo_ptr.unsafe_bitcast[NoneType]())
+    _pin_mut_keep_alive(fifo_ptr.unsafe_bitcast[NoneType]())
+    shard.push_lifo(lifo_ptr.unsafe_bitcast[IntrusiveOpHeader]())
+    shard.push_fifo(fifo_ptr.unsafe_bitcast[IntrusiveOpHeader]())
+
+    for _ in range(10):
+        _ = shard.run_one_tick()
+        if len(ctx.log) >= 41:
+            break
+
+    _pin_keep_alive(
+        Pointer(to=lifo_node)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(
+        Pointer(to=fifo_node)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    assert_equal(len(ctx.log), 41)
+    # FIFO sentinel (9999) MUST run right after 32 consecutive LIFO runs (at index 32)!
+    assert_equal(ctx.log[32], 9999)
+    assert_equal(ctx.log[0], 1)
+    assert_equal(ctx.log[31], 32)
+    assert_equal(ctx.log[33], 33)
+    assert_equal(ctx.log[40], 40)
+    assert_true(ctx.tick_hook_calls >= 1)
+
+    # 2. coop_budget = 64 fairness test:
+    # Queue 100 !Send FIFO tasks; a single tick must dispatch at most 64 tasks and still
+    # run Step C (TickPollHook) before finishing the remaining 36 on the next tick.
+    ctx.log.clear()
+    var hooks_before = ctx.tick_hook_calls
+    var fifo_alloc = alloc(Layout[_TagTaskNode](length=100))
+    var fifo_arr = fifo_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    try:
+        for i in range(100):
+            var tag_i = i
+
+            def _mk_coop() {imm ctx_ptr, imm tag_i} -> _TagTaskNode:
+                return _TagTaskNode(ctx_ptr, tag_i, _coop_task_cb)
+
+            fifo_arr.unsafe_offset(i).unsafe_write(init_with=_mk_coop)
+            shard.push_fifo(
+                Pointer(
+                    to=fifo_arr.unsafe_offset(i)[].header
+                ).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+
+        _ = shard.run_one_tick()
+        assert_equal(len(ctx.log), 64)
+        assert_true(ctx.tick_hook_calls > hooks_before)
+
+        _ = shard.run_one_tick()
+        assert_equal(len(ctx.log), 100)
+        for i in range(100):
+            assert_equal(ctx.log[i], i)
+    finally:
+        dealloc(fifo_alloc^)
+
+    # 3. TimingWheel timer firing + cancellation inside CoreShard Step D:
+    var fire_task = _TagTaskNode(ctx_ptr, 1, _wheel_timer_fire_cb)
+    var cancel_task = _TagTaskNode(ctx_ptr, 2, _wheel_timer_cancel_cb)
+    var t_fire = TimerNode()
+    var t_cancel = TimerNode()
+    var ft_ptr = Pointer(to=fire_task).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ct_ptr = Pointer(to=cancel_task).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    _pin_mut_keep_alive(ft_ptr.unsafe_bitcast[NoneType]())
+    _pin_mut_keep_alive(ct_ptr.unsafe_bitcast[NoneType]())
+    t_fire.header = ft_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+    t_cancel.header = ct_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+    var tf_ptr = Pointer(to=t_fire).unsafe_origin_cast[MutUntrackedOrigin]()
+    var tc_ptr = Pointer(to=t_cancel).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_mut_keep_alive(tf_ptr.unsafe_bitcast[NoneType]())
+    _pin_mut_keep_alive(tc_ptr.unsafe_bitcast[NoneType]())
+
+    var wh = shard.worker_handle()
+    wh.schedule_timer(tf_ptr, UInt64(500_000))  # 0.5 ms
+    wh.schedule_timer(tc_ptr, UInt64(500_000))
+    wh.cancel_timer(tc_ptr)
+
+    for _ in range(500):
+        _ = shard.run_one_tick()
+        if ctx.timer_fires >= 1:
+            break
+        sleep(0.0001)
+
+    _pin_keep_alive(
+        Pointer(to=fire_task)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(
+        Pointer(to=cancel_task)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(
+        Pointer(to=t_fire)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(
+        Pointer(to=t_cancel)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    assert_equal(ctx.timer_fires, 1)
+    assert_equal(ctx.cancelled_timer_fires, 0)
+    assert_equal(idle_counter.load[ordering=Ordering.acquire](), 0)
+
+    _ = shard^
+    _ = ctx^
+
+
+# ===-----------------------------------------------------------------------===#
+# 3. Dekker Park/Wakeup Burst Stress (Zero Dropped ScheduleOn / ShardWaker)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _BurstTaskNode(not Movable):
+    var header: IntrusiveOpHeader
+    var completed: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var sum: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var value: Int64
+
+    def __init__(
+        out self,
+        completed: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+        sum: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+        value: Int64,
+    ):
+        self.header = IntrusiveOpHeader(
+            OpKind.TASK, _burst_task_complete_cb, UInt32(0)
+        )
+        self.completed = completed
+        self.sum = sum
+        self.value = value
+
+
+def _burst_task_complete_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_BurstTaskNode]()
+    _ = node[].sum[].fetch_add[ordering=Ordering.relaxed](node[].value)
+    _ = node[].completed[].fetch_add[ordering=Ordering.release](Int64(1))
+    op[].state = OpStateCode.DONE
+
+
+struct _ShardLoopArgs:
+    var shard: MutPointer[CoreShard[KqueueProactor], MutUntrackedOrigin]
+    var stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        shard: MutPointer[CoreShard[KqueueProactor], MutUntrackedOrigin],
+        stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.shard = shard
+        self.stop = stop
+
+
+def _shard_loop_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_ShardLoopArgs]()
+    a[].shard[].run_loop(a[].stop[])
+    return arg
+
+
+struct _BurstSenderArgs(Movable):
+    var waker: ShardWaker
+    var nodes: MutPointer[_BurstTaskNode, MutUntrackedOrigin]
+    var count: Int
+    var barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin]
+    var num_senders: UInt32
+
+    def __init__(
+        out self,
+        waker: ShardWaker,
+        nodes: MutPointer[_BurstTaskNode, MutUntrackedOrigin],
+        count: Int,
+        barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin],
+        num_senders: UInt32,
+    ):
+        self.waker = waker.copy()
+        self.nodes = nodes
+        self.count = count
+        self.barrier = barrier
+        self.num_senders = num_senders
+
+
+def _burst_sender_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_BurstSenderArgs]()
+    _ = a[].barrier[].fetch_add[ordering=Ordering.acquire_release](UInt32(1))
+    while a[].barrier[].load[ordering=Ordering.acquire]() < a[].num_senders:
+        cpu_relax()
+
+    for i in range(a[].count):
+        var hdr_ptr = (
+            a[].nodes.unsafe_offset(i).unsafe_bitcast[IntrusiveOpHeader]()
+        )
+        a[].waker.wake_header(hdr_ptr)
+        # Periodic tiny pause so the shard repeatedly enters Step I PARKED state
+        if (i & 31) == 31:
+            sleep(0.00005)
+    return arg
+
+
+struct _SchedOnBurstReceiver(Receiver):
+    var completed: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var shard_match_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var expected_shard_id: UInt16
+
+    def __init__(
+        out self,
+        completed: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+        shard_match_count: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+        expected_shard_id: UInt16,
+    ):
+        self.completed = completed
+        self.shard_match_count = shard_match_count
+        self.expected_shard_id = expected_shard_id
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        comptime if conforms_to(T, Deinitable):
+            _ = (
+                Pointer(to=value)
+                .unsafe_bitcast[downcast[T, Deinitable]]()
+                .unsafe_take_pointee()
+            )
+        forget_deinit(value^)
+        if worker.shard_id == self.expected_shard_id:
+            _ = self.shard_match_count[].fetch_add[ordering=Ordering.relaxed](
+                Int64(1)
+            )
+        _ = self.completed[].fetch_add[ordering=Ordering.release](Int64(1))
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        _ = self.completed[].fetch_add[ordering=Ordering.release](Int64(1))
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        _ = self.completed[].fetch_add[ordering=Ordering.release](Int64(1))
+
+
+struct _SchedOnBurstArgs(Movable):
+    var waker: ShardWaker
+    var target_shard_id: UInt16
+    var ops: MutPointer[
+        ScheduleOn.OpState[_SchedOnBurstReceiver], MutUntrackedOrigin
+    ]
+    var count: Int
+    var barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin]
+    var num_senders: UInt32
+    var completed: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var shard_matches: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        waker: ShardWaker,
+        target_shard_id: UInt16,
+        ops: MutPointer[
+            ScheduleOn.OpState[_SchedOnBurstReceiver], MutUntrackedOrigin
+        ],
+        count: Int,
+        barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin],
+        num_senders: UInt32,
+        completed: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+        shard_matches: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+    ):
+        self.waker = waker.copy()
+        self.target_shard_id = target_shard_id
+        self.ops = ops
+        self.count = count
+        self.barrier = barrier
+        self.num_senders = num_senders
+        self.completed = completed
+        self.shard_matches = shard_matches
+
+
+def _sched_on_burst_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_SchedOnBurstArgs]()
+    _ = a[].barrier[].fetch_add[ordering=Ordering.acquire_release](UInt32(1))
+    while a[].barrier[].load[ordering=Ordering.acquire]() < a[].num_senders:
+        cpu_relax()
+
+    var dummy_now: UInt64 = 0
+    var wh = WorkerHandle.standalone(
+        Pointer(to=dummy_now).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(999),
+    )
+    for i in range(a[].count):
+        var op_ptr = a[].ops.unsafe_offset(i)
+        var wk_ptr = Pointer(to=a[].waker).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var tid = a[].target_shard_id
+        var comp_ptr = a[].completed
+        var match_ptr = a[].shard_matches
+
+        def _mk_op() {
+            imm wk_ptr, imm tid, imm comp_ptr, imm match_ptr
+        } -> ScheduleOn.OpState[_SchedOnBurstReceiver]:
+            var sender = ScheduleOn(wk_ptr[].copy(), tid, force_remote=True)
+            return sender^.connect(
+                _SchedOnBurstReceiver(comp_ptr, match_ptr, tid)
+            )
+
+        op_ptr.unsafe_write(init_with=_mk_op)
+        op_ptr[].start(wh)
+        if (i & 15) == 15:
+            sleep(0.00005)
+    _ = dummy_now
+    return arg
+
+
+def test_dekker_park_wakeup_zero_drop_burst_kqueue() raises:
+    comptime NUM_SENDERS: Int = 4
+    comptime TASKS_PER_SENDER: Int = 500
+    comptime TOTAL_TASKS: Int = NUM_SENDERS * TASKS_PER_SENDER
+
+    var idle_counter = Atomic[Int](0)
+    var shard_alloc = alloc(Layout[CoreShard[KqueueProactor]](length=1))
+    var shard_ptr = shard_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var idle_ptr = Pointer(to=idle_counter).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _mk_shard() {imm idle_ptr} -> CoreShard[KqueueProactor]:
+        return CoreShard[KqueueProactor](
+            shard_id=UInt16(0),
+            config=ProactorConfig(),
+            global_idle_workers=Optional(idle_ptr),
+        )
+
+    shard_ptr.unsafe_write(init_with=_mk_shard)
+
+    var stop_flag = Atomic[UInt8](0)
+    var completed = Atomic[Int64](0)
+    var sum = Atomic[Int64](0)
+    var nodes_alloc = alloc(Layout[_BurstTaskNode](length=TOTAL_TASKS))
+    var nodes_ptr = nodes_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        var expected_sum: Int64 = 0
+        var comp_ptr = Pointer(to=completed).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var sum_ptr = Pointer(to=sum).unsafe_origin_cast[MutUntrackedOrigin]()
+        for i in range(TOTAL_TASKS):
+            var v = Int64(i + 1)
+            expected_sum += v
+
+            def _mk_node() {imm comp_ptr, imm sum_ptr, imm v} -> _BurstTaskNode:
+                return _BurstTaskNode(comp_ptr, sum_ptr, v)
+
+            nodes_ptr.unsafe_offset(i).unsafe_write(init_with=_mk_node)
+
+        var s_args = _ShardLoopArgs(
+            shard_ptr,
+            Pointer(to=stop_flag).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var shard_thread = Thread.spawn(
+            _shard_loop_entry,
+            Pointer(to=s_args)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        # Let shard park in kevent64 before first burst hits
+        sleep(0.002)
+
+        # Part A: Raw ShardWaker bursts
+        var waker = shard_ptr[].waker()
+        var barrier = Atomic[UInt32](0)
+        var sender_args = List[_BurstSenderArgs](capacity=NUM_SENDERS)
+        for s in range(NUM_SENDERS):
+            sender_args.append(
+                _BurstSenderArgs(
+                    waker,
+                    nodes_ptr.unsafe_offset(s * TASKS_PER_SENDER),
+                    TASKS_PER_SENDER,
+                    Pointer(to=barrier).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ](),
+                    UInt32(NUM_SENDERS),
+                )
+            )
+
+        var sender_threads = List[Thread](capacity=NUM_SENDERS)
+        for s in range(NUM_SENDERS):
+            sender_threads.append(
+                Thread.spawn(
+                    _burst_sender_entry,
+                    Pointer(to=sender_args[s])
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+            )
+
+        for s in range(NUM_SENDERS):
+            _ = sender_threads[s].join()
+
+        var wait_iters = 0
+        while completed.load[ordering=Ordering.acquire]() < Int64(TOTAL_TASKS):
+            wait_iters += 1
+            if wait_iters > 50_000:
+                stop_flag.store[ordering=Ordering.release](UInt8(1))
+                shard_ptr[].doorbell().ring_if_parked()
+                _ = shard_thread.join()
+                raise Error(
+                    "Dekker park/wakeup ShardWaker burst dropped wakeup"
+                )
+            sleep(0.0001)
+
+        assert_equal(sum.load[ordering=Ordering.acquire](), expected_sum)
+
+        # Part B: ScheduleOn P2300 bursts across threads into the same parked shard
+        comptime SCHED_OPS_PER_SENDER: Int = 200
+        comptime TOTAL_SCHED_OPS: Int = NUM_SENDERS * SCHED_OPS_PER_SENDER
+        var sched_completed = Atomic[Int64](0)
+        var sched_matches = Atomic[Int64](0)
+        var sched_barrier = Atomic[UInt32](0)
+        var sched_ops_alloc = alloc(
+            Layout[ScheduleOn.OpState[_SchedOnBurstReceiver]](
+                length=TOTAL_SCHED_OPS
+            )
+        )
+        var sched_ops_ptr = sched_ops_alloc.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        try:
+            var sched_args = List[_SchedOnBurstArgs](capacity=NUM_SENDERS)
+            for s in range(NUM_SENDERS):
+                sched_args.append(
+                    _SchedOnBurstArgs(
+                        waker,
+                        UInt16(0),
+                        sched_ops_ptr.unsafe_offset(s * SCHED_OPS_PER_SENDER),
+                        SCHED_OPS_PER_SENDER,
+                        Pointer(to=sched_barrier).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        UInt32(NUM_SENDERS),
+                        Pointer(to=sched_completed).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                        Pointer(to=sched_matches).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ](),
+                    )
+                )
+
+            var sched_threads = List[Thread](capacity=NUM_SENDERS)
+            for s in range(NUM_SENDERS):
+                sched_threads.append(
+                    Thread.spawn(
+                        _sched_on_burst_entry,
+                        Pointer(to=sched_args[s])
+                        .unsafe_bitcast[NoneType]()
+                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                    )
+                )
+
+            for s in range(NUM_SENDERS):
+                _ = sched_threads[s].join()
+
+            var wait_sched = 0
+            while sched_completed.load[ordering=Ordering.acquire]() < Int64(
+                TOTAL_SCHED_OPS
+            ):
+                wait_sched += 1
+                if wait_sched > 50_000:
+                    stop_flag.store[ordering=Ordering.release](UInt8(1))
+                    shard_ptr[].doorbell().ring_if_parked()
+                    _ = shard_thread.join()
+                    raise Error("Dekker ScheduleOn burst dropped wakeup")
+                sleep(0.0001)
+
+            assert_equal(
+                sched_matches.load[ordering=Ordering.acquire](),
+                Int64(TOTAL_SCHED_OPS),
+            )
+            for i in range(TOTAL_SCHED_OPS):
+                sched_ops_ptr.unsafe_offset(i).unsafe_deinit_pointee()
+            _pin_mut_keep_alive(
+                Pointer(to=sched_barrier)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _pin_mut_keep_alive(
+                Pointer(to=sched_completed)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _pin_mut_keep_alive(
+                Pointer(to=sched_matches)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _ = sched_args^
+        finally:
+            dealloc(sched_ops_alloc^)
+
+        stop_flag.store[ordering=Ordering.release](UInt8(1))
+        shard_ptr[].doorbell().ring_if_parked()
+        _ = shard_thread.join()
+        assert_equal(idle_counter.load[ordering=Ordering.acquire](), 0)
+
+        _pin_mut_keep_alive(
+            Pointer(to=barrier)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=s_args)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=completed)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=sum)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _pin_mut_keep_alive(
+            Pointer(to=stop_flag)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        _ = sender_args^
+    finally:
+        dealloc(nodes_alloc^)
+        shard_ptr.unsafe_deinit_pointee()
+        dealloc(shard_alloc^)
+
+
+# ===-----------------------------------------------------------------------===#
+# 4. block_on Pump Loop & Non-Reentrancy Rejection
+# ===-----------------------------------------------------------------------===#
+
+
+def _add_ten(var x: Int) -> Int:
+    return x + 10
+
+
+struct _ReentrantBlockOnCtx(Defaultable, not Movable):
+    var proactor_ptr: Optional[MutPointer[SimProactor, MutUntrackedOrigin]]
+    var reentrant_rejected: Bool
+
+    def __init__(out self):
+        self.proactor_ptr = None
+        self.reentrant_rejected = False
+
+
+struct _ReentrantOp[R: Receiver](not Movable, OperationState):
+    var ctx: MutPointer[_ReentrantBlockOnCtx, MutUntrackedOrigin]
+    var wait_node: MutPointer[WaitNode, MutUntrackedOrigin]
+    var recv: Optional[Self.R]
+
+    def __init__(
+        out self,
+        ctx: MutPointer[_ReentrantBlockOnCtx, MutUntrackedOrigin],
+        wait_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self.ctx = ctx
+        self.wait_node = wait_node
+        self.recv = recv^
+
+    def start(mut self, mut worker: WorkerHandle):
+        if Bool(self.recv):
+            var r = self.recv.take()
+            # Trigger nested block_on check while worker.in_block_on is True
+            if case .some(p) = self.ctx[].proactor_ptr:
+                try:
+                    _ = block_on(p[], worker, Just[Int](99))
+                except:
+                    self.ctx[].reentrant_rejected = True
+            r^.set_value(worker, Int(77))
+
+
+struct _ReentrantSender(Sender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _ReentrantOp[R]
+
+    var ctx: MutPointer[_ReentrantBlockOnCtx, MutUntrackedOrigin]
+    var wait_node: MutPointer[WaitNode, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        ctx: MutPointer[_ReentrantBlockOnCtx, MutUntrackedOrigin],
+        wait_node: MutPointer[WaitNode, MutUntrackedOrigin],
+    ):
+        self.ctx = ctx
+        self.wait_node = wait_node
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self.ctx, self.wait_node, receiver^)
+
+
+def test_block_on_and_non_reentrancy_rejection() raises:
+    var idle_counter = Atomic[Int](0)
+    var shard = CoreShard[SimProactor](
+        shard_id=UInt16(0),
+        config=ProactorConfig(),
+        global_idle_workers=Pointer(to=idle_counter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ](),
+    )
+
+    var s = Then(Just[Int](32), _add_ten)
+    var res = shard.block_on(s^)
+    assert_equal(res, 42)
+    assert_false(shard.in_block_on)
+    assert_false(shard.worker_handle().in_block_on)
+
+    # Test reentrancy rejection inside active block_on
+    var rctx = _ReentrantBlockOnCtx()
+    rctx.proactor_ptr = shard.proactor_ptr()
+    var wn = WaitNode()
+    var rs = _ReentrantSender(
+        Pointer(to=rctx).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var res2 = shard.block_on(rs^)
+    assert_equal(res2, 77)
+    assert_true(
+        rctx.reentrant_rejected,
+        "reentrant block_on inside active block_on must raise",
+    )
+    assert_false(shard.in_block_on)
+    assert_false(shard.worker_handle().in_block_on)
+    _ = wn
+    _ = rctx
+    _ = shard^
+
+
+# ===-----------------------------------------------------------------------===#
+# 5. Skewed Load Idle-Only Stealing & Balanced Idle Accounting
+# ===-----------------------------------------------------------------------===#
+
+
+struct _StealTrackTask(not Movable):
+    var header: IntrusiveOpHeader
+    var executed_by: Atomic[Int32]
+    var done_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        done_count: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, _steal_track_cb, UInt32(0))
+        self.executed_by = Atomic[Int32](-1)
+        self.done_count = done_count
+
+
+def _steal_track_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var node = op.unsafe_bitcast[_StealTrackTask]()
+    # Do tiny CPU work so sibling shards have time to steal from hot shard 0
+    var acc: UInt64 = 1
+    for i in range(2000):
+        acc = acc * UInt64(6364136223846793005) + UInt64(i + 1)
+    if acc == 0:
+        op[].user_tag = 1
+    node[].executed_by.store[ordering=Ordering.release](Int32(worker.shard_id))
+    _ = node[].done_count[].fetch_add[ordering=Ordering.release](Int64(1))
+    op[].state = OpStateCode.DONE
+
+
+def test_skewed_load_idle_only_stealing_and_accounting() raises:
+    comptime NUM_TASKS: Int = 512
+
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 4
+    cfg.num_e_workers = 0
+    var rt = Runtime[SimProactor](cfg)
+
+    var done_count = Atomic[Int64](0)
+    var done_ptr = Pointer(to=done_count).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var tasks_alloc = alloc(Layout[_StealTrackTask](length=NUM_TASKS))
+    var tasks_ptr = tasks_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        for i in range(NUM_TASKS):
+
+            def _mk_task() {imm done_ptr} -> _StealTrackTask:
+                return _StealTrackTask(done_ptr)
+
+            tasks_ptr.unsafe_offset(i).unsafe_write(init_with=_mk_task)
+
+        rt.start()
+        # Allow sibling shards to enter idle state before blasting shard 0
+        sleep(0.002)
+
+        # Skew 100% of Send tasks onto hot shard 0
+        for i in range(NUM_TASKS):
+            rt.submit_send_task(
+                0,
+                Pointer(
+                    to=tasks_ptr.unsafe_offset(i)[].header
+                ).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+
+        var spins = 0
+        while done_count.load[ordering=Ordering.acquire]() < Int64(NUM_TASKS):
+            spins += 1
+            if spins > 50_000:
+                rt.shutdown()
+                raise Error("skewed steal test timed out")
+            sleep(0.0001)
+
+        var stolen_by_siblings = 0
+        for i in range(NUM_TASKS):
+            var sid = tasks_ptr.unsafe_offset(i)[].executed_by.load[
+                ordering=Ordering.acquire
+            ]()
+            assert_true(sid >= 0 and sid < 4)
+            if sid != 0:
+                stolen_by_siblings += 1
+
+        assert_true(
+            stolen_by_siblings > 0,
+            "idle sibling shards must steal Send work from hot shard 0",
+        )
+
+        rt.shutdown()
+        assert_equal(rt.global_idle_workers(), 0)
+    finally:
+        dealloc(tasks_alloc^)
+        _ = rt^
+
+
+# ===-----------------------------------------------------------------------===#
+# 6. Runtime Lifecycle (SimProactor + KqueueProactor + E-Core Offload)
+# ===-----------------------------------------------------------------------===#
+
+
+def test_runtime_lifecycle_sim_and_kqueue_with_ecore_offload() raises:
+    var expected_p = detect_p_core_count()
+    var expected_e = detect_e_core_count()
+    assert_true(expected_p >= 1)
+
+    # 1. SimProactor Runtime with P-core defaults + opt-in E-core offload
+    var sim_cfg = RuntimeConfig()
+    sim_cfg.enable_ecore_offload = True
+    var sim_rt = Runtime[SimProactor](sim_cfg)
+    assert_equal(sim_rt.num_p_shards(), expected_p)
+    assert_equal(sim_rt.num_e_workers(), expected_e)
+
+    var p_done = Atomic[Int64](0)
+    var e_done = Atomic[Int64](0)
+    var p_done_ptr = Pointer(to=p_done).unsafe_origin_cast[MutUntrackedOrigin]()
+    var e_done_ptr = Pointer(to=e_done).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_tasks_alloc = alloc(Layout[_StealTrackTask](length=16))
+    var e_tasks_alloc = alloc(Layout[_StealTrackTask](length=8))
+    var p_tasks = p_tasks_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var e_tasks = e_tasks_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        for i in range(16):
+
+            def _mk_ptask() {imm p_done_ptr} -> _StealTrackTask:
+                return _StealTrackTask(p_done_ptr)
+
+            p_tasks.unsafe_offset(i).unsafe_write(init_with=_mk_ptask)
+        for i in range(8):
+
+            def _mk_etask() {imm e_done_ptr} -> _StealTrackTask:
+                return _StealTrackTask(e_done_ptr)
+
+            e_tasks.unsafe_offset(i).unsafe_write(init_with=_mk_etask)
+
+        sim_rt.start()
+        for i in range(16):
+            sim_rt.submit_send_task(
+                i % sim_rt.num_p_shards(),
+                Pointer(
+                    to=p_tasks.unsafe_offset(i)[].header
+                ).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        for i in range(8):
+            sim_rt.submit_ecore_offload(
+                Pointer(
+                    to=e_tasks.unsafe_offset(i)[].header
+                ).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+
+        sim_rt.shutdown()
+        assert_equal(p_done.load[ordering=Ordering.acquire](), Int64(16))
+        assert_equal(e_done.load[ordering=Ordering.acquire](), Int64(8))
+        assert_equal(sim_rt.global_idle_workers(), 0)
+    finally:
+        dealloc(p_tasks_alloc^)
+        dealloc(e_tasks_alloc^)
+        _ = sim_rt^
+
+    # 2. Live KqueueProactor Runtime lifecycle on macOS
+    comptime if CompilationTarget.is_macos():
+        var kq_cfg = RuntimeConfig()
+        kq_cfg.enable_ecore_offload = True
+        var kq_rt = Runtime[KqueueProactor](kq_cfg)
+        assert_equal(kq_rt.num_p_shards(), expected_p)
+
+        var kq_done = Atomic[Int64](0)
+        var kq_done_ptr = Pointer(to=kq_done).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var kq_tasks_alloc = alloc(Layout[_StealTrackTask](length=12))
+        var kq_tasks = kq_tasks_alloc.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        try:
+            for i in range(12):
+
+                def _mk_kqtask() {imm kq_done_ptr} -> _StealTrackTask:
+                    return _StealTrackTask(kq_done_ptr)
+
+                kq_tasks.unsafe_offset(i).unsafe_write(init_with=_mk_kqtask)
+            kq_rt.start()
+            for i in range(12):
+                kq_rt.submit_send_task(
+                    i % kq_rt.num_p_shards(),
+                    Pointer(
+                        to=kq_tasks.unsafe_offset(i)[].header
+                    ).unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+            kq_rt.shutdown()
+            assert_equal(kq_done.load[ordering=Ordering.acquire](), Int64(12))
+            assert_equal(kq_rt.global_idle_workers(), 0)
+        finally:
+            dealloc(kq_tasks_alloc^)
+            _ = kq_rt^
+
+
+# ===-----------------------------------------------------------------------===#
+# 7. HeartbeatMonitor + ComputeCtx: Unpromoted, Promoted Tree-Sum & Raise-Unwind
+# ===-----------------------------------------------------------------------===#
+
+
+def _tree_sum[
+    depth: Int
+](mut ctx: ComputeCtx, lo: Int, hi: Int) raises -> Int64:
+    comptime if depth <= 0:
+        var s: Int64 = 0
+        for i in range(lo, hi):
+            s += Int64(i)
+            s = inlined_assembly[
+                "", Int64, constraints="=r,0", has_side_effect=True
+            ](s)
+        return s
+    else:
+        if hi - lo <= 64:
+            var s: Int64 = 0
+            for i in range(lo, hi):
+                s += Int64(i)
+                s = inlined_assembly[
+                    "", Int64, constraints="=r,0", has_side_effect=True
+                ](s)
+            return s
+        var mid = lo + (hi - lo) // 2
+
+        def _left(mut c: ComputeCtx) raises {imm lo, imm mid} -> Int64:
+            return _tree_sum[depth - 1](c, lo, mid)
+
+        def _right(mut c: ComputeCtx) raises {imm mid, imm hi} -> Int64:
+            return _tree_sum[depth - 1](c, mid, hi)
+
+        var res = ctx.join(_left, _right)
+        return res[0] + res[1]
+
+
+struct _ComputeStealerArgs(Copyable, Movable):
+    var steal_slots: MutPointer[Atomic[UInt], MutUntrackedOrigin]
+    var num_slots: Int
+    var stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var stolen_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        steal_slots: MutPointer[Atomic[UInt], MutUntrackedOrigin],
+        num_slots: Int,
+        stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        stolen_count: MutPointer[Atomic[Int64], MutUntrackedOrigin],
+    ):
+        self.steal_slots = steal_slots
+        self.num_slots = num_slots
+        self.stop = stop
+        self.idle_workers = idle_workers
+        self.stolen_count = stolen_count
+
+
+def _compute_stealer_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_ComputeStealerArgs]()
+    _ = a[].idle_workers[].fetch_add[ordering=Ordering.relaxed](1)
+    var hb = Atomic[UInt8](0)
+    var local_slot = Atomic[UInt](0)
+    var ctx = ComputeCtx(
+        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=local_slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        a[].idle_workers,
+    )
+    while a[].stop[].load[ordering=Ordering.acquire]() == 0:
+        var stole_any = False
+        for i in range(a[].num_slots):
+            if ctx.try_steal_from(a[].steal_slots.unsafe_offset(i)):
+                _ = (
+                    a[]
+                    .stolen_count[]
+                    .fetch_add[ordering=Ordering.relaxed](Int64(1))
+                )
+                stole_any = True
+        if not stole_any:
+            cpu_relax()
+    _ = a[].idle_workers[].fetch_sub[ordering=Ordering.relaxed](1)
+    _ = hb
+    _ = local_slot
+    return arg
+
+
+struct _HeartbeatShared(Defaultable, not Movable):
+    var hb_main: Atomic[UInt8]
+    var steal_slot: Atomic[UInt]
+    var idle_workers: Atomic[Int]
+    var stop_flag: Atomic[UInt8]
+    var stolen_count: Atomic[Int64]
+    var partial: Atomic[Int64]
+    var right_started: Atomic[UInt8]
+    var right_finished: Atomic[UInt8]
+
+    def __init__(out self):
+        self.hb_main = Atomic[UInt8](0)
+        self.steal_slot = Atomic[UInt](0)
+        self.idle_workers = Atomic[Int](0)
+        self.stop_flag = Atomic[UInt8](0)
+        self.stolen_count = Atomic[Int64](0)
+        self.partial = Atomic[Int64](0)
+        self.right_started = Atomic[UInt8](0)
+        self.right_finished = Atomic[UInt8](0)
+
+
+def test_heartbeat_unpromoted_promoted_treesum_and_parallel_for() raises:
+    # 1. Unpromoted sequential join when heartbeat == 0
+    var hb_zero = Atomic[UInt8](0)
+    var slot_zero = Atomic[UInt](0)
+    var idle_zero = Atomic[Int](0)
+    var ctx_seq = ComputeCtx(
+        Pointer(to=hb_zero).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot_zero).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle_zero).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    def _seq_l(mut c: ComputeCtx) raises -> Int64:
+        return 100
+
+    def _seq_r(mut c: ComputeCtx) raises -> Int64:
+        return 200
+
+    var seq_pair = ctx_seq.join(_seq_l, _seq_r)
+    assert_equal(seq_pair[0] + seq_pair[1], Int64(300))
+    assert_equal(ctx_seq.promoted_count(), 0)
+
+    # 2. Multi-worker promoted join tree-sum + parallel_for_chunks with HeartbeatMonitor
+    comptime N_ITEMS: Int = 1_000_000
+    var expected_sum = Int64(N_ITEMS) * Int64(N_ITEMS - 1) // 2
+
+    var shared = alloc(Layout[_HeartbeatShared](length=1)).unsafe_leak()
+
+    def _mk_shared() -> _HeartbeatShared:
+        return _HeartbeatShared()
+
+    shared.unsafe_write(init_with=_mk_shared)
+
+    var hb_flags_ptr = Pointer(to=shared[].hb_main).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var ss_ptr = Pointer(to=shared[].steal_slot).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var idle_ptr = Pointer(to=shared[].idle_workers).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stop_ptr = Pointer(to=shared[].stop_flag).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stolen_ptr = Pointer(to=shared[].stolen_count).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var partial_ptr = Pointer(to=shared[].partial).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    var monitor_ptr = alloc(Layout[HeartbeatMonitor](length=1)).unsafe_leak()
+
+    def _mk_mon() {imm hb_flags_ptr, imm idle_ptr} -> HeartbeatMonitor:
+        return HeartbeatMonitor(hb_flags_ptr, 1, idle_ptr, 150)
+
+    monitor_ptr.unsafe_write(init_with=_mk_mon)
+    monitor_ptr[].start()
+
+    var stealer_args = alloc(
+        Layout[_ComputeStealerArgs](length=1)
+    ).unsafe_leak()
+    stealer_args.unsafe_write(
+        _ComputeStealerArgs(
+            ss_ptr,
+            1,
+            stop_ptr,
+            idle_ptr,
+            stolen_ptr,
+        )
+    )
+
+    var stealers = List[Thread](capacity=2)
+    try:
+        for _ in range(2):
+            stealers.append(
+                Thread.spawn(
+                    _compute_stealer_entry,
+                    stealer_args.unsafe_bitcast[NoneType](),
+                )
+            )
+
+        # Wait until both stealer threads are registered idle before running tree-sum
+        while shared[].idle_workers.load[ordering=Ordering.acquire]() < 2:
+            cpu_relax()
+
+        var ctx = ComputeCtx(hb_flags_ptr, ss_ptr, idle_ptr)
+        # Repeat enough rounds so 150us HeartbeatMonitor triggers promotion + stealing
+        for _ in range(50):
+            var got_sum = _tree_sum[10](ctx, 0, N_ITEMS)
+            assert_equal(got_sum, expected_sum)
+
+        # parallel_for_chunks sum verification
+        def _chunk_fn(
+            mut c: ComputeCtx, lo: Int, hi: Int
+        ) raises {imm partial_ptr}:
+            var local_s: Int64 = 0
+            for i in range(lo, hi):
+                local_s += Int64(i)
+                local_s = inlined_assembly[
+                    "", Int64, constraints="=r,0", has_side_effect=True
+                ](local_s)
+            _ = partial_ptr[].fetch_add[ordering=Ordering.relaxed](local_s)
+
+        parallel_for_chunks(ctx, 0, N_ITEMS, 1024, _chunk_fn)
+        assert_equal(
+            shared[].partial.load[ordering=Ordering.acquire](), expected_sum
+        )
+        assert_true(
+            shared[].stolen_count.load[ordering=Ordering.acquire]() > 0,
+            "promoted ForkFrames must be stolen by idle stealer workers",
+        )
+    finally:
+        shared[].stop_flag.store[ordering=Ordering.release](UInt8(1))
+        for i in range(len(stealers)):
+            _ = stealers[i].join()
+        monitor_ptr[].stop()
+        monitor_ptr.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=monitor_ptr,
+                layout=Layout[HeartbeatMonitor](length=1),
+            )
+        )
+        assert_equal(shared[].idle_workers.load[ordering=Ordering.acquire](), 0)
+        _ = stealer_args.unsafe_take_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=stealer_args,
+                layout=Layout[_ComputeStealerArgs](length=1),
+            )
+        )
+        shared.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=shared,
+                layout=Layout[_HeartbeatShared](length=1),
+            )
+        )
+
+
+def test_heartbeat_join_raise_unwind_waits_for_stolen_right() raises:
+    """Critical safety test: raising in `left_fn` while `right_fn` is stolen on
+    another worker MUST wait until `right_frame.done` is True before unwinding!
+    """
+    var shared = alloc(Layout[_HeartbeatShared](length=1)).unsafe_leak()
+
+    def _mk_shared() -> _HeartbeatShared:
+        return _HeartbeatShared()
+
+    shared.unsafe_write(init_with=_mk_shared)
+    shared[].hb_main.store[ordering=Ordering.release](UInt8(1))
+
+    var hb_flags_ptr = Pointer(to=shared[].hb_main).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var ss_ptr = Pointer(to=shared[].steal_slot).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var idle_ptr = Pointer(to=shared[].idle_workers).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stop_ptr = Pointer(to=shared[].stop_flag).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stolen_ptr = Pointer(to=shared[].stolen_count).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var rs_ptr = Pointer(to=shared[].right_started).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var rf_ptr = Pointer(to=shared[].right_finished).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    var stealer_args = alloc(
+        Layout[_ComputeStealerArgs](length=1)
+    ).unsafe_leak()
+    stealer_args.unsafe_write(
+        _ComputeStealerArgs(
+            ss_ptr,
+            1,
+            stop_ptr,
+            idle_ptr,
+            stolen_ptr,
+        )
+    )
+    var stealer = Thread.spawn(
+        _compute_stealer_entry,
+        stealer_args.unsafe_bitcast[NoneType](),
+    )
+
+    try:
+        # Wait until stealer registers idle
+        while shared[].idle_workers.load[ordering=Ordering.acquire]() < 1:
+            cpu_relax()
+
+        var ctx = ComputeCtx(hb_flags_ptr, ss_ptr, idle_ptr)
+
+        def _left_throws(mut c: ComputeCtx) raises {imm rs_ptr} -> Int64:
+            # Wait until stealer actually starts executing right_fn
+            var spins = 0
+            while rs_ptr[].load[ordering=Ordering.acquire]() == 0:
+                spins += 1
+                if spins > 20_000_000:
+                    raise Error("timeout waiting for stealer to start right_fn")
+                cpu_relax()
+            raise Error("intentional left_fn failure")
+
+        def _right_slow_finish(
+            mut c: ComputeCtx,
+        ) raises {imm rs_ptr, imm rf_ptr} -> Int64:
+            rs_ptr[].store[ordering=Ordering.release](UInt8(1))
+            sleep(0.003)  # Deliberately outlive left_fn throw
+            rf_ptr[].store[ordering=Ordering.release](UInt8(1))
+            return 999
+
+        var caught = False
+        try:
+            shared[].hb_main.store[ordering=Ordering.release](UInt8(1))
+            _ = ctx.join(_left_throws, _right_slow_finish)
+        except err:
+            caught = True
+            # Crucial invariant: right_fn MUST be completely done before except runs!
+            assert_equal(
+                shared[].right_started.load[ordering=Ordering.acquire](),
+                UInt8(1),
+            )
+            assert_equal(
+                shared[].right_finished.load[ordering=Ordering.acquire](),
+                UInt8(1),
+            )
+            _ = err
+
+        assert_true(caught)
+    finally:
+        shared[].stop_flag.store[ordering=Ordering.release](UInt8(1))
+        _ = stealer.join()
+        assert_equal(shared[].idle_workers.load[ordering=Ordering.acquire](), 0)
+        _ = stealer_args.unsafe_take_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=stealer_args,
+                layout=Layout[_ComputeStealerArgs](length=1),
+            )
+        )
+        shared.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=shared,
+                layout=Layout[_HeartbeatShared](length=1),
+            )
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# 8. BL-13/BL-14/BL-15 Regressions: Batched SPSC Mesh, Deque Multi-Core Speedup,
+#    join_recurse, join_pure, parallel_for_pure, parallel_reduce, split_disjoint_mut
+# ===-----------------------------------------------------------------------===#
+
+
+def test_core_shard_batched_spsc_mesh_drain() raises:
+    """Verifies `CoreShard._drain_spsc_mesh` drains > `COOP_BUDGET` tasks in
+    amortized batches across ticks with exact FIFO ordering and bit re-arm."""
+    comptime N_SPSC: Int = 150
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 2
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = False
+    var rt = Runtime[SimProactor](cfg)
+
+    var ctx = _StepOrderCtx()
+    var ctx_ptr = Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_mut_keep_alive(ctx_ptr.unsafe_bitcast[NoneType]())
+
+    var nodes_a = alloc(Layout[_TagTaskNode](length=N_SPSC))
+    var nodes = nodes_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    try:
+        for i in range(N_SPSC):
+            var tag_i = i
+
+            def _mk_n() {imm ctx_ptr, imm tag_i} -> _TagTaskNode:
+                return _TagTaskNode(ctx_ptr, tag_i, _coop_task_cb)
+
+            nodes.unsafe_offset(i).unsafe_write(init_with=_mk_n)
+            var hdr = Pointer(
+                to=nodes.unsafe_offset(i)[].header
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            assert_true(rt.shard_ref(0).send_to_peer_spsc(0, hdr))
+
+        # Tick 1 drains COOP_BUDGET (64) and re-arms non_empty_senders bit
+        _ = rt.shard_ref(1).run_one_tick()
+        assert_equal(len(ctx.log), COOP_BUDGET)
+        # Tick 2 drains next 64 (128 total)
+        _ = rt.shard_ref(1).run_one_tick()
+        assert_equal(len(ctx.log), COOP_BUDGET * 2)
+        # Tick 3 drains remaining 22 (150 total)
+        _ = rt.shard_ref(1).run_one_tick()
+        assert_equal(len(ctx.log), N_SPSC)
+        for i in range(N_SPSC):
+            assert_equal(ctx.log[i], i)
+    finally:
+        dealloc(nodes_a^)
+        _ = rt^
+        _ = ctx^
+
+
+@align(128)
+struct _PaddedAtomicInt(Defaultable, not Movable):
+    var val: Atomic[Int]
+
+    def __init__(out self):
+        self.val = Atomic[Int](0)
+
+
+@align(128)
+struct _PaddedAtomicU8(Defaultable, not Movable):
+    var val: Atomic[UInt8]
+
+    def __init__(out self):
+        self.val = Atomic[UInt8](0)
+
+
+@fieldwise_init
+struct _DequeWorkerArgs(Copyable, Movable):
+    var my_slot: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
+    var all_slots: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
+    var num_workers: Int
+    var wid: UInt16
+    var stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var idle: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var stolen_total: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+
+
+def _deque_worker_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    comptime if CompilationTarget.is_macos():
+        _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
+    var a = arg.unsafe_bitcast[_DequeWorkerArgs]()
+    _ = a[].idle[].fetch_add[ordering=Ordering.relaxed](1)
+    var ctx = ComputeCtx(
+        a[].my_slot, a[].all_slots, a[].num_workers, a[].idle, a[].wid
+    )
+    while a[].stop[].load[ordering=Ordering.acquire]() == 0:
+        if ctx.try_steal_any():
+            _ = (
+                a[]
+                .stolen_total[]
+                .fetch_add[ordering=Ordering.relaxed](Int64(1))
+            )
+        else:
+            cpu_relax()
+    _ = a[].idle[].fetch_sub[ordering=Ordering.relaxed](1)
+    return arg
+
+
+def _leaf_sum_work(lo: Int, hi: Int) -> Int64:
+    var s: Int64 = 0
+    for i in range(lo, hi):
+        s += Int64(i)
+        s = inlined_assembly[
+            "", Int64, constraints="=r,0", has_side_effect=True
+        ](s)
+    return s
+
+
+def _treesum_seq_ref(lo: Int, hi: Int) -> Int64:
+    if hi - lo <= 128:
+        return _leaf_sum_work(lo, hi)
+    var mid = lo + (hi - lo) // 2
+    return _treesum_seq_ref(lo, mid) + _treesum_seq_ref(mid, hi)
+
+
+@fieldwise_init
+struct _RecTreeRange(Copyable, Deinitable, Movable):
+    var lo: Int
+    var hi: Int
+
+
+def _treesum_join_recurse(mut ctx: ComputeCtx, r: _RecTreeRange) -> Int64:
+    """Runtime-recursive tree-sum with ZERO comptime `[depth: Int]` hack."""
+    if r.hi - r.lo <= 128:
+        return _leaf_sum_work(r.lo, r.hi)
+    var mid = r.lo + (r.hi - r.lo) // 2
+    var pair = join_recurse(
+        ctx,
+        _treesum_join_recurse,
+        _RecTreeRange(r.lo, mid),
+        _RecTreeRange(mid, r.hi),
+    )
+    return pair[0] + pair[1]
+
+
+@inline(.always)
+def _test_insertion_sort(
+    arr: MutPointer[UInt64, MutUntrackedOrigin], lo: Int, hi: Int
+):
+    for i in range(lo + 1, hi):
+        var key = arr[unsafe_offset=i]
+        var j = i - 1
+        while j >= lo and arr[unsafe_offset=j] > key:
+            arr[unsafe_offset=j + 1] = arr[unsafe_offset=j]
+            j -= 1
+        arr[unsafe_offset=j + 1] = key
+
+
+@inline(.always)
+def _test_partition(
+    arr: MutPointer[UInt64, MutUntrackedOrigin], lo: Int, hi: Int
+) -> Int:
+    var mid = lo + (hi - lo) // 2
+    var pivot = arr[unsafe_offset=mid]
+    arr[unsafe_offset=mid] = arr[unsafe_offset=hi - 1]
+    arr[unsafe_offset=hi - 1] = pivot
+    var store = lo
+    for i in range(lo, hi - 1):
+        if arr[unsafe_offset=i] <= pivot:
+            var tmp = arr[unsafe_offset=store]
+            arr[unsafe_offset=store] = arr[unsafe_offset=i]
+            arr[unsafe_offset=i] = tmp
+            store += 1
+    var tmp2 = arr[unsafe_offset=store]
+    arr[unsafe_offset=store] = arr[unsafe_offset=hi - 1]
+    arr[unsafe_offset=hi - 1] = tmp2
+    return store
+
+
+def _qsort_seq_ref(
+    arr: MutPointer[UInt64, MutUntrackedOrigin], lo: Int, hi: Int
+):
+    if hi - lo <= 32:
+        _test_insertion_sort(arr, lo, hi)
+        return
+    var p = _test_partition(arr, lo, hi)
+    _qsort_seq_ref(arr, lo, p)
+    _qsort_seq_ref(arr, p + 1, hi)
+
+
+def _qsort_span_recurse(
+    mut ctx: ComputeCtx, data: Span[UInt64, MutUntrackedOrigin]
+) -> Int:
+    """Runtime-recursive quicksort using `split_disjoint_mut` + `join_recurse`.
+    """
+    var n = len(data)
+    var base = data.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    if n <= 1024:
+        _qsort_seq_ref(base, 0, n)
+        return 0
+    var p = _test_partition(base, 0, n)
+    var (left_sp, right_sp) = split_disjoint_mut(data, p, p + 1)
+    _ = ctx.join_recurse(_qsort_span_recurse, left_sp, right_sp)
+    return 0
+
+
+def _nonraising_join_pure_check(mut ctx: ComputeCtx) -> Int:
+    """Proves `join_pure` compiles inside a strictly non-raising function."""
+    var a = 17
+    var b = 25
+
+    def _l(mut c: ComputeCtx) {imm a} -> Int:
+        return a * 2
+
+    def _r(mut c: ComputeCtx) {imm b} -> Int:
+        return b * 3
+
+    var pair = join_pure(ctx, _l, _r)
+    return pair[0] + pair[1]
+
+
+def test_heartbeat_deque_multicore_speedup_and_pure_recurse_apis() raises:
+    """Verifies BL-14 (128B deque oldest-first multi-core Tree-Sum & Quicksort
+    speedup) and BL-15 (`join_recurse`, `join_pure`, `parallel_for_pure`,
+    `parallel_reduce`, `split_disjoint_mut`)."""
+    verify_heartbeat_abi()
+    comptime if CompilationTarget.is_macos():
+        _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
+    var clock = CalibratedClock()
+    var num_workers = detect_p_core_count()
+    if num_workers > 4:
+        num_workers = 4
+    if num_workers < 2:
+        num_workers = 2
+
+    comptime TREE_N: Int = 4_194_304 if OptimizationLevel.level >= 2 else 1_048_576
+    comptime QSORT_N: Int = 262_144 if OptimizationLevel.level >= 2 else 131_072
+    var expected_sum = Int64(TREE_N) * Int64(TREE_N - 1) // 2
+
+    # Sequential baselines (best of 2 to avoid cold-start noise)
+    var ts_seq_ns = UInt64.max
+    for _ in range(2):
+        var t0 = clock.now_raw()
+        assert_equal(_treesum_seq_ref(0, TREE_N), expected_sum)
+        var dt = clock.elapsed_ns(t0, clock.now_raw())
+        if dt < ts_seq_ns:
+            ts_seq_ns = dt
+
+    var master_a = alloc(Layout[UInt64](length=QSORT_N))
+    var work_a = alloc(Layout[UInt64](length=QSORT_N))
+    var master = master_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var work = work_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rng = Xoshiro256StarStar(0x123456789ABCDEF0)
+    for i in range(QSORT_N):
+        master[unsafe_offset=i] = rng.next_u64()
+
+    var qs_seq_ns = UInt64.max
+    for _ in range(2):
+        for i in range(QSORT_N):
+            work[unsafe_offset=i] = master[unsafe_offset=i]
+        var t0 = clock.now_raw()
+        _qsort_seq_ref(work, 0, QSORT_N)
+        var dt = clock.elapsed_ns(t0, clock.now_raw())
+        if dt < qs_seq_ns:
+            qs_seq_ns = dt
+
+    var slots_a = alloc(Layout[ComputeWorkerSlot](length=num_workers))
+    var slots = slots_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    for w in range(num_workers):
+
+        def _mk_slot() -> ComputeWorkerSlot:
+            return ComputeWorkerSlot()
+
+        slots.unsafe_offset(w).unsafe_write(init_with=_mk_slot)
+
+    var idle = _PaddedAtomicInt()
+    var stop = _PaddedAtomicU8()
+    var stolen_total = Atomic[Int64](0)
+    var idle_p = Pointer(to=idle.val).unsafe_origin_cast[MutUntrackedOrigin]()
+    var stop_p = Pointer(to=stop.val).unsafe_origin_cast[MutUntrackedOrigin]()
+    var stolen_p = Pointer(to=stolen_total).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    var w_args = List[_DequeWorkerArgs](capacity=num_workers - 1)
+    var w_threads = List[Thread](capacity=num_workers - 1)
+    for w in range(1, num_workers):
+        w_args.append(
+            _DequeWorkerArgs(
+                slots.unsafe_offset(w),
+                slots,
+                num_workers,
+                UInt16(w),
+                stop_p,
+                idle_p,
+                stolen_p,
+            )
+        )
+    try:
+        for i in range(num_workers - 1):
+            w_threads.append(
+                Thread.spawn(
+                    _deque_worker_entry,
+                    Pointer(to=w_args[i])
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+            )
+        while idle.val.load[ordering=Ordering.acquire]() < num_workers - 1:
+            cpu_relax()
+
+        var ctx = ComputeCtx(slots, slots, num_workers, idle_p, UInt16(0))
+
+        # 1. Non-raising join_pure
+        assert_equal(_nonraising_join_pure_check(ctx), 109)
+
+        # 2. Multi-core Tree-Sum via runtime-recursive join_recurse
+        var ts_par_ns = UInt64.max
+        for _ in range(3):
+            var t0 = clock.now_raw()
+            var got = _treesum_join_recurse(ctx, _RecTreeRange(0, TREE_N))
+            var dt = clock.elapsed_ns(t0, clock.now_raw())
+            assert_equal(got, expected_sum)
+            if dt < ts_par_ns:
+                ts_par_ns = dt
+
+        # 3. Multi-core Quicksort via split_disjoint_mut + join_recurse
+        var qs_par_ns = UInt64.max
+        for _ in range(3):
+            for i in range(QSORT_N):
+                work[unsafe_offset=i] = master[unsafe_offset=i]
+            var sp = Span[UInt64, MutUntrackedOrigin](
+                unsafe_ptr=work, length=QSORT_N
+            )
+            var t0 = clock.now_raw()
+            _ = _qsort_span_recurse(ctx, sp)
+            var dt = clock.elapsed_ns(t0, clock.now_raw())
+            for i in range(1, QSORT_N):
+                assert_true(work[unsafe_offset=i - 1] <= work[unsafe_offset=i])
+            if dt < qs_par_ns:
+                qs_par_ns = dt
+
+        # 4. parallel_for_pure + parallel_reduce
+        comptime RED_N: Int = 16_384
+        var arr = List[Int64](capacity=RED_N)
+        for _ in range(RED_N):
+            arr.append(Int64(0))
+        var arr_sp = Span[Int64, MutUntrackedOrigin](
+            unsafe_ptr=arr.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ](),
+            length=RED_N,
+        )
+
+        def _fill_chunk(mut c: ComputeCtx, lo: Int, hi: Int) {imm arr_sp}:
+            for idx in range(lo, hi):
+                arr_sp[idx] = Int64(idx * 2 + 1)
+
+        parallel_for_pure(ctx, 0, RED_N, 512, _fill_chunk)
+
+        def _sum_chunk(lo: Int, hi: Int) {imm arr_sp} -> Int64:
+            var acc: Int64 = 0
+            for idx in range(lo, hi):
+                acc += arr_sp[idx]
+            return acc
+
+        def _add_i64(a: Int64, b: Int64) -> Int64:
+            return a + b
+
+        var red_sum = parallel_reduce(
+            ctx, 0, RED_N, 512, Int64(0), _sum_chunk, _add_i64
+        )
+        assert_equal(red_sum, Int64(RED_N) * Int64(RED_N))
+        assert_equal(
+            parallel_reduce(ctx, 5, 5, 64, Int64(42), _sum_chunk, _add_i64),
+            Int64(42),
+        )
+        _ = arr^
+
+        # 5. split_disjoint_mut clamping edge cases
+        var small: List[Int] = [10, 20, 30, 40]
+        var (sl, sr) = split_disjoint_mut(Span(small), -5, 1)
+        assert_equal(len(sl), 0)
+        assert_equal(len(sr), 3)
+        var (sl2, sr2) = split_disjoint_mut(Span(small), 3, 1)
+        assert_equal(len(sl2), 3)
+        assert_equal(len(sr2), 1)
+        var (sl3, sr3) = split_disjoint_mut(Span(small), 99, 99)
+        assert_equal(len(sl3), 4)
+        assert_equal(len(sr3), 0)
+        _ = small^
+
+        assert_true(
+            stolen_total.load[ordering=Ordering.acquire]() > Int64(0),
+            "deque workers must actively steal work",
+        )
+        if num_workers >= 4:
+            var ts_speedup = Float64(ts_seq_ns) / Float64(ts_par_ns)
+            var qs_speedup = Float64(qs_seq_ns) / Float64(qs_par_ns)
+            comptime min_ts = 2.5 if OptimizationLevel.level >= 2 else 1.5
+            comptime min_qs = 2.5 if OptimizationLevel.level >= 2 else 1.3
+            assert_true(
+                ts_speedup > min_ts,
+                String(
+                    t"4-core Tree-Sum speedup must exceed {min_ts}x, got"
+                    t" {ts_speedup}x"
+                ),
+            )
+            assert_true(
+                qs_speedup > min_qs,
+                String(
+                    t"4-core Quicksort speedup must exceed {min_qs}x, got"
+                    t" {qs_speedup}x"
+                ),
+            )
+    finally:
+        stop.val.store[ordering=Ordering.release](UInt8(1))
+        for i in range(len(w_threads)):
+            _ = w_threads[i].join()
+        _ = w_args^
+        _ = idle
+        _ = stop
+        for w in range(num_workers):
+            slots.unsafe_offset(w).unsafe_deinit_pointee()
+        dealloc(slots_a^)
+        dealloc(master_a^)
+        dealloc(work_a^)
+
+
+def test_heartbeat_deque_dual_raise_and_stolen_right_raise() raises:
+    """Verifies unwind safety on the 32-slot deque path for both dual-raise
+    (left raises while stolen right also raises) and stolen right-only raise."""
+    var slots_a = alloc(Layout[ComputeWorkerSlot](length=2))
+    var slots = slots_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    for w in range(2):
+
+        def _mk_s() -> ComputeWorkerSlot:
+            return ComputeWorkerSlot()
+
+        slots.unsafe_offset(w).unsafe_write(init_with=_mk_s)
+
+    var idle = _PaddedAtomicInt()
+    var stop = _PaddedAtomicU8()
+    var stolen = Atomic[Int64](0)
+    var rs = Atomic[UInt8](0)
+    var rf = Atomic[UInt8](0)
+    var idle_p = Pointer(to=idle.val).unsafe_origin_cast[MutUntrackedOrigin]()
+    var stop_p = Pointer(to=stop.val).unsafe_origin_cast[MutUntrackedOrigin]()
+    var stolen_p = Pointer(to=stolen).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rs_p = Pointer(to=rs).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rf_p = Pointer(to=rf).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var w_arg = _DequeWorkerArgs(
+        slots.unsafe_offset(1), slots, 2, UInt16(1), stop_p, idle_p, stolen_p
+    )
+    var th = Thread()
+    var spawned = False
+    try:
+        th = Thread.spawn(
+            _deque_worker_entry,
+            Pointer(to=w_arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        spawned = True
+        while idle.val.load[ordering=Ordering.acquire]() < 1:
+            cpu_relax()
+        var ctx = ComputeCtx(slots, slots, 2, idle_p, UInt16(0))
+
+        # Case 1: Dual-raise (left throws while stolen right sleeps 2ms then throws)
+        def _l_dual(mut c: ComputeCtx) raises {imm rs_p} -> Int:
+            var spins = 0
+            while rs_p[].load[ordering=Ordering.acquire]() == 0:
+                spins += 1
+                if spins > 20_000_000:
+                    raise Error("timeout waiting for thief")
+                cpu_relax()
+            raise Error("left_dual_err")
+
+        def _r_dual(mut c: ComputeCtx) raises {imm rs_p, imm rf_p} -> Int:
+            rs_p[].store[ordering=Ordering.release](UInt8(1))
+            sleep(0.002)
+            rf_p[].store[ordering=Ordering.release](UInt8(1))
+            raise Error("right_dual_err")
+
+        var saw_left = False
+        try:
+            _ = ctx.join(_l_dual, _r_dual)
+        except e:
+            saw_left = "left_dual_err" in String(e)
+            assert_equal(rf.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(saw_left)
+
+        # Case 2: Stolen right-branch raises while left succeeds
+        rs.store[ordering=Ordering.release](UInt8(0))
+        rf.store[ordering=Ordering.release](UInt8(0))
+
+        def _l_ok(mut c: ComputeCtx) raises {imm rs_p} -> Int:
+            var spins = 0
+            while rs_p[].load[ordering=Ordering.acquire]() == 0:
+                spins += 1
+                if spins > 20_000_000:
+                    raise Error("timeout waiting for thief")
+                cpu_relax()
+            return 123
+
+        def _r_boom(mut c: ComputeCtx) raises {imm rs_p, imm rf_p} -> Int:
+            rs_p[].store[ordering=Ordering.release](UInt8(1))
+            sleep(0.001)
+            rf_p[].store[ordering=Ordering.release](UInt8(1))
+            raise Error("stolen_right_boom")
+
+        var saw_right = False
+        try:
+            _ = ctx.join(_l_ok, _r_boom)
+        except e:
+            saw_right = "stolen_right_boom" in String(e)
+            assert_equal(rf.load[ordering=Ordering.acquire](), UInt8(1))
+        assert_true(saw_right)
+    finally:
+        stop.val.store[ordering=Ordering.release](UInt8(1))
+        if spawned:
+            _ = th.join()
+        _ = w_arg
+        _ = idle
+        _ = stop
+        for w in range(2):
+            slots.unsafe_offset(w).unsafe_deinit_pointee()
+        dealloc(slots_a^)
+
+
+def test_heartbeat_monitor_user_initiated_qos_cadence() raises:
+    """Verifies `HeartbeatMonitor` (`QOS_CLASS_USER_INITIATED`, 150 us) is no
+    longer throttled to ~730 us macOS `QOS_CLASS_UTILITY` coalescing."""
+    var clock = CalibratedClock()
+    var hb = Atomic[UInt8](0)
+    var idle = Atomic[Int](1)
+    var mon = HeartbeatMonitor(
+        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
+        1,
+        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        interval_us=150,
+    )
+    mon.start()
+    var ticks = 0
+    var t0 = clock.now_raw()
+    while clock.elapsed_ns(t0, clock.now_raw()) < UInt64(30_000_000):
+        if hb.load[ordering=Ordering.acquire]() != UInt8(0):
+            hb.store[ordering=Ordering.relaxed](UInt8(0))
+            ticks += 1
+        cpu_relax()
+    mon.stop()
+    _ = hb
+    _ = idle
+    # At 730 us coalescing, 30 ms produces <= 41 ticks; at ~150-250 us it produces > 80 ticks
+    assert_true(
+        ticks >= 50,
+        String(
+            t"HeartbeatMonitor (QOS_CLASS_USER_INITIATED) expected >=50 ticks"
+            t" in 30ms, got {ticks}"
+        ),
+    )
+
+
+# ===-----------------------------------------------------------------------===#
+# 9. BL-31 / BL-42 / BL-43 Regressions: Runtime Ergonomic APIs & ParkState
+# ===-----------------------------------------------------------------------===#
+
+
+def _rt_qsort(mut ctx: ComputeCtx, data: Span[Int, MutUntrackedOrigin]) -> Int:
+    var n = len(data)
+    if n <= 1:
+        return 0
+    var pivot = data[n // 2]
+    var i = 0
+    var j = n - 1
+    while i <= j:
+        while data[i] < pivot:
+            i += 1
+        while data[j] > pivot:
+            j -= 1
+        if i <= j:
+            var tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+            i += 1
+            j -= 1
+    var (left_sp, right_sp) = split_disjoint_mut(data, j + 1, i)
+    if n <= 1024:
+        _ = _rt_qsort(ctx, left_sp)
+        _ = _rt_qsort(ctx, right_sp)
+        return 0
+    _ = join_recurse(ctx, _rt_qsort, left_sp, right_sp)
+    return 0
+
+
+def test_runtime_compute_parallel_for_and_reduce_ergonomic_apis() raises:
+    """Verifies BL-31: `Runtime.compute`, `parallel_for`, `parallel_for_chunks`,
+    and `parallel_reduce` (both unstarted and started, pure & raising, 0 raw boilerplate).
+    """
+    comptime N: Int = 8192
+    var arr = List[Int](capacity=N)
+    for i in range(N):
+        arr.append((i * 7919 + 104729) % N)
+    var sp = Span[Int, MutUntrackedOrigin](
+        unsafe_ptr=arr.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        length=N,
+    )
+
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 2
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = True
+    var rt = Runtime[SimProactor](cfg)
+
+    # 1. Unstarted `rt.compute` executes cleanly inline without hanging
+    def _unstarted_fn(mut ctx: ComputeCtx) -> Int:
+        return 123
+
+    assert_equal(rt.compute(_unstarted_fn), 123)
+
+    # 2. Started `rt.compute` full quicksort + parallel_for_pure + parallel_reduce
+    rt.start()
+    try:
+
+        def _pipeline(mut ctx: ComputeCtx) {imm sp} -> Int64:
+            _ = _rt_qsort(ctx, sp)
+
+            def _xform(mut c: ComputeCtx, lo: Int, hi: Int) {imm sp}:
+                for idx in range(lo, hi):
+                    sp[idx] = sp[idx] * 2 + 1
+
+            parallel_for_pure(ctx, 0, N, 512, _xform)
+
+            def _sum_c(lo: Int, hi: Int) {imm sp} -> Int64:
+                var s: Int64 = 0
+                for idx in range(lo, hi):
+                    s += Int64(sp[idx])
+                return s
+
+            def _add(a: Int64, b: Int64) -> Int64:
+                return a + b
+
+            return parallel_reduce(ctx, 0, N, 512, Int64(0), _sum_c, _add)
+
+        var got_sum = rt.compute(_pipeline)
+        assert_equal(got_sum, Int64(N) * Int64(N))
+        for i in range(1, N):
+            assert_true(arr[i - 1] <= arr[i])
+
+        # 3. `rt.parallel_for` per-index + `rt.parallel_for_chunks` + `rt.parallel_reduce`
+        def _inc_each(idx: Int) {imm sp}:
+            sp[idx] = sp[idx] + 1
+
+        rt.parallel_for(0, N, _inc_each)
+
+        def _dec_chunk(lo: Int, hi: Int) {imm sp}:
+            for idx in range(lo, hi):
+                sp[idx] = sp[idx] - 1
+
+        rt.parallel_for(0, N, 512, _dec_chunk)
+
+        def _ctx_chunk(mut c: ComputeCtx, lo: Int, hi: Int) {imm sp}:
+            for idx in range(lo, hi):
+                sp[idx] = sp[idx] + 2
+
+        rt.parallel_for_chunks(0, N, 512, _ctx_chunk)
+
+        def _sum_arr(lo: Int, hi: Int) {imm sp} -> Int64:
+            var s: Int64 = 0
+            for idx in range(lo, hi):
+                s += Int64(sp[idx])
+            return s
+
+        def _add_i64(a: Int64, b: Int64) -> Int64:
+            return a + b
+
+        var reduced = rt.parallel_reduce(
+            0, N, 512, Int64(0), _sum_arr, _add_i64
+        )
+        assert_equal(reduced, Int64(N) * Int64(N) + Int64(2 * N))
+        assert_equal(
+            rt.parallel_reduce(10, 10, 64, Int64(99), _sum_arr, _add_i64),
+            Int64(99),
+        )
+
+        # 4. Void & raising `rt.compute` + raising `rt.parallel_for`
+        var void_out = Atomic[Int](0)
+        var vptr = Pointer(to=void_out).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _void_work(mut ctx: ComputeCtx) {imm vptr}:
+            vptr[].store[ordering=.release](77)
+
+        rt.compute(_void_work)
+        assert_equal(void_out.load[ordering=.acquire](), 77)
+
+        def _raising_ret(mut ctx: ComputeCtx) raises -> Int:
+            raise Error("rt compute boom")
+
+        var saw_err = False
+        try:
+            _ = rt.compute(_raising_ret)
+        except e:
+            saw_err = "rt compute boom" in String(e)
+        assert_true(saw_err)
+
+        def _raising_pfor(idx: Int) raises:
+            if idx == 1234:
+                raise Error("pfor boom")
+
+        var saw_pfor_err = False
+        try:
+            rt.parallel_for(0, N, _raising_pfor, min_chunk=256)
+        except e:
+            saw_pfor_err = "pfor boom" in String(e)
+        assert_true(saw_pfor_err)
+    finally:
+        rt.shutdown()
+    _ = arr^
+    _ = rt^
+
+    # 5. Live KqueueProactor `rt.compute` after idle pause (verifies sibling wake!)
+    comptime if CompilationTarget.is_macos():
+        var kcfg = RuntimeConfig()
+        kcfg.num_p_shards = 2
+        kcfg.enable_heartbeat = True
+        var krt = Runtime[KqueueProactor](kcfg)
+        krt.start()
+        try:
+            sleep(0.003)  # Let sibling shard 1 park in kevent64
+
+            def _kq_reduce_map(lo: Int, hi: Int) -> Int64:
+                var s: Int64 = 0
+                for i in range(lo, hi):
+                    s += Int64(i)
+                return s
+
+            def _kq_add(a: Int64, b: Int64) -> Int64:
+                return a + b
+
+            var total = krt.parallel_reduce(
+                0, 100_000, 1024, Int64(0), _kq_reduce_map, _kq_add
+            )
+            assert_equal(total, Int64(100_000) * Int64(99_999) // 2)
+        finally:
+            krt.shutdown()
+        _ = krt^
+
+
+def _schedule_on_const_42(var unused: NoneType) -> Int:
+    return 42
+
+
+def test_runtime_block_on_and_run_fiber_started_and_unstarted() raises:
+    """Verifies BL-31: `Runtime.block_on` and `Runtime.run_fiber` work safely
+    both before `rt.start()` and while worker threads are active."""
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 2
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = False
+    var rt = Runtime[SimProactor](cfg)
+
+    # 1. Unstarted `block_on` & `run_fiber`
+    assert_equal(rt.block_on(Just(42)), 42)
+    var saw_unstarted_err = False
+    try:
+        _ = rt.block_on(JustError[IoError, Int](IoError.AGAIN))
+    except e:
+        saw_unstarted_err = "EAGAIN" in String(e)
+    assert_true(saw_unstarted_err)
+
+    def _unstarted_fiber(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.io_yield()
+        return 555
+
+    assert_equal(rt.run_fiber(_unstarted_fiber), 555)
+
+    # 2. Started `block_on` (sync + cross-shard async `schedule_on` + error)
+    rt.start()
+    try:
+        assert_equal(rt.block_on(Just(99)), 99)
+        var cross_res = rt.block_on(
+            Then(rt.schedule_on(1), _schedule_on_const_42)
+        )
+        assert_equal(cross_res, 42)
+
+        var saw_started_err = False
+        try:
+            _ = rt.block_on(JustError[IoError, Int](IoError.TIMED_OUT))
+        except e:
+            saw_started_err = "ETIMEDOUT" in String(e)
+        assert_true(saw_started_err)
+
+        # 3. Started `run_fiber` returning values, IoGroup concurrency, & error unwinding
+        def _started_fiber_str(mut io: FiberIo[SimProactor]) raises -> String:
+            var grp = IoGroup[FiberIo[SimProactor]]()
+            var total = 0
+
+            def _sub(mut cio: FiberIo[SimProactor]) raises IoError {mut total}:
+                cio.io_yield()
+                cio.io_sleep_ns(UInt64(50_000))
+                total += 21
+
+            grp.spawn(io, _sub)
+            grp.spawn(io, _sub)
+            grp^.wait_all(io)
+            return String(t"fiber_ok={total}")
+
+        assert_equal(rt.run_fiber(_started_fiber_str), "fiber_ok=42")
+
+        def _started_fiber_ioerr(mut io: FiberIo[SimProactor]) raises IoError:
+            io.io_yield()
+            raise IoError.PIPE
+
+        var saw_fio_err = False
+        try:
+            rt.run_fiber(_started_fiber_ioerr)
+        except e:
+            assert_equal(e, IoError.PIPE)
+            saw_fio_err = True
+        assert_true(saw_fio_err)
+
+        def _started_fiber_err(mut io: FiberIo[SimProactor]) raises -> Int:
+            io.io_yield()
+            raise Error("started fiber error")
+
+        var saw_ferr = False
+        try:
+            _ = rt.run_fiber(_started_fiber_err)
+        except e:
+            saw_ferr = "started fiber error" in String(e)
+        assert_true(saw_ferr)
+    finally:
+        rt.shutdown()
+    _ = rt^
+
+
+def test_park_state_enum_like_and_doorbell_guard() raises:
+    """Verifies BL-42 (`ParkState` `EnumLike` + reflection `Equatable` + `match`)
+    and BL-43 (`CoreShard.doorbell()` `guard case .some`)."""
+    assert_equal(ParkState.RUNNING.value, PARK_RUNNING)
+    assert_equal(ParkState.PARKED.value, PARK_PARKED)
+    assert_equal(ParkState.WAKING.value, PARK_WAKING)
+    assert_true(ParkState.RUNNING == .RUNNING)
+    assert_true(ParkState.PARKED != .WAKING)
+
+    def _classify(s: ParkState) -> Int:
+        match s:
+            case .RUNNING:
+                return 10
+            case .PARKED:
+                return 20
+            case .WAKING:
+                return 30
+
+    assert_equal(_classify(.RUNNING), 10)
+    assert_equal(_classify(.PARKED), 20)
+    assert_equal(_classify(.WAKING), 30)
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var db1 = shard.doorbell()
+    var db2 = shard.doorbell()
+    assert_equal(Int(db1.park_state), Int(db2.park_state))
+    _ = shard^
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

@@ -1,0 +1,13 @@
+[workspace]
+name = "perno_gpu"
+version = "0.1.0"
+description = "Standalone MAX GPU host-pinned DMA and non-blocking CompletionFlag bridge for Perno"
+channels = ["conda-forge", "https://conda.modular.com/max-nightly/"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+max = "*"
+
+[tasks]
+test = "mojo run -I .. -I . ../tests/test_gpu_bridge.mojo"
+format = "mojo format perno_gpu"

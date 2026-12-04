@@ -1,0 +1,629 @@
+"""Darwin `KqueueProactor` implementing `Proactor` over `kevent64` + `ReadinessAdapter`.
+
+Key properties:
+  - Uses naturally-aligned `kevent64_s` (48 B, align 8)
+  - Batches `changelist[256]` + `eventlist[256]` into a single `kevent64()` syscall
+  - Persistent `EV_CLEAR` edge-triggered filters armed lazily on `EAGAIN`
+  - Ready writes execute inline via `ReadinessAdapter` (`0` `kevent64` write arms!)
+  - Ignores `SIGPIPE` + configures `SO_NOSIGPIPE` & `TCP_NODELAY`
+  - Uses `EVFILT_USER` (`NOTE_TRIGGER`) for `DoorbellHandle` / `BlockingFilePool` wakes
+  - Guards Darwin-only syscalls behind `comptime if CompilationTarget.is_macos()`
+"""
+
+from std.atomic import Atomic, fence
+from std.collections import Array
+from std.ffi import c_int, c_uint, external_call
+from std.memory import (
+    ImmOpaquePointer,
+    ImmPointer,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+)
+from std.sys import CompilationTarget
+
+from perno.core.error import IoError
+from perno.core.header import IntrusiveOpHeader, WorkerHandle
+from perno.core.linear import BufLease
+from perno.core.waker import (
+    DoorbellHandle,
+    PARK_PARKED,
+    PARK_RUNNING,
+)
+from perno.proactor.readiness import (
+    FILE_POOL_DEFAULT_THREADS,
+    ReadinessAdapter,
+    ReadinessArmMask,
+)
+from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
+from perno.sys.macos_kqueue import (
+    EV_ADD,
+    EV_CLEAR,
+    EV_EOF,
+    EV_ERROR,
+    EVFILT_READ,
+    EVFILT_USER,
+    EVFILT_WRITE,
+    KEVENT_FLAG_IMMEDIATE,
+    KEVENT_FLAG_NONE,
+    NOTE_FFNOP,
+    NOTE_TRIGGER,
+    kevent64,
+    kevent64_s,
+    kqueue,
+    timespec_c,
+)
+from perno.sys.socket import (
+    close,
+    set_nonblocking,
+    set_nosigpipe,
+    set_tcp_nodelay,
+)
+
+
+comptime KQUEUE_BATCH_CAP: Int = 256
+comptime KQUEUE_USER_DOORBELL_IDENT: UInt64 = 1
+comptime _SIGPIPE: c_int = 13
+
+
+def _ignore_sigpipe_once():
+    comptime if CompilationTarget.is_macos():
+        _ = external_call["signal", UInt](_SIGPIPE, UInt(1))
+
+
+def _kqueue_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    comptime if CompilationTarget.is_macos():
+        var kq_ptr = ctx.unsafe_bitcast[c_int]()
+        var kq = kq_ptr[]
+        if kq < 0:
+            return
+        var trig = kevent64_s(
+            ident=KQUEUE_USER_DOORBELL_IDENT,
+            filter=EVFILT_USER,
+            flags=UInt16(0),
+            fflags=NOTE_TRIGGER,
+            data=0,
+            udata=0,
+            ext=Array[UInt64, 2](fill=0),
+        )
+        var empty_ev = Optional[MutPointer[kevent64_s, MutUntrackedOrigin]]()
+        var empty_to = Optional[ImmPointer[timespec_c, ImmUntrackedOrigin]]()
+        var rc = kevent64(
+            kq,
+            Optional(Pointer(to=trig).as_imm()),
+            c_int(1),
+            empty_ev,
+            c_int(0),
+            KEVENT_FLAG_IMMEDIATE,
+            empty_to,
+        )
+        _ = rc
+        _ = trig
+
+
+struct KqueueProactor(Deinitable, not Movable, Proactor):
+    """Darwin `kevent64` + `ReadinessAdapter` zero-vtable per-shard `Proactor`.
+    """
+
+    comptime Fd = Int32
+
+    var config: ProactorConfig
+    var adapter: ReadinessAdapter
+    var _kq: c_int
+    var _changelist: Array[kevent64_s, KQUEUE_BATCH_CAP]
+    var _eventlist: Array[kevent64_s, KQUEUE_BATCH_CAP]
+    var _nchanges: Int
+    var _local_park_state: Atomic[UInt8]
+    var _using_local_park: Bool
+    var _doorbell_bound: Bool
+
+    # Telemetry counters exposed for Phase 2 gates and tests
+    var kqueue_write_arm_count: Int
+    var kqueue_read_arm_count: Int
+    var kqueue_syscalls: Int
+    var inline_write_completions: Int
+    var inline_read_completions: Int
+    var inline_accept_completions: Int
+    var doorbell_wake_events: Int
+
+    def __init__(
+        out self,
+        config: ProactorConfig = ProactorConfig(),
+        file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
+    ):
+        self.config = config.copy()
+        self.adapter = ReadinessAdapter(file_pool_threads)
+        self._kq = -1
+        self._changelist = Array[kevent64_s, KQUEUE_BATCH_CAP](
+            fill=kevent64_s()
+        )
+        self._eventlist = Array[kevent64_s, KQUEUE_BATCH_CAP](fill=kevent64_s())
+        self._nchanges = 0
+        self._local_park_state = Atomic[UInt8](PARK_RUNNING)
+        self._using_local_park = True
+        self._doorbell_bound = False
+
+        self.kqueue_write_arm_count = 0
+        self.kqueue_read_arm_count = 0
+        self.kqueue_syscalls = 0
+        self.inline_write_completions = 0
+        self.inline_read_completions = 0
+        self.inline_accept_completions = 0
+        self.doorbell_wake_events = 0
+
+        comptime if CompilationTarget.is_macos():
+            _ignore_sigpipe_once()
+            self._kq = kqueue()
+            if self._kq >= 0:
+                var reg = kevent64_s(
+                    ident=KQUEUE_USER_DOORBELL_IDENT,
+                    filter=EVFILT_USER,
+                    flags=EV_ADD | EV_CLEAR,
+                    fflags=NOTE_FFNOP,
+                    data=0,
+                    udata=0,
+                    ext=Array[UInt64, 2](fill=0),
+                )
+                var empty_ev = Optional[
+                    MutPointer[kevent64_s, MutUntrackedOrigin]
+                ]()
+                var empty_to = Optional[
+                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                ]()
+                _ = kevent64(
+                    self._kq,
+                    Optional(Pointer(to=reg).as_imm()),
+                    c_int(1),
+                    empty_ev,
+                    c_int(0),
+                    KEVENT_FLAG_IMMEDIATE,
+                    empty_to,
+                )
+                _ = reg
+
+    def __deinit__(deinit self):
+        comptime if CompilationTarget.is_macos():
+            if self._kq >= 0:
+                _ = close(self._kq)
+
+    @inline(.always)
+    def kq_fd(self) -> Int32:
+        return Int32(self._kq)
+
+    @inline(.always)
+    def _ensure_doorbell_bound(mut self):
+        if not self._doorbell_bound:
+            self._doorbell_bound = True
+            var park_ptr = Pointer(
+                to=self._local_park_state
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            var kq_ctx = (
+                Pointer(to=self._kq)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            self.adapter.set_file_doorbell(
+                DoorbellHandle(park_ptr, _kqueue_doorbell_wake, kq_ctx)
+            )
+
+    @inline(.always)
+    def configure_stream_socket(mut self, fd: Int32):
+        """Applies `O_NONBLOCK`, `SO_NOSIGPIPE`, and `TCP_NODELAY`, and initializes `FdSlot`.
+        """
+        _ = set_nonblocking(fd)
+        _ = set_nosigpipe(fd, True)
+        _ = set_tcp_nodelay(fd, True)
+        _ = self.adapter.fd_table.ensure_slot(fd, is_listener=False)
+
+    @inline(.always)
+    def _sync_counters(mut self):
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self.inline_read_completions = self.adapter.inline_read_completions
+        self.inline_accept_completions = self.adapter.inline_accept_completions
+
+    @inline(.always)
+    def _queue_arm_mask(mut self, fd: Int32, mask: UInt8):
+        if mask == 0:
+            return
+        if (mask & ReadinessArmMask.ARM_READ.bits) != 0:
+            if self._nchanges >= KQUEUE_BATCH_CAP:
+                _ = self.flush_sq()
+            self._changelist[self._nchanges] = kevent64_s(
+                ident=UInt64(fd),
+                filter=EVFILT_READ,
+                flags=EV_ADD | EV_CLEAR,
+                fflags=0,
+                data=0,
+                udata=UInt64(fd),
+                ext=Array[UInt64, 2](fill=0),
+            )
+            self._nchanges += 1
+            self.kqueue_read_arm_count += 1
+        if (mask & ReadinessArmMask.ARM_WRITE.bits) != 0:
+            if self._nchanges >= KQUEUE_BATCH_CAP:
+                _ = self.flush_sq()
+            self._changelist[self._nchanges] = kevent64_s(
+                ident=UInt64(fd),
+                filter=EVFILT_WRITE,
+                flags=EV_ADD | EV_CLEAR,
+                fflags=0,
+                data=0,
+                udata=UInt64(fd),
+                ext=Array[UInt64, 2](fill=0),
+            )
+            self._nchanges += 1
+            self.kqueue_write_arm_count += 1
+
+    # ===-------------------------------------------------------------------===#
+    # Proactor Trait Contract
+    # ===-------------------------------------------------------------------===#
+
+    def caps(self) -> KernelCaps:
+        var c = KernelCaps()
+        c.tier = 1
+        return c^
+
+    @inline(.always)
+    def should_flush_sq(self) -> Bool:
+        return self._nchanges > 0
+
+    def flush_sq(mut self) -> Int:
+        var n = self._nchanges
+        if n <= 0:
+            return 0
+        self._nchanges = 0
+        comptime if CompilationTarget.is_macos():
+            if self._kq >= 0:
+                var cl_ptr = self._changelist.unsafe_ptr().as_imm()
+                var empty_ev = Optional[
+                    MutPointer[kevent64_s, MutUntrackedOrigin]
+                ]()
+                var empty_to = Optional[
+                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                ]()
+                _ = kevent64(
+                    self._kq,
+                    Optional(cl_ptr),
+                    c_int(n),
+                    empty_ev,
+                    c_int(0),
+                    KEVENT_FLAG_IMMEDIATE,
+                    empty_to,
+                )
+                self.kqueue_syscalls += 1
+        return n
+
+    def make_doorbell(
+        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    ) -> DoorbellHandle:
+        self._using_local_park = False
+        self._doorbell_bound = True
+        var kq_ctx = (
+            Pointer(to=self._kq)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var dh = DoorbellHandle(park_state, _kqueue_doorbell_wake, kq_ctx)
+        self.adapter.set_file_doorbell(dh.copy())
+        return dh^
+
+    # ===-------------------------------------------------------------------===#
+    # BufferRecycler & BufLease Helpers
+    # ===-------------------------------------------------------------------===#
+
+    @inline(.always)
+    def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
+        self.adapter.recycle_buf(bgid, bid, flags)
+
+    @inline(.always)
+    def take_lease_from_cqe(
+        mut self, bgid: UInt16, res: Int32, flags: UInt32
+    ) -> Optional[BufLease]:
+        return self.adapter.take_lease_from_cqe(bgid, res, flags)
+
+    @inline(.always)
+    def take_lease_or_raise(
+        mut self, bgid: UInt16, res: Int32, flags: UInt32
+    ) raises IoError -> BufLease:
+        return self.adapter.take_lease_or_raise(bgid, res, flags)
+
+    @inline(.always)
+    def active_lease_total(self) -> Int:
+        return self.adapter.active_lease_total()
+
+    @inline(.always)
+    def verify_zero_leaks(self) -> Bool:
+        return self.adapter.verify_zero_leaks()
+
+    # ===-------------------------------------------------------------------===#
+    # Submissions
+    # ===-------------------------------------------------------------------===#
+
+    def submit_accept_multi(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        listen_fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_accept_multi(op, listen_fd, worker)
+        self._queue_arm_mask(listen_fd, mask)
+
+    @inline(.always)
+    def submit_recv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_recv(op, fd, buf, length, worker)
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_recv_buffered(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        bgid: UInt16,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_recv_buffered(op, fd, bgid, worker)
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_send(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_send(op, fd, buf, length, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._queue_arm_mask(fd, mask)
+
+    def submit_connect(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_len: UInt32,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_connect(
+            op, fd, addr_ptr, addr_len, worker
+        )
+        self._queue_arm_mask(fd, mask)
+
+    def submit_file_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        offset: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_file_read(op, fd, buf, length, offset, worker)
+
+    def submit_file_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        offset: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_file_write(op, fd, buf, length, offset, worker)
+
+    def submit_fsync(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        full_sync: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_fsync(op, fd, full_sync, worker)
+
+    def submit_close(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        if fd >= 0 and self._nchanges > 0:
+            var target_ident = UInt64(fd)
+            var write_idx = 0
+            for i in range(self._nchanges):
+                if (
+                    self._changelist[i].ident == target_ident
+                    and self._changelist[i].filter != EVFILT_USER
+                ):
+                    continue
+                if write_idx != i:
+                    self._changelist[write_idx] = self._changelist[i].copy()
+                write_idx += 1
+            self._nchanges = write_idx
+        self.adapter.submit_close(op, fd, worker)
+
+    def submit_cancel(
+        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ):
+        self.adapter.submit_cancel(target_op)
+
+    # ===-------------------------------------------------------------------===#
+    # Combined kevent64() Harvest & Poll
+    # ===-------------------------------------------------------------------===#
+
+    def _process_kevents(
+        mut self, n_events: Int, mut worker: WorkerHandle
+    ) -> Int:
+        var dispatched = 0
+        for i in range(n_events):
+            ref ev = self._eventlist[i]
+            if ev.filter == EVFILT_USER:
+                self.doorbell_wake_events += 1
+                continue
+            var fd = Int32(ev.ident)
+            var has_error = (ev.flags & EV_ERROR) != 0
+            var has_eof = (ev.flags & EV_EOF) != 0
+            var can_read = ev.filter == EVFILT_READ
+            var can_write = ev.filter == EVFILT_WRITE
+            var read_avail: Int64 = -1
+            if can_read and not has_error and not has_eof:
+                read_avail = ev.data
+            if has_error and not has_eof:
+                can_read = True
+                can_write = True
+            dispatched += self.adapter.on_fd_event(
+                fd, can_read, can_write, has_error, worker, read_avail
+            )
+        return dispatched
+
+    def harvest_completions(
+        mut self, max_events: Int, mut worker: WorkerHandle
+    ) -> Int:
+        var dispatched = self.adapter.drain_canceled_and_file_completions(
+            max_events, worker
+        )
+        if dispatched >= max_events:
+            if self._nchanges > 0:
+                _ = self.flush_sq()
+            return dispatched
+
+        comptime if CompilationTarget.is_macos():
+            if self._kq >= 0:
+                var rem = max_events - dispatched
+                var nev = rem if rem < KQUEUE_BATCH_CAP else KQUEUE_BATCH_CAP
+                if nev < 1:
+                    nev = 1
+                var nchanges = self._nchanges
+                self._nchanges = 0
+                var cl_opt = (
+                    Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]](
+                        self._changelist.unsafe_ptr()
+                        .as_imm()
+                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    ) if nchanges
+                    > 0 else Optional[
+                        ImmPointer[kevent64_s, ImmUntrackedOrigin]
+                    ]()
+                )
+                var ev_opt = Optional(self._eventlist.unsafe_ptr())
+                var empty_to = Optional[
+                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                ]()
+                var rc = kevent64(
+                    self._kq,
+                    cl_opt,
+                    c_int(nchanges),
+                    ev_opt,
+                    c_int(nev),
+                    KEVENT_FLAG_IMMEDIATE,
+                    empty_to,
+                )
+                self.kqueue_syscalls += 1
+                if rc > 0:
+                    dispatched += self._process_kevents(Int(rc), worker)
+                dispatched += self.adapter.drain_canceled_and_file_completions(
+                    max_events - dispatched, worker
+                )
+
+        return dispatched
+
+    def poll_and_wait(
+        mut self, timeout_ns: Optional[UInt64], mut worker: WorkerHandle
+    ) -> Int:
+        var pre = self.adapter.drain_canceled_and_file_completions(
+            KQUEUE_BATCH_CAP, worker
+        )
+        if pre > 0:
+            if self._nchanges > 0:
+                _ = self.flush_sq()
+            return pre
+
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                return 0
+
+            var local_park_active = (
+                self._using_local_park and self._doorbell_bound
+            )
+            if local_park_active:
+                self._local_park_state.store[ordering=.release](PARK_PARKED)
+                fence[ordering=.sequential]()
+                if (
+                    self.adapter.has_pending_file_completions()
+                    or self.adapter.has_pending_canceled()
+                ):
+                    self._local_park_state.store[ordering=.relaxed](
+                        PARK_RUNNING
+                    )
+                    return self.adapter.drain_canceled_and_file_completions(
+                        KQUEUE_BATCH_CAP, worker
+                    )
+
+            var ts = timespec_c(0, 0)
+            var to_opt = Optional[ImmPointer[timespec_c, ImmUntrackedOrigin]]()
+            var kev_flags: c_uint = KEVENT_FLAG_NONE
+            if case .some(ns) = timeout_ns:
+                if ns == 0:
+                    kev_flags = KEVENT_FLAG_IMMEDIATE
+                else:
+                    if ns < UInt64(1_000_000_000):
+                        ts = timespec_c(0, Int64(ns))
+                    else:
+                        ts = timespec_c(
+                            Int64(ns // UInt64(1_000_000_000)),
+                            Int64(ns % UInt64(1_000_000_000)),
+                        )
+                    to_opt = Optional[
+                        ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ](
+                        Pointer(to=ts)
+                        .as_imm()
+                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    )
+
+            var nchanges = self._nchanges
+            self._nchanges = 0
+            var cl_opt = (
+                Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]](
+                    self._changelist.unsafe_ptr()
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                ) if nchanges
+                > 0 else Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]]()
+            )
+            var ev_opt = Optional(self._eventlist.unsafe_ptr())
+
+            var rc = kevent64(
+                self._kq,
+                cl_opt,
+                c_int(nchanges),
+                ev_opt,
+                c_int(KQUEUE_BATCH_CAP),
+                kev_flags,
+                to_opt,
+            )
+            _ = ts
+            self.kqueue_syscalls += 1
+
+            if local_park_active:
+                self._local_park_state.store[ordering=.relaxed](PARK_RUNNING)
+
+            var dispatched = 0
+            if rc > 0:
+                dispatched += self._process_kevents(Int(rc), worker)
+            dispatched += self.adapter.drain_canceled_and_file_completions(
+                KQUEUE_BATCH_CAP, worker
+            )
+            return dispatched
+        else:
+            return 0

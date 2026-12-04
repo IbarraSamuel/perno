@@ -1,0 +1,171 @@
+"""Cross-thread shard doorbells, `ShardWaker`, `SuspensionHook`, and `TickPollHook`."""
+
+from std.atomic import Atomic, Ordering, fence
+from std.memory import MutOpaquePointer, MutPointer, Pointer
+
+from perno.core.header import IntrusiveOpHeader, OpStateCode, WorkerHandle
+from perno.core.traits import Send, Sync
+from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
+
+
+comptime PARK_RUNNING: UInt8 = 0
+comptime PARK_PARKED: UInt8 = 1
+comptime PARK_WAKING: UInt8 = 2
+
+comptime WakeFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime ResumeWaitFn = def(
+    MutPointer[WaitNode, MutUntrackedOrigin], mut WorkerHandle
+) thin -> None
+comptime TickPollFn = def(
+    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+) thin -> Int
+
+
+def _noop_wake_fn(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    pass
+
+
+def _noop_resume_fn(
+    node: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    pass
+
+
+def _noop_tick_poll_fn(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+) -> Int:
+    return 0
+
+
+@fieldwise_init
+struct DoorbellHandle(Copyable, Movable, Send, Sync):
+    """Dekker-synchronized shard wakeup doorbell (`Send, Sync`).
+
+    `ring_if_parked()` issues a sequential fence before loading `park_state`,
+    pairing with `CoreShard` Step I (`store(PARK_PARKED, release)` + `fence(seq)`
+    + queue re-check) so wakeups are never lost while uncontended running shards
+    avoid OS syscalls.
+    """
+
+    var park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var wake_fn: WakeFn
+    var wake_ctx: MutOpaquePointer[MutUntrackedOrigin]
+
+    @inline(.always)
+    def ring_if_parked(self):
+        fence[ordering=Ordering.sequential]()
+        if self.park_state[].load[ordering=Ordering.acquire]() == PARK_PARKED:
+            var expected = PARK_PARKED
+            if self.park_state[].compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.relaxed,
+            ](expected, PARK_WAKING):
+                self.wake_fn(self.wake_ctx)
+
+
+@fieldwise_init
+struct ShardWaker(Copyable, Movable, Send, Sync):
+    """External cross-thread handle to enqueue an intrusive node and wake a shard.
+    """
+
+    var mpsc_queue: MutPointer[VyukovMpscQueue, MutUntrackedOrigin]
+    var doorbell: DoorbellHandle
+
+    @inline(.always)
+    def wake_with_node(
+        self, node: MutPointer[VyukovMpscNode, MutUntrackedOrigin]
+    ):
+        """Enqueues `node` onto the shard's MPSC inbox and rings doorbell if parked.
+        """
+        self.mpsc_queue[].push(node)
+        self.doorbell.ring_if_parked()
+
+    @inline(.always)
+    def wake_header(
+        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ):
+        """Zero-wrapper intrusive wake using offset-0 `VyukovMpscNode` ABI overlay.
+        """
+        self.wake_with_node(op[].as_mpsc_node_ptr())
+
+
+struct WaitNode(Defaultable, not Movable):
+    """Pinned intrusive suspension hook shared by `block_on` and Phase 5 fibers.
+    """
+
+    var header: IntrusiveOpHeader
+    var done: Atomic[UInt8]
+    var err_code: Int32
+    var result: Int64
+    var resume_fn: ResumeWaitFn
+    var fiber_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.header = IntrusiveOpHeader()
+        self.done = Atomic[UInt8](0)
+        self.err_code = 0
+        self.result = 0
+        self.resume_fn = _noop_resume_fn
+        self.fiber_ctx = None
+
+    @inline(.always)
+    def reset(
+        mut self,
+        resume_fn: ResumeWaitFn = _noop_resume_fn,
+        fiber_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+    ):
+        self.header.reset()
+        self.done.store[ordering=Ordering.relaxed](UInt8(0))
+        self.err_code = 0
+        self.result = 0
+        self.resume_fn = resume_fn
+        self.fiber_ctx = fiber_ctx
+
+    @inline(.always)
+    def is_done(self) -> Bool:
+        return self.done.load[ordering=Ordering.acquire]() != 0
+
+    @inline(.always)
+    def mark_done(mut self):
+        self.done.store[ordering=Ordering.release](UInt8(1))
+
+    @inline(.always)
+    def notify_done(
+        mut self,
+        mut worker: WorkerHandle,
+        result: Int64 = 0,
+        err_code: Int32 = 0,
+    ):
+        self.result = result
+        self.err_code = err_code
+        self.header.res = err_code
+        self.header.state = OpStateCode.DONE
+        self.done.store[ordering=Ordering.release](UInt8(1))
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        self.resume_fn(self_ptr, worker)
+
+
+comptime SuspensionHook = WaitNode
+
+
+@fieldwise_init
+struct TickPollHook(Copyable, Defaultable, Movable):
+    """Optional non-blocking poll hook invoked during `CoreShard` Step C / I.3.
+    """
+
+    var poll_fn: TickPollFn
+    var ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.poll_fn = _noop_tick_poll_fn
+        self.ctx = None
+
+    @inline(.always)
+    def is_active(self) -> Bool:
+        return Bool(self.ctx)
+
+    @inline(.always)
+    def poll(self, mut worker: WorkerHandle) -> Int:
+        if case .some(ctx_ptr) = self.ctx:
+            return self.poll_fn(ctx_ptr, worker)
+        return 0

@@ -1,0 +1,197 @@
+from std.testing import assert_equal, assert_true, TestSuite
+from std.sys.info import CompilationTarget, size_of, align_of
+from std.time import sleep
+
+from perno.sys.arch import (
+    CACHE_LINE_SIZE,
+    CROSS_CORE_LINE_SIZE,
+    DEFAULT_OS_PAGE_SIZE,
+    os_page_size,
+    read_raw_counter,
+    read_cntfrq_hz,
+    ctz64,
+    clz64,
+)
+from perno.sys.posix import (
+    SIGSTKSZ_BYTES,
+    sigset_t,
+    stack_t,
+    sigaction_t,
+    clock_gettime_nsec_np,
+    CLOCK_UPTIME_RAW,
+)
+from perno.sys.socket import (
+    sockaddr_in,
+    sockaddr_in6,
+    sockaddr_storage,
+    iovec,
+    msghdr,
+)
+from perno.sys.thread import (
+    QOS_CLASS_USER_INTERACTIVE,
+    QOS_CLASS_USER_INITIATED,
+    QOS_CLASS_DEFAULT,
+    QOS_CLASS_UTILITY,
+    QOS_CLASS_BACKGROUND,
+    detect_p_core_count,
+    detect_e_core_count,
+    set_current_thread_qos,
+    verify_thread_abi,
+)
+from perno.sys.linux_uring import verify_linux_uring_abi
+from perno.sys.linux_epoll import verify_linux_epoll_abi
+from perno.sys.macos_kqueue import verify_macos_kqueue_abi
+from perno.sys.windows_iocp import verify_windows_iocp_abi
+from perno.sync.mpsc import VyukovMpscNode
+from perno.mem.clock import CalibratedClock
+
+
+def test_sys_abi_verifiers() raises:
+    verify_linux_uring_abi()
+    verify_linux_epoll_abi()
+    verify_macos_kqueue_abi()
+    verify_thread_abi()
+
+
+def test_arch_constants_and_struct_layouts() raises:
+    comptime if CompilationTarget.is_apple_silicon():
+        assert_equal(CACHE_LINE_SIZE, 128)
+        assert_equal(DEFAULT_OS_PAGE_SIZE, 16384)
+        assert_equal(os_page_size(), 16384)
+    else:
+        assert_equal(CACHE_LINE_SIZE, 64)
+        assert_equal(os_page_size(), DEFAULT_OS_PAGE_SIZE)
+
+    assert_equal(CROSS_CORE_LINE_SIZE, 128)
+
+    assert_equal(size_of[VyukovMpscNode](), 8)
+    assert_equal(align_of[VyukovMpscNode](), 8)
+
+    assert_equal(size_of[sockaddr_in](), 16)
+    assert_equal(align_of[sockaddr_in](), 4)
+    assert_equal(size_of[sockaddr_in6](), 28)
+    assert_equal(align_of[sockaddr_in6](), 4)
+    assert_equal(size_of[sockaddr_storage](), 128)
+    assert_equal(align_of[sockaddr_storage](), 8)
+    assert_equal(size_of[iovec](), 16)
+    assert_equal(align_of[iovec](), 8)
+    assert_equal(size_of[stack_t](), 24)
+    assert_equal(align_of[stack_t](), 8)
+
+    comptime if CompilationTarget.is_macos():
+        assert_equal(SIGSTKSZ_BYTES, 131072)
+        assert_equal(size_of[sigset_t](), 4)
+        assert_equal(size_of[sigaction_t](), 16)
+        assert_equal(size_of[msghdr](), 48)
+    elif CompilationTarget.is_linux():
+        assert_equal(SIGSTKSZ_BYTES, 32768)
+        assert_equal(size_of[sigset_t](), 128)
+        assert_equal(size_of[sigaction_t](), 152)
+        assert_equal(size_of[msghdr](), 56)
+
+    assert_equal(ctz64(UInt64(1)), 0)
+    assert_equal(ctz64(UInt64(8)), 3)
+    assert_equal(ctz64(UInt64(1) << 63), 63)
+    assert_equal(clz64(UInt64(1) << 63), 0)
+    assert_equal(clz64(UInt64(1) << 60), 3)
+    assert_equal(clz64(UInt64(1)), 63)
+
+
+def test_topology_and_qos_steering() raises:
+    assert_equal(QOS_CLASS_USER_INTERACTIVE, 0x21)
+    assert_equal(QOS_CLASS_USER_INITIATED, 0x19)
+    assert_equal(QOS_CLASS_DEFAULT, 0x15)
+    assert_equal(QOS_CLASS_UTILITY, 0x11)
+    assert_equal(QOS_CLASS_BACKGROUND, 0x09)
+
+    var p_cores = detect_p_core_count()
+    var e_cores = detect_e_core_count()
+    assert_true(p_cores >= 1, "expected at least 1 P-core")
+
+    comptime if CompilationTarget.is_apple_silicon():
+        assert_true(e_cores >= 1, "expected at least 1 E-core on Apple Silicon")
+
+    var qos_rc = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
+    assert_equal(qos_rc, 0)
+
+
+def test_calibrated_clock_monotonic_and_accuracy() raises:
+    var clk = CalibratedClock()
+    assert_true(clk.mult > 0, "CalibratedClock.mult must be positive")
+    assert_equal(clk.shift, UInt8(32))
+
+    var prev = clk.now_ns()
+    for _ in range(100_000):
+        var cur = clk.now_ns()
+        if cur < prev:
+            raise Error(
+                String(t"CalibratedClock went backwards: {cur} < {prev}")
+            )
+        prev = cur
+
+    comptime if CompilationTarget.is_macos():
+        var ref_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var clk_start = clk.now_ns()
+        sleep(0.02)
+        var ref_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var clk_end = clk.now_ns()
+
+        var ref_delta = ref_end - ref_start
+        var clk_delta = clk_end - clk_start
+        assert_true(ref_delta >= 10_000_000, "reference sleep too short")
+        assert_true(clk_delta >= 10_000_000, "calibrated sleep too short")
+
+        var diff = (
+            clk_delta - ref_delta if clk_delta
+            >= ref_delta else ref_delta - clk_delta
+        )
+        # Allow 5% + 500 us scheduling jitter between the two consecutive reads
+        assert_true(
+            diff <= (ref_delta // 20) + 500_000,
+            String(
+                t"CalibratedClock drift too large:"
+                t" clk={clk_delta} ref={ref_delta}"
+            ),
+        )
+
+
+def test_calibrated_clock_uint128_edge_values() raises:
+    var clk = CalibratedClock()
+    var freq = read_cntfrq_hz()
+    var raw_before = read_raw_counter()
+    assert_true(raw_before > 0 or freq > 0)
+
+    # Test large raw counter values that would overflow 64-bit intermediate
+    # `raw * mult` (e.g. 1 hour, 24 hours, and 2^48 ticks) to ensure UInt128
+    # arithmetic is lossless and never wraps at ~1 hour uptime.
+    var one_hour_ticks = UInt64(3600) * (
+        freq if freq > 0 else UInt64(24_000_000)
+    )
+    var ns_1h = clk.raw_to_ns(one_hour_ticks)
+    # 1 hour = 3.6e12 ns; verify no wraparound (must be within [3.0e12, 4.2e12])
+    assert_true(
+        ns_1h > UInt64(3_000_000_000_000) and ns_1h < UInt64(4_200_000_000_000),
+        String(t"1h UInt128 conversion wrapped or inaccurate: {ns_1h}"),
+    )
+
+    var one_day_ticks = one_hour_ticks * UInt64(24)
+    var ns_24h = clk.raw_to_ns(one_day_ticks)
+    assert_true(
+        ns_24h > ns_1h * UInt64(20),
+        String(t"24h UInt128 conversion wrapped: {ns_24h}"),
+    )
+
+    var edge_2_40 = UInt64(1) << 40
+    var ns_2_40 = clk.raw_to_ns(edge_2_40)
+    assert_true(ns_2_40 > ns_1h * UInt64(10), "2^40 tick edge value wrapped")
+    var edge_2_44 = UInt64(1) << 44
+    var ns_2_44 = clk.raw_to_ns(edge_2_44)
+    assert_true(ns_2_44 > ns_24h, "2^44 tick edge value wrapped")
+    assert_equal(clk.elapsed_ns(UInt64(100), UInt64(100)), UInt64(0))
+    assert_equal(
+        clk.elapsed_ns(UInt64(100), UInt64(100) + one_hour_ticks), ns_1h
+    )
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

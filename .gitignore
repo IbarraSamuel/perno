@@ -1,0 +1,20 @@
+# Pixi environments
+.pixi/
+perno_gpu/.pixi/
+
+# Compiled binaries, libraries, and intermediate outputs
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.ll
+*.bc
+*.dSYM/
+
+# Python / OS / editor artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+*.swp
+*~

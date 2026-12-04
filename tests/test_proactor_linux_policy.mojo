@@ -1,0 +1,1053 @@
+from std.atomic import Atomic, Ordering
+from std.ffi import c_int, external_call
+from std.memory import Allocation, Layout, MutPointer, Pointer, alloc, dealloc
+from std.sys import CompilationTarget, align_of, size_of
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+
+from perno.core.error import IoError
+from perno.core.header import (
+    CANCEL_TAG_BIT,
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    WorkerHandle,
+)
+from perno.core.linear import BufLease, InFlightOp
+from perno.core.waker import PARK_PARKED, PARK_RUNNING
+from perno.proactor.traits import KernelCaps, ProactorConfig, RingProfile
+from perno.proactor.readiness import ReadinessArmMask
+from perno.proactor.linux_epoll import (
+    EpollProactor,
+    LinuxProactorKind,
+    probe_or_fallback,
+    select_linux_proactor,
+)
+from perno.proactor.linux_uring import (
+    IoUringProactor,
+    LinuxKernelVersion,
+    UringBufRingState,
+    UringRingProfile,
+    UringTier,
+    apply_send_zc_cqe,
+    build_uring_probe_plan,
+    format_uring_fallback_diagnostic,
+    handle_uring_init_failure,
+    is_cancel_cqe_user_data,
+    multishot_needs_rearm,
+    refine_plan_with_probe,
+    should_allow_epoll_fallback,
+    step_down_tier,
+    verify_linux_uring_proactor_abi,
+)
+from perno.proactor.windows_iocp import (
+    IocpOverlappedOp,
+    STATUS_CANCELLED,
+    STATUS_CONNECTION_REFUSED,
+    STATUS_CONNECTION_RESET,
+    STATUS_END_OF_FILE,
+    STATUS_PIPE_BROKEN,
+    STATUS_SUCCESS,
+    WindowsIocpProactor,
+    verify_windows_iocp_proactor_abi,
+    win32_iocp_status_to_result,
+)
+from perno.sys.linux_epoll import (
+    EPOLLERR,
+    EPOLLHUP,
+    EPOLLIN,
+    EPOLLOUT,
+    epoll_event_arm64,
+    epoll_event_x86_64,
+    verify_linux_epoll_abi,
+)
+from perno.sys.linux_uring import (
+    IORING_CQE_BUFFER_SHIFT,
+    IORING_CQE_F_BUFFER,
+    IORING_CQE_F_BUF_MORE,
+    IORING_CQE_F_MORE,
+    IORING_CQE_F_NOTIF,
+    IORING_FEAT_EXT_ARG,
+    IORING_FEAT_FAST_POLL,
+    IORING_FEAT_NODROP,
+    IORING_FEAT_RECVSEND_BUNDLE,
+    IORING_FEAT_SINGLE_MMAP,
+    IORING_OP_ACCEPT,
+    IORING_OP_ASYNC_CANCEL,
+    IORING_OP_CONNECT,
+    IORING_OP_MSG_RING,
+    IORING_OP_PROVIDE_BUFFERS,
+    IORING_OP_READ,
+    IORING_OP_RECV,
+    IORING_OP_SEND,
+    IORING_OP_SEND_ZC,
+    IORING_OP_WRITE,
+    IORING_SETUP_COOP_TASKRUN,
+    IORING_SETUP_CQE32,
+    IORING_SETUP_DEFER_TASKRUN,
+    IORING_SETUP_NO_SQARRAY,
+    IORING_SETUP_SINGLE_ISSUER,
+    IORING_SETUP_SQE128,
+    IORING_SETUP_SQPOLL,
+    IORING_SETUP_TASKRUN_FLAG,
+    IO_URING_OP_SUPPORTED,
+    io_uring_params,
+    io_uring_probe_64,
+    verify_linux_uring_abi,
+)
+from perno.sys.windows_iocp import (
+    ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED,
+    OVERLAPPED,
+    OVERLAPPED_ENTRY,
+    WAIT_TIMEOUT,
+    WSABUF,
+    WSAEWOULDBLOCK,
+    verify_windows_iocp_abi,
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# Helpers: Scoped Buffer, Environment & Simulated Kernel Probe Fixtures
+# ===-----------------------------------------------------------------------===#
+
+
+struct _TestBuf[T: AnyType](Deinitable):
+    var _alloc: Allocation[Self.T]
+
+    def __init__(out self, count: Int):
+        self._alloc = alloc(Layout[Self.T](length=count))
+
+    def ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+        return (
+            self._alloc.unsafe_ptr()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def __deinit__(deinit self):
+        dealloc(self._alloc^)
+
+
+def _setenv(name: String, val: String):
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var k = name
+        var v = val
+        _ = external_call["setenv", c_int](
+            k.as_c_string_span(), v.as_c_string_span(), c_int(1)
+        )
+
+
+def _unsetenv(name: String):
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var k = name
+        _ = external_call["unsetenv", c_int](k.as_c_string_span())
+
+
+def _mark_op(mut probe: io_uring_probe_64, op: UInt8):
+    var idx = Int(op)
+    if idx < 64:
+        probe.ops[idx].op = op
+        probe.ops[idx].flags = IO_URING_OP_SUPPORTED
+        if op > probe.header.last_op:
+            probe.header.last_op = op
+        if Int(probe.header.ops_len) <= idx:
+            probe.header.ops_len = UInt8(idx + 1)
+
+
+def _make_probe_for_kernel(
+    major: Int, minor: Int
+) -> Tuple[io_uring_params, io_uring_probe_64]:
+    var params = io_uring_params()
+    var probe = io_uring_probe_64()
+
+    params.features = (
+        IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_FAST_POLL
+    )
+    _mark_op(probe, IORING_OP_READ)
+    _mark_op(probe, IORING_OP_WRITE)
+    _mark_op(probe, IORING_OP_ACCEPT)
+    _mark_op(probe, IORING_OP_CONNECT)
+    _mark_op(probe, IORING_OP_RECV)
+    _mark_op(probe, IORING_OP_SEND)
+    _mark_op(probe, IORING_OP_ASYNC_CANCEL)
+
+    if (major > 5) or (major == 5 and minor >= 15):
+        params.features |= IORING_FEAT_EXT_ARG
+        _mark_op(probe, IORING_OP_PROVIDE_BUFFERS)
+    if (major > 5) or (major == 5 and minor >= 18):
+        _mark_op(probe, IORING_OP_MSG_RING)
+    if (major > 6) or (major == 6 and minor >= 0):
+        _mark_op(probe, IORING_OP_SEND_ZC)
+    if (major > 6) or (major == 6 and minor >= 10):
+        params.features |= IORING_FEAT_RECVSEND_BUNDLE
+
+    return (params^, probe^)
+
+
+# ===-----------------------------------------------------------------------===#
+# 1. IoUringProactor 4-Tier Probe Ladder & Profiles (5.10 -> 6.15+)
+# ===-----------------------------------------------------------------------===#
+
+
+def test_io_uring_4tier_probe_ladder_and_profiles() raises:
+    verify_linux_uring_abi()
+    verify_linux_uring_proactor_abi()
+
+    # Version parser sanity
+    var parsed = LinuxKernelVersion.parse("6.12.4-arch1-1")
+    assert_equal(parsed.major, UInt16(6))
+    assert_equal(parsed.minor, UInt16(12))
+    assert_equal(parsed.patch, UInt16(4))
+    assert_true(parsed.is_at_least(5, 15))
+    assert_false(parsed.is_at_least(6, 15))
+
+    # Simulated Linux 5.10: MUST fail the Linux 5.15 floor
+    var saw_510_err = False
+    try:
+        _ = build_uring_probe_plan(
+            LinuxKernelVersion(5, 10, 0),
+            ProactorConfig(),
+            UringRingProfile.DEFAULT,
+        )
+    except err:
+        saw_510_err = True
+        assert_equal(err, IoError.NOT_SUPPORTED)
+    assert_true(saw_510_err, "Linux 5.10 must fail < 5.15 floor")
+
+    # Simulated Linux 5.15 -> Tier 3 baseline
+    var p515 = build_uring_probe_plan(
+        LinuxKernelVersion(5, 15, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    assert_equal(p515.tier, UringTier.TIER3_5_15)
+    assert_false(p515.use_pbuf_ring)
+    assert_false(p515.use_send_zc)
+    assert_false(p515.use_multishot_accept)
+
+    # Simulated Linux 5.19 -> Tier 3 with COOP_TASKRUN + PBUF_RING + multishot accept
+    var p519 = build_uring_probe_plan(
+        LinuxKernelVersion(5, 19, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    assert_equal(p519.tier, UringTier.TIER3_5_15)
+    assert_true(p519.use_pbuf_ring)
+    assert_true(p519.use_multishot_accept)
+    assert_true((p519.setup_flags & IORING_SETUP_COOP_TASKRUN) != 0)
+    assert_equal(p519.setup_flags & IORING_SETUP_DEFER_TASKRUN, UInt32(0))
+
+    # Simulated Linux 6.1 -> Tier 2: SINGLE_ISSUER | DEFER_TASKRUN, SEND_ZC, multishot recv
+    var p61 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 1, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    assert_equal(p61.tier, UringTier.TIER2_6_1)
+    assert_true(p61.use_send_zc)
+    assert_true(p61.use_multishot_recv)
+    assert_true((p61.setup_flags & IORING_SETUP_SINGLE_ISSUER) != 0)
+    assert_true((p61.setup_flags & IORING_SETUP_DEFER_TASKRUN) != 0)
+    assert_equal(p61.setup_flags & IORING_SETUP_NO_SQARRAY, UInt32(0))
+
+    # Simulated Linux 6.6 -> Tier 1: NO_SQARRAY
+    var p66 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 6, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    assert_equal(p66.tier, UringTier.TIER1_6_6)
+    assert_true((p66.setup_flags & IORING_SETUP_NO_SQARRAY) != 0)
+    assert_false(p66.use_pbuf_ring_inc)
+
+    # Simulated Linux 6.12 -> Tier 0: PBUF_RING_INC + RECVSEND_BUNDLE + NAPI
+    var cfg_napi = ProactorConfig()
+    cfg_napi.enable_napi = True
+    var p612 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 12, 0), cfg_napi, UringRingProfile.DEFAULT
+    )
+    assert_equal(p612.tier, UringTier.TIER0_6_12)
+    assert_true(p612.use_pbuf_ring_inc)
+    assert_true(p612.use_recvsend_bundle)
+    assert_true(p612.use_napi)
+    assert_false(p612.use_zcrx)
+
+    # Simulated Linux 6.15+ with Extended profile -> SQE128 | CQE32 + zcrx
+    var p615_ext = build_uring_probe_plan(
+        LinuxKernelVersion(6, 15, 0), cfg_napi, UringRingProfile.Extended
+    )
+    assert_equal(p615_ext.tier, UringTier.TIER0_6_12)
+    assert_true(p615_ext.use_zcrx)
+    assert_true(p615_ext.use_sqe128)
+    assert_true(p615_ext.use_cqe32)
+    assert_true((p615_ext.setup_flags & IORING_SETUP_SQE128) != 0)
+    assert_true((p615_ext.setup_flags & IORING_SETUP_CQE32) != 0)
+
+    # SqPoll profile MUST omit DEFER_TASKRUN, COOP_TASKRUN, and TASKRUN_FLAG
+    var p_sqpoll = build_uring_probe_plan(
+        LinuxKernelVersion(6, 12, 0), ProactorConfig(), UringRingProfile.SqPoll
+    )
+    assert_true(p_sqpoll.use_sqpoll)
+    assert_true((p_sqpoll.setup_flags & IORING_SETUP_SQPOLL) != 0)
+    assert_equal(
+        p_sqpoll.setup_flags & IORING_SETUP_DEFER_TASKRUN,
+        UInt32(0),
+        "SqPoll must omit IORING_SETUP_DEFER_TASKRUN",
+    )
+    assert_equal(
+        p_sqpoll.setup_flags & IORING_SETUP_COOP_TASKRUN,
+        UInt32(0),
+        "SqPoll must omit IORING_SETUP_COOP_TASKRUN",
+    )
+    assert_equal(
+        p_sqpoll.setup_flags & IORING_SETUP_TASKRUN_FLAG,
+        UInt32(0),
+        "SqPoll must omit IORING_SETUP_TASKRUN_FLAG",
+    )
+
+    # Probe refinement cross-check (missing SEND_ZC / RECVSEND_BUNDLE disables them)
+    var k515_pair = _make_probe_for_kernel(5, 15)
+    var refined = p612.copy()
+    refine_plan_with_probe(refined, k515_pair[1], k515_pair[0])
+    assert_false(refined.use_send_zc)
+    assert_false(refined.use_recvsend_bundle)
+    assert_false(refined.use_msg_ring)
+
+    # Tier step-down ladder on -EINVAL
+    var step_plan = p612.copy()
+    assert_true(step_down_tier(step_plan, cfg_napi, UringRingProfile.DEFAULT))
+    assert_equal(step_plan.tier, UringTier.TIER1_6_6)
+    assert_true(step_down_tier(step_plan, cfg_napi, UringRingProfile.DEFAULT))
+    assert_equal(step_plan.tier, UringTier.TIER2_6_1)
+    assert_true(step_down_tier(step_plan, cfg_napi, UringRingProfile.DEFAULT))
+    assert_equal(step_plan.tier, UringTier.TIER3_5_15)
+    assert_false(step_down_tier(step_plan, cfg_napi, UringRingProfile.DEFAULT))
+
+
+# ===-----------------------------------------------------------------------===#
+# 2. IOU_PBUF_RING_INC UAF Refcount Guard (active_leases[bid] + kernel_done[bid])
+# ===-----------------------------------------------------------------------===#
+
+
+def _std_policy_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut w: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    w.shard_ptr.unsafe_bitcast[Int]()[] += 1
+    op[].res = res
+    op[].flags = flags
+    op[].state = OpStateCode.DONE
+
+
+def _make_policy_wh(
+    now_ptr: MutPointer[UInt64, MutUntrackedOrigin],
+    hits_ptr: MutPointer[Int, MutUntrackedOrigin],
+) -> WorkerHandle:
+    var wh = WorkerHandle.standalone(now_ptr)
+    wh.shard_ptr = hits_ptr.unsafe_bitcast[NoneType]()
+    return wh
+
+
+def test_io_uring_pbuf_ring_inc_uaf_refcount_guard() raises:
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_for_shard(0)
+    var bgid: UInt16 = 0
+    var bid_a: UInt16 = 5
+
+    # Case A: 3 incremental slices from bid=5; kernel finishes before leases drop
+    var cqe_more = (
+        IORING_CQE_F_BUFFER
+        | (UInt32(bid_a) << IORING_CQE_BUFFER_SHIFT)
+        | IORING_CQE_F_BUF_MORE
+    )
+    var cqe_last = IORING_CQE_F_BUFFER | (
+        UInt32(bid_a) << IORING_CQE_BUFFER_SHIFT
+    )
+
+    proactor.pbuf_pool.on_cqe_buffer(bid_a, cqe_more)
+    var l0 = proactor.take_lease_or_raise(bgid, Int32(64), cqe_more)
+    var base_a = Int(proactor.pbuf_pool.buf_ptr(bid_a))
+    var off0 = Int(l0.ptr) - base_a
+    var l1: BufLease
+    try:
+        proactor.pbuf_pool.on_cqe_buffer(bid_a, cqe_more)
+        l1 = proactor.take_lease_or_raise(bgid, Int32(64), cqe_more)
+    except err:
+        l0^.release(proactor)
+        raise err
+    var off1 = Int(l1.ptr) - base_a
+    var leases_mid = proactor.pbuf_pool.active_leases[Int(bid_a)]
+    var kdone_mid = proactor.pbuf_pool.kernel_done[Int(bid_a)]
+
+    # Final slice clears CQE_F_BUF_MORE -> kernel_done=True, while 3 active leases remain
+    var l2: BufLease
+    try:
+        proactor.pbuf_pool.on_cqe_buffer(bid_a, cqe_last)
+        l2 = proactor.take_lease_or_raise(bgid, Int32(32), cqe_last)
+    except err:
+        l0^.release(proactor)
+        l1^.release(proactor)
+        raise err
+    var off2 = Int(l2.ptr) - base_a
+    var leases_full = proactor.pbuf_pool.active_leases[Int(bid_a)]
+    var kdone_full = proactor.pbuf_pool.kernel_done[Int(bid_a)]
+    var recycled_full = proactor.pbuf_pool.recycled_count()
+
+    # Release out of order: l1, then l0, then l2 -> recycle ONLY on final release
+    l1^.release(proactor)
+    var leases_after_l1 = proactor.pbuf_pool.active_leases[Int(bid_a)]
+    var recycled_after_l1 = proactor.pbuf_pool.recycled_count()
+
+    l0^.release(proactor)
+    var leases_after_l0 = proactor.pbuf_pool.active_leases[Int(bid_a)]
+    var recycled_after_l0 = proactor.pbuf_pool.recycled_count()
+
+    l2^.release(proactor)
+    var leases_after_l2 = proactor.pbuf_pool.active_leases[Int(bid_a)]
+    var recycled_after_l2 = proactor.pbuf_pool.recycled_count()
+    var off_after_recycle = proactor.pbuf_pool.consumed_offset[Int(bid_a)]
+
+    assert_equal(off0, 0)
+    assert_equal(off1, 64)
+    assert_equal(off2, 128)
+    assert_equal(off_after_recycle, 0)
+    assert_equal(leases_mid, UInt32(2))
+    assert_false(kdone_mid)
+    assert_equal(leases_full, UInt32(3))
+    assert_true(kdone_full)
+    assert_equal(recycled_full, 0)
+    assert_equal(leases_after_l1, UInt32(2))
+    assert_equal(recycled_after_l1, 0)
+    assert_equal(leases_after_l0, UInt32(1))
+    assert_equal(recycled_after_l0, 0)
+    assert_equal(leases_after_l2, UInt32(0))
+    assert_equal(
+        recycled_after_l2,
+        1,
+        "buffer MUST recycle once active_leases == 0 and kernel_done == True",
+    )
+
+    # Case B: User drops all early leases BEFORE kernel clears CQE_F_BUF_MORE
+    var bid_b: UInt16 = 7
+    var cqe_b_more = (
+        IORING_CQE_F_BUFFER
+        | (UInt32(bid_b) << IORING_CQE_BUFFER_SHIFT)
+        | IORING_CQE_F_BUF_MORE
+    )
+    var cqe_b_last = IORING_CQE_F_BUFFER | (
+        UInt32(bid_b) << IORING_CQE_BUFFER_SHIFT
+    )
+
+    proactor.pbuf_pool.on_cqe_buffer(bid_b, cqe_b_more)
+    var lb0 = proactor.take_lease_or_raise(bgid, Int32(128), cqe_b_more)
+    var b_leases_1 = proactor.pbuf_pool.active_leases[Int(bid_b)]
+    var b_kdone_1 = proactor.pbuf_pool.kernel_done[Int(bid_b)]
+
+    # User releases lb0 -> active_leases==0, kernel_done==False -> MUST NOT recycle!
+    lb0^.release(proactor)
+    var b_leases_after_drop = proactor.pbuf_pool.active_leases[Int(bid_b)]
+    var b_recycled_early = proactor.pbuf_pool.recycled_count()
+
+    # Kernel finishes bid_b -> now active_leases==0 and kernel_done==True -> recycles on final release!
+    proactor.pbuf_pool.on_cqe_buffer(bid_b, cqe_b_last)
+    var lb_last = proactor.take_lease_or_raise(bgid, Int32(16), cqe_b_last)
+    var b_kdone_final = proactor.pbuf_pool.kernel_done[Int(bid_b)]
+    var b_recycled_pre = proactor.pbuf_pool.recycled_count()
+    lb_last^.release(proactor)
+    var b_recycled_post = proactor.pbuf_pool.recycled_count()
+
+    assert_equal(b_leases_1, UInt32(1))
+    assert_false(b_kdone_1)
+    assert_equal(b_leases_after_drop, UInt32(0))
+    assert_equal(
+        b_recycled_early, 1, "must NOT recycle while kernel_done == False"
+    )
+    assert_true(b_kdone_final)
+    assert_equal(b_recycled_pre, 1)
+    assert_equal(b_recycled_post, 2)
+    assert_true(proactor.verify_zero_leaks())
+
+    # Case C (BL-02 regression): process_cqe advances consumed_offset & active_leases does not wrap UInt16
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var f1 = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_BUF_MORE
+        | (UInt32(bid_a) << IORING_CQE_BUFFER_SHIFT)
+    )
+    var f2 = IORING_CQE_F_BUFFER | (UInt32(bid_a) << IORING_CQE_BUFFER_SHIFT)
+    _ = proactor.process_cqe(UInt64(Int(hp)), Int32(100), f1, wh)
+    var s1 = proactor.take_lease_or_raise(bgid, Int32(100), f1)
+    var p1 = Int(s1.ptr)
+    _ = proactor.process_cqe(UInt64(Int(hp)), Int32(200), f2, wh)
+    var p2: Int
+    try:
+        var s2 = proactor.take_lease_or_raise(bgid, Int32(200), f2)
+        p2 = Int(s2.ptr)
+        s2^.release(proactor)
+    except err:
+        s1^.release(proactor)
+        raise err
+    s1^.release(proactor)
+    assert_equal(p2 - p1, 100)
+    assert_equal(proactor.pbuf_pool.consumed_offset[Int(bid_a)], 0)
+    assert_equal(hits, 2)
+    assert_true(proactor.verify_zero_leaks())
+
+    var wrap_pool = UringBufRingState(
+        bgid=0, ring_entries=16, buf_size=4096, incremental=True
+    )
+    for _ in range(65536):
+        wrap_pool.on_cqe_buffer(UInt16(0), f1)
+    assert_equal(wrap_pool.active_leases[0], UInt32(65536))
+    wrap_pool.mark_kernel_done(UInt16(0))
+    assert_false(wrap_pool.in_kernel_ring[0])
+    assert_equal(wrap_pool.recycled_count(), 0)
+    _ = hdr.state
+    _ = now_ns
+
+
+# ===-----------------------------------------------------------------------===#
+# 3. Adaptive SEND_ZC (>= 3072B), CQE_F_MORE -> WAIT_NOTIF -> CQE_F_NOTIF, CANCEL_TAG_BIT
+# ===-----------------------------------------------------------------------===#
+
+
+def test_io_uring_send_zc_and_cancel_tag_bit() raises:
+    var cfg = ProactorConfig()
+    cfg.send_zc_threshold = 3072
+    var proactor = IoUringProactor(cfg)
+    proactor.init_for_shard(0)
+
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    # 3a. Adaptive threshold: < 3072 -> SEND; >= 3072 -> SEND_ZC
+    assert_false(proactor.should_use_send_zc(0))
+    assert_false(proactor.should_use_send_zc(3071))
+    assert_true(proactor.should_use_send_zc(3072))
+    assert_true(proactor.should_use_send_zc(4096))
+
+    var buf = _TestBuf[UInt8](4096)
+    var buf_ptr = buf.ptr()
+
+    # Submit check on op_kind selection
+    var small_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+        buf_ptr, 3071, Int32(5), OpKind.SEND
+    )
+    proactor.submit_send(small_op.header_ptr(), Int32(5), buf_ptr, 3071, worker)
+    var small_kind = small_op.header_ptr()[].op_kind
+    var small_cqe_ok = proactor.process_cqe(
+        UInt64(Int(small_op.header_ptr())), Int32(3071), UInt32(0), worker
+    )
+    var small_res = small_op^.await_complete(proactor, worker)
+    assert_equal(small_kind, OpKind.SEND)
+    assert_true(small_cqe_ok)
+    assert_equal(small_res, 3071)
+
+    var large_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+        buf_ptr, 4096, Int32(5), OpKind.SEND
+    )
+    proactor.submit_send(large_op.header_ptr(), Int32(5), buf_ptr, 4096, worker)
+    var large_kind = large_op.header_ptr()[].op_kind
+
+    # 3b. Dynamic CQE_F_MORE -> WAIT_NOTIF -> CQE_F_NOTIF
+    var zc_hdr = large_op.header_ptr()
+    var zc_udata = UInt64(Int(zc_hdr))
+
+    var p1_ok = proactor.process_cqe(
+        zc_udata, Int32(4096), IORING_CQE_F_MORE, worker
+    )
+    var p1_state = zc_hdr[].state
+    var p1_res = zc_hdr[].res
+    var p1_done = large_op.is_done()
+
+    var p2_ok = proactor.process_cqe(
+        zc_udata, Int32(0), IORING_CQE_F_NOTIF, worker
+    )
+    var p2_state = zc_hdr[].state
+    var p2_res = zc_hdr[].res
+    var p2_done = large_op.is_done()
+    var zc_final = large_op^.await_complete(proactor, worker)
+
+    assert_equal(large_kind, OpKind.SEND_ZC)
+    assert_true(p1_ok)
+    assert_equal(p1_state, OpStateCode.WAIT_NOTIF)
+    assert_equal(p1_res, Int32(4096))
+    assert_false(p1_done)
+    assert_true(p2_ok)
+    assert_equal(p2_state, OpStateCode.DONE)
+    assert_equal(p2_res, Int32(4096))
+    assert_true(p2_done)
+    assert_equal(zc_final, 4096)
+
+    # 3c. Single-CQE SEND_ZC (kernel omits CQE_F_MORE) completes directly to DONE
+    var zc_fast = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+        buf_ptr, 3072, Int32(5), OpKind.SEND_ZC
+    )
+    var fast_hdr = zc_fast.header_ptr()
+    apply_send_zc_cqe(fast_hdr, Int32(3072), UInt32(0))
+    var fast_state = fast_hdr[].state
+    var fast_res = zc_fast^.await_complete(proactor, worker)
+    assert_equal(fast_state, OpStateCode.DONE)
+    assert_equal(fast_res, 3072)
+
+    # 3d. CANCEL_TAG_BIT 2-CQE ignore rule
+    var target_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+        buf_ptr, 128, Int32(9), OpKind.RECV
+    )
+    var target_hdr = target_op.header_ptr()
+    proactor.submit_recv(target_hdr, Int32(9), buf_ptr, 128, worker)
+    target_hdr[].state = OpStateCode.CANCEL_PENDING
+    var tagged_udata = UInt64(Int(target_hdr)) | CANCEL_TAG_BIT
+
+    # CQE #1: ASYNC_CANCEL's own CQE carries CANCEL_TAG_BIT -> ignored cleanly!
+    var dispatched_cancel = proactor.process_cqe(
+        tagged_udata, Int32(-2), UInt32(0), worker
+    )
+    var state_after_cancel_cqe = target_hdr[].state
+
+    # CQE #2: Target op's untagged CQE (-ECANCELED) completes it cleanly
+    var dispatched_target = proactor.process_cqe(
+        UInt64(Int(target_hdr)), IoError.CANCELED.code, UInt32(0), worker
+    )
+    var state_after_target_cqe = target_hdr[].state
+    var cancel_res = target_op^.cancel_and_drain(proactor, worker)
+
+    assert_true(is_cancel_cqe_user_data(tagged_udata))
+    assert_false(is_cancel_cqe_user_data(UInt64(Int(target_hdr))))
+    assert_false(dispatched_cancel)
+    assert_equal(
+        state_after_cancel_cqe,
+        OpStateCode.CANCEL_PENDING,
+        "CANCEL_TAG_BIT CQE must be ignored without mutating target op",
+    )
+    assert_true(dispatched_target)
+    assert_equal(state_after_target_cqe, OpStateCode.DONE)
+    assert_true(Bool(cancel_res))
+    if case .some(code) = cancel_res:
+        assert_equal(code, Int(IoError.CANCELED.code))
+    assert_true(proactor.verify_zero_leaks())
+
+    # Multishot rearm helper check
+    assert_true(
+        multishot_needs_rearm(
+            OpKind.RECV_BUFFERED, OpStateCode.SUBMITTED, Int32(64), UInt32(0)
+        )
+    )
+    assert_false(
+        multishot_needs_rearm(
+            OpKind.RECV_BUFFERED,
+            OpStateCode.SUBMITTED,
+            Int32(64),
+            IORING_CQE_F_MORE,
+        )
+    )
+    assert_false(
+        multishot_needs_rearm(
+            OpKind.RECV_BUFFERED,
+            OpStateCode.CANCEL_PENDING,
+            IoError.CANCELED.code,
+            UInt32(0),
+        )
+    )
+
+    # 3e. BL-01 regression: standard (non-ZC-aware) callback fires ONCE on F_NOTIF with primary res & inflight==0
+    var cb_hits = 0
+    var zc_wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=cb_hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var raw_hdr = IntrusiveOpHeader(OpKind.SEND_ZC, _std_policy_cb)
+    var raw_hp = Pointer(to=raw_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_send(raw_hp, Int32(5), buf_ptr, 4096, zc_wh)
+    assert_equal(proactor._inflight_ops, 1)
+
+    _ = proactor.process_cqe(
+        UInt64(Int(raw_hp)), Int32(4096), IORING_CQE_F_MORE, zc_wh
+    )
+    assert_equal(cb_hits, 0)
+    assert_equal(raw_hp[].state, OpStateCode.WAIT_NOTIF)
+    assert_equal(raw_hp[].res, Int32(4096))
+    assert_equal(proactor._inflight_ops, 1)
+
+    _ = proactor.process_cqe(
+        UInt64(Int(raw_hp)), Int32(0), IORING_CQE_F_NOTIF, zc_wh
+    )
+    assert_equal(cb_hits, 1)
+    assert_equal(raw_hp[].state, OpStateCode.DONE)
+    assert_equal(raw_hp[].res, Int32(4096))
+    assert_equal(proactor._inflight_ops, 0)
+    assert_true(proactor.verify_zero_leaks())
+
+    # submit_cancel on already-DONE op must NOT clobber DONE -> CANCEL_PENDING
+    proactor.submit_cancel(raw_hp)
+    assert_equal(raw_hp[].state, OpStateCode.DONE)
+
+    _ = cb_hits
+    _ = raw_hdr.state
+    _ = now_ns
+
+
+# ===-----------------------------------------------------------------------===#
+# 4. Locked Decision 3: -EPERM / -ENOSYS Loud Fail & Explicit Epoll Opt-In
+# ===-----------------------------------------------------------------------===#
+
+
+def test_ld3_loud_fail_and_opt_in_epoll_fallback() raises:
+    verify_linux_epoll_abi()
+    _unsetenv("PERNO_ALLOW_EPOLL_FALLBACK")
+
+    # 4a. Default config + -EPERM -> fails loudly with EPOLL_FALLBACK_REQUIRED
+    var saw_eperm = False
+    try:
+        _ = select_linux_proactor(ProactorConfig(), IoError.PERM)
+    except err:
+        saw_eperm = True
+        assert_equal(err, IoError.EPOLL_FALLBACK_REQUIRED)
+    assert_true(saw_eperm, "-EPERM must fail loudly by default (LD-3)")
+
+    # 4b. Default config + -ENOSYS -> fails loudly with EPOLL_FALLBACK_REQUIRED
+    var saw_enosys = False
+    try:
+        _ = select_linux_proactor(ProactorConfig(), IoError.NOSYS)
+    except err:
+        saw_enosys = True
+        assert_equal(err, IoError.EPOLL_FALLBACK_REQUIRED)
+    assert_true(saw_enosys, "-ENOSYS must fail loudly by default (LD-3)")
+
+    # Diagnostic message mentions Locked Decision 3 / PERNO_ALLOW_EPOLL_FALLBACK
+    var diag = format_uring_fallback_diagnostic(IoError.PERM)
+    assert_true(diag.byte_length() > 0)
+
+    # 4c. EpollProactor.create_checked / init_for_shard also enforce LD-3 gate
+    var saw_ep_gate = False
+    try:
+        _ = EpollProactor.create_checked(ProactorConfig())
+    except err:
+        saw_ep_gate = True
+        assert_equal(err, IoError.EPOLL_FALLBACK_REQUIRED)
+    assert_true(saw_ep_gate)
+
+    # 4d. Non-fallback errno (e.g. -ENOMEM) must NOT fall back even if opted in
+    var saw_nomem = False
+    try:
+        var cfg_allow = ProactorConfig()
+        cfg_allow.allow_epoll_fallback = True
+        _ = handle_uring_init_failure(IoError.NOMEM, cfg_allow)
+    except err:
+        saw_nomem = True
+        assert_equal(err, IoError.NOMEM)
+    assert_true(saw_nomem)
+
+    # 4e. Opt-in via ProactorConfig.allow_epoll_fallback == True
+    var cfg_optin = ProactorConfig()
+    cfg_optin.allow_epoll_fallback = True
+    assert_true(should_allow_epoll_fallback(cfg_optin))
+
+    var uring_a = IoUringProactor(cfg_optin)
+    var epoll_a = EpollProactor(cfg_optin)
+    var sel_cfg = probe_or_fallback(
+        uring_a,
+        epoll_a,
+        cfg_optin,
+        shard_id=0,
+        cpu_id=-1,
+        simulated_uring_err=IoError.PERM,
+    )
+    assert_equal(sel_cfg.kind, LinuxProactorKind.EPOLL)
+    assert_true(sel_cfg.used_explicit_fallback)
+
+    # 4f. Opt-in via PERNO_ALLOW_EPOLL_FALLBACK=1 env var
+    _setenv("PERNO_ALLOW_EPOLL_FALLBACK", "1")
+    try:
+        assert_true(should_allow_epoll_fallback(ProactorConfig()))
+        var uring_b = IoUringProactor(ProactorConfig())
+        var epoll_b = EpollProactor(ProactorConfig())
+        var sel_env = probe_or_fallback(
+            uring_b,
+            epoll_b,
+            ProactorConfig(),
+            shard_id=0,
+            cpu_id=-1,
+            simulated_uring_err=IoError.NOSYS,
+        )
+        assert_equal(sel_env.kind, LinuxProactorKind.EPOLL)
+        assert_true(sel_env.used_explicit_fallback)
+
+        var ep_checked = EpollProactor.create_checked(ProactorConfig())
+        assert_equal(ep_checked.caps().tier, UInt8(4))
+    finally:
+        _unsetenv("PERNO_ALLOW_EPOLL_FALLBACK")
+
+    # 4g. epoll_event ABI checks (packed 12B x86_64 vs 16B ARM64)
+    var ev_x64 = epoll_event_x86_64(
+        EPOLLIN | EPOLLOUT, UInt64(0x123456789ABCDEF0)
+    )
+    assert_equal(ev_x64.events(), EPOLLIN | EPOLLOUT)
+    assert_equal(ev_x64.data(), UInt64(0x123456789ABCDEF0))
+    var ev_arm = epoll_event_arm64(EPOLLERR | EPOLLHUP, UInt64(42))
+    assert_equal(ev_arm.events(), EPOLLERR | EPOLLHUP)
+    assert_equal(ev_arm.data(), UInt64(42))
+
+
+# ===-----------------------------------------------------------------------===#
+# 5. WindowsIocpProactor Completion Mapping & OVERLAPPED Offset-0 Layout
+# ===-----------------------------------------------------------------------===#
+
+
+def test_windows_iocp_completion_mapping_and_overlapped_offset0() raises:
+    verify_windows_iocp_abi()
+    verify_windows_iocp_proactor_abi()
+    assert_equal(size_of[OVERLAPPED](), 32)
+    assert_equal(align_of[OVERLAPPED](), 8)
+    assert_equal(size_of[OVERLAPPED_ENTRY](), 32)
+    assert_equal(align_of[OVERLAPPED_ENTRY](), 8)
+    assert_equal(size_of[WSABUF](), 16)
+    assert_equal(align_of[WSABUF](), 8)
+
+    # Verify OVERLAPPED sits strictly at byte offset 0 in IocpOverlappedOp
+    var iocp_op = IocpOverlappedOp()
+    var base_addr = Int(Pointer(to=iocp_op))
+    var ov_addr = Int(iocp_op.overlapped_ptr())
+    assert_equal(
+        ov_addr,
+        base_addr,
+        "OVERLAPPED MUST sit at offset 0 of IocpOverlappedOp",
+    )
+    var recovered = IocpOverlappedOp.from_overlapped_ptr(
+        iocp_op.overlapped_ptr()
+    )
+    assert_equal(Int(recovered), base_addr)
+
+    # Verify Win32 / NTSTATUS completion & error mappings
+    assert_equal(IoError.from_win32(ERROR_IO_PENDING), IoError.WIN_IO_PENDING)
+    assert_true(IoError.from_win32(ERROR_IO_PENDING).is_would_block())
+    assert_equal(IoError.from_win32(UInt32(WSAEWOULDBLOCK)), IoError.WOULDBLOCK)
+    assert_true(IoError.from_win32(UInt32(WSAEWOULDBLOCK)).is_would_block())
+    assert_equal(IoError.from_win32(ERROR_OPERATION_ABORTED), IoError.CANCELED)
+    assert_equal(IoError.from_win32(WAIT_TIMEOUT), IoError.TIMED_OUT)
+
+    assert_equal(win32_iocp_status_to_result(STATUS_SUCCESS, 48), Int32(48))
+    assert_equal(win32_iocp_status_to_result(STATUS_END_OF_FILE, 0), Int32(0))
+    assert_equal(
+        win32_iocp_status_to_result(STATUS_CANCELLED, 0), IoError.CANCELED.code
+    )
+    assert_equal(
+        win32_iocp_status_to_result(STATUS_CONNECTION_RESET, 0),
+        IoError.CONNRESET.code,
+    )
+    assert_equal(
+        win32_iocp_status_to_result(STATUS_CONNECTION_REFUSED, 0),
+        IoError.CONNREFUSED.code,
+    )
+    assert_equal(
+        win32_iocp_status_to_result(STATUS_PIPE_BROKEN, 0), IoError.PIPE.code
+    )
+
+    # Exercise WindowsIocpProactor OVERLAPPED_ENTRY dispatch on macOS
+    var iocp = WindowsIocpProactor(ProactorConfig())
+    iocp.init_for_shard(0)
+    assert_equal(iocp.caps().tier, UInt8(1))
+
+    var park_state = Atomic[UInt8](PARK_RUNNING)
+    var dh = iocp.make_doorbell(
+        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    park_state.store[ordering=Ordering.release](PARK_PARKED)
+    dh.ring_if_parked()
+
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var buf = _TestBuf[UInt8](64)
+    var buf_ptr = buf.ptr()
+
+    # Test normal completion via _dispatch_entry
+    var op = InFlightOp[MutUntrackedOrigin, WindowsIocpProactor](
+        buf_ptr, 64, Int32(7), OpKind.RECV
+    )
+    var hdr = op.header_ptr()
+    var slot_opt = iocp._acquire_slot()
+    var had_slot = Bool(slot_opt)
+    var dispatched_ok = False
+    if case .some(slot) = slot_opt:
+        slot[].reset_for_op(hdr, UInt(7))
+        var entry = OVERLAPPED_ENTRY(
+            UInt64(0),
+            UInt64(Int(slot[].overlapped_ptr())),
+            STATUS_SUCCESS,
+            UInt32(48),
+            UInt32(0),
+        )
+        dispatched_ok = iocp._dispatch_entry(entry, worker)
+    var op_state = hdr[].state
+    var op_res = op^.await_complete(iocp, worker)
+    assert_true(had_slot)
+    assert_true(dispatched_ok)
+    assert_equal(op_state, OpStateCode.DONE)
+    assert_equal(op_res, 48)
+
+    # Test STATUS_CANCELLED completion via _dispatch_entry
+    var cancel_op = InFlightOp[MutUntrackedOrigin, WindowsIocpProactor](
+        buf_ptr, 64, Int32(7), OpKind.RECV
+    )
+    var cancel_hdr = cancel_op.header_ptr()
+    var slot_c_opt = iocp._acquire_slot()
+    var had_slot_c = Bool(slot_c_opt)
+    var dispatched_c_ok = False
+    if case .some(slot_c) = slot_c_opt:
+        slot_c[].reset_for_op(cancel_hdr, UInt(7))
+        var entry_c = OVERLAPPED_ENTRY(
+            UInt64(0),
+            UInt64(Int(slot_c[].overlapped_ptr())),
+            STATUS_CANCELLED,
+            UInt32(0),
+            UInt32(0),
+        )
+        dispatched_c_ok = iocp._dispatch_entry(entry_c, worker)
+    var c_state = cancel_hdr[].state
+    var c_hdr_res = cancel_hdr[].res
+    var c_res = cancel_op^.cancel_and_drain(iocp, worker)
+    assert_true(had_slot_c)
+    assert_true(dispatched_c_ok)
+    assert_equal(c_state, OpStateCode.DONE)
+    assert_equal(c_hdr_res, IoError.CANCELED.code)
+    assert_true(Bool(c_res))
+    if case .some(code) = c_res:
+        assert_equal(code, Int(IoError.CANCELED.code))
+
+    _ = iocp_op
+    _ = now_ns
+    _ = park_state
+
+
+def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
+    """Regressions for BL-25 (cancel guards), BL-36 (epoll arm telemetry), and BL-42 (EnumLike).
+    """
+    # 1. BL-25: IoUringProactor submit_cancel guards INIT and DONE
+    var uring = IoUringProactor(ProactorConfig())
+    uring.init_for_shard(0)
+    var init_hdr = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
+    var init_ptr = Pointer(to=init_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_cancel(init_ptr)
+    assert_equal(init_hdr.state, OpStateCode.INIT)
+
+    init_hdr.state = OpStateCode.DONE
+    uring.submit_cancel(init_ptr)
+    assert_equal(init_hdr.state, OpStateCode.DONE)
+
+    # 2. BL-25: WindowsIocpProactor submit_cancel guards INIT/DONE and verifies slot target_op
+    var iocp = WindowsIocpProactor(ProactorConfig())
+    iocp.init_for_shard(0)
+    var win_hdr = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
+    var win_ptr = Pointer(to=win_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    iocp.submit_cancel(win_ptr)
+    assert_equal(win_hdr.state, OpStateCode.INIT)
+
+    win_hdr.state = OpStateCode.DONE
+    iocp.submit_cancel(win_ptr)
+    assert_equal(win_hdr.state, OpStateCode.DONE)
+
+    # Recycled slot safety: op_a carries stale user_tag pointing to slot now owned by op_b
+    var op_a = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
+    var op_b = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
+    op_a.state = OpStateCode.SUBMITTED
+    op_b.state = OpStateCode.SUBMITTED
+    var ptr_a = Pointer(to=op_a).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr_b = Pointer(to=op_b).unsafe_origin_cast[MutUntrackedOrigin]()
+    if case .some(slot) = iocp._acquire_slot():
+        slot[].reset_for_op(ptr_b, UInt(99))
+        op_a.user_tag = UInt32(slot[].slot_idx)
+        iocp.submit_cancel(ptr_a)
+        assert_equal(
+            op_b.state,
+            OpStateCode.SUBMITTED,
+            "stale user_tag on op_a must not touch recycled slot owner op_b",
+        )
+        iocp._release_slot(slot)
+    _ = op_a
+    _ = op_b
+    _ = win_hdr
+    _ = init_hdr
+
+    # 3. BL-36: EpollProactor._apply_arm_mask must not double-count unchanged arms
+    var ep = EpollProactor(ProactorConfig())
+    ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_READ.bits)
+    ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_READ.bits)
+    assert_equal(ep.epoll_read_arm_count, 1)
+    assert_equal(ep.epoll_write_arm_count, 0)
+    ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_READ_WRITE.bits)
+    assert_equal(ep.epoll_read_arm_count, 1)
+    assert_equal(ep.epoll_write_arm_count, 1)
+    ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_WRITE.bits)
+    assert_equal(ep.epoll_read_arm_count, 1)
+    assert_equal(ep.epoll_write_arm_count, 1)
+
+    # 4. BL-42: EnumLike exhaustive match + reflection Equatable on proactor enums
+    def _score_profile(p: RingProfile) -> Int:
+        match p:
+            case .LOW_LATENCY:
+                return 1
+            case .THROUGHPUT:
+                return 2
+            case .MINIMAL_MEMORY:
+                return 3
+
+    assert_equal(_score_profile(.LOW_LATENCY), 1)
+    assert_equal(_score_profile(.THROUGHPUT), 2)
+    assert_equal(_score_profile(.MINIMAL_MEMORY), 3)
+    assert_true(RingProfile.LOW_LATENCY != RingProfile.THROUGHPUT)
+    assert_equal(String(RingProfile.THROUGHPUT), "RingProfile.THROUGHPUT")
+
+    def _score_tier(t: UringTier) -> Int:
+        match t:
+            case .TIER0_6_12:
+                return 0
+            case .TIER1_6_6:
+                return 1
+            case .TIER2_6_1:
+                return 2
+            case .TIER3_5_15:
+                return 3
+            case .UNSUPPORTED:
+                return 255
+
+    assert_equal(_score_tier(.TIER0_6_12), 0)
+    assert_equal(_score_tier(.UNSUPPORTED), 255)
+    assert_equal(UringTier.UNSUPPORTED.value, UInt8(255))
+    assert_true(UringTier.TIER0_6_12 != UringTier.UNSUPPORTED)
+    assert_equal(String(UringTier.UNSUPPORTED), "Unsupported")
+
+    def _score_uring_profile(p: UringRingProfile) -> Int:
+        match p:
+            case .DEFAULT:
+                return 0
+            case .SQ_POLL:
+                return 1
+            case .EXTENDED:
+                return 2
+            case .SQ_POLL_EXTENDED:
+                return 3
+
+    assert_equal(_score_uring_profile(UringRingProfile.SqPoll), 1)
+    assert_equal(_score_uring_profile(UringRingProfile.Extended), 2)
+    assert_equal(String(UringRingProfile.Extended), "UringRingProfile.Extended")
+
+    def _score_kind(k: LinuxProactorKind) -> Int:
+        match k:
+            case .IO_URING:
+                return 10
+            case .EPOLL:
+                return 20
+
+    assert_equal(_score_kind(.IO_URING), 10)
+    assert_equal(_score_kind(.EPOLL), 20)
+    assert_true(LinuxProactorKind.IO_URING != LinuxProactorKind.EPOLL)
+    assert_equal(String(LinuxProactorKind.EPOLL), "LinuxProactorKind.EPOLL")
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

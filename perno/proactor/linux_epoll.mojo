@@ -1,0 +1,761 @@
+"""Explicit opt-in Linux `epoll` (`EPOLLET`, `eventfd` doorbell) `Proactor` & LD-3 gate."""
+
+from std.atomic import Atomic, fence
+from std.builtin.enum_like import EnumLike
+from std.builtin.variadics import ParameterList, TypeList
+from std.collections import Array
+from std.ffi import c_int, c_size_t, c_ssize_t, external_call
+from std.memory import (
+    ImmOpaquePointer,
+    ImmPointer,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+)
+from std.sys import CompilationTarget
+
+from perno.core.error import IoError
+from perno.core.header import IntrusiveOpHeader, WorkerHandle
+from perno.core.linear import BufLease
+from perno.core.waker import (
+    DoorbellHandle,
+    PARK_PARKED,
+    PARK_RUNNING,
+)
+from perno.proactor.linux_uring import (
+    IoUringProactor,
+    LinuxKernelVersion,
+    UringTier,
+    build_uring_probe_plan,
+    format_uring_fallback_diagnostic,
+    handle_uring_init_failure,
+    should_allow_epoll_fallback,
+)
+from perno.proactor.readiness import (
+    FILE_POOL_DEFAULT_THREADS,
+    ReadinessAdapter,
+    ReadinessArmMask,
+)
+from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
+from perno.sys.linux_epoll import (
+    EFD_CLOEXEC,
+    EFD_NONBLOCK,
+    EPOLL_CLOEXEC,
+    EPOLL_CTL_ADD,
+    EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD,
+    EPOLLERR,
+    EPOLLET,
+    EPOLLHUP,
+    EPOLLIN,
+    EPOLLOUT,
+    EPOLLRDHUP,
+    epoll_create1,
+    epoll_ctl,
+    epoll_event,
+    epoll_event_arm64,
+    epoll_event_x86_64,
+    epoll_wait,
+    eventfd,
+)
+from perno.sys.posix import errno_val
+from perno.sys.socket import (
+    close,
+    set_nonblocking,
+    set_tcp_nodelay,
+)
+
+
+comptime EPOLL_BATCH_CAP: Int = 256
+comptime EPOLL_DOORBELL_DATA: UInt64 = ~UInt64(0)
+comptime _SIGPIPE_LINUX: c_int = 13
+
+
+def _ignore_sigpipe_linux_once():
+    comptime if CompilationTarget.is_linux():
+        _ = external_call["signal", UInt](_SIGPIPE_LINUX, UInt(1))
+
+
+def _epoll_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    comptime if CompilationTarget.is_linux():
+        var efd_ptr = ctx.unsafe_bitcast[c_int]()
+        var efd = efd_ptr[]
+        if efd >= 0:
+            var one: UInt64 = 1
+            _ = external_call["write", c_ssize_t](
+                efd,
+                Pointer(to=one).unsafe_bitcast[NoneType](),
+                c_size_t(8),
+            )
+            _ = one
+
+
+def _drain_eventfd(efd: c_int):
+    comptime if CompilationTarget.is_linux():
+        if efd >= 0:
+            var buf: UInt64 = 0
+            _ = external_call["read", c_ssize_t](
+                efd,
+                Pointer(to=buf).unsafe_bitcast[NoneType](),
+                c_size_t(8),
+            )
+            _ = buf
+
+
+@inline(.always)
+def _make_epoll_event(events: UInt32, data: UInt64) -> epoll_event:
+    comptime if CompilationTarget.is_x86():
+        var ev = epoll_event_x86_64(events, data)
+        return rebind[epoll_event](ev).copy()
+    else:
+        var ev = epoll_event_arm64(events, data)
+        return rebind[epoll_event](ev)
+
+
+@inline(.always)
+def _epoll_ev_events(ev: epoll_event) -> UInt32:
+    comptime if CompilationTarget.is_x86():
+        return rebind[epoll_event_x86_64](ev).events()
+    else:
+        return rebind[epoll_event_arm64](ev).events()
+
+
+@inline(.always)
+def _epoll_ev_data(ev: epoll_event) -> UInt64:
+    comptime if CompilationTarget.is_x86():
+        return rebind[epoll_event_x86_64](ev).data()
+    else:
+        return rebind[epoll_event_arm64](ev).data()
+
+
+# ===-----------------------------------------------------------------------===#
+# Locked Decision 3: Explicit Opt-In Selection & Loud-Fail Policy
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct LinuxProactorKind(
+    EnumLike, Equatable, TrivialRegisterPassable, Writable
+):
+    """Selected Linux proactor backend."""
+
+    var value: UInt8
+
+    comptime IO_URING = Self(0)
+    comptime EPOLL = Self(1)
+
+    comptime _enum_case_names = ParameterList.of[
+        "IO_URING".value, "EPOLL".value
+    ].values
+    comptime _enum_case_types = TypeList.splat[2, Tuple[]].values
+
+    @inline(.always)
+    def _get_enum_discriminant(self) -> Int:
+        return Int(self.value) if self.value <= 1 else 1
+
+    def _unsafe_get_enum_payload[
+        id: Int
+    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
+        Trait=AnyType, Self._enum_case_types
+    ]()[id]:
+        comptime assert False, "LinuxProactorKind has no payload"
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .IO_URING:
+                writer.write("LinuxProactorKind.IO_URING")
+            case .EPOLL:
+                writer.write("LinuxProactorKind.EPOLL")
+
+
+@fieldwise_init
+struct LinuxProactorSelection(Copyable, Movable, Writable):
+    """Outcome of Linux backend selection under Locked Decision 3."""
+
+    var kind: LinuxProactorKind
+    var uring_tier: UringTier
+    var diagnostic: String
+    var used_explicit_fallback: Bool
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "LinuxProactorSelection(kind=",
+            self.kind,
+            ", tier=",
+            self.uring_tier,
+            ", fallback=",
+            self.used_explicit_fallback,
+            ")",
+        )
+
+
+def select_linux_proactor(
+    config: ProactorConfig,
+    simulated_setup_err: IoError = IoError.OK,
+    kernel_version: LinuxKernelVersion = LinuxKernelVersion(6, 12, 0),
+) raises IoError -> LinuxProactorSelection:
+    """Evaluates Linux proactor selection policy (LD-3 + 5.15 floor).
+
+    - If `simulated_setup_err == IoError.OK`: validates the Linux 5.15 floor via
+      `build_uring_probe_plan` (raising `IoError.NOT_SUPPORTED` if `< 5.15`) and
+      selects `IO_URING`.
+    - If `simulated_setup_err` is `-EPERM`/`-ENOSYS`/`-EOPNOTSUPP`: fails loudly
+      with `IoError.EPOLL_FALLBACK_REQUIRED` unless `config.allow_epoll_fallback`
+      is `True` OR `PERNO_ALLOW_EPOLL_FALLBACK=1` is set in the environment.
+    """
+    if simulated_setup_err == IoError.OK:
+        var plan = build_uring_probe_plan(kernel_version, config)
+        return LinuxProactorSelection(
+            LinuxProactorKind.IO_URING, plan.tier, String(""), False
+        )
+
+    var allowed = handle_uring_init_failure(simulated_setup_err, config)
+    if allowed:
+        return LinuxProactorSelection(
+            LinuxProactorKind.EPOLL,
+            UringTier.UNSUPPORTED,
+            format_uring_fallback_diagnostic(simulated_setup_err),
+            True,
+        )
+    raise IoError.EPOLL_FALLBACK_REQUIRED
+
+
+def probe_or_fallback(
+    mut uring: IoUringProactor,
+    mut epoll: EpollProactor,
+    config: ProactorConfig,
+    shard_id: Int = 0,
+    cpu_id: Int = -1,
+    simulated_uring_err: IoError = IoError.OK,
+    kernel_version: LinuxKernelVersion = LinuxKernelVersion(6, 12, 0),
+) raises IoError -> LinuxProactorSelection:
+    """Probes `IoUringProactor` first and activates `EpollProactor` ONLY on explicit opt-in.
+    """
+    if simulated_uring_err != IoError.OK:
+        var sel = select_linux_proactor(
+            config, simulated_uring_err, kernel_version
+        )
+        if sel.kind == LinuxProactorKind.EPOLL:
+            epoll.init_for_shard(shard_id, cpu_id)
+        return sel^
+
+    comptime if CompilationTarget.is_linux():
+        try:
+            uring.init_for_shard(shard_id, cpu_id)
+            return LinuxProactorSelection(
+                LinuxProactorKind.IO_URING, uring.plan.tier, String(""), False
+            )
+        except err:
+            var allowed = handle_uring_init_failure(err, config)
+            if allowed:
+                epoll.init_for_shard(shard_id, cpu_id)
+                return LinuxProactorSelection(
+                    LinuxProactorKind.EPOLL,
+                    UringTier.UNSUPPORTED,
+                    format_uring_fallback_diagnostic(err),
+                    True,
+                )
+            raise IoError.EPOLL_FALLBACK_REQUIRED
+    else:
+        return select_linux_proactor(config, IoError.OK, kernel_version)
+
+
+# ===-----------------------------------------------------------------------===#
+# EpollProactor
+# ===-----------------------------------------------------------------------===#
+
+
+struct EpollProactor(Deinitable, not Movable, Proactor):
+    """Explicit opt-in Linux `epoll` (`EPOLLET` + `ReadinessAdapter` + `eventfd`).
+    """
+
+    comptime Fd = Int32
+
+    var config: ProactorConfig
+    var adapter: ReadinessAdapter
+    var _epfd: c_int
+    var _wakeup_efd: c_int
+    var _events: Array[epoll_event, EPOLL_BATCH_CAP]
+    var _fd_interest: List[UInt32]
+    var _local_park_state: Atomic[UInt8]
+    var _using_local_park: Bool
+    var _doorbell_bound: Bool
+    var _initialized: Bool
+
+    # Telemetry counters
+    var epoll_read_arm_count: Int
+    var epoll_write_arm_count: Int
+    var epoll_wait_syscalls: Int
+    var inline_write_completions: Int
+    var inline_read_completions: Int
+    var inline_accept_completions: Int
+    var doorbell_wake_events: Int
+
+    def __init__(
+        out self,
+        config: ProactorConfig = ProactorConfig(),
+        file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
+    ):
+        self.config = config.copy()
+        self.adapter = ReadinessAdapter(file_pool_threads)
+        self._epfd = -1
+        self._wakeup_efd = -1
+        self._events = Array[epoll_event, EPOLL_BATCH_CAP](fill=epoll_event())
+        self._fd_interest = List[UInt32]()
+        self._fd_interest.resize(256, UInt32(0))
+        self._local_park_state = Atomic[UInt8](PARK_RUNNING)
+        self._using_local_park = True
+        self._doorbell_bound = False
+        self._initialized = False
+
+        self.epoll_read_arm_count = 0
+        self.epoll_write_arm_count = 0
+        self.epoll_wait_syscalls = 0
+        self.inline_write_completions = 0
+        self.inline_read_completions = 0
+        self.inline_accept_completions = 0
+        self.doorbell_wake_events = 0
+
+        comptime if CompilationTarget.is_linux():
+            _ = self._open_epoll_fds()
+
+    @staticmethod
+    def create_checked(
+        config: ProactorConfig,
+        file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
+    ) raises IoError -> Self:
+        """Creates `EpollProactor` only if LD-3 explicit fallback opt-in is enabled.
+        """
+        if not should_allow_epoll_fallback(config):
+            raise IoError.EPOLL_FALLBACK_REQUIRED
+        return Self(config, file_pool_threads)
+
+    def _open_epoll_fds(mut self) -> IoError:
+        comptime if CompilationTarget.is_linux():
+            if self._epfd >= 0:
+                return IoError.OK
+            _ignore_sigpipe_linux_once()
+            var ep = epoll_create1(EPOLL_CLOEXEC)
+            if ep < 0:
+                return IoError.from_errno(errno_val())
+            var efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)
+            if efd < 0:
+                var err = IoError.from_errno(errno_val())
+                _ = close(ep)
+                return err
+
+            var ev = _make_epoll_event(EPOLLIN | EPOLLET, EPOLL_DOORBELL_DATA)
+            var rc = epoll_ctl(
+                ep,
+                EPOLL_CTL_ADD,
+                efd,
+                Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+            _ = ev
+            if rc < 0:
+                var err = IoError.from_errno(errno_val())
+                _ = close(efd)
+                _ = close(ep)
+                return err
+
+            self._epfd = ep
+            self._wakeup_efd = efd
+            self._initialized = True
+            return IoError.OK
+        else:
+            self._initialized = True
+            return IoError.OK
+
+    def init_for_shard(
+        mut self, shard_id: Int, cpu_id: Int = -1
+    ) raises IoError:
+        """Initializes `EpollProactor` for a shard (enforcing LD-3 opt-in gate).
+        """
+        if not should_allow_epoll_fallback(self.config):
+            raise IoError.EPOLL_FALLBACK_REQUIRED
+        var err = self._open_epoll_fds()
+        if err != IoError.OK:
+            raise err
+
+    def __deinit__(deinit self):
+        comptime if CompilationTarget.is_linux():
+            if self._wakeup_efd >= 0:
+                _ = close(self._wakeup_efd)
+            if self._epfd >= 0:
+                _ = close(self._epfd)
+
+    @inline(.always)
+    def epoll_fd(self) -> Int32:
+        return Int32(self._epfd)
+
+    @inline(.always)
+    def wakeup_fd(self) -> Int32:
+        return Int32(self._wakeup_efd)
+
+    @inline(.always)
+    def _ensure_doorbell_bound(mut self):
+        if not self._doorbell_bound:
+            self._doorbell_bound = True
+            var park_ptr = Pointer(
+                to=self._local_park_state
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            var efd_ctx = (
+                Pointer(to=self._wakeup_efd)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            self.adapter.set_file_doorbell(
+                DoorbellHandle(park_ptr, _epoll_doorbell_wake, efd_ctx)
+            )
+
+    @inline(.always)
+    def configure_stream_socket(mut self, fd: Int32):
+        _ = set_nonblocking(fd)
+        _ = set_tcp_nodelay(fd, True)
+        _ = self.adapter.fd_table.ensure_slot(fd, is_listener=False)
+
+    @inline(.always)
+    def _sync_counters(mut self):
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self.inline_read_completions = self.adapter.inline_read_completions
+        self.inline_accept_completions = self.adapter.inline_accept_completions
+
+    def _ensure_interest_capacity(mut self, fd: Int32):
+        var idx = Int(fd)
+        if idx >= len(self._fd_interest):
+            var new_len = len(self._fd_interest) * 2
+            while new_len <= idx:
+                new_len *= 2
+            self._fd_interest.resize(new_len, UInt32(0))
+
+    @inline(.always)
+    def _apply_arm_mask(mut self, fd: Int32, mask: UInt8):
+        if mask == 0 or fd < 0:
+            return
+        self._ensure_interest_capacity(fd)
+        var idx = Int(fd)
+        var prev = self._fd_interest[idx]
+        var desired = prev | EPOLLET | EPOLLRDHUP
+        if (mask & ReadinessArmMask.ARM_READ.bits) != 0:
+            desired |= EPOLLIN
+        if (mask & ReadinessArmMask.ARM_WRITE.bits) != 0:
+            desired |= EPOLLOUT
+
+        if desired == prev:
+            return
+        var added = desired & ~prev
+        if (added & EPOLLIN) != 0:
+            self.epoll_read_arm_count += 1
+        if (added & EPOLLOUT) != 0:
+            self.epoll_write_arm_count += 1
+        self._fd_interest[idx] = desired
+
+        comptime if CompilationTarget.is_linux():
+            if self._epfd >= 0:
+                var op = EPOLL_CTL_ADD if prev == 0 else EPOLL_CTL_MOD
+                var ev = _make_epoll_event(desired, UInt64(fd))
+                _ = epoll_ctl(
+                    self._epfd,
+                    op,
+                    fd,
+                    Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+                _ = ev
+
+    # ===-------------------------------------------------------------------===#
+    # Proactor Trait Contract
+    # ===-------------------------------------------------------------------===#
+
+    def caps(self) -> KernelCaps:
+        var c = KernelCaps()
+        c.tier = 4
+        return c^
+
+    @inline(.always)
+    def should_flush_sq(self) -> Bool:
+        return False
+
+    @inline(.always)
+    def flush_sq(mut self) -> Int:
+        return 0
+
+    def make_doorbell(
+        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    ) -> DoorbellHandle:
+        self._using_local_park = False
+        self._doorbell_bound = True
+        var efd_ctx = (
+            Pointer(to=self._wakeup_efd)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var dh = DoorbellHandle(park_state, _epoll_doorbell_wake, efd_ctx)
+        self.adapter.set_file_doorbell(dh.copy())
+        return dh^
+
+    # ===-------------------------------------------------------------------===#
+    # BufferRecycler & BufLease Helpers
+    # ===-------------------------------------------------------------------===#
+
+    @inline(.always)
+    def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
+        self.adapter.recycle_buf(bgid, bid, flags)
+
+    @inline(.always)
+    def take_lease_from_cqe(
+        mut self, bgid: UInt16, res: Int32, flags: UInt32
+    ) -> Optional[BufLease]:
+        return self.adapter.take_lease_from_cqe(bgid, res, flags)
+
+    @inline(.always)
+    def take_lease_or_raise(
+        mut self, bgid: UInt16, res: Int32, flags: UInt32
+    ) raises IoError -> BufLease:
+        return self.adapter.take_lease_or_raise(bgid, res, flags)
+
+    @inline(.always)
+    def active_lease_total(self) -> Int:
+        return self.adapter.active_lease_total()
+
+    @inline(.always)
+    def verify_zero_leaks(self) -> Bool:
+        return self.adapter.verify_zero_leaks()
+
+    # ===-------------------------------------------------------------------===#
+    # Submissions
+    # ===-------------------------------------------------------------------===#
+
+    def submit_accept_multi(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        listen_fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_accept_multi(op, listen_fd, worker)
+        self._apply_arm_mask(listen_fd, mask)
+
+    @inline(.always)
+    def submit_recv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_recv(op, fd, buf, len, worker)
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_recv_buffered(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        bgid: UInt16,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_recv_buffered(op, fd, bgid, worker)
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_send(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_send(op, fd, buf, len, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._apply_arm_mask(fd, mask)
+
+    def submit_connect(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_len: UInt32,
+        mut worker: WorkerHandle,
+    ):
+        var mask = self.adapter.submit_connect(
+            op, fd, addr_ptr, addr_len, worker
+        )
+        self._apply_arm_mask(fd, mask)
+
+    def submit_file_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        offset: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_file_read(op, fd, buf, len, offset, worker)
+
+    def submit_file_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        offset: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_file_write(op, fd, buf, len, offset, worker)
+
+    def submit_fsync(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        full_sync: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_fsync(op, fd, full_sync, worker)
+
+    def submit_close(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        var idx = Int(fd)
+        if (
+            idx >= 0
+            and idx < len(self._fd_interest)
+            and self._fd_interest[idx] != 0
+        ):
+            self._fd_interest[idx] = 0
+            comptime if CompilationTarget.is_linux():
+                if self._epfd >= 0:
+                    var null_ev = Optional[
+                        MutPointer[epoll_event, MutUntrackedOrigin]
+                    ]()
+                    _ = epoll_ctl(self._epfd, EPOLL_CTL_DEL, fd, null_ev)
+        self.adapter.submit_close(op, fd, worker)
+
+    def submit_cancel(
+        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ):
+        self.adapter.submit_cancel(target_op)
+
+    # ===-------------------------------------------------------------------===#
+    # epoll_wait Harvest & Poll
+    # ===-------------------------------------------------------------------===#
+
+    def _process_epoll_events(
+        mut self, n_events: Int, mut worker: WorkerHandle
+    ) -> Int:
+        var dispatched = 0
+        for i in range(n_events):
+            ref ev = self._events[i]
+            var data = _epoll_ev_data(ev)
+            if data == EPOLL_DOORBELL_DATA:
+                _drain_eventfd(self._wakeup_efd)
+                self.doorbell_wake_events += 1
+                continue
+            var fd = Int32(data)
+            var ev_bits = _epoll_ev_events(ev)
+            var has_error = (ev_bits & (EPOLLERR | EPOLLHUP)) != 0
+            var can_read = (
+                ev_bits & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)
+            ) != 0
+            var can_write = (ev_bits & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0
+            dispatched += self.adapter.on_fd_event(
+                fd, can_read, can_write, has_error, worker
+            )
+        return dispatched
+
+    def harvest_completions(
+        mut self, max_events: Int, mut worker: WorkerHandle
+    ) -> Int:
+        var dispatched = self.adapter.drain_canceled_and_file_completions(
+            max_events, worker
+        )
+        if dispatched >= max_events:
+            return dispatched
+
+        comptime if CompilationTarget.is_linux():
+            if self._epfd >= 0:
+                var rem = max_events - dispatched
+                var nev = rem if rem < EPOLL_BATCH_CAP else EPOLL_BATCH_CAP
+                if nev < 1:
+                    nev = 1
+                var ev_ptr = self._events.unsafe_ptr().unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var rc = epoll_wait(self._epfd, ev_ptr, c_int(nev), c_int(0))
+                self.epoll_wait_syscalls += 1
+                if rc > 0:
+                    dispatched += self._process_epoll_events(Int(rc), worker)
+                dispatched += self.adapter.drain_canceled_and_file_completions(
+                    max_events - dispatched, worker
+                )
+        return dispatched
+
+    def poll_and_wait(
+        mut self, timeout_ns: Optional[UInt64], mut worker: WorkerHandle
+    ) -> Int:
+        var pre = self.adapter.drain_canceled_and_file_completions(
+            EPOLL_BATCH_CAP, worker
+        )
+        if pre > 0:
+            return pre
+
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                return 0
+
+            var local_park_fence = (
+                self._using_local_park and self._doorbell_bound
+            )
+            if local_park_fence:
+                self._local_park_state.store[ordering=.release](PARK_PARKED)
+                fence[ordering=.sequential]()
+                if (
+                    self.adapter.has_pending_file_completions()
+                    or self.adapter.has_pending_canceled()
+                ):
+                    self._local_park_state.store[ordering=.relaxed](
+                        PARK_RUNNING
+                    )
+                    return self.adapter.drain_canceled_and_file_completions(
+                        EPOLL_BATCH_CAP, worker
+                    )
+
+            var timeout_ms: c_int = -1
+            if case .some(ns) = timeout_ns:
+                if ns == 0:
+                    timeout_ms = 0
+                else:
+                    var ms = ns // 1_000_000
+                    if ms == 0:
+                        ms = 1
+                    timeout_ms = c_int(ms) if ms < 2_000_000_000 else c_int(
+                        2_000_000_000
+                    )
+
+            var ev_ptr = self._events.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var rc = epoll_wait(
+                self._epfd, ev_ptr, c_int(EPOLL_BATCH_CAP), timeout_ms
+            )
+            self.epoll_wait_syscalls += 1
+
+            if local_park_fence:
+                self._local_park_state.store[ordering=.relaxed](PARK_RUNNING)
+
+            var dispatched = 0
+            if rc > 0:
+                dispatched += self._process_epoll_events(Int(rc), worker)
+            dispatched += self.adapter.drain_canceled_and_file_completions(
+                EPOLL_BATCH_CAP, worker
+            )
+            return dispatched
+        else:
+            return 0
