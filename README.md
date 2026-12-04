@@ -111,12 +111,15 @@ def main() raises:
 
 ## Runnable Examples
 
-All 5 examples use only top-level `from perno import ...` (zero raw origin casts or `perno.sys.*`) and are CI-verified at both `-O0` and `-O2` with `0` compiler warnings via `pixi run test-examples`:
+All 8 examples use only top-level `from perno import ...` (zero raw origin casts or `perno.sys.*`) and are CI-verified at both `-O0` and `-O2` with `0` compiler warnings via `pixi run test-examples`:
 
 - [`examples/tcp_echo.mojo`](examples/tcp_echo.mojo) — Multi-client TCP echo server with `with Runtime`, `FiberExecutor`, `ClosingListener`/`ClosingStream`, `IoGroup.for_io`/`spawn(io, stream^, ...)`, `RecvStream.next_scoped`, `SockAddr.localhost(0)`, and graceful `StopSource` shutdown.
+- [`examples/http_server.mojo`](examples/http_server.mojo) — Concurrent HTTP/1.1 server with zero-copy `BufLease` pipelined request parsing (`RecvStream.next_scoped`), `StringSpan` routing (`200 OK` / `404 Not Found`), keep-alive connections, and graceful `StopSource` shutdown.
 - [`examples/rpc_timeout_cancel.mojo`](examples/rpc_timeout_cancel.mojo) — Client/server RPC using `Duration.ms(...)`, `Io.sleep`, `TcpStream.recv_timeout`, `WithStopToken` canceling a 10s `SleepSender`, and `TcpListener.accept_stoppable`.
+- [`examples/async_fanout_race.mojo`](examples/async_fanout_race.mojo) — Structured concurrency showcasing scatter-gather fan-out (`IoGroup` + `oneshot_channel` with `SendInt`/`SendString`), hedged request racing (`io_select` canceling the slow primary), and a pure Layer-0 zero-alloc P2300 pipeline (`Just` / `Then` / `LetValue` / `WhenAll` / `WithTimeout` on `CoreShard.block_on`).
 - [`examples/udp_and_fs.mojo`](examples/udp_and_fs.mojo) — Async UDP ping-pong and async file I/O with `ClosingUdpSocket`, `ClosingFile`, `OpenOptions` presets, `StringSpan`, and short-I/O-safe `write_all_at`/`read_exact_at`.
 - [`examples/parallel_quicksort.mojo`](examples/parallel_quicksort.mojo) — Multi-core parallel quicksort (`DisjointSpan` + `join_recurse`), `Runtime.parallel_reduce`, and async `oneshot_channel[SendInt]()` with moved `OneshotSender`.
+- [`examples/parallel_analytics.mojo`](examples/parallel_analytics.mojo) — Multi-core data analytics & IPC pipeline: parallel in-place transforms (`Runtime.parallel_for_chunks` + `DisjointSpan[Float64]`), single-pass `(sum, min, max)` `Runtime.parallel_reduce`, concurrent `ctx.join_pure` + recursive `join_recurse` dot-product & L2² norm, and batched lock-free `CoreSpscChannel` (`B=64`) streaming.
 - [`examples/dst_protocol_test.mojo`](examples/dst_protocol_test.mojo) — One generic `def run_protocol[I: Io](mut io: I, ...)` executed on BOTH live `DefaultProactor` and 20 fault-injected `SimProactor` seeds (`100` simulated seconds in `< 1 ms` wall time).
 
 ---
