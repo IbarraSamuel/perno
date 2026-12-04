@@ -1,4 +1,5 @@
 from std.atomic import Atomic, Ordering, fence
+from std.collections import Array
 from std.ffi import c_int, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -36,8 +37,10 @@ from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
 from perno.proactor.traits import Proactor, ProactorConfig
 from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor.readiness import FdSlot, PendingIo
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
 from perno.sys.linux_uring import IORING_CQE_F_BUFFER
+from perno.sys.macos_kqueue import EVFILT_WRITE, kevent64_s
 from perno.sys.posix import getpid
 from perno.sys.socket import (
     AF_INET,
@@ -48,6 +51,7 @@ from perno.sys.socket import (
     O_RDWR,
     O_TRUNC,
     SHUT_RDWR,
+    SHUT_WR,
     SOCK_DGRAM,
     SOCK_STREAM,
     SOL_SOCKET,
@@ -61,6 +65,7 @@ from perno.sys.socket import (
     listen,
     make_sockaddr_in_ipv4,
     open_file,
+    send,
     sendto,
     set_nonblocking,
     set_nosigpipe,
@@ -1368,6 +1373,400 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
     assert_true(proactor.verify_zero_leaks())
     tx_buf.keep_alive()
     rx_buf.keep_alive()
+    _ = now_ns
+
+
+def _r2_record_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    op[].res = res
+    op[].flags = flags
+    op[].state = OpStateCode.DONE
+
+
+def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
+    """R2-EDGE-01 regression: EV_EOF + unread bytes drains trailing data then returns 0 EOF (no hang).
+    """
+    comptime assert size_of[FdSlot]() == 128, "FdSlot must be 128 B"
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var proactor = KqueueProactor(ProactorConfig())
+
+    var tx_buf = _TestBuf[UInt8](64)
+    var rx_buf = _TestBuf[UInt8](64)
+    var tx_ptr = tx_buf.ptr()
+    var rx_ptr = rx_buf.ptr()
+
+    # (a) Unbuffered recv: EV_EOF + ev.data == 10 delivered while idle, then drain 10B + immediate 0 EOF
+    var pair1 = _connect_loopback_pair(proactor, worker)
+    var lfd1 = pair1[0]
+    var cfd1 = pair1[1]
+    var sfd1 = pair1[2]
+
+    # Arm EVFILT_READ on sfd1 by doing a 1-byte ping-pong
+    tx_ptr[unsafe_offset=0] = UInt8(0x33)
+    assert_equal(
+        send(c_int(cfd1), tx_ptr.unsafe_bitcast[NoneType](), 1, c_int(0)), 1
+    )
+    var r_init1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        rx_ptr, 1, sfd1, OpKind.RECV
+    )
+    proactor.submit_recv(r_init1.header_ptr(), sfd1, rx_ptr, 1, worker)
+    assert_equal(r_init1^.await_complete(proactor, worker), 1)
+    # Trigger EAGAIN so sfd1 arms EVFILT_READ and clears read_ready
+    var r_arm1 = IntrusiveOpHeader(OpKind.RECV, _r2_record_cb)
+    var r_arm1_ptr = Pointer(to=r_arm1).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_recv(r_arm1_ptr, sfd1, rx_ptr, 64, worker)
+    proactor.submit_cancel(r_arm1_ptr)
+    _ = proactor.harvest_completions(16, worker)
+    assert_equal(r_arm1.state, OpStateCode.DONE)
+
+    # Peer sends 10 bytes and shuts down + closes -> kqueue delivers EV_EOF + ev.data == 10
+    for i in range(10):
+        tx_ptr[unsafe_offset=i] = UInt8(0x41 + i)
+    assert_equal(
+        send(c_int(cfd1), tx_ptr.unsafe_bitcast[NoneType](), 10, c_int(0)), 10
+    )
+    _ = shutdown(c_int(cfd1), SHUT_WR)
+    _ = close(c_int(cfd1))
+    sleep(0.01)
+    _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
+
+    var r_data1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        rx_ptr, 64, sfd1, OpKind.RECV
+    )
+    proactor.submit_recv(r_data1.header_ptr(), sfd1, rx_ptr, 64, worker)
+    assert_equal(r_data1^.await_complete(proactor, worker), 10)
+    assert_equal(rx_ptr[unsafe_offset=0], UInt8(0x41))
+    assert_equal(rx_ptr[unsafe_offset=9], UInt8(0x4A))
+
+    var r_eof1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        rx_ptr, 64, sfd1, OpKind.RECV
+    )
+    proactor.submit_recv(r_eof1.header_ptr(), sfd1, rx_ptr, 64, worker)
+    assert_equal(r_eof1^.await_complete(proactor, worker), 0)
+
+    # (b) Buffered recv: EV_EOF + ev.data == 10 delivered while idle, then drain 10B lease + immediate 0 EOF
+    var pair2 = _connect_loopback_pair(proactor, worker)
+    var lfd2 = pair2[0]
+    var cfd2 = pair2[1]
+    var sfd2 = pair2[2]
+
+    var r_arm2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
+    var r_arm2_ptr = Pointer(to=r_arm2).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_recv_buffered(r_arm2_ptr, sfd2, UInt16(0), worker)
+    proactor.submit_cancel(r_arm2_ptr)
+    _ = proactor.harvest_completions(16, worker)
+    assert_equal(r_arm2.state, OpStateCode.DONE)
+
+    for i in range(10):
+        tx_ptr[unsafe_offset=i] = UInt8(0x61 + i)
+    assert_equal(
+        send(c_int(cfd2), tx_ptr.unsafe_bitcast[NoneType](), 10, c_int(0)), 10
+    )
+    _ = shutdown(c_int(cfd2), SHUT_WR)
+    _ = close(c_int(cfd2))
+    sleep(0.01)
+    _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
+
+    var rb1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
+    var rb1_ptr = Pointer(to=rb1).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_recv_buffered(rb1_ptr, sfd2, UInt16(0), worker)
+    var polls = 0
+    while rb1.state != OpStateCode.DONE and polls < 10:
+        _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
+        polls += 1
+    assert_equal(rb1.state, OpStateCode.DONE)
+    assert_equal(rb1.res, Int32(10))
+    var lease = proactor.take_lease_or_raise(UInt16(0), rb1.res, rb1.flags)
+    var lease_len = lease.len
+    var lease_b0 = lease.ptr[unsafe_offset=0]
+    var lease_b9 = lease.ptr[unsafe_offset=9]
+    lease^.release(proactor)
+    assert_equal(lease_len, 10)
+    assert_equal(lease_b0, UInt8(0x61))
+    assert_equal(lease_b9, UInt8(0x6A))
+
+    var rb2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
+    var rb2_ptr = Pointer(to=rb2).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_recv_buffered(rb2_ptr, sfd2, UInt16(0), worker)
+    polls = 0
+    while rb2.state != OpStateCode.DONE and polls < 10:
+        _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
+        polls += 1
+    assert_equal(rb2.state, OpStateCode.DONE)
+    assert_equal(rb2.res, Int32(0))
+
+    var close_fds: Array[Int32, 4] = [sfd1, lfd1, sfd2, lfd2]
+    for i in range(4):
+        var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+            rx_ptr, 0, close_fds[i], OpKind.CLOSE
+        )
+        proactor.submit_close(cl.header_ptr(), close_fds[i], worker)
+        assert_equal(cl^.await_complete(proactor, worker), 0)
+
+    assert_true(proactor.verify_zero_leaks())
+    tx_buf.keep_alive()
+    rx_buf.keep_alive()
+    _ = r_arm1
+    _ = r_arm2
+    _ = rb1
+    _ = rb2
+    _ = now_ns
+
+
+def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
+    """R2-EDGE-09 regression: canceling pending CONNECT clears connect_pending and fails queued SEND with ECANCELED.
+    """
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var proactor = KqueueProactor(ProactorConfig())
+
+    var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
+    assert_true(raw_fd >= 0)
+    assert_equal(set_nonblocking(raw_fd), c_int(0))
+    var fd = Int32(raw_fd)
+
+    var tx_buf = _TestBuf[UInt8](32)
+    var tx_ptr = tx_buf.ptr()
+    for i in range(32):
+        tx_ptr[unsafe_offset=i] = UInt8(0x5A)
+
+    # Park a CONNECT waiter on fd, then queue a SEND behind it
+    var conn_hdr = IntrusiveOpHeader(OpKind.CONNECT, _r2_record_cb)
+    conn_hdr.state = OpStateCode.SUBMITTED
+    conn_hdr.user_tag = UInt32(fd)
+    var conn_ptr = Pointer(to=conn_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var slot = proactor.adapter.fd_table.ensure_slot(fd)
+    slot[].active = True
+    slot[].connect_pending = True
+    slot[].write_ready = False
+    slot[].push_write_waiter(
+        PendingIo(Optional(conn_ptr), None, 0, 0, OpKind.CONNECT)
+    )
+
+    var send_hdr = IntrusiveOpHeader(OpKind.SEND, _r2_record_cb)
+    var send_ptr = Pointer(to=send_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_send(
+        send_ptr,
+        fd,
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        32,
+        worker,
+    )
+    assert_equal(
+        send_hdr.state,
+        OpStateCode.SUBMITTED,
+        "SEND must park behind pending CONNECT",
+    )
+
+    # Cancel CONNECT -> both CONNECT and queued SEND must fail with ECANCELED, and connect_pending cleared
+    proactor.submit_cancel(conn_ptr)
+    _ = proactor.harvest_completions(16, worker)
+
+    assert_equal(conn_hdr.state, OpStateCode.DONE)
+    assert_equal(conn_hdr.res, IoError.CANCELED.code)
+    assert_equal(send_hdr.state, OpStateCode.DONE)
+    assert_equal(
+        send_hdr.res,
+        IoError.CANCELED.code,
+        "queued SEND behind canceled CONNECT must fail with ECANCELED, never 0",
+    )
+    assert_false(proactor.adapter.fd_table.ensure_slot(fd)[].connect_pending)
+
+    var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        tx_ptr, 0, fd, OpKind.CLOSE
+    )
+    proactor.submit_close(cl.header_ptr(), fd, worker)
+    assert_equal(cl^.await_complete(proactor, worker), 0)
+    assert_true(proactor.verify_zero_leaks())
+    tx_buf.keep_alive()
+    _ = conn_hdr
+    _ = send_hdr
+    _ = now_ns
+
+
+struct _R2BatchReuseCtx(not Movable):
+    var header: IntrusiveOpHeader
+    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var fd_b: Int32
+    var reused_fd: Int32
+    var closed_sa: sockaddr_in
+    var conn_hdr: IntrusiveOpHeader
+    var close_hdr: IntrusiveOpHeader
+
+    def __init__(
+        out self,
+        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        fd_b: Int32,
+        closed_sa: sockaddr_in,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_fd_a_write)
+        self.proactor = proactor
+        self.fd_b = fd_b
+        self.reused_fd = -1
+        self.closed_sa = closed_sa.copy()
+        self.conn_hdr = IntrusiveOpHeader(OpKind.CONNECT, _r2_record_cb)
+        self.close_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_record_cb)
+
+    @staticmethod
+    def _on_fd_a_write(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var ctx = op.unsafe_bitcast[Self]()
+        ctx[].header.res = res
+        ctx[].header.state = OpStateCode.DONE
+
+        # Close fd_b and immediately allocate a new non-blocking socket (reusing fd_b)
+        var cl_ptr = Pointer(to=ctx[].close_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        ctx[].proactor[].submit_close(cl_ptr, ctx[].fd_b, worker)
+
+        var new_raw = sys_socket(AF_INET, SOCK_STREAM, 0)
+        _ = set_nonblocking(new_raw)
+        ctx[].reused_fd = Int32(new_raw)
+
+        var conn_ptr = Pointer(to=ctx[].conn_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var sa_ptr = (
+            Pointer(to=ctx[].closed_sa)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        ctx[].proactor[].submit_connect(
+            conn_ptr,
+            ctx[].reused_fd,
+            sa_ptr,
+            UInt32(size_of[sockaddr_in]()),
+            worker,
+        )
+
+
+def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
+    """R2-EDGE-10 regression: stale kevent in same batch must not fire on closed & reused FD.
+    """
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var proactor = KqueueProactor(ProactorConfig())
+
+    var pair_a = _connect_loopback_pair(proactor, worker)
+    var lfd_a = pair_a[0]
+    var cfd_a = pair_a[1]
+    var sfd_a = pair_a[2]
+
+    var pair_b = _connect_loopback_pair(proactor, worker)
+    var lfd_b = pair_b[0]
+    var cfd_b = pair_b[1]
+    var sfd_b = pair_b[2]
+
+    # Obtain a guaranteed-closed loopback port
+    var tmp_listener = _create_loopback_listener()
+    var closed_port = tmp_listener[1]
+    _ = close(c_int(tmp_listener[0]))
+    var closed_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), closed_port)
+
+    var p_ptr = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ctx = _R2BatchReuseCtx(p_ptr, cfd_b, closed_sa)
+
+    # Park ctx.header on cfd_a as a write waiter (triggers callback during event 0)
+    var buf = _TestBuf[UInt8](16)
+    var buf_ptr = buf.ptr()
+    buf_ptr[unsafe_offset=0] = UInt8(0x77)
+    var hdr_a = (
+        Pointer(to=ctx)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[IntrusiveOpHeader]()
+    )
+    hdr_a[].state = OpStateCode.SUBMITTED
+    hdr_a[].user_tag = UInt32(cfd_a)
+    var slot_a = proactor.adapter.fd_table.ensure_slot(cfd_a)
+    slot_a[].active = True
+    slot_a[].write_ready = False
+    slot_a[].push_write_waiter(
+        PendingIo(
+            Optional(hdr_a),
+            Optional(buf_ptr.unsafe_bitcast[NoneType]()),
+            1,
+            0,
+            OpKind.SEND,
+        )
+    )
+
+    var gen_a = proactor.adapter.fd_table.slot_gen(cfd_a)
+    var old_gen_b = proactor.adapter.fd_table.slot_gen(cfd_b)
+
+    # Craft a 2-event batch: event 0 closes cfd_b & reuses it for connect(); event 1 is stale EVFILT_WRITE for old cfd_b
+    var ev0 = kevent64_s()
+    ev0.ident = UInt64(cfd_a)
+    ev0.filter = EVFILT_WRITE
+    ev0.udata = (UInt64(gen_a) << 32) | UInt64(UInt32(cfd_a))
+
+    var ev1 = kevent64_s()
+    ev1.ident = UInt64(cfd_b)
+    ev1.filter = EVFILT_WRITE
+    ev1.udata = (UInt64(old_gen_b) << 32) | UInt64(UInt32(cfd_b))
+
+    proactor._eventlist[0] = ev0^
+    proactor._eventlist[1] = ev1^
+    _ = proactor._process_kevents(2, worker)
+
+    assert_equal(ctx.reused_fd, cfd_b, "POSIX should reuse closed cfd_b")
+    # Stale EVFILT_WRITE MUST be ignored: connect to closed port must NEVER spuriously complete with res == 0
+    if ctx.conn_hdr.state == OpStateCode.DONE:
+        assert_true(
+            ctx.conn_hdr.res < 0,
+            "connect to closed port must never spuriously return 0",
+        )
+    else:
+        var conn_ptr = Pointer(to=ctx.conn_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        proactor.submit_cancel(conn_ptr)
+        _ = proactor.harvest_completions(16, worker)
+        assert_equal(ctx.conn_hdr.state, OpStateCode.DONE)
+
+    var close_list: Array[Int32, 6] = [
+        ctx.reused_fd,
+        cfd_a,
+        sfd_a,
+        lfd_a,
+        sfd_b,
+        lfd_b,
+    ]
+    for i in range(6):
+        var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+            buf_ptr, 0, close_list[i], OpKind.CLOSE
+        )
+        proactor.submit_close(cl.header_ptr(), close_list[i], worker)
+        assert_equal(cl^.await_complete(proactor, worker), 0)
+
+    assert_true(proactor.verify_zero_leaks())
+    buf.keep_alive()
+    _ = ctx
     _ = now_ns
 
 

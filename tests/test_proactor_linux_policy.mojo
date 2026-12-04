@@ -1,8 +1,19 @@
 from std.atomic import Atomic, Ordering
-from std.ffi import c_int, external_call
-from std.memory import Allocation, Layout, MutPointer, Pointer, alloc, dealloc
+from std.ffi import c_int, c_uint, external_call
+from std.memory import (
+    Allocation,
+    ImmOpaquePointer,
+    ImmPointer,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.sys import CompilationTarget, align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.time import sleep
 
 from perno.core.error import IoError
 from perno.core.header import (
@@ -15,7 +26,7 @@ from perno.core.header import (
 from perno.core.linear import BufLease, InFlightOp
 from perno.core.waker import PARK_PARKED, PARK_RUNNING
 from perno.proactor.traits import KernelCaps, ProactorConfig, RingProfile
-from perno.proactor.readiness import ReadinessArmMask
+from perno.proactor.readiness import PendingIo, ReadinessArmMask
 from perno.proactor.linux_epoll import (
     EpollProactor,
     LinuxProactorKind,
@@ -56,10 +67,31 @@ from perno.sys.linux_epoll import (
     EPOLLHUP,
     EPOLLIN,
     EPOLLOUT,
+    EPOLLRDHUP,
+    epoll_event,
     epoll_event_arm64,
     epoll_event_x86_64,
     verify_linux_epoll_abi,
 )
+from perno.sys.socket import (
+    AF_INET,
+    SHUT_WR,
+    SOCK_STREAM,
+    accept,
+    bind,
+    close,
+    connect,
+    getsockname,
+    listen,
+    make_sockaddr_in_ipv4,
+    send,
+    set_nonblocking,
+    set_reuseaddr,
+    shutdown,
+    sockaddr_in,
+    sockaddr_in_port,
+)
+from perno.sys.socket import socket as sys_socket
 from perno.sys.linux_uring import (
     IORING_CQE_BUFFER_SHIFT,
     IORING_CQE_F_BUFFER,
@@ -1047,6 +1079,503 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     assert_equal(_score_kind(.EPOLL), 20)
     assert_true(LinuxProactorKind.IO_URING != LinuxProactorKind.EPOLL)
     assert_equal(String(LinuxProactorKind.EPOLL), "LinuxProactorKind.EPOLL")
+
+
+def test_r2_perf_01_fixed_fd_o1_lookup_and_release() raises:
+    """R2-PERF-01 regression: O(1) fixed-FD table lookup, bounds safety, and slot release.
+    """
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_for_shard(0)
+    assert_equal(proactor.lookup_fixed_slot(Int32(5)), Int32(-1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(-1)), Int32(-1))
+
+    _ = proactor.register_sparse_files(64)
+    assert_equal(proactor.lookup_fixed_slot(Int32(5)), Int32(-1))
+
+    var s0 = proactor.register_fixed_fd(Int32(5))
+    var s1 = proactor.register_fixed_fd(Int32(4095))
+    var s2 = proactor.register_fixed_fd(Int32(100))
+    assert_equal(s0, Int32(0))
+    assert_equal(s1, Int32(1))
+    assert_equal(s2, Int32(2))
+    assert_equal(proactor.lookup_fixed_slot(Int32(5)), Int32(0))
+    assert_equal(proactor.lookup_fixed_slot(Int32(4095)), Int32(1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(100)), Int32(2))
+    assert_equal(proactor.lookup_fixed_slot(Int32(99)), Int32(-1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(99999)), Int32(-1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(-42)), Int32(-1))
+
+    proactor.release_fixed_slot(Int32(1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(4095)), Int32(-1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(5)), Int32(0))
+    assert_equal(proactor.lookup_fixed_slot(Int32(100)), Int32(2))
+
+    var s3 = proactor.register_fixed_fd(Int32(4095))
+    assert_true(s3 >= 0)
+    assert_equal(proactor.lookup_fixed_slot(Int32(4095)), s3)
+
+
+def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
+    """R2-EDGE-08 regression: batched incremental CQEs preserve distinct offsets (FIFO & LIFO) and clamp OOB lengths.
+    """
+    var cfg = ProactorConfig()
+    cfg.pbuf_ring_entries = 4
+    cfg.pbuf_size = 256
+    var proactor = IoUringProactor(cfg)
+    proactor.init_for_shard(0)
+
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var bid = UInt16(0)
+    var base = proactor.pbuf_pool.buf_ptr(bid)
+    for i in range(64):
+        base[unsafe_offset=i] = UInt8(0xAA)
+        base[unsafe_offset=64 + i] = UInt8(0xBB)
+
+    var f_more = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_BUF_MORE
+        | (UInt32(bid) << IORING_CQE_BUFFER_SHIFT)
+    )
+    var f_last = IORING_CQE_F_BUFFER | (UInt32(bid) << IORING_CQE_BUFFER_SHIFT)
+
+    # (a1) Batch two CQEs before taking either lease -> FIFO extraction
+    var h1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var h2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var p1 = Pointer(to=h1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p2 = Pointer(to=h2).unsafe_origin_cast[MutUntrackedOrigin]()
+    _ = proactor.process_cqe(UInt64(Int(p1)), Int32(64), f_more, wh)
+    _ = proactor.process_cqe(UInt64(Int(p2)), Int32(64), f_last, wh)
+
+    var l1 = proactor.take_lease_or_raise(UInt16(0), h1.res, h1.flags)
+    var off1 = Int(l1.ptr) - Int(base)
+    var b1_0 = l1.ptr[unsafe_offset=0]
+    var off2: Int
+    var b2_0: UInt8
+    try:
+        var l2 = proactor.take_lease_or_raise(UInt16(0), h2.res, h2.flags)
+        off2 = Int(l2.ptr) - Int(base)
+        b2_0 = l2.ptr[unsafe_offset=0]
+        l2^.release(proactor)
+    except err:
+        l1^.release(proactor)
+        raise err
+    l1^.release(proactor)
+    assert_equal(off1, 0)
+    assert_equal(b1_0, UInt8(0xAA))
+    assert_equal(off2, 64)
+    assert_equal(b2_0, UInt8(0xBB))
+    assert_true(proactor.verify_zero_leaks())
+
+    # (a2) Batch two CQEs before taking either lease -> LIFO / out-of-order extraction
+    var h3 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var h4 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var p3 = Pointer(to=h3).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p4 = Pointer(to=h4).unsafe_origin_cast[MutUntrackedOrigin]()
+    _ = proactor.process_cqe(UInt64(Int(p3)), Int32(64), f_more, wh)
+    _ = proactor.process_cqe(UInt64(Int(p4)), Int32(64), f_last, wh)
+
+    var l4 = proactor.take_lease_or_raise(UInt16(0), h4.res, h4.flags)
+    var off4 = Int(l4.ptr) - Int(base)
+    var b4_0 = l4.ptr[unsafe_offset=0]
+    var off3: Int
+    var b3_0: UInt8
+    try:
+        var l3 = proactor.take_lease_or_raise(UInt16(0), h3.res, h3.flags)
+        off3 = Int(l3.ptr) - Int(base)
+        b3_0 = l3.ptr[unsafe_offset=0]
+        l3^.release(proactor)
+    except err:
+        l4^.release(proactor)
+        raise err
+    l4^.release(proactor)
+    assert_equal(off4, 64)
+    assert_equal(b4_0, UInt8(0xBB))
+    assert_equal(off3, 0)
+    assert_equal(b3_0, UInt8(0xAA))
+    assert_true(proactor.verify_zero_leaks())
+
+    # (b) OOB length clamp: buf_size=64, 48B + 32B must clamp second slice to 16B (no bleed into bid+1)
+    var cfg_small = ProactorConfig()
+    cfg_small.pbuf_ring_entries = 4
+    cfg_small.pbuf_size = 64
+    var p_small = IoUringProactor(cfg_small)
+    p_small.init_for_shard(0)
+    var b0 = p_small.pbuf_pool.buf_ptr(UInt16(0))
+    var b1 = p_small.pbuf_pool.buf_ptr(UInt16(1))
+    for i in range(64):
+        b0[unsafe_offset=i] = UInt8(0x11)
+        b1[unsafe_offset=i] = UInt8(0xFF)
+
+    var hs1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var hs2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var ps1 = Pointer(to=hs1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ps2 = Pointer(to=hs2).unsafe_origin_cast[MutUntrackedOrigin]()
+    _ = p_small.process_cqe(UInt64(Int(ps1)), Int32(48), f_more, wh)
+    _ = p_small.process_cqe(UInt64(Int(ps2)), Int32(32), f_last, wh)
+
+    var ls1 = p_small.take_lease_or_raise(UInt16(0), hs1.res, hs1.flags)
+    var ls1_len = ls1.len
+    var ls2_off: Int
+    var ls2_len: Int
+    try:
+        var ls2 = p_small.take_lease_or_raise(UInt16(0), hs2.res, hs2.flags)
+        ls2_off = Int(ls2.ptr) - Int(b0)
+        ls2_len = ls2.len
+        ls2^.release(p_small)
+    except err:
+        ls1^.release(p_small)
+        raise err
+    ls1^.release(p_small)
+    assert_equal(ls1_len, 48)
+    assert_equal(ls2_off, 48)
+    assert_equal(
+        ls2_len, 16, "slice must clamp to buf_size - offset (64 - 48 = 16)"
+    )
+    assert_true(p_small.verify_zero_leaks())
+    _ = hits
+    _ = now_ns
+
+
+def test_r2_edge_16_empty_cqe_buf_more_no_premature_recycle() raises:
+    """R2-EDGE-16 regression: empty CQE with F_BUF_MORE must NOT set kernel_done or allow premature recycle.
+    """
+    var pool = UringBufRingState(
+        bgid=0, ring_entries=4, buf_size=64, incremental=True
+    )
+    var f_empty_more = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_BUF_MORE
+        | (UInt32(0) << IORING_CQE_BUFFER_SHIFT)
+    )
+    var f_empty_final = IORING_CQE_F_BUFFER | (
+        UInt32(0) << IORING_CQE_BUFFER_SHIFT
+    )
+
+    pool.on_cqe_buffer_empty(UInt16(0), f_empty_more)
+    assert_false(
+        pool.kernel_done[0],
+        "empty CQE with F_BUF_MORE must keep kernel_done == False",
+    )
+    assert_false(pool.in_kernel_ring[0])
+    assert_equal(pool.recycled_count(), 0)
+
+    # Spurious recycle_buf when active_leases == 0 must be a no-op
+    pool.recycle_buf(UInt16(0))
+    assert_false(pool.in_kernel_ring[0])
+    assert_equal(pool.recycled_count(), 0)
+
+    # Final empty CQE without F_BUF_MORE marks kernel_done and recycles cleanly
+    pool.on_cqe_buffer_empty(UInt16(0), f_empty_final)
+    assert_true(pool.kernel_done[0])
+    assert_true(pool.in_kernel_ring[0])
+    assert_equal(pool.recycled_count(), 1)
+
+    # Also verify via IoUringProactor.process_cqe(res=0, F_BUFFER | F_BUF_MORE)
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_for_shard(0)
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var h_empty = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var p_empty = Pointer(to=h_empty).unsafe_origin_cast[MutUntrackedOrigin]()
+    _ = proactor.process_cqe(UInt64(Int(p_empty)), Int32(0), f_empty_more, wh)
+    assert_false(proactor.pbuf_pool.kernel_done[0])
+    assert_false(proactor.pbuf_pool.in_kernel_ring[0])
+    _ = proactor.process_cqe(UInt64(Int(p_empty)), Int32(0), f_empty_final, wh)
+    assert_true(proactor.pbuf_pool.in_kernel_ring[0])
+    assert_true(proactor.verify_zero_leaks())
+    _ = h_empty.state
+    _ = hits
+    _ = now_ns
+
+
+def _r2_make_epoll_ev(events: UInt32, data: UInt64) -> epoll_event:
+    comptime if CompilationTarget.is_x86():
+        var ev = epoll_event_x86_64(events, data)
+        return rebind[epoll_event](ev).copy()
+    else:
+        var ev = epoll_event_arm64(events, data)
+        return rebind[epoll_event](ev)
+
+
+def _r2_epoll_record_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    op[].res = res
+    op[].flags = flags
+    op[].state = OpStateCode.DONE
+
+
+struct _R2EpollReuseCtx(not Movable):
+    var header: IntrusiveOpHeader
+    var ep: MutPointer[EpollProactor, MutUntrackedOrigin]
+    var fd_b: Int32
+    var reused_fd: Int32
+    var closed_sa: sockaddr_in
+    var conn_hdr: IntrusiveOpHeader
+    var close_hdr: IntrusiveOpHeader
+
+    def __init__(
+        out self,
+        ep: MutPointer[EpollProactor, MutUntrackedOrigin],
+        fd_b: Int32,
+        closed_sa: sockaddr_in,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_fd_a_write)
+        self.ep = ep
+        self.fd_b = fd_b
+        self.reused_fd = -1
+        self.closed_sa = closed_sa.copy()
+        self.conn_hdr = IntrusiveOpHeader(OpKind.CONNECT, _r2_epoll_record_cb)
+        self.close_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_epoll_record_cb)
+
+    @staticmethod
+    def _on_fd_a_write(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var ctx = op.unsafe_bitcast[Self]()
+        ctx[].header.res = res
+        ctx[].header.state = OpStateCode.DONE
+
+        var cl_ptr = Pointer(to=ctx[].close_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        ctx[].ep[].submit_close(cl_ptr, ctx[].fd_b, worker)
+
+        var new_raw = sys_socket(AF_INET, SOCK_STREAM, 0)
+        _ = set_nonblocking(new_raw)
+        ctx[].reused_fd = Int32(new_raw)
+
+        var conn_ptr = Pointer(to=ctx[].conn_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var sa_ptr = (
+            Pointer(to=ctx[].closed_sa)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        ctx[].ep[].submit_connect(
+            conn_ptr,
+            ctx[].reused_fd,
+            sa_ptr,
+            UInt32(size_of[sockaddr_in]()),
+            worker,
+        )
+
+
+def _r2_make_loopback_pair() raises -> Tuple[Int32, Int32, Int32]:
+    var lfd = sys_socket(AF_INET, SOCK_STREAM, 0)
+    assert_true(lfd >= 0)
+    assert_equal(set_reuseaddr(lfd, True), c_int(0))
+    var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(0))
+    assert_equal(
+        bind(
+            lfd,
+            Pointer(to=sa).unsafe_bitcast[NoneType](),
+            c_uint(size_of[sockaddr_in]()),
+        ),
+        c_int(0),
+    )
+    assert_equal(listen(lfd, c_int(8)), c_int(0))
+    var bound = sockaddr_in()
+    var slen = c_uint(size_of[sockaddr_in]())
+    assert_equal(
+        getsockname(
+            lfd,
+            Pointer(to=bound).unsafe_bitcast[NoneType](),
+            Pointer(to=slen),
+        ),
+        c_int(0),
+    )
+    var port = sockaddr_in_port(bound)
+    var cfd = sys_socket(AF_INET, SOCK_STREAM, 0)
+    assert_true(cfd >= 0)
+    var dst = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+    assert_equal(
+        connect(
+            cfd,
+            Pointer(to=dst).unsafe_bitcast[NoneType](),
+            c_uint(size_of[sockaddr_in]()),
+        ),
+        c_int(0),
+    )
+    var sfd = accept(lfd, None, None)
+    assert_true(sfd >= 0)
+    assert_equal(set_nonblocking(cfd), c_int(0))
+    assert_equal(set_nonblocking(sfd), c_int(0))
+    return (Int32(lfd), Int32(cfd), Int32(sfd))
+
+
+def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
+    """R2-EDGE-10 & R2-EDGE-01 regressions on EpollProactor: generation-gated batch dispatch & EPOLLRDHUP EOF.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var cfg = ProactorConfig()
+    cfg.allow_epoll_fallback = True
+    var ep = EpollProactor(cfg)
+    var now_ns: UInt64 = 1_000_000
+    var worker = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    # Part 1 (R2-EDGE-10): same-batch close + FD reuse drops stale EPOLLOUT
+    var pair_a = _r2_make_loopback_pair()
+    var pair_b = _r2_make_loopback_pair()
+    var fd_a = pair_a[1]
+    var fd_b = pair_b[1]
+
+    # Bind & close an unused port for connect()
+    var tmp_l = sys_socket(AF_INET, SOCK_STREAM, 0)
+    assert_equal(set_reuseaddr(tmp_l, True), c_int(0))
+    var tmp_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(0))
+    assert_equal(
+        bind(
+            tmp_l,
+            Pointer(to=tmp_sa).unsafe_bitcast[NoneType](),
+            c_uint(size_of[sockaddr_in]()),
+        ),
+        c_int(0),
+    )
+    var tmp_bound = sockaddr_in()
+    var tmp_len = c_uint(size_of[sockaddr_in]())
+    assert_equal(
+        getsockname(
+            tmp_l,
+            Pointer(to=tmp_bound).unsafe_bitcast[NoneType](),
+            Pointer(to=tmp_len),
+        ),
+        c_int(0),
+    )
+    var closed_sa = make_sockaddr_in_ipv4(
+        UInt32(0x7F000001), sockaddr_in_port(tmp_bound)
+    )
+    _ = close(tmp_l)
+
+    var ep_ptr = Pointer(to=ep).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ctx = _R2EpollReuseCtx(ep_ptr, fd_b, closed_sa)
+
+    var buf = _TestBuf[UInt8](32)
+    var buf_ptr = buf.ptr()
+    buf_ptr[unsafe_offset=0] = UInt8(0x44)
+    var hdr_a = (
+        Pointer(to=ctx)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[IntrusiveOpHeader]()
+    )
+    hdr_a[].state = OpStateCode.SUBMITTED
+    hdr_a[].user_tag = UInt32(fd_a)
+    var slot_a = ep.adapter.fd_table.ensure_slot(fd_a)
+    slot_a[].active = True
+    slot_a[].write_ready = False
+    slot_a[].push_write_waiter(
+        PendingIo(
+            Optional(hdr_a),
+            Optional(buf_ptr.unsafe_bitcast[NoneType]()),
+            1,
+            0,
+            OpKind.SEND,
+        )
+    )
+
+    var gen_a = ep.adapter.fd_table.slot_gen(fd_a)
+    var old_gen_b = ep.adapter.fd_table.slot_gen(fd_b)
+
+    ep._events[0] = _r2_make_epoll_ev(
+        EPOLLOUT, (UInt64(gen_a) << 32) | UInt64(UInt32(fd_a))
+    )
+    ep._events[1] = _r2_make_epoll_ev(
+        EPOLLOUT, (UInt64(old_gen_b) << 32) | UInt64(UInt32(fd_b))
+    )
+    var n_disp = ep._process_epoll_events(2, worker)
+    assert_equal(
+        n_disp, 1, "stale EPOLLOUT event for reused fd_b must be dropped"
+    )
+    assert_equal(ctx.reused_fd, fd_b)
+    if ctx.conn_hdr.state == OpStateCode.DONE:
+        assert_true(
+            ctx.conn_hdr.res < 0,
+            "reused FD connect must never spuriously return 0",
+        )
+    else:
+        var cptr = Pointer(to=ctx.conn_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        ep.submit_cancel(cptr)
+        _ = ep.adapter.drain_canceled_and_file_completions(16, worker)
+
+    # Part 2 (R2-EDGE-01): EPOLLIN | EPOLLRDHUP with 10 unread bytes drains 10B then returns 0 EOF
+    var pair_c = _r2_make_loopback_pair()
+    var cfd_c = pair_c[1]
+    var sfd_c = pair_c[2]
+    for i in range(10):
+        buf_ptr[unsafe_offset=i] = UInt8(0x50 + i)
+    assert_equal(
+        send(c_int(cfd_c), buf_ptr.unsafe_bitcast[NoneType](), 10, c_int(0)), 10
+    )
+    _ = shutdown(c_int(cfd_c), SHUT_WR)
+    _ = close(c_int(cfd_c))
+    sleep(0.01)
+
+    var slot_c = ep.adapter.fd_table.ensure_slot(sfd_c)
+    slot_c[].active = True
+    slot_c[].read_ready = False
+    var gen_c = ep.adapter.fd_table.slot_gen(sfd_c)
+    ep._events[0] = _r2_make_epoll_ev(
+        EPOLLIN | EPOLLRDHUP, (UInt64(gen_c) << 32) | UInt64(UInt32(sfd_c))
+    )
+    _ = ep._process_epoll_events(1, worker)
+
+    var rx = _TestBuf[UInt8](64)
+    var rx_ptr = rx.ptr()
+    var r1 = IntrusiveOpHeader(OpKind.RECV, _r2_epoll_record_cb)
+    var r1_ptr = Pointer(to=r1).unsafe_origin_cast[MutUntrackedOrigin]()
+    ep.submit_recv(r1_ptr, sfd_c, rx_ptr, 64, worker)
+    assert_equal(r1.state, OpStateCode.DONE)
+    assert_equal(r1.res, Int32(10))
+    assert_equal(rx_ptr[unsafe_offset=0], UInt8(0x50))
+
+    var r2 = IntrusiveOpHeader(OpKind.RECV, _r2_epoll_record_cb)
+    var r2_ptr = Pointer(to=r2).unsafe_origin_cast[MutUntrackedOrigin]()
+    ep.submit_recv(r2_ptr, sfd_c, rx_ptr, 64, worker)
+    assert_equal(r2.state, OpStateCode.DONE)
+    assert_equal(
+        r2.res,
+        Int32(0),
+        "second recv after EPOLLRDHUP drain must immediately return 0 EOF",
+    )
+
+    # Clean up all open sockets
+    _ = close(c_int(ctx.reused_fd))
+    _ = close(c_int(pair_a[0]))
+    _ = close(c_int(pair_a[1]))
+    _ = close(c_int(pair_a[2]))
+    _ = close(c_int(pair_b[0]))
+    _ = close(c_int(pair_b[2]))
+    _ = close(c_int(pair_c[0]))
+    _ = close(c_int(sfd_c))
+    _ = ctx
+    _ = r1
+    _ = r2
+    _ = now_ns
 
 
 def main() raises:

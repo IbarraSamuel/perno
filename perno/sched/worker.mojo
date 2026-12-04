@@ -15,7 +15,7 @@ Loop phases:
 
 from std.atomic import Atomic, fence
 from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
+from std.builtin.rebind import downcast, rebind_var
 from std.builtin.variadics import ParameterList, TypeList
 from std.collections import Array, List
 from std.memory import (
@@ -228,22 +228,28 @@ struct _ShardBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
-        var typed = (
-            Pointer(to=value).unsafe_bitcast[Self.V]().unsafe_take_pointee()
-        )
-        forget_deinit(value^)
-        self.state[].value.unsafe_ptr().unsafe_write(typed^)
+        comptime if Self.V == NoneType and T == type_of(None):
+            forget_deinit(value^)
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](NoneType())
+            )
+        else:
+            comptime assert (
+                T == Self.V
+            ), "ShardBlockOnReceiver value type mismatch"
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](value^)
+            )
         self.state[].has_value = True
         self.state[].wait_node.mark_done()
 
     def set_error[
         ErrT: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: ErrT):
-        var typed = (
-            Pointer(to=err).unsafe_bitcast[Self.E]().unsafe_take_pointee()
-        )
-        forget_deinit(err^)
-        self.state[].err.unsafe_ptr().unsafe_write(typed^)
+        comptime assert (
+            ErrT == Self.E
+        ), "ShardBlockOnReceiver error type mismatch"
+        self.state[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
         self.state[].has_err = True
         self.state[].wait_node.mark_done()
 

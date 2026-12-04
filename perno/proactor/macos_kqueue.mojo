@@ -221,20 +221,21 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self.inline_read_completions = self.adapter.inline_read_completions
         self.inline_accept_completions = self.adapter.inline_accept_completions
 
-    @inline(.always)
-    def _queue_arm_mask(mut self, fd: Int32, mask: UInt8):
-        if mask == 0:
-            return
+    @inline(.never)
+    def _queue_arm_mask_slow(mut self, fd: Int32, mask: UInt8):
+        var gen = self.adapter.fd_table.slot_gen(fd)
+        var packed_udata = (UInt64(gen) << 32) | UInt64(UInt32(fd))
+        var cl = self._changelist.unsafe_ptr()
         if (mask & ReadinessArmMask.ARM_READ.bits) != 0:
             if self._nchanges >= KQUEUE_BATCH_CAP:
                 _ = self.flush_sq()
-            self._changelist[self._nchanges] = kevent64_s(
+            cl.unsafe_offset(self._nchanges)[] = kevent64_s(
                 ident=UInt64(fd),
                 filter=EVFILT_READ,
                 flags=EV_ADD | EV_CLEAR,
                 fflags=0,
                 data=0,
-                udata=UInt64(fd),
+                udata=packed_udata,
                 ext=Array[UInt64, 2](fill=0),
             )
             self._nchanges += 1
@@ -242,17 +243,22 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         if (mask & ReadinessArmMask.ARM_WRITE.bits) != 0:
             if self._nchanges >= KQUEUE_BATCH_CAP:
                 _ = self.flush_sq()
-            self._changelist[self._nchanges] = kevent64_s(
+            cl.unsafe_offset(self._nchanges)[] = kevent64_s(
                 ident=UInt64(fd),
                 filter=EVFILT_WRITE,
                 flags=EV_ADD | EV_CLEAR,
                 fflags=0,
                 data=0,
-                udata=UInt64(fd),
+                udata=packed_udata,
                 ext=Array[UInt64, 2](fill=0),
             )
             self._nchanges += 1
             self.kqueue_write_arm_count += 1
+
+    @inline(.always)
+    def _queue_arm_mask(mut self, fd: Int32, mask: UInt8):
+        if mask != 0:
+            self._queue_arm_mask_slow(fd, mask)
 
     # ===-------------------------------------------------------------------===#
     # Proactor Trait Contract
@@ -465,16 +471,21 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         mut self, n_events: Int, mut worker: WorkerHandle
     ) -> Int:
         var dispatched = 0
+        var evs = self._eventlist.unsafe_ptr()
         for i in range(n_events):
-            ref ev = self._eventlist[i]
+            ref ev = evs.unsafe_offset(i)[]
             if ev.filter == EVFILT_USER:
                 self.doorbell_wake_events += 1
                 continue
             var fd = Int32(ev.ident)
+            var ev_gen = UInt32(ev.udata >> 32)
+            if self.adapter.fd_table.is_stale_event(fd, ev_gen):
+                continue
             var has_error = (ev.flags & EV_ERROR) != 0
             var has_eof = (ev.flags & EV_EOF) != 0
             var can_read = ev.filter == EVFILT_READ
             var can_write = ev.filter == EVFILT_WRITE
+            var read_eof = can_read and has_eof
             var read_avail: Int64 = -1
             if can_read and not has_error and not has_eof:
                 read_avail = ev.data
@@ -482,7 +493,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                 can_read = True
                 can_write = True
             dispatched += self.adapter.on_fd_event(
-                fd, can_read, can_write, has_error, worker, read_avail
+                fd, can_read, can_write, has_error, worker, read_avail, read_eof
             )
         return dispatched
 

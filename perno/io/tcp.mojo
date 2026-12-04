@@ -23,8 +23,8 @@ from perno.core.header import (
 )
 from perno.core.linear import BufLease
 from perno.core.stop import (
+    OptionalStopSlot,
     StopAwareSender,
-    StopCallbackNode,
     StopToken,
     StopTokenProvider,
 )
@@ -164,13 +164,11 @@ def _query_local_addr(fd: Int32) raises IoError -> SockAddr:
 
 struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var listen_fd: Self.P.Fd
-    var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -179,32 +177,26 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.ACCEPT, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
         self.listen_fd = listen_fd
-        self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -219,29 +211,20 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_accept_multi(hdr_ptr, self.listen_fd, worker)
         comptime if conforms_to(Self.R, StopTokenProvider):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -252,12 +235,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     ):
         var self_ptr = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         self_ptr[].header.res = res
         self_ptr[].header.flags = flags
         self_ptr[].header.state = OpStateCode.DONE
@@ -271,12 +249,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
@@ -306,14 +279,12 @@ struct AcceptSender[P: Proactor](Sender, StopAwareSender):
 
 struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Self.P.Fd
-    var addr: SockAddr
-    var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var addr: SockAddr
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -323,33 +294,27 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.CONNECT, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
         self.fd = fd
-        self.addr = addr.copy()
-        self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self.addr = addr.copy()
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -364,16 +329,12 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         var addr_ptr = (
             Pointer(to=self.addr.storage)
             .unsafe_bitcast[NoneType]()
@@ -387,14 +348,9 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -405,12 +361,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
     ):
         var self_ptr = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         self_ptr[].header.res = res
         self_ptr[].header.flags = flags
         self_ptr[].header.state = OpStateCode.DONE
@@ -420,16 +371,11 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if res < 0:
                 r^.set_error(worker, IoError(res))
             else:
-                r^.set_value(worker, None)
+                r^.set_value(worker, NoneType())
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
@@ -462,15 +408,13 @@ struct ConnectSender[P: Proactor](Sender, StopAwareSender):
 
 struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
-    var recv: MaybeUninit[Self.R]
+    var fd: Self.P.Fd
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -481,34 +425,28 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.RECV, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
-        self.fd = fd
         self.buf = buf
         self.length = length
-        self.recv = MaybeUninit[Self.R](recv^)
+        self.fd = fd
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -523,16 +461,12 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_recv(
             hdr_ptr, self.fd, self.buf, self.length, worker
         )
@@ -540,14 +474,9 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -558,12 +487,7 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
     ):
         var self_ptr = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         self_ptr[].header.res = res
         self_ptr[].header.flags = flags
         self_ptr[].header.state = OpStateCode.DONE
@@ -577,12 +501,7 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
@@ -620,14 +539,12 @@ struct RecvSender[P: Proactor](Sender, StopAwareSender):
 
 struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Self.P.Fd
     var bgid: UInt16
-    var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -637,33 +554,27 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.RECV_BUFFERED, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
         self.fd = fd
         self.bgid = bgid
-        self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -678,16 +589,12 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_recv_buffered(
             hdr_ptr, self.fd, self.bgid, worker
         )
@@ -695,14 +602,9 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -713,12 +615,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     ):
         var self_ptr = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         self_ptr[].header.res = res
         self_ptr[].header.flags = flags
         self_ptr[].header.state = OpStateCode.DONE
@@ -733,7 +630,11 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
                     self_ptr[].proactor, self_ptr[].bgid, res, flags
                 )
                 comptime if conforms_to(Self.R, StopTokenProvider):
-                    if self_ptr[]._stop_token.stop_requested():
+                    if (
+                        Pointer(to=self_ptr[]._stop_slot._tok)
+                        .unsafe_bitcast[StopToken]()[]
+                        .stop_requested()
+                    ):
                         lease^.release(self_ptr[].proactor[])
                         r^.set_error(worker, IoError.CANCELED)
                         return
@@ -743,12 +644,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
@@ -781,15 +677,13 @@ struct RecvBufferedSender[P: Proactor](Sender, StopAwareSender):
 
 struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
-    var recv: MaybeUninit[Self.R]
+    var fd: Self.P.Fd
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -800,24 +694,22 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
-        self.fd = fd
         self.buf = buf
         self.length = length
-        self.recv = MaybeUninit[Self.R](recv^)
+        self.fd = fd
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if (
             hdr_ptr[].state != OpStateCode.DONE
             and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
@@ -826,11 +718,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -845,16 +733,12 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_send(
             hdr_ptr, self.fd, self.buf, self.length, worker
         )
@@ -862,14 +746,9 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -896,12 +775,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].header.state = OpStateCode.DONE
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         if self_ptr[].has_recv:
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
@@ -913,12 +787,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
@@ -956,15 +825,13 @@ struct SendSender[P: Proactor](Sender, StopAwareSender):
 
 struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
-    var lease: MaybeUninit[BufLease]
-    var has_lease: Bool
     var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var lease: MaybeUninit[BufLease]
+    var fd: Self.P.Fd
+    var has_lease: Bool
     var has_recv: Bool
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -974,24 +841,22 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_complete)
-        self.proactor = proactor
-        self.fd = fd
-        self.lease = MaybeUninit[BufLease](lease^)
-        self.has_lease = True
         self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.lease = MaybeUninit[BufLease](lease^)
+        self.fd = fd
+        self.has_lease = True
         self.has_recv = True
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._pin = None
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
 
     @staticmethod
     def _on_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
-        var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if (
             hdr_ptr[].state != OpStateCode.DONE
             and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
@@ -1000,11 +865,7 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1025,16 +886,12 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
                         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         var lp = self.lease.unsafe_ptr()
         var buf_ptr = (
             lp[]
@@ -1047,14 +904,9 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if (
                 self.header.state != OpStateCode.DONE
                 and self.has_recv
-                and self._stop_token.stop_possible()
+                and self._stop_slot.stop_possible()
             ):
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+                _ = self._stop_slot.register(worker)
 
     @staticmethod
     def _on_complete(
@@ -1081,12 +933,7 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].header.state = OpStateCode.DONE
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self_ptr[]._stop_cb.registered:
-                self_ptr[]._stop_token.unregister_callback(
-                    Pointer(to=self_ptr[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self_ptr[]._stop_slot.unregister_if_registered()
         if self_ptr[].has_lease:
             self_ptr[].has_lease = False
             var l = self_ptr[].lease.unsafe_ptr().unsafe_take_pointee()
@@ -1102,12 +949,7 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self.has_lease:
             var l = self.lease.unsafe_ptr().unsafe_take_pointee()
             l^.release(self.proactor[])
@@ -1165,11 +1007,10 @@ struct SendLeaseSender[P: Proactor](Sender, StopAwareSender):
 
 struct CloseOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Self.P.Fd
-    var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1178,21 +1019,30 @@ struct CloseOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.CLOSE, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
         self.proactor = proactor
         self.fd = fd
-        self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._pin = None
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_requested():
+                    self.header.state = OpStateCode.DONE
+                    self.has_recv = False
+                    var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                    r^.set_stopped(worker)
+                    return
+        var hdr_ptr = (
             Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_bitcast[IntrusiveOpHeader]()
         )
-        var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
         self.proactor[].submit_close(hdr_ptr, self.fd, worker)
 
     @staticmethod
@@ -1212,7 +1062,7 @@ struct CloseOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if res < 0:
                 r^.set_error(worker, IoError(res))
             else:
-                r^.set_value(worker, None)
+                r^.set_value(worker, NoneType())
 
     def __deinit__(deinit self):
         if self.has_recv:
@@ -1289,7 +1139,6 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var io_res: Int32
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1314,7 +1163,6 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.io_res = 0
         self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._pin = None
 
     @staticmethod
     def _on_io(
@@ -1346,9 +1194,7 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         sp[].timer_done = True
         if not sp[].io_done:
             sp[].timed_out = True
-            var hdr_ptr = Pointer(to=sp[].io_header).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
             if hdr_ptr[].state != OpStateCode.DONE:
                 hdr_ptr[].state = OpStateCode.CANCEL_PENDING
                 sp[].proactor[].submit_cancel(hdr_ptr)
@@ -1367,8 +1213,22 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             r^.set_value(worker, Int(self.io_res))
 
     def start(mut self, mut worker: WorkerHandle):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_requested():
+                    self.io_header.state = OpStateCode.DONE
+                    self.io_done = True
+                    self.timer_done = True
+                    self.has_recv = False
+                    var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                    r^.set_stopped(worker)
+                    return
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        self._pin = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
@@ -1380,9 +1240,7 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
 
-        var hdr_ptr = Pointer(to=self.io_header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.io_header.state = OpStateCode.SUBMITTED
         self.proactor[].submit_recv(
             hdr_ptr, self.fd, self.buf, self.length, worker
@@ -1473,7 +1331,6 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     var io_flags: UInt32
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1497,7 +1354,6 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         self.io_flags = 0
         self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
-        self._pin = None
 
     @staticmethod
     def _on_io(
@@ -1530,9 +1386,7 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         sp[].timer_done = True
         if not sp[].io_done:
             sp[].timed_out = True
-            var hdr_ptr = Pointer(to=sp[].io_header).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
             if hdr_ptr[].state != OpStateCode.DONE:
                 hdr_ptr[].state = OpStateCode.CANCEL_PENDING
                 sp[].proactor[].submit_cancel(hdr_ptr)
@@ -1566,8 +1420,22 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
             r^.set_error(worker, err)
 
     def start(mut self, mut worker: WorkerHandle):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_requested():
+                    self.io_header.state = OpStateCode.DONE
+                    self.io_done = True
+                    self.timer_done = True
+                    self.has_recv = False
+                    var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                    r^.set_stopped(worker)
+                    return
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        self._pin = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
@@ -1579,9 +1447,7 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
 
-        var hdr_ptr = Pointer(to=self.io_header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.io_header.state = OpStateCode.SUBMITTED
         self.proactor[].submit_recv_buffered(
             hdr_ptr, self.fd, self.bgid, worker
@@ -2223,18 +2089,20 @@ struct ScopedIoLease[io_origin: MutOrigin, //, I: Io](Deinitable, Movable):
     @inline(.always)
     def as_span(
         ref self,
-    ) -> Span[UInt8, origin_of(self._lease)] __accesses(none Self.io_origin):
-        return Span[UInt8, origin_of(self._lease)](
+    ) -> Span[UInt8, origin_of(self)] __accesses(none Self.io_origin):
+        if not self._active:
+            return Span[UInt8, origin_of(self)]()
+        return Span[UInt8, origin_of(self)](
             unsafe_ptr=self._lease.unsafe_ptr()[]
-            .ptr.unsafe_mut_cast[origin_of(self._lease).mut]()
-            .unsafe_origin_cast[origin_of(self._lease)](),
+            .ptr.unsafe_mut_cast[origin_of(self).mut]()
+            .unsafe_origin_cast[origin_of(self)](),
             length=self._lease.unsafe_ptr()[].len,
         )
 
     @inline(.always)
     def __enter__(
         ref self,
-    ) -> Span[UInt8, origin_of(self._lease)] __accesses(none Self.io_origin):
+    ) -> Span[UInt8, origin_of(self)] __accesses(none Self.io_origin):
         return self.as_span()
 
     @inline(.always)

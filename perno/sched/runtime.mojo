@@ -11,7 +11,7 @@ Topology & QoS Policy (LD-4):
 """
 
 from std.atomic import Atomic
-from std.builtin.rebind import downcast
+from std.builtin.rebind import downcast, rebind_var
 from std.collections import List
 from std.memory import (
     MaybeUninit,
@@ -197,15 +197,40 @@ def _rt_pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
     ](p)
 
 
+comptime _RT_WAIT_SPIN_NS: UInt64 = 50_000
+comptime _RT_WAIT_WAKE_SIBLINGS_NS: UInt64 = 4_000
+
+
 @inline(.always)
-def _rt_wait_done(ref done: Atomic[UInt8], target: UInt8 = UInt8(1)):
-    var spins = 0
-    while done.load[ordering=.acquire]() != target:
-        if spins < 256:
-            cpu_relax()
-            spins += 1
-        else:
-            sleep(0.00002)
+def _rt_wait_done(
+    clock: CalibratedClock,
+    spin_budget_raw: UInt64,
+    ref done: Atomic[UInt8],
+    target: UInt8 = UInt8(1),
+):
+    """Adaptive time-bounded spin (~50 us) then backoff sleep waiting for `done == target`.
+
+    Avoids the ~38 us macOS `nanosleep` penalty on fast cross-thread wakes while
+    yielding the CPU cleanly for long-running tasks. Reading `now_raw()` inside
+    the spin loop naturally paces polling on Apple Silicon (where `yield` is a
+    1-cycle NOP), preventing MESI cache-line contention on `done`.
+    """
+    if done.load[ordering=.acquire]() == target:
+        return
+    if not clock._use_os_fallback and spin_budget_raw > 0:
+        var t0 = CalibratedClock.now_raw()
+        while done.load[ordering=.acquire]() != target:
+            if CalibratedClock.now_raw() - t0 < spin_budget_raw:
+                cpu_relax()
+            else:
+                sleep(0.00002)
+    else:
+        var t0_ns = clock.now_ns()
+        while done.load[ordering=.acquire]() != target:
+            if clock.now_ns() - t0_ns < _RT_WAIT_SPIN_NS:
+                cpu_relax()
+            else:
+                sleep(0.00002)
 
 
 struct _RuntimeComputeTask[
@@ -368,22 +393,24 @@ struct _RtBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
-        var typed = (
-            Pointer(to=value).unsafe_bitcast[Self.V]().unsafe_take_pointee()
-        )
-        forget_deinit(value^)
-        self.result[].value.unsafe_ptr().unsafe_write(typed^)
+        comptime if Self.V == NoneType and T == type_of(None):
+            forget_deinit(value^)
+            self.result[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](NoneType())
+            )
+        else:
+            comptime assert T == Self.V, "RtBlockOnReceiver value type mismatch"
+            self.result[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](value^)
+            )
         self.result[].has_value = True
         _ = self.result[].phase.fetch_add[ordering=.release](UInt8(1))
 
     def set_error[
         ErrT: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: ErrT):
-        var typed = (
-            Pointer(to=err).unsafe_bitcast[Self.E]().unsafe_take_pointee()
-        )
-        forget_deinit(err^)
-        self.result[].err.unsafe_ptr().unsafe_write(typed^)
+        comptime assert ErrT == Self.E, "RtBlockOnReceiver error type mismatch"
+        self.result[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
         self.result[].has_err = True
         _ = self.result[].phase.fetch_add[ordering=.release](UInt8(1))
 
@@ -675,6 +702,43 @@ def _rt_fiber_ret_pure_cb[
     t[].done.store[ordering=.release](UInt8(1))
 
 
+struct _RtShutdownStopTask(not Movable):
+    """Stack-pinned MPSC task that quiesces registered `StopSource`s on Shard 0's thread.
+    """
+
+    var header: IntrusiveOpHeader
+    var sources_ptr: MutPointer[
+        MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
+    ]
+    var count: Int
+    var done: Atomic[UInt8]
+
+    def __init__(
+        out self,
+        sources_ptr: MutPointer[
+            MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
+        ],
+        count: Int,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, _rt_shutdown_stop_cb)
+        self.sources_ptr = sources_ptr
+        self.count = count
+        self.done = Atomic[UInt8](0)
+
+
+def _rt_shutdown_stop_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var t = hdr.unsafe_bitcast[_RtShutdownStopTask]()
+    for i in range(t[].count):
+        _ = t[].sources_ptr.unsafe_offset(i)[][].request_stop(worker)
+    hdr[].state = OpStateCode.DONE
+    t[].done.store[ordering=.release](UInt8(1))
+
+
 # ===-----------------------------------------------------------------------===#
 # Runtime[P: Proactor]
 # ===-----------------------------------------------------------------------===#
@@ -686,6 +750,9 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
     var config: RuntimeConfig
     var _num_p: Int
     var _num_e: Int
+    var _clock: CalibratedClock
+    var _wait_spin_raw: UInt64
+    var _wait_wake_raw: UInt64
     var _global_idle: OwnedPointer[Atomic[Int]]
     var _stop_flag: OwnedPointer[Atomic[UInt8]]
     var _shards: List[OwnedPointer[CoreShard[Self.P]]]
@@ -783,6 +850,10 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             var sh = OwnedPointer[CoreShard[Self.P]](init_with=_mk_shard)
             _ = sh[].doorbell()
             self._shards.append(sh^)
+
+        self._clock = self._shards[0][].cal_clock
+        self._wait_spin_raw = self._clock.ns_to_raw(_RT_WAIT_SPIN_NS)
+        self._wait_wake_raw = self._clock.ns_to_raw(_RT_WAIT_WAKE_SIBLINGS_NS)
 
         # Allocate N x N SPSC mesh and wire peers
         for _ in range(self._num_p * self._num_p):
@@ -944,6 +1015,38 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             if i != active_idx:
                 self._shards[i][].doorbell().ring_if_parked()
 
+    @inline(.always)
+    def _wait_compute_done(mut self, active_idx: Int, ref done: Atomic[UInt8]):
+        """Waits for a `compute()` task, deferring sibling doorbell wakes until
+        `~4 us` so sub-microsecond tasks pay zero sibling syscall overhead while
+        parallel work still wakes parked siblings right after initial forks publish.
+        """
+        if done.load[ordering=.acquire]() == UInt8(1):
+            return
+        var woke_siblings = self._num_p <= 1
+        if not self._clock._use_os_fallback and self._wait_spin_raw > 0:
+            var t0 = CalibratedClock.now_raw()
+            while done.load[ordering=.acquire]() != UInt8(1):
+                var dt = CalibratedClock.now_raw() - t0
+                if not woke_siblings and dt >= self._wait_wake_raw:
+                    woke_siblings = True
+                    self._wake_siblings_for_compute(active_idx)
+                if dt < self._wait_spin_raw:
+                    cpu_relax()
+                else:
+                    sleep(0.00002)
+        else:
+            var t0_ns = self._clock.now_ns()
+            while done.load[ordering=.acquire]() != UInt8(1):
+                var dt_ns = self._clock.now_ns() - t0_ns
+                if not woke_siblings and dt_ns >= _RT_WAIT_WAKE_SIBLINGS_NS:
+                    woke_siblings = True
+                    self._wake_siblings_for_compute(active_idx)
+                if dt_ns < _RT_WAIT_SPIN_NS:
+                    cpu_relax()
+                else:
+                    sleep(0.00002)
+
     def compute[
         R: Movable & Deinitable,
         F: def(mut ComputeCtx) -> R,
@@ -975,8 +1078,7 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        self._wake_siblings_for_compute(idx)
-        _rt_wait_done(task.done)
+        self._wait_compute_done(idx, task.done)
         _rt_pin_keep_alive(fp)
         _rt_pin_keep_alive(tp)
         task.has_result = False
@@ -1015,8 +1117,7 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        self._wake_siblings_for_compute(idx)
-        _rt_wait_done(task.done)
+        self._wait_compute_done(idx, task.done)
         _rt_pin_keep_alive(fp)
         _rt_pin_keep_alive(tp)
         if task.has_err:
@@ -1357,7 +1458,9 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(task.result.phase, UInt8(2))
+        _rt_wait_done(
+            self._clock, self._wait_spin_raw, task.result.phase, UInt8(2)
+        )
         _rt_pin_keep_alive(tp)
         if task.result.has_err:
             task.result.has_err = False
@@ -1419,7 +1522,7 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             var ec = task.err_code
@@ -1461,7 +1564,7 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             task.has_err = False
@@ -1504,7 +1607,7 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             var ec = task.err_code
@@ -1584,11 +1687,35 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
             return
         self._shutdown_done = True
 
-        # 1. Quiesce registered StopSources (listeners, etc.)
+        # 1. Quiesce registered StopSources (listeners, etc.) on Shard 0's thread
+        #    while Shard 0 is live so StopCallbackNodes never race with Shard 0.
         if len(self._stop_sources) > 0 and len(self._shards) > 0:
-            var wh = self._shards[0][].worker_handle()
-            for i in range(len(self._stop_sources)):
-                _ = self._stop_sources[i][].request_stop(wh)
+            if self._started:
+                var stop_task = _RtShutdownStopTask(
+                    self._stop_sources.unsafe_ptr().unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ](),
+                    len(self._stop_sources),
+                )
+                var tp = (
+                    Pointer(to=stop_task)
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+                _rt_pin_keep_alive(tp)
+                self.submit_local_task(
+                    0,
+                    Pointer(to=stop_task)
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_bitcast[IntrusiveOpHeader](),
+                )
+                _rt_wait_done(self._clock, self._wait_spin_raw, stop_task.done)
+                _rt_pin_keep_alive(tp)
+                _ = stop_task
+            else:
+                var wh = self._shards[0][].worker_handle()
+                for i in range(len(self._stop_sources)):
+                    _ = self._stop_sources[i][].request_stop(wh)
 
         # 2. Signal all shards and E-core workers to drain and exit
         self._stop_flag[].store[ordering=.release](UInt8(1))

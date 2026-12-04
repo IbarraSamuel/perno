@@ -8,6 +8,7 @@ from std.memory import (
     Layout,
     MutOpaquePointer,
     MutPointer,
+    OwnedPointer,
     Pointer,
     alloc,
     dealloc,
@@ -63,7 +64,15 @@ from perno.proactor.traits import Proactor, ProactorConfig
 from perno.sched.ops import block_on
 from perno.sched.worker import CoreShard
 from perno.sys.arch import cpu_relax
-from perno.sys.posix import getpid
+from perno.sys.posix import (
+    MAP_ANONYMOUS,
+    MAP_PRIVATE,
+    PROT_READ,
+    PROT_WRITE,
+    getpid,
+    mmap,
+    munmap,
+)
 from perno.sys.thread import Thread
 
 from perno_gpu.domain import (
@@ -1369,6 +1378,284 @@ def test_max_host_buffer_dma_alignment_bl35() raises:
     _ = bufs^
     _ = b0^
     _ = bf32^
+
+
+struct _R2ReuseOpCtx(Defaultable, not Movable):
+    var op: IntrusiveOpHeader
+    var job1_done: Int
+    var job2_done: Int
+
+    def __init__(out self):
+        self.op = IntrusiveOpHeader()
+        self.job1_done = 0
+        self.job2_done = 0
+
+
+def _r2_job1_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    hdr.unsafe_bitcast[_R2ReuseOpCtx]()[].job1_done += 1
+
+
+def _r2_job2_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    hdr.unsafe_bitcast[_R2ReuseOpCtx]()[].job2_done += 1
+
+
+def _r2_uaf_done_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    pass
+
+
+def test_r2_edge06_notify_external_clears_slot_no_uaf_no_theft() raises:
+    """R2-EDGE-06 regression: notify_external deactivates matching poll slot (0 UAF, 0 Job 2 theft).
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge(shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    # Case A: Reused op for Job 2 must NOT be prematurely completed by stale Job 1 flag
+    def _mk_ctx() -> _R2ReuseOpCtx:
+        return _R2ReuseOpCtx()
+
+    var ctx_box = OwnedPointer[_R2ReuseOpCtx](init_with=_mk_ctx)
+    var ctx = (
+        ctx_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var hdr_ptr = Pointer(to=ctx[].op).unsafe_origin_cast[MutUntrackedOrigin]()
+    var flag1 = MaxCompletionFlag()
+    var flag2 = MaxCompletionFlag()
+
+    hdr_ptr[].reset(OpKind.NOP, _r2_job1_cb)
+    _ = bridge.register_poll(MaxGpuEventPoller(flag1, 1), hdr_ptr)
+    assert_equal(bridge.pending_count(), 1)
+
+    bridge.notify_external(hdr_ptr)
+    assert_equal(bridge.pending_count(), 0)
+    _ = shard.run_one_tick()
+    assert_equal(ctx[].job1_done, 1)
+    assert_equal(bridge.pending_count(), 0)
+
+    # Reuse hdr_ptr for Job 2 while flag2 is still 0
+    hdr_ptr[].reset(OpKind.NOP, _r2_job2_cb)
+    hdr_ptr[].state = OpStateCode.SUBMITTED
+    _ = bridge.register_poll(MaxGpuEventPoller(flag2, 1), hdr_ptr)
+    assert_equal(bridge.pending_count(), 1)
+
+    # Signal stale Job 1 flag -> must NOT steal Job 2!
+    flag1.signal(1)
+    _ = shard.run_one_tick()
+    assert_equal(ctx[].job2_done, 0)
+    assert_equal(hdr_ptr[].state, OpStateCode.SUBMITTED)
+    assert_equal(bridge.pending_count(), 1)
+
+    # Signal Job 2 flag -> completes Job 2 cleanly
+    flag2.signal(1)
+    _ = shard.run_one_tick()
+    assert_equal(ctx[].job2_done, 1)
+    assert_equal(bridge.pending_count(), 0)
+    _ = ctx_box^
+
+    # Case B: Unmapped op page after notify_external must NEVER UAF when stale flag becomes ready
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var tracker = _LeakTracker()
+        var tracker_ptr = Pointer(to=tracker).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var mapped = mmap(
+            None,
+            16384,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+        guard case .some(raw_page) = mapped else:
+            raise Error("mmap failed in R2-EDGE-06 test")
+        var op_ptr = raw_page.unsafe_bitcast[IntrusiveOpHeader]()
+        op_ptr[].reset(OpKind.NOP, _r2_uaf_done_cb)
+        var flag_uaf = MaxCompletionFlag()
+        var ev = MockGpuCompletionFlag(False, Optional(tracker_ptr))
+        _ = bridge.register_poll(MaxGpuEventPoller(flag_uaf, 1), op_ptr)
+        _ = bridge.register_poll(ev^, op_ptr)
+        assert_equal(bridge.pending_count(), 2)
+        assert_equal(tracker.live_count(), Int64(1))
+
+        bridge.notify_external(op_ptr)
+        _ = shard.run_one_tick()
+        assert_equal(bridge.pending_count(), 0)
+        assert_equal(tracker.live_count(), Int64(0))
+
+        # Unmap op memory and flip stale flag -> tick poll must not dereference unmapped op_ptr
+        _ = munmap(raw_page, 16384)
+        flag_uaf.signal(1)
+        _ = shard.run_one_tick()
+        assert_equal(bridge.pending_count(), 0)
+        _pin_keep_alive(tracker_ptr.unsafe_bitcast[NoneType]())
+
+    shard.set_tick_poll_hook(TickPollHook())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = bridge^
+    _ = shard
+
+
+struct _R2RaceOpItem(Defaultable, not Movable):
+    var op: IntrusiveOpHeader
+    var count: Atomic[Int]
+
+    def __init__(out self):
+        self.op = IntrusiveOpHeader()
+        self.count = Atomic[Int](0)
+
+
+def _r2_race_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    _ = hdr.unsafe_bitcast[_R2RaceOpItem]()[].count.fetch_add[
+        ordering=Ordering.release
+    ](1)
+
+
+def _r2_always_ready(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+    return True
+
+
+@fieldwise_init
+struct _R2RaceArgs(Copyable, Movable):
+    var bridge: MutPointer[GpuCompletionBridge[], MutUntrackedOrigin]
+    var item_ptrs: MutPointer[
+        MutPointer[_R2RaceOpItem, MutUntrackedOrigin], MutUntrackedOrigin
+    ]
+    var go_idx: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var n: Int
+
+
+def _r2_race_ext_worker(
+    raw: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var args = raw.unsafe_bitcast[_R2RaceArgs]()
+    for i in range(args[].n):
+        while args[].go_idx[].load[ordering=Ordering.acquire]() < i:
+            cpu_relax()
+        var spin = i & 15
+        for _ in range(spin):
+            cpu_relax()
+        var item_p = args[].item_ptrs[unsafe_offset=i]
+        var op_ptr = Pointer(to=item_p[].op).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        args[].bridge[].notify_external(op_ptr)
+    return raw
+
+
+def test_r2_edge07_concurrent_register_poll_vs_notify_external() raises:
+    """R2-EDGE-07 regression: atomic CAS in register_poll_raw prevents INIT->SUBMITTED vs DONE double completion.
+    """
+    comptime N = 4000
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge(shard.waker())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    def _mk_item() -> _R2RaceOpItem:
+        return _R2RaceOpItem()
+
+    var items = List[OwnedPointer[_R2RaceOpItem]](capacity=N)
+    var ptrs_list = List[MutPointer[_R2RaceOpItem, MutUntrackedOrigin]](
+        capacity=N
+    )
+    for _ in range(N):
+        var box = OwnedPointer[_R2RaceOpItem](init_with=_mk_item)
+        var p = (
+            box.ptr()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        p[].op.reset(OpKind.NOP, _r2_race_cb)
+        ptrs_list.append(p)
+        items.append(box^)
+    var ptrs = ptrs_list.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _mk_go() -> Atomic[Int]:
+        return Atomic[Int](-1)
+
+    var go_box = OwnedPointer[Atomic[Int]](init_with=_mk_go)
+    var go_ptr = (
+        go_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    var args = _R2RaceArgs(
+        Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin](),
+        ptrs,
+        go_ptr,
+        N,
+    )
+    var th = Thread.spawn(
+        _r2_race_ext_worker,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var dummy_ctx = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
+
+    for i in range(N):
+        var item_p = ptrs[unsafe_offset=i]
+        var op_ptr = Pointer(to=item_p[].op).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        go_ptr[].store[ordering=Ordering.release](i)
+        var main_spin = (i >> 4) & 7
+        for _ in range(main_spin):
+            cpu_relax()
+        _ = bridge.register_poll_raw(_r2_always_ready, dummy_ctx, op_ptr)
+        _ = shard.run_one_tick()
+
+    _ = th.join()
+    for _ in range(20):
+        _ = shard.run_one_tick()
+
+    var zero_cnt = 0
+    var one_cnt = 0
+    var double_cnt = 0
+    for i in range(N):
+        var c = ptrs[unsafe_offset=i][].count.load[ordering=Ordering.acquire]()
+        if c == 0:
+            zero_cnt += 1
+        elif c == 1:
+            one_cnt += 1
+        else:
+            double_cnt += 1
+
+    assert_equal(zero_cnt, 0)
+    assert_equal(one_cnt, N)
+    assert_equal(double_cnt, 0)
+    assert_equal(bridge.pending_count(), 0)
+
+    shard.set_tick_poll_hook(TickPollHook())
+    _ = ptrs_list^
+    _ = args^
+    _ = go_box^
+    _ = items^
+    _ = bridge^
+    _ = shard
 
 
 def main() raises:

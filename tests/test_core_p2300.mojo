@@ -41,9 +41,15 @@ from perno.core.linear import (
     BufLease,
     BufLeaseScope,
     InFlightOp,
+    OwnedInFlightOp,
     ScopedInFlightOp,
 )
-from perno.core.stop import StopCallbackNode, StopSource, StopToken
+from perno.core.stop import (
+    OptionalStopSlot,
+    StopCallbackNode,
+    StopSource,
+    StopToken,
+)
 from perno.core.traits import (
     AsyncCancelSink,
     BufferRecycler,
@@ -69,8 +75,10 @@ from perno.core.waker import (
     TickPollHook,
     WaitNode,
 )
+from perno.mem.arena import CancelQuarantine
 from perno.mem.wheel import TICK_NS, TimingWheel
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
+from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1434,6 +1442,203 @@ def test_pinned_slot_linear_safety_and_select_value_union_bl27_bl40() raises:
     assert_true(IoError.TIMED_OUT != IoError.CANCELED)
     assert_equal(String(IoError.TIMED_OUT), "IoError(ETIMEDOUT)")
     assert_equal(String(IoError(-999)), "IoError(-999)")
+
+
+struct _R2CleanCounter:
+    var calls: Int
+
+    def __init__(out self):
+        self.calls = 0
+
+
+def _r2_cleanup_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUntrackedOrigin],
+):
+    ctx.unsafe_bitcast[_R2CleanCounter]()[].calls += 1
+
+
+def _use_scoped_inflight_raise_after_header_ptr_error(
+    mut sink: _MockCancelSink, mut wh: WorkerHandle
+) raises Error -> Int:
+    var buf: Array[UInt8, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    with InFlightOp[origin_of(buf), _MockCancelSink].scope(
+        buf.unsafe_ptr(), 16, Int32(3), sink, wh, OpKind.RECV
+    ) as op:
+        var hdr = op[].header_ptr()
+        _ = hdr
+        raise Error("pre_submit_error_after_header_ptr")
+
+
+def _use_scoped_inflight_raise_after_header_ptr_io(
+    mut sink: _MockCancelSink, mut wh: WorkerHandle
+) raises IoError -> Int:
+    var buf: Array[UInt8, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    with ScopedInFlightOp(
+        buf.unsafe_ptr(), 16, Int32(3), sink, wh, OpKind.RECV
+    ) as op:
+        var hdr = op[].header_ptr()
+        _ = hdr
+        raise IoError.INVAL
+
+
+def _r2_double_int(var x: Int) -> Int:
+    return x * 2
+
+
+def _r2_make_pinned(var x: Int) -> _PinnedChildSender:
+    return _PinnedChildSender(x)
+
+
+def test_r2_perf05_lean_opstate_and_optional_stop_slot() raises:
+    """R2-PERF-05 regression: dead _pin/bools removed and OptionalStopSlot is 0 B when disabled.
+    """
+    comptime assert size_of[OptionalStopSlot[False]]() == 0
+    comptime assert (
+        size_of[OptionalStopSlot[True]]()
+        >= size_of[StopCallbackNode]() + size_of[StopToken]()
+    )
+
+    comptime _PipeS = type_of(
+        LetValue(Then(_PinnedChildSender(0), _r2_double_int), _r2_make_pinned)
+    )
+    comptime _PipeOp = _PipeS.OpState[_IntReceiver]
+    # 2x _PinnedChildOpState (56 B + 64 B) + 1 B _has_op2 padded -> 128 B (down from 168 B)
+    assert_true(
+        size_of[_PipeOp]() <= 128,
+        String(
+            t"expected lean LetValue+Then OpState <= 128 B, got"
+            t" {size_of[_PipeOp]()}"
+        ),
+    )
+
+    # SleepOp with non-StopTokenProvider receiver omits 48 B StopCallbackNode+StopToken
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var worker = _make_worker(env)
+    var slp_op = SleepSender(TICK_NS * UInt64(2)).connect(_NoneReceiver())
+    assert_true(
+        size_of[type_of(slp_op)]() <= 96,
+        String(
+            t"expected lean SleepOp[_NoneReceiver] <= 96 B, got"
+            t" {size_of[type_of(slp_op)]()}"
+        ),
+    )
+    slp_op.start(worker)
+    env.now_ns += TICK_NS * UInt64(3)
+    _ = env.wheel.advance(env.now_ns, worker)
+    _drain_worker(worker)
+    _ = slp_op
+    assert_true(env.wheel.is_empty())
+    _ = env
+
+
+def test_r2_edge12_edge13_multishot_f_more_and_scoped_pre_submit_unwind() raises:
+    """R2-EDGE-12 & R2-EDGE-13 regressions: multishot F_MORE quarantine safety + pre-submit unwind.
+    """
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var wh = _make_worker(env)
+    var sink = _MockCancelSink()
+    sink.auto_complete_on_harvest = False
+
+    # 1. R2-EDGE-13: ScopedInFlightOp unwinding AFTER header_ptr() BEFORE submit_* must NOT cancel or hang
+    var caught_err = False
+    try:
+        _ = _use_scoped_inflight_raise_after_header_ptr_error(sink, wh)
+    except e:
+        caught_err = String(e) == "pre_submit_error_after_header_ptr"
+    assert_true(caught_err)
+    assert_equal(sink.cancels, 0)
+
+    var caught_io = False
+    try:
+        _ = _use_scoped_inflight_raise_after_header_ptr_io(sink, wh)
+    except e:
+        caught_io = e == IoError.INVAL
+    assert_true(caught_io)
+    assert_equal(sink.cancels, 0)
+
+    # Direct InFlightOp after header_ptr() before submit_*: cancel_and_drain returns None immediately
+    var raw_buf: Array[UInt8, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var op_unsub = InFlightOp[origin_of(raw_buf), _MockCancelSink](
+        raw_buf.unsafe_ptr(), 8, Int32(4), OpKind.RECV
+    )
+    var hdr_unsub = op_unsub.header_ptr()
+    var unsub_state = hdr_unsub[].state
+    var cancel_res = op_unsub^.cancel_and_drain(sink, wh)
+    assert_equal(unsub_state, OpStateCode.INIT)
+    assert_true(cancel_res is None)
+    assert_equal(sink.cancels, 0)
+
+    # 2. R2-EDGE-12: OwnedInFlightOp receiving multishot ACCEPT / RECV_BUFFERED CQE with F_MORE
+    #    must stay non-DONE and enter CancelQuarantine (never premature cleanup / UAF).
+    var q = CancelQuarantine()
+    var counter = _R2CleanCounter()
+    var ctx_ptr = (
+        Pointer(to=counter)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    var hdr_alloc = alloc(Layout[IntrusiveOpHeader](length=2))
+    var buf_alloc = alloc(Layout[UInt8](length=64))
+    var h0 = hdr_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var h1 = h0.unsafe_offset(1)
+    var b0 = buf_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    try:
+        # Case A: Multishot ACCEPT delivers CQE with IORING_CQE_F_MORE
+        var owned_acc = OwnedInFlightOp[_MockCancelSink](
+            h0, b0, 64, Int32(5), OpKind.ACCEPT
+        )
+        var acc_init_state = h0[].state
+        h0[].complete(wh, Int32(9), IORING_CQE_F_MORE)
+        var acc_mid_state = h0[].state
+        var acc_mid_done = owned_acc.is_done()
+        owned_acc^.cancel_to_quarantine(sink, q, _r2_cleanup_cb, ctx_ptr)
+        assert_equal(acc_init_state, OpStateCode.INIT)
+        assert_equal(acc_mid_state, OpStateCode.SUBMITTED)
+        assert_false(acc_mid_done)
+        assert_equal(counter.calls, 0)
+        assert_equal(q.len(), 1)
+        assert_equal(sink.cancels, 1)
+        assert_equal(q.reap(), 0)
+
+        # In-flight multishot CQE with F_MORE arriving while CANCEL_PENDING keeps CANCEL_PENDING
+        h0[].complete(wh, Int32(10), IORING_CQE_F_MORE)
+        assert_equal(h0[].state, OpStateCode.CANCEL_PENDING)
+        assert_equal(q.reap(), 0)
+        assert_equal(counter.calls, 0)
+
+        # Final terminating CQE (F_MORE == 0) transitions to DONE and allows reap
+        h0[].complete(wh, IoError.CANCELED.code, UInt32(0))
+        assert_equal(h0[].state, OpStateCode.DONE)
+        assert_equal(q.reap(), 1)
+        assert_equal(counter.calls, 1)
+        assert_true(q.is_empty())
+
+        # Case B: SEND_ZC F_MORE -> WAIT_NOTIF -> F_NOTIF -> DONE
+        var owned_zc = OwnedInFlightOp[_MockCancelSink](
+            h1, b0, 64, Int32(6), OpKind.SEND_ZC
+        )
+        h1[].complete(wh, Int32(64), IORING_CQE_F_MORE)
+        var zc_mid_state = h1[].state
+        var zc_mid_done = owned_zc.is_done()
+        owned_zc^.cancel_to_quarantine(sink, q, _r2_cleanup_cb, ctx_ptr)
+        assert_equal(zc_mid_state, OpStateCode.WAIT_NOTIF)
+        assert_false(zc_mid_done)
+        assert_equal(counter.calls, 1)
+        assert_equal(q.len(), 1)
+        # SEND_ZC in WAIT_NOTIF must NOT submit another cancel
+        assert_equal(sink.cancels, 1)
+        h1[].complete(wh, Int32(0), IORING_CQE_F_NOTIF)
+        assert_equal(h1[].state, OpStateCode.DONE)
+        assert_equal(q.reap(), 1)
+        assert_equal(counter.calls, 2)
+        assert_true(q.is_empty())
+    finally:
+        dealloc(buf_alloc^)
+        dealloc(hdr_alloc^)
+    _ = env
 
 
 def main() raises:

@@ -129,5 +129,41 @@ def test_fail_drop_scoped_inflight() raises:
     )
 
 
+def test_fail_when_all_error_mismatch() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_when_all_error_mismatch.mojo",
+        "/tmp/perno_cf_when_all_err",
+        "constraint failed",
+        "WhenAll requires S1.Error == S2.Error",
+    )
+
+
+def test_fail_with_timeout_error_mismatch() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_with_timeout_error_mismatch.mojo",
+        "/tmp/perno_cf_with_timeout_err",
+        "constraint failed",
+        "WithTimeout requires S.Error == IoError",
+    )
+
+
+def test_fail_io_select_error_mismatch() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_io_select_error_mismatch.mojo",
+        "/tmp/perno_cf_io_select_err",
+        "constraint failed",
+        "IoSelect requires S1.Error == S2.Error",
+    )
+
+
+def test_fail_let_value_error_mismatch() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_let_value_error_mismatch.mojo",
+        "/tmp/perno_cf_let_value_err",
+        "constraint failed",
+        "LetValue requires S.Error == SOut.Error",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

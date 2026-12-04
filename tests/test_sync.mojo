@@ -596,5 +596,162 @@ def test_core_mpsc_channel_slab_envelope_reclaim_bl24() raises:
     assert_equal(slab.remote_reclaimed(), 10)
 
 
+def test_mpsc_has_pending_nonblocking_last_item_r2_edge_02() raises:
+    """R2-EDGE-02 regression: `has_pending_nonblocking()` must return `True` when
+    a single unconsumed real node remains (`head == tail != stub`, `next == 0`).
+    """
+    var q = VyukovMpscQueue()
+    var n1 = VyukovMpscNode()
+    var n2 = VyukovMpscNode()
+    var p1 = Pointer(to=n1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p2 = Pointer(to=n2).unsafe_origin_cast[MutUntrackedOrigin]()
+    assert_false(q.has_pending_nonblocking())
+    q.push(p1)
+    q.push(p2)
+    assert_true(q.has_pending_nonblocking())
+    var r1 = q.try_pop()
+    assert_true(r1.is_item())
+    assert_equal(Int(r1.take_item()), Int(p1))
+    # Now head == tail == p2 != stub and p2.next == 0!
+    assert_true(
+        q.has_pending_nonblocking(),
+        "has_pending_nonblocking() returned False with 1 unconsumed real node",
+    )
+    var r2 = q.try_pop()
+    assert_true(r2.is_item())
+    assert_equal(Int(r2.take_item()), Int(p2))
+    assert_false(q.has_pending_nonblocking())
+    _ = n1
+    _ = n2
+
+    var ch = CoreMpscChannel[_SendInt]()
+    _ = ch.send_and_wake(_SendInt(111))
+    _ = ch.send_and_wake(_SendInt(222))
+    assert_true(ch.has_pending_nonblocking())
+    var c1 = ch.try_recv()
+    assert_true(Bool(c1))
+    assert_equal(c1.value().val, 111)
+    assert_true(
+        ch.has_pending_nonblocking(),
+        "CoreMpscChannel.has_pending_nonblocking() missed last unconsumed item",
+    )
+    var c2 = ch.try_recv()
+    assert_true(Bool(c2))
+    assert_equal(c2.value().val, 222)
+    assert_false(ch.has_pending_nonblocking())
+
+
+struct _SpscStrProdArgs:
+    var ring: MutPointer[RigtorpSpsc[String, 16], MutUntrackedOrigin]
+    var total: Int
+
+    def __init__(
+        out self,
+        ring: MutPointer[RigtorpSpsc[String, 16], MutUntrackedOrigin],
+        total: Int,
+    ):
+        self.ring = ring
+        self.total = total
+
+
+def _spsc_str_prod_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_SpscStrProdArgs]()
+    var batch = List[String]()
+    var sent = 0
+    while sent < a[].total:
+        batch.clear()
+        var chunk = 7 if (a[].total - sent) >= 7 else (a[].total - sent)
+        for k in range(chunk):
+            batch.append(String("perno_r2_spsc_payload_") + String(sent + k))
+        var pushed = a[].ring[].try_push_batch(batch.unsafe_ptr(), chunk)
+        if pushed == 0:
+            cpu_relax()
+        sent += pushed
+    return arg
+
+
+def test_spsc_len_u64_wraparound_and_unrolled_batch_r2_edge_18_perf_06() raises:
+    """R2-EDGE-18 + R2-PERF-06 regression: wraparound-safe `RigtorpSpsc.len()`
+    across `UInt64.max` and 4x-unrolled bitmasked batch push/pop integrity for
+    both trivial (`UInt64`) and non-trivial (`String`) types."""
+    # 1. R2-EDGE-18: UInt64 wraparound on len()
+    var wq = RigtorpSpsc[Int, 4]()
+    wq._prod.tail.store[ordering=Ordering.relaxed](UInt64.max - UInt64(1))
+    wq._prod.cached_head = UInt64.max - UInt64(1)
+    wq._cons.head.store[ordering=Ordering.relaxed](UInt64.max - UInt64(1))
+    wq._cons.cached_tail = UInt64.max - UInt64(1)
+    assert_true(wq.try_push(10))
+    assert_true(wq.try_push(20))
+    assert_true(wq.try_push(30))
+    assert_equal(wq.len(), 3)
+    assert_equal(wq.try_pop().or_else(-1), 10)
+    assert_equal(wq.len(), 2)
+    assert_equal(wq.try_pop().or_else(-1), 20)
+    assert_equal(wq.try_pop().or_else(-1), 30)
+    assert_equal(wq.len(), 0)
+
+    # 2. R2-PERF-06: 4x-unrolled batch sizes (1, 3, 4, 5, 7, 16, 64) + negative/oversize
+    var bq = RigtorpSpsc[UInt64, 64]()
+    var src = Array[UInt64, 80](fill=UInt64(0))
+    var dst = Array[UInt64, 80](fill=UInt64(0))
+    var sp = src.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var dp = dst.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    assert_equal(bq.try_push_batch(sp, -3), 0)
+    assert_equal(bq.try_pop_batch(dp, -2), 0)
+    var sizes = [1, 3, 4, 5, 7, 16, 64]
+    var seq: UInt64 = 0
+    for s_idx in range(len(sizes)):
+        var b = sizes[s_idx]
+        for j in range(b):
+            sp[unsafe_offset=j] = seq + UInt64(j)
+        assert_equal(bq.try_push_batch(sp, b), b)
+        assert_equal(bq.len(), b)
+        assert_equal(bq.try_pop_batch(dp, b), b)
+        for j in range(b):
+            assert_equal(dp[unsafe_offset=j], seq + UInt64(j))
+        seq += UInt64(b)
+    assert_equal(bq.len(), 0)
+
+    # 3. 2-thread non-trivial String batch stress across wraparound
+    comptime STR_TOTAL = 2000
+    var sring_alloc = alloc(Layout[RigtorpSpsc[String, 16]](length=1))
+    var sring_ptr = sring_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    sring_ptr.unsafe_write(RigtorpSpsc[String, 16]())
+    try:
+        var sargs = _SpscStrProdArgs(sring_ptr, STR_TOTAL)
+        var th = Thread.spawn(
+            _spsc_str_prod_entry,
+            Pointer(to=sargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var rbuf = List[String]()
+        for _ in range(5):
+            rbuf.append(String(""))
+        var recvd = 0
+        while recvd < STR_TOTAL:
+            var got = sring_ptr[].try_pop_batch(rbuf.unsafe_ptr(), 5)
+            if got == 0:
+                cpu_relax()
+                continue
+            for k in range(got):
+                assert_equal(
+                    rbuf[k],
+                    String("perno_r2_spsc_payload_") + String(recvd + k),
+                )
+            recvd += got
+        _ = th.join()
+        assert_equal(recvd, STR_TOTAL)
+        assert_true(sring_ptr[].is_empty())
+        _ = sargs
+    finally:
+        _ = sring_ptr.unsafe_take_pointee()
+        dealloc(sring_alloc^)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

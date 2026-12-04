@@ -28,6 +28,7 @@ struct StopCallbackNode(Defaultable, not Movable):
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
     var registered: Bool
 
+    @inline(.always)
     def __init__(out self):
         self.next = None
         self.prev = None
@@ -35,6 +36,7 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.ctx = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
         self.registered = False
 
+    @inline(.always)
     def __init__(
         out self,
         callback: StopCallbackFn,
@@ -69,6 +71,7 @@ struct StopState(Defaultable, not Movable):
     var _lock: Atomic[UInt8]
     var _head: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
 
+    @inline(.always)
     def __init__(out self):
         self._stopped = Atomic[UInt8](0)
         self._lock = Atomic[UInt8](0)
@@ -175,6 +178,7 @@ struct StopToken(Copyable, Defaultable, Movable):
 
     var _state: Optional[MutPointer[StopState, MutUntrackedOrigin]]
 
+    @inline(.always)
     def __init__(out self):
         self._state = None
 
@@ -211,6 +215,7 @@ struct StopSource(Defaultable, not Movable):
 
     var _state: StopState
 
+    @inline(.always)
     def __init__(out self):
         self._state = StopState()
 
@@ -246,3 +251,91 @@ trait StopAwareSender:
     """
 
     pass
+
+
+struct _EmptyStopStorage(Defaultable, not Movable):
+    """Zero-byte placeholder when a receiver does not conform to `StopTokenProvider`.
+    """
+
+    @inline(.always)
+    def __init__(out self):
+        pass
+
+
+struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
+    """Comptime-guarded `StopCallbackNode` + `StopToken` storage (0 B & 0 stores when `enabled == False`).
+    """
+
+    comptime _CbType: Defaultable = (
+        StopCallbackNode if Self.enabled else _EmptyStopStorage
+    )
+    comptime _TokType: Defaultable = (
+        StopToken if Self.enabled else _EmptyStopStorage
+    )
+
+    var _cb: Self._CbType
+    var _tok: Self._TokType
+
+    @inline(.always)
+    def __init__(out self):
+        self._cb = Self._CbType()
+        self._tok = Self._TokType()
+
+    @inline(.always)
+    def is_registered(self) -> Bool:
+        comptime if Self.enabled:
+            return (
+                Pointer(to=self._cb)
+                .unsafe_bitcast[StopCallbackNode]()[]
+                .registered
+            )
+        return False
+
+    @inline(.always)
+    def stop_possible(self) -> Bool:
+        comptime if Self.enabled:
+            return (
+                Pointer(to=self._tok)
+                .unsafe_bitcast[StopToken]()[]
+                .stop_possible()
+            )
+        return False
+
+    @inline(.always)
+    def arm(
+        mut self,
+        var tok: StopToken,
+        callback: StopCallbackFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ):
+        comptime if Self.enabled:
+            Pointer(to=self._tok).unsafe_bitcast[StopToken]()[] = tok^
+            Pointer(to=self._cb).unsafe_bitcast[StopCallbackNode]()[].reset(
+                callback, ctx
+            )
+
+    @inline(.always)
+    def register(mut self, mut worker: WorkerHandle) -> Bool:
+        comptime if Self.enabled:
+            var tok_ptr = Pointer(to=self._tok).unsafe_bitcast[StopToken]()
+            if tok_ptr[].stop_possible():
+                var cb_ptr = (
+                    Pointer(to=self._cb)
+                    .unsafe_bitcast[StopCallbackNode]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+                return tok_ptr[].register_callback(cb_ptr, worker)
+        return True
+
+    @inline(.always)
+    def unregister_if_registered(mut self):
+        comptime if Self.enabled:
+            var cb_ptr = (
+                Pointer(to=self._cb)
+                .unsafe_bitcast[StopCallbackNode]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            if cb_ptr[].registered:
+                Pointer(to=self._tok).unsafe_bitcast[
+                    StopToken
+                ]()[].unregister_callback(cb_ptr)

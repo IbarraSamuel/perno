@@ -1,6 +1,6 @@
 """Zero-vtable P2300 combinators (`Just`, `JustError`, `SleepSender`, `Then`, `LetValue`, `WhenAll`, `IoSelect`, `WithTimeout`)."""
 
-from std.builtin.rebind import downcast
+from std.builtin.rebind import downcast, rebind_var
 from std.memory import MaybeUninit, MutPointer, Pointer, forget_deinit
 from std.os import abort
 from std.sys import size_of
@@ -15,6 +15,7 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.stop import (
+    OptionalStopSlot,
     StopAwareSender,
     StopCallbackNode,
     StopSource,
@@ -87,10 +88,15 @@ struct PinnedSlot[T: AnyType](
 
 @inline(.always)
 def _take_typed[Target: Movable, Source: Movable](var src: Source) -> Target:
-    comptime assert size_of[Target]() == size_of[Source]()
-    var out_val = Pointer(to=src).unsafe_bitcast[Target]().unsafe_take_pointee()
-    forget_deinit(src^)
-    return out_val^
+    comptime if Target == NoneType and Source == type_of(None):
+        forget_deinit(src^)
+        return rebind_var[Target](NoneType())
+    else:
+        comptime assert Target == Source, (
+            "P2300 type mismatch: sender produced incompatible value or error"
+            " type"
+        )
+        return rebind_var[Target](src^)
 
 
 @inline(.always)
@@ -116,11 +122,13 @@ struct JustOp[T: Movable, R: Receiver](not Movable, OperationState):
     var _recv: MaybeUninit[Self.R]
     var _consumed: Bool
 
+    @inline(.always)
     def __init__(out self, var val: Self.T, var recv: Self.R):
         self._val = MaybeUninit[Self.T](val^)
         self._recv = MaybeUninit[Self.R](recv^)
         self._consumed = False
 
+    @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
         if not self._consumed:
             self._consumed = True
@@ -128,6 +136,7 @@ struct JustOp[T: Movable, R: Receiver](not Movable, OperationState):
             var r = self._recv.unsafe_ptr().unsafe_take_pointee()
             r^.set_value(worker, v^)
 
+    @inline(.always)
     def __deinit__(deinit self):
         if not self._consumed:
             comptime if conforms_to(Self.T, Deinitable):
@@ -150,10 +159,12 @@ struct Just[T: Movable](Sender):
     var _val: MaybeUninit[Self.T]
     var _has_val: Bool
 
+    @inline(.always)
     def __init__(out self, var val: Self.T):
         self._val = MaybeUninit[Self.T](val^)
         self._has_val = True
 
+    @inline(.always)
     def __init__(out self, *, deinit move: Self):
         self._val = MaybeUninit[Self.T]()
         self._has_val = move._has_val
@@ -161,6 +172,7 @@ struct Just[T: Movable](Sender):
             self._val.unsafe_write(move._val.unsafe_ptr().unsafe_take_pointee())
         move._val^.unsafe_forget()
 
+    @inline(.always)
     def __deinit__(deinit self):
         if self._has_val:
             comptime if conforms_to(Self.T, Deinitable):
@@ -169,6 +181,7 @@ struct Just[T: Movable](Sender):
                 ]().unsafe_deinit_pointee()
         self._val^.unsafe_forget()
 
+    @inline(.always)
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
@@ -252,57 +265,42 @@ struct ThenReceiver[
     R: Receiver,
 ](Receiver, StopTokenProvider):
     var _f: Self.F
-    var _r: MaybeUninit[Self.R]
-    var _consumed: Bool
+    var _r: Self.R
 
+    @inline(.always)
     def __init__(out self, var f: Self.F, var r: Self.R):
         self._f = f^
-        self._r = MaybeUninit[Self.R](r^)
-        self._consumed = False
+        self._r = r^
 
-    def __init__(out self, *, deinit move: Self):
-        self._f = move._f^
-        self._consumed = move._consumed
-        self._r = MaybeUninit[Self.R]()
-        if not move._consumed:
-            self._r.unsafe_write(move._r.unsafe_ptr().unsafe_take_pointee())
-        move._r^.unsafe_forget()
-
-    def __deinit__(deinit self):
-        if not self._consumed:
-            self._r.unsafe_ptr().unsafe_deinit_pointee()
-        self._r^.unsafe_forget()
-
+    @inline(.always)
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
         var typed_val = _take_typed[Self.S.Value](value^)
         var out_val = self._f(typed_val^)
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        r^.set_value(worker, out_val^)
+        self._r^.set_value(worker, out_val^)
 
+    @inline(.always)
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        r^.set_error(worker, err^)
+        comptime assert (
+            E == Self.S.Error
+        ), "ThenReceiver error type mismatch with sender S.Error"
+        self._r^.set_error(worker, err^)
 
+    @inline(.always)
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        r^.set_stopped(worker)
+        self._r^.set_stopped(worker)
 
     @inline(.always)
     def get_stop_token(self) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if not self._consumed:
-                return (
-                    self._r.unsafe_ptr()
-                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
-                    .get_stop_token()
-                )
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
         return StopToken()
 
 
@@ -318,9 +316,8 @@ struct ThenOp[
     var _inner: PinnedSlot[
         Self.S.OpState[ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]]
     ]
-    var _active: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
+    @inline(.always)
     def __init__(
         out self,
         var sender: Self.S,
@@ -330,8 +327,6 @@ struct ThenOp[
         self._inner = PinnedSlot[
             Self.S.OpState[ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]]
         ]()
-        self._active = False
-        self._pin = None
         var staged_s = MaybeUninit[Self.S](sender^)
         var staged_r = MaybeUninit[
             ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]
@@ -345,24 +340,16 @@ struct ThenOp[
             return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
 
         self._inner.unsafe_write(init_with=make_op)
-        self._active = True
         staged_s^.unsafe_forget()
         staged_r^.unsafe_forget()
 
+    @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        if self._active:
-            self._inner.unsafe_assume_init().start(worker)
+        self._inner.unsafe_assume_init().start(worker)
 
+    @inline(.always)
     def __deinit__(deinit self):
-        if self._active:
-            self._inner^.unsafe_deinit()
-        else:
-            self._inner^.unsafe_forget()
+        self._inner^.unsafe_deinit()
 
 
 struct Then[
@@ -380,10 +367,12 @@ struct Then[
     var _sender: Self.S
     var _f: Self.F
 
+    @inline(.always)
     def __init__(out self, var sender: Self.S, var f: Self.F):
         self._sender = sender^
         self._f = f^
 
+    @inline(.always)
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
@@ -402,12 +391,12 @@ struct LetValueReceiver[
     R: Receiver,
 ](Receiver, StopTokenProvider):
     var _f: Self.F
-    var _r: MaybeUninit[Self.R]
+    var _r: Self.R
     var _state_ptr: MutPointer[
         LetValueOp[Self.S, Self.SOut, Self.F, Self.R], MutUntrackedOrigin
     ]
-    var _consumed: Bool
 
+    @inline(.always)
     def __init__(
         out self,
         var f: Self.F,
@@ -417,54 +406,41 @@ struct LetValueReceiver[
         ],
     ):
         self._f = f^
-        self._r = MaybeUninit[Self.R](r^)
+        self._r = r^
         self._state_ptr = state_ptr
-        self._consumed = False
 
-    def __init__(out self, *, deinit move: Self):
-        self._f = move._f^
-        self._state_ptr = move._state_ptr
-        self._consumed = move._consumed
-        self._r = MaybeUninit[Self.R]()
-        if not move._consumed:
-            self._r.unsafe_write(move._r.unsafe_ptr().unsafe_take_pointee())
-        move._r^.unsafe_forget()
-
-    def __deinit__(deinit self):
-        if not self._consumed:
-            self._r.unsafe_ptr().unsafe_deinit_pointee()
-        self._r^.unsafe_forget()
-
+    @inline(.always)
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
         var typed_val = _take_typed[Self.S.Value](value^)
         var next_sender = self._f(typed_val^)
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        self._state_ptr[].start_second(next_sender^, r^, worker)
+        self._state_ptr[].start_second(next_sender^, self._r^, worker)
 
+    @inline(.always)
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        r^.set_error(worker, err^)
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValue requires S.Error == SOut.Error"
+        comptime assert (
+            E == Self.SOut.Error
+        ), "LetValueReceiver error type mismatch with SOut.Error"
+        self._r^.set_error(worker, rebind_var[Self.SOut.Error](err^))
 
+    @inline(.always)
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        var r = self._r.unsafe_ptr().unsafe_take_pointee()
-        self._r^.unsafe_forget()
-        r^.set_stopped(worker)
+        self._r^.set_stopped(worker)
 
     @inline(.always)
     def get_stop_token(self) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if not self._consumed:
-                return (
-                    self._r.unsafe_ptr()
-                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
-                    .get_stop_token()
-                )
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
         return StopToken()
 
 
@@ -481,19 +457,20 @@ struct LetValueOp[
         Self.S.OpState[LetValueReceiver[Self.S, Self.SOut, Self.F, Self.R]]
     ]
     var _op2: PinnedSlot[Self.SOut.OpState[Self.R]]
-    var _has_op1: Bool
     var _has_op2: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
+    @inline(.always)
     def __init__(out self):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValue requires S.Error == SOut.Error"
         self._op1 = PinnedSlot[
             Self.S.OpState[LetValueReceiver[Self.S, Self.SOut, Self.F, Self.R]]
         ]()
         self._op2 = PinnedSlot[Self.SOut.OpState[Self.R]]()
-        self._has_op1 = False
         self._has_op2 = False
-        self._pin = None
 
+    @inline(.always)
     def init_first(
         mut self,
         var sender: Self.S,
@@ -520,10 +497,10 @@ struct LetValueOp[
             return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
 
         self._op1.unsafe_write(init_with=make_op1)
-        self._has_op1 = True
         staged_s^.unsafe_forget()
         staged_r^.unsafe_forget()
 
+    @inline(.always)
     def start_second(
         mut self,
         var next_sender: Self.SOut,
@@ -544,24 +521,17 @@ struct LetValueOp[
         staged_r2^.unsafe_forget()
         self._op2.unsafe_assume_init().start(worker)
 
+    @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        if self._has_op1:
-            self._op1.unsafe_assume_init().start(worker)
+        self._op1.unsafe_assume_init().start(worker)
 
+    @inline(.always)
     def __deinit__(deinit self):
         if self._has_op2:
             self._op2^.unsafe_deinit()
         else:
             self._op2^.unsafe_forget()
-        if self._has_op1:
-            self._op1^.unsafe_deinit()
-        else:
-            self._op1^.unsafe_forget()
+        self._op1^.unsafe_deinit()
 
 
 struct LetValue[
@@ -578,13 +548,21 @@ struct LetValue[
     var _sender: Self.S
     var _f: Self.F
 
+    @inline(.always)
     def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValue requires S.Error == SOut.Error"
         self._sender = sender^
         self._f = f^
 
+    @inline(.always)
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValue requires S.Error == SOut.Error"
         op = Self.OpState[R]()
         op.init_first(self._sender^, self._f^, receiver^)
 
@@ -681,9 +659,11 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
     var _remaining: Int
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(out self, var recv: Self.R):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "WhenAll requires S1.Error == S2.Error"
         self._op1 = PinnedSlot[
             Self.S1.OpState[_WhenAllBranch1Recv[Self.S1, Self.S2, Self.R]]
         ]()
@@ -704,7 +684,6 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
         self._remaining = 2
         self._recv = MaybeUninit[Self.R](recv^)
         self._has_recv = True
-        self._pin = None
 
     def init_branches(mut self, var s1: Self.S1, var s2: Self.S2):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -743,17 +722,15 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
         r2^.unsafe_forget()
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
         if self._has_op1:
             self._op1.unsafe_assume_init().start(worker)
         if self._has_op2:
             self._op2.unsafe_assume_init().start(worker)
 
     def _finish_if_ready(mut self, mut worker: WorkerHandle):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "WhenAll requires S1.Error == S2.Error"
         self._remaining -= 1
         if self._remaining > 0 or not self._has_recv:
             return
@@ -765,7 +742,9 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
             r^.set_error(worker, e^)
         elif self._has_err2:
             self._has_err2 = False
-            var e = self._err2.unsafe_ptr().unsafe_take_pointee()
+            var e = rebind_var[Self.S1.Error](
+                self._err2.unsafe_ptr().unsafe_take_pointee()
+            )
             r^.set_error(worker, e^)
         elif self._stopped:
             r^.set_stopped(worker)
@@ -874,12 +853,18 @@ struct WhenAll[S1: Sender, S2: Sender](Sender) where conforms_to(
     var _s2: Self.S2
 
     def __init__(out self, var s1: Self.S1, var s2: Self.S2):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "WhenAll requires S1.Error == S2.Error"
         self._s1 = s1^
         self._s2 = s2^
 
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "WhenAll requires S1.Error == S2.Error"
         op = Self.OpState[R](receiver^)
         op.init_branches(self._s1^, self._s2^)
 
@@ -1033,9 +1018,11 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
     var _draining: Bool
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(out self, var recv: Self.R):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "IoSelect requires S1.Error == S2.Error"
         self._op1 = PinnedSlot[
             Self.S1.OpState[_SelectBranch1Recv[Self.S1, Self.S2, Self.R]]
         ]()
@@ -1054,7 +1041,6 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
         self._draining = False
         self._recv = MaybeUninit[Self.R](recv^)
         self._has_recv = True
-        self._pin = None
 
     @inline(.always)
     def stop_token(mut self) -> StopToken:
@@ -1097,11 +1083,6 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
         r2^.unsafe_forget()
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
         if self._has_op1:
             self._op1.unsafe_assume_init().start(worker)
         # Only start branch 2 if branch 1 hasn't already won synchronously?
@@ -1110,6 +1091,9 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
             self._op2.unsafe_assume_init().start(worker)
 
     def _deliver_if_drained(mut self, mut worker: WorkerHandle):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "IoSelect requires S1.Error == S2.Error"
         self._remaining -= 1
         if self._remaining > 0:
             self._draining = True
@@ -1149,7 +1133,9 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
             var e1 = self._err1.unsafe_ptr().unsafe_take_pointee()
             r^.set_error(worker, e1^)
         elif w == 4:
-            var e2 = self._err2.unsafe_ptr().unsafe_take_pointee()
+            var e2 = rebind_var[Self.S1.Error](
+                self._err2.unsafe_ptr().unsafe_take_pointee()
+            )
             r^.set_error(worker, e2^)
         else:
             r^.set_stopped(worker)
@@ -1254,12 +1240,18 @@ struct IoSelect[S1: Sender, S2: Sender](Sender) where conforms_to(
     var _s2: Self.S2
 
     def __init__(out self, var s1: Self.S1, var s2: Self.S2):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "IoSelect requires S1.Error == S2.Error"
         self._s1 = s1^
         self._s2 = s2^
 
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        comptime assert (
+            Self.S1.Error == Self.S2.Error
+        ), "IoSelect requires S1.Error == S2.Error"
         op = Self.OpState[R](receiver^)
         op.init_branches(self._s1^, self._s2^)
 
@@ -1274,25 +1266,24 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
     """
 
     var _header: IntrusiveOpHeader
-    var _timer: TimerNode
-    var _stop_cb: StopCallbackNode
-    var _stop_token: StopToken
-    var _delay_ns: UInt64
     var _recv: MaybeUninit[Self.R]
+    var _timer: TimerNode
+    var _delay_ns: UInt64
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _done: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
+    @inline(.always)
     def __init__(out self, delay_ns: UInt64, var recv: Self.R):
         self._header = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
-        self._timer = TimerNode()
-        self._stop_cb = StopCallbackNode()
-        self._stop_token = StopToken()
-        self._delay_ns = delay_ns
         self._recv = MaybeUninit[Self.R](recv^)
+        self._timer = TimerNode()
+        self._delay_ns = delay_ns
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
         self._has_recv = True
         self._done = False
-        self._pin = None
 
     @staticmethod
     def _on_timer(
@@ -1307,16 +1298,11 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
         sp[]._done = True
         sp[]._header.state = OpStateCode.DONE
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if sp[]._stop_cb.registered:
-                sp[]._stop_token.unregister_callback(
-                    Pointer(to=sp[]._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            sp[]._stop_slot.unregister_if_registered()
         if sp[]._has_recv:
             sp[]._has_recv = False
             var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
-            r^.set_value(worker, None)
+            r^.set_value(worker, NoneType())
 
     @staticmethod
     def _on_stop(
@@ -1335,61 +1321,50 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
             var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
             r^.set_stopped(worker)
 
+    @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        # Escape whole `self` (not sub-field `_header`) so LLVM SROA never splits
+        # and dead-store-eliminates fields past offset 32.
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._has_recv:
+            if self_ptr[]._has_recv:
                 var tok = (
-                    self._recv.unsafe_ptr()
+                    self_ptr[]
+                    ._recv.unsafe_ptr()
                     .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
                     .get_stop_token()
                 )
                 if tok.stop_possible():
                     if tok.stop_requested():
-                        self._done = True
-                        self._header.state = OpStateCode.DONE
-                        self._has_recv = False
-                        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+                        self_ptr[]._done = True
+                        self_ptr[]._header.state = OpStateCode.DONE
+                        self_ptr[]._has_recv = False
+                        var r = (
+                            self_ptr[]._recv.unsafe_ptr().unsafe_take_pointee()
+                        )
                         r^.set_stopped(worker)
                         return
-                    self._stop_token = tok.copy()
-                    self._stop_cb.reset(
+                    self_ptr[]._stop_slot.arm(
+                        tok^,
                         Self._on_stop,
-                        Pointer(to=self)
-                        .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        self_ptr.unsafe_bitcast[NoneType](),
                     )
-        self._header.reset(OpKind.TIMEOUT, Self._on_timer)
-        self._header.state = OpStateCode.SUBMITTED
-        var hdr_ptr = Pointer(to=self._header).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var t_ptr = Pointer(to=self._timer).unsafe_origin_cast[
+        self_ptr[]._header.reset(OpKind.TIMEOUT, Self._on_timer)
+        self_ptr[]._header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        var t_ptr = Pointer(to=self_ptr[]._timer).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         t_ptr[].header = Optional(hdr_ptr)
-        worker.schedule_timer(t_ptr, self._delay_ns)
+        worker.schedule_timer(t_ptr, self_ptr[]._delay_ns)
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if not self._done and self._stop_token.stop_possible():
-                _ = self._stop_token.register_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                )
+            if not self_ptr[]._done:
+                _ = self_ptr[]._stop_slot.register(worker)
 
+    @inline(.always)
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if self._stop_cb.registered:
-                self._stop_token.unregister_callback(
-                    Pointer(to=self._stop_cb).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
+            self._stop_slot.unregister_if_registered()
         if self._has_recv:
             self._recv.unsafe_ptr().unsafe_deinit_pointee()
         self._recv^.unsafe_forget()
@@ -1510,9 +1485,11 @@ struct WithTimeoutOp[S: Sender, R: Receiver](
     var _timer_done: Bool
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(out self, delay_ns: UInt64, var recv: Self.R):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "WithTimeout requires S.Error == IoError"
         self._inner_op = PinnedSlot[
             Self.S.OpState[_WithTimeoutInnerRecv[Self.S, Self.R]]
         ]()
@@ -1528,7 +1505,6 @@ struct WithTimeoutOp[S: Sender, R: Receiver](
         self._timer_done = False
         self._recv = MaybeUninit[Self.R](recv^)
         self._has_recv = True
-        self._pin = None
 
     def init_inner(mut self, var sender: Self.S):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1556,16 +1532,14 @@ struct WithTimeoutOp[S: Sender, R: Receiver](
         return self._stop_src.token()
 
     def start(mut self, mut worker: WorkerHandle):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
         self._timer_box.hdr.reset(OpKind.TIMEOUT, _with_timeout_timer_cb)
         self._timer_box.hdr.state = OpStateCode.SUBMITTED
-        var hdr_ptr = Pointer(to=self._timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        # Escape whole `_timer_box` (offset 0 is `hdr`) so LLVM SROA cannot split it.
+        var hdr_ptr = (
+            Pointer(to=self._timer_box)
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_bitcast[IntrusiveOpHeader]()
+        )
         var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -1575,6 +1549,9 @@ struct WithTimeoutOp[S: Sender, R: Receiver](
             self._inner_op.unsafe_assume_init().start(worker)
 
     def _try_complete(mut self, mut worker: WorkerHandle):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "WithTimeout requires S.Error == IoError"
         if not self._inner_done or not self._timer_done or not self._has_recv:
             return
         self._has_recv = False
@@ -1585,8 +1562,10 @@ struct WithTimeoutOp[S: Sender, R: Receiver](
             var v = self._val.unsafe_ptr().unsafe_take_pointee()
             r^.set_value(worker, v^)
         elif out_code == 2:
-            var e = self._err.unsafe_ptr().unsafe_take_pointee()
-            r^.set_error(worker, e^)
+            var e = rebind_var[IoError](
+                self._err.unsafe_ptr().unsafe_take_pointee()
+            )
+            r^.set_error(worker, e)
         elif out_code == 3:
             r^.set_stopped(worker)
         else:
@@ -1689,11 +1668,17 @@ struct WithTimeout[S: Sender](Sender) where conforms_to(
     var _delay_ns: UInt64
 
     def __init__(out self, var sender: Self.S, delay_ns: UInt64):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "WithTimeout requires S.Error == IoError"
         self._sender = sender^
         self._delay_ns = delay_ns
 
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "WithTimeout requires S.Error == IoError"
         op = Self.OpState[R](self._delay_ns, receiver^)
         op.init_inner(self._sender^)

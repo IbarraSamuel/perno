@@ -3,12 +3,14 @@
 from std.atomic import Atomic, Ordering, fence
 from std.collections import Array, List
 from std.builtin.rebind import downcast
+from std.ffi import external_call
 from std.memory import (
     Allocation,
     ImmOpaquePointer,
     Layout,
     MutOpaquePointer,
     MutPointer,
+    OwnedPointer,
     Pointer,
     alloc,
     dealloc,
@@ -33,6 +35,7 @@ from perno.core.header import (
     TimerNode,
     WorkerHandle,
 )
+from perno.core.stop import StopCallbackNode, StopSource
 from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
 from perno.core.waker import (
     DoorbellHandle,
@@ -2855,6 +2858,335 @@ def test_park_state_enum_like_and_doorbell_guard() raises:
     var db2 = shard.doorbell()
     assert_equal(Int(db1.park_state), Int(db2.park_state))
     _ = shard^
+
+
+struct _R2BarrierState(Defaultable, not Movable):
+    var entered: Atomic[Int]
+    var release: Atomic[Int]
+    var completed: Atomic[Int]
+
+    def __init__(out self):
+        self.entered = Atomic[Int](0)
+        self.release = Atomic[Int](0)
+        self.completed = Atomic[Int](0)
+
+
+struct _R2BurstTask(Defaultable, not Movable):
+    var op: IntrusiveOpHeader
+    var state: Optional[MutPointer[_R2BarrierState, MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.op = IntrusiveOpHeader()
+        self.state = None
+
+
+def _r2_barrier_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut wh: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var t = hdr.unsafe_bitcast[_R2BurstTask]()
+    if case .some(st) = t[].state:
+        st[].entered.store[ordering=.release](1)
+        while st[].release.load[ordering=.acquire]() == 0:
+            pass
+
+
+def _r2_count_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut wh: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var t = hdr.unsafe_bitcast[_R2BurstTask]()
+    if case .some(st) = t[].state:
+        _ = st[].completed.fetch_add[ordering=.release](1)
+
+
+def test_runtime_mpsc_65_tasks_no_park_deadlock_r2_edge_02() raises:
+    """R2-EDGE-02 regression: bursting `COOP_BUDGET + 1` (65) tasks via public
+    `Runtime.submit_local_task(0, ...)` must drain all tasks without stranding
+    task #65 when Shard 0 parks in `kevent64`."""
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 1
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = False
+    var rt = Runtime[P](cfg)
+    rt.start()
+
+    def _mk_bs() -> _R2BarrierState:
+        return _R2BarrierState()
+
+    def _mk_bt() -> _R2BurstTask:
+        return _R2BurstTask()
+
+    var bs_box = OwnedPointer[_R2BarrierState](init_with=_mk_bs)
+    var bs = (
+        bs_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var barrier_box = OwnedPointer[_R2BurstTask](init_with=_mk_bt)
+    var barrier = (
+        barrier_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    barrier[].state = Optional(bs)
+    barrier[].op.reset(OpKind.TASK, _r2_barrier_cb)
+
+    try:
+        rt.submit_local_task(
+            0, Pointer(to=barrier[].op).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        while bs[].entered.load[ordering=.acquire]() == 0:
+            sleep(0.001)
+
+        comptime N = COOP_BUDGET  # 1 barrier + 64 tasks = 65 > COOP_BUDGET(64)
+        var tasks = List[OwnedPointer[_R2BurstTask]](capacity=N)
+        for _ in range(N):
+            var tb = OwnedPointer[_R2BurstTask](init_with=_mk_bt)
+            var tp = (
+                tb.ptr()
+                .unsafe_mut_cast[True]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            tp[].state = Optional(bs)
+            tp[].op.reset(OpKind.TASK, _r2_count_cb)
+            rt.submit_local_task(
+                0, Pointer(to=tp[].op).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            tasks.append(tb^)
+
+        bs[].release.store[ordering=.release](1)
+        for _ in range(500):
+            if bs[].completed.load[ordering=.acquire]() == N:
+                break
+            sleep(0.001)
+        assert_equal(
+            bs[].completed.load[ordering=.acquire](),
+            N,
+            "65th task stranded in parked shard MPSC inbox (R2-EDGE-02)",
+        )
+        rt.shutdown()
+        _ = tasks^
+    finally:
+        rt.shutdown()
+    _ = barrier_box^
+    _ = bs_box^
+    _ = rt^
+
+
+def _r2_current_tid() -> UInt64:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_self", UInt64]()
+    return UInt64(1)
+
+
+struct _R2StopRaceState(Defaultable, not Movable):
+    var shard_tid: Atomic[UInt64]
+    var stop_cb_tid: Atomic[UInt64]
+    var stop_calls: Atomic[Int]
+    var stop_node: StopCallbackNode
+    var ready: Atomic[Int]
+
+    def __init__(out self):
+        self.shard_tid = Atomic[UInt64](0)
+        self.stop_cb_tid = Atomic[UInt64](0)
+        self.stop_calls = Atomic[Int](0)
+        self.stop_node = StopCallbackNode()
+        self.ready = Atomic[Int](0)
+
+
+def _r2_stop_tid_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut wh: WorkerHandle
+):
+    var st = ctx.unsafe_bitcast[_R2StopRaceState]()
+    st[].stop_cb_tid.store[ordering=.release](_r2_current_tid())
+    _ = st[].stop_calls.fetch_add[ordering=.release](1)
+
+
+struct _R2TidTask(Defaultable, not Movable):
+    var op: IntrusiveOpHeader
+    var st: Optional[MutPointer[_R2StopRaceState, MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.op = IntrusiveOpHeader()
+        self.st = None
+
+
+def _r2_record_shard_tid_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut wh: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var t = hdr.unsafe_bitcast[_R2TidTask]()
+    if case .some(st) = t[].st:
+        st[].shard_tid.store[ordering=.release](_r2_current_tid())
+        st[].ready.store[ordering=.release](1)
+
+
+def test_runtime_shutdown_stop_source_runs_on_shard0_r2_edge_15() raises:
+    """R2-EDGE-15 regression: `Runtime.shutdown()` must execute registered
+    `StopSource` callbacks on Shard 0's own worker thread when started (zero
+    cross-thread race on Shard 0), and cleanly on caller thread when unstarted.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 1
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = False
+    var rt = Runtime[P](cfg)
+    rt.start()
+
+    def _mk_st() -> _R2StopRaceState:
+        return _R2StopRaceState()
+
+    def _mk_tt() -> _R2TidTask:
+        return _R2TidTask()
+
+    def _mk_ss() -> StopSource:
+        return StopSource()
+
+    var st_box = OwnedPointer[_R2StopRaceState](init_with=_mk_st)
+    var st = (
+        st_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var task_box = OwnedPointer[_R2TidTask](init_with=_mk_tt)
+    var task = (
+        task_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    task[].st = Optional(st)
+    task[].op.reset(OpKind.TASK, _r2_record_shard_tid_cb)
+    rt.submit_local_task(
+        0, Pointer(to=task[].op).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    while st[].ready.load[ordering=.acquire]() == 0:
+        sleep(0.001)
+
+    var caller_tid = _r2_current_tid()
+    var shard0_tid = st[].shard_tid.load[ordering=.acquire]()
+
+    var ss_box = OwnedPointer[StopSource](init_with=_mk_ss)
+    var ss = (
+        ss_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var dummy_now: UInt64 = 0
+    var wh_dummy = WorkerHandle.standalone(
+        Pointer(to=dummy_now).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(0),
+    )
+    st[].stop_node.callback = _r2_stop_tid_cb
+    st[].stop_node.ctx = st.unsafe_bitcast[NoneType]()
+    _ = (
+        ss[]
+        .token()
+        .register_callback(
+            Pointer(to=st[].stop_node).unsafe_origin_cast[MutUntrackedOrigin](),
+            wh_dummy,
+        )
+    )
+    rt.register_stop_source(ss)
+    rt.shutdown()
+
+    assert_equal(st[].stop_calls.load[ordering=.acquire](), 1)
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var cb_tid = st[].stop_cb_tid.load[ordering=.acquire]()
+        assert_equal(
+            cb_tid,
+            shard0_tid,
+            "StopSource callback must run on Shard 0 thread during shutdown",
+        )
+        assert_true(cb_tid != caller_tid)
+
+    # Also verify unstarted shutdown triggers StopSource cleanly on caller thread
+    var rt2 = Runtime[P](cfg)
+    var st2_box = OwnedPointer[_R2StopRaceState](init_with=_mk_st)
+    var st2 = (
+        st2_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var ss2_box = OwnedPointer[StopSource](init_with=_mk_ss)
+    var ss2 = (
+        ss2_box.ptr()
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    st2[].stop_node.callback = _r2_stop_tid_cb
+    st2[].stop_node.ctx = st2.unsafe_bitcast[NoneType]()
+    _ = (
+        ss2[]
+        .token()
+        .register_callback(
+            Pointer(to=st2[].stop_node).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ](),
+            wh_dummy,
+        )
+    )
+    rt2.register_stop_source(ss2)
+    rt2.shutdown()
+    assert_equal(st2[].stop_calls.load[ordering=.acquire](), 1)
+    assert_equal(st2[].stop_cb_tid.load[ordering=.acquire](), caller_tid)
+
+    _ = dummy_now
+    _ = ss2_box^
+    _ = st2_box^
+    _ = rt2^
+    _ = ss_box^
+    _ = task_box^
+    _ = st_box^
+    _ = rt^
+
+
+def test_runtime_compute_adaptive_wait_r2_perf_03() raises:
+    """R2-PERF-03 regression: short `Runtime.compute()` calls must complete via
+    adaptive spin without hitting the ~38 us `nanosleep(20us)` cliff."""
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    var cfg = RuntimeConfig()
+    cfg.num_p_shards = 2
+    cfg.num_e_workers = 0
+    cfg.enable_heartbeat = False
+    var rt = Runtime[P](cfg)
+    rt.start()
+    try:
+
+        def _tiny(mut ctx: ComputeCtx) -> Int64:
+            var s: Int64 = 0
+            for i in range(64):
+                s += Int64(i)
+            return s
+
+        # Warmup
+        assert_equal(rt.compute(_tiny), Int64(64 * 63 // 2))
+        var clock = CalibratedClock()
+        var t0 = clock.now_raw()
+        var acc: Int64 = 0
+        for _ in range(25):
+            acc += rt.compute(_tiny)
+        var avg_ns = clock.elapsed_ns(t0, clock.now_raw()) // UInt64(25)
+        assert_equal(acc, Int64(25 * (64 * 63 // 2)))
+        comptime if OptimizationLevel.level >= 2:
+            assert_true(
+                avg_ns < UInt64(25_000),
+                String(
+                    t"R2-PERF-03 regression: short Runtime.compute avg_ns="
+                    t"{avg_ns} >= 25000 ns (hit sleep cliff!)"
+                ),
+            )
+    finally:
+        rt.shutdown()
+    _ = rt^
 
 
 def main() raises:

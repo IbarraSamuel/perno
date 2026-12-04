@@ -6,7 +6,7 @@ Locked Decision 5 (LD-5):
 """
 
 from std.atomic import Atomic
-from std.builtin.rebind import downcast
+from std.builtin.rebind import downcast, rebind_var
 from std.collections import List
 from std.ffi import c_int, c_size_t, c_uint, external_call
 from std.memory import (
@@ -35,6 +35,12 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.linear import BufLease
+from perno.core.stop import (
+    StopAwareSender,
+    StopSource,
+    StopToken,
+    StopTokenProvider,
+)
 from perno.core.traits import BufferRecycler, OperationState, Receiver, Sender
 from perno.core.waker import WaitNode
 from perno.proactor.linux_epoll import EpollProactor
@@ -256,22 +262,24 @@ struct _WaitOpReceiver[V: Movable, E: Movable & Deinitable](Receiver):
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
-        var typed = (
-            Pointer(to=value).unsafe_bitcast[Self.V]().unsafe_take_pointee()
-        )
-        forget_deinit(value^)
-        self.state[].value.unsafe_ptr().unsafe_write(typed^)
+        comptime if Self.V == NoneType and T == type_of(None):
+            forget_deinit(value^)
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](NoneType())
+            )
+        else:
+            comptime assert T == Self.V, "WaitOpReceiver value type mismatch"
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](value^)
+            )
         self.state[].has_value = True
         self.state[].wait_node.notify_done(worker, Int64(0), Int32(0))
 
     def set_error[
         ErrT: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: ErrT):
-        var typed = (
-            Pointer(to=err).unsafe_bitcast[Self.E]().unsafe_take_pointee()
-        )
-        forget_deinit(err^)
-        self.state[].err.unsafe_ptr().unsafe_write(typed^)
+        comptime assert ErrT == Self.E, "WaitOpReceiver error type mismatch"
+        self.state[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
         self.state[].has_err = True
         self.state[].wait_node.notify_done(worker, Int64(0), Int32(-1))
 
@@ -280,6 +288,67 @@ struct _WaitOpReceiver[V: Movable, E: Movable & Deinitable](Receiver):
         self.state[].wait_node.notify_done(
             worker, Int64(0), IoError.STOPPED.code
         )
+
+
+struct _EagerWaitOpReceiver[V: Movable, E: Movable & Deinitable](
+    Receiver, StopTokenProvider
+):
+    """Receiver for `EagerIo.async_op` supplying a pre-stopped `StopToken`.
+
+    Pure synchronous senders (`Just`, `Then(Just, ...)`, `JustError`) ignore
+    the token and complete inline, while any nested `StopAwareSender` observes
+    `stop_requested() == True` before touching a proactor or timer wheel and
+    completes cleanly with `set_stopped` (preventing stack UAF on unwind).
+    """
+
+    var state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin]
+    var stop_token: StopToken
+
+    def __init__(
+        out self,
+        state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin],
+        stop_token: StopToken,
+    ):
+        self.state = state
+        self.stop_token = stop_token.copy()
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        comptime if Self.V == NoneType and T == type_of(None):
+            forget_deinit(value^)
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](NoneType())
+            )
+        else:
+            comptime assert (
+                T == Self.V
+            ), "EagerWaitOpReceiver value type mismatch"
+            self.state[].value.unsafe_ptr().unsafe_write(
+                rebind_var[Self.V](value^)
+            )
+        self.state[].has_value = True
+        self.state[].wait_node.notify_done(worker, Int64(0), Int32(0))
+
+    def set_error[
+        ErrT: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: ErrT):
+        comptime assert (
+            ErrT == Self.E
+        ), "EagerWaitOpReceiver error type mismatch"
+        self.state[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
+        self.state[].has_err = True
+        self.state[].wait_node.notify_done(worker, Int64(0), Int32(-1))
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.state[].stopped = True
+        self.state[].wait_node.notify_done(
+            worker, Int64(0), IoError.STOPPED.code
+        )
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        return self.stop_token.copy()
 
 
 # ===-----------------------------------------------------------------------===#
@@ -372,20 +441,28 @@ struct EagerIo(Io, not Movable):
         return False
 
     def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
+        comptime if conforms_to(S, StopAwareSender):
+            raise IoError.CONCURRENCY_UNAVAILABLE
         self._ensure_pinned()
+        var stop_src = StopSource()
+        _ = stop_src.request_stop(self._wh)
         var state = _WaitOpState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
-        var op = sender^.connect(_WaitOpReceiver[S.Value, S.Error](state_ptr))
+        var op = sender^.connect(
+            _EagerWaitOpReceiver[S.Value, S.Error](state_ptr, stop_src.token())
+        )
         op.start(self._wh)
-        if not state.wait_node.is_done():
+        if not state.wait_node.is_done() or state.stopped:
             _ = op
             _ = state
+            _ = stop_src
             raise IoError.CONCURRENCY_UNAVAILABLE
         var res = state.take_or_raise()
         _ = op
         _ = state
+        _ = stop_src
         return res^
 
     def async_run[F: def(mut Self) -> None](mut self, var f: F):

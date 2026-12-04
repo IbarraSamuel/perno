@@ -136,13 +136,18 @@ struct FdSlot(Copyable, Defaultable, Movable):
     var read_armed: Bool
     var write_armed: Bool
     var connect_pending: Bool
-    var read_avail_hint: Int64
+    var peer_eof: Bool
+    var gen: UInt32
+    var read_avail_hint: Int32
     var read_waiter: PendingIo
     var write_waiter: PendingIo
     var extra_read_waiters: List[PendingIo]
     var extra_write_waiters: List[PendingIo]
 
     def __init__(out self):
+        comptime assert (
+            size_of[Self]() == 128
+        ), "FdSlot must fit in one 128-byte Apple Silicon cache line"
         self.active = False
         self.is_listener = False
         self.read_ready = False
@@ -150,6 +155,8 @@ struct FdSlot(Copyable, Defaultable, Movable):
         self.read_armed = False
         self.write_armed = False
         self.connect_pending = False
+        self.peer_eof = False
+        self.gen = 0
         self.read_avail_hint = -1
         self.read_waiter = PendingIo()
         self.write_waiter = PendingIo()
@@ -165,6 +172,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
         self.read_armed = False
         self.write_armed = False
         self.connect_pending = False
+        self.peer_eof = False
         self.read_avail_hint = -1
         self.read_waiter.op = None
         self.write_waiter.op = None
@@ -180,6 +188,8 @@ struct FdSlot(Copyable, Defaultable, Movable):
         self.read_armed = False
         self.write_armed = False
         self.connect_pending = False
+        self.peer_eof = False
+        self.gen += 1
         self.read_avail_hint = -1
         self.read_waiter.op = None
         self.write_waiter.op = None
@@ -201,6 +211,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
         else:
             self.extra_read_waiters.append(item^)
 
+    @inline(.never)
     def push_read_waiter_front(mut self, var item: PendingIo):
         if not self.read_waiter.is_present():
             self.read_waiter = item^
@@ -218,6 +229,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
             self._pop_extra_read_waiter()
         return out^
 
+    @inline(.never)
     def _pop_extra_read_waiter(mut self):
         self.read_waiter = self.extra_read_waiters[0].copy()
         for i in range(1, len(self.extra_read_waiters)):
@@ -231,6 +243,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
         else:
             self.extra_write_waiters.append(item^)
 
+    @inline(.never)
     def push_write_waiter_front(mut self, var item: PendingIo):
         if not self.write_waiter.is_present():
             self.write_waiter = item^
@@ -248,16 +261,25 @@ struct FdSlot(Copyable, Defaultable, Movable):
             self._pop_extra_write_waiter()
         return out^
 
+    @inline(.never)
     def _pop_extra_write_waiter(mut self):
         self.write_waiter = self.extra_write_waiters[0].copy()
         for i in range(1, len(self.extra_write_waiters)):
             self.extra_write_waiters[i - 1] = self.extra_write_waiters[i].copy()
         _ = self.extra_write_waiters.pop()
 
-    def cancel_op(mut self, target_addr: UInt) -> Bool:
+    def cancel_op(
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut canceled_ops: IntrusiveOpQueue,
+    ) -> Bool:
+        var target_addr = UInt(Int(target_op))
         if case .some(rop) = self.read_waiter.op:
             if UInt(Int(rop)) == target_addr:
                 _ = self.pop_read_waiter()
+                target_op[].res = IoError.CANCELED.code
+                target_op[].flags = 0
+                canceled_ops.push_back(target_op)
                 return True
         for i in range(len(self.extra_read_waiters)):
             if case .some(rop) = self.extra_read_waiters[i].op:
@@ -267,21 +289,44 @@ struct FdSlot(Copyable, Defaultable, Movable):
                             j - 1
                         ] = self.extra_read_waiters[j].copy()
                     _ = self.extra_read_waiters.pop()
+                    target_op[].res = IoError.CANCELED.code
+                    target_op[].flags = 0
+                    canceled_ops.push_back(target_op)
                     return True
         if case .some(wop) = self.write_waiter.op:
             if UInt(Int(wop)) == target_addr:
-                _ = self.pop_write_waiter()
-                if not self.has_write_waiter():
+                var popped = self.pop_write_waiter()
+                target_op[].res = IoError.CANCELED.code
+                target_op[].flags = 0
+                canceled_ops.push_back(target_op)
+                if popped.op_kind == OpKind.CONNECT:
+                    self.connect_pending = False
+                    # Fail/drain any write_waiters (e.g., SEND) queued behind
+                    # the canceled CONNECT with ECANCELED instead of leaving
+                    # connect_pending=True (silent data loss) or stranding them.
+                    while self.has_write_waiter():
+                        var queued = self.pop_write_waiter()
+                        if case .some(qop) = queued.op:
+                            qop[].res = IoError.CANCELED.code
+                            qop[].flags = 0
+                            canceled_ops.push_back(qop)
+                elif not self.has_write_waiter():
                     self.connect_pending = False
                 return True
         for i in range(len(self.extra_write_waiters)):
             if case .some(wop) = self.extra_write_waiters[i].op:
                 if UInt(Int(wop)) == target_addr:
+                    var kind = self.extra_write_waiters[i].op_kind
                     for j in range(i + 1, len(self.extra_write_waiters)):
                         self.extra_write_waiters[
                             j - 1
                         ] = self.extra_write_waiters[j].copy()
                     _ = self.extra_write_waiters.pop()
+                    if kind == OpKind.CONNECT:
+                        self.connect_pending = False
+                    target_op[].res = IoError.CANCELED.code
+                    target_op[].flags = 0
+                    canceled_ops.push_back(target_op)
                     return True
         return False
 
@@ -299,6 +344,7 @@ struct FdTable(not Movable):
             self._slots.append(FdSlot())
         self._active_fds = List[Int32](capacity=64)
 
+    @inline(.never)
     def _grow_to(mut self, min_len: Int):
         var cur = len(self._slots)
         if cur >= min_len:
@@ -316,9 +362,11 @@ struct FdTable(not Movable):
         var idx = Int(fd)
         if idx >= len(self._slots):
             self._grow_to(idx + 1)
-        var ptr = Pointer(to=self._slots[idx]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var ptr = (
+            self._slots.unsafe_ptr()
+            .unsafe_offset(idx)
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         if not ptr[].active:
             ptr[].activate(is_listener)
             self._active_fds.append(fd)
@@ -331,21 +379,42 @@ struct FdTable(not Movable):
         mut self, fd: Int32
     ) -> Optional[MutPointer[FdSlot, MutUntrackedOrigin]]:
         var idx = Int(fd)
-        if idx < 0 or idx >= len(self._slots):
+        if UInt(idx) >= UInt(len(self._slots)):
             return None
-        var ptr = Pointer(to=self._slots[idx]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+        var ptr = (
+            self._slots.unsafe_ptr()
+            .unsafe_offset(idx)
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         if not ptr[].active:
             return None
         return ptr
 
+    @inline(.always)
+    def slot_gen(self, fd: Int32) -> UInt32:
+        var idx = Int(fd)
+        if UInt(idx) < UInt(len(self._slots)):
+            return self._slots.unsafe_ptr().unsafe_offset(idx)[].gen
+        return 0
+
+    @inline(.always)
+    def is_stale_event(self, fd: Int32, ev_gen: UInt32) -> Bool:
+        var idx = Int(fd)
+        if UInt(idx) >= UInt(len(self._slots)):
+            return True
+        var ptr = self._slots.unsafe_ptr().unsafe_offset(idx)
+        return not ptr[].active or ptr[].gen != ev_gen
+
     def reset_fd(mut self, fd: Int32):
         var idx = Int(fd)
-        if idx < 0 or idx >= len(self._slots):
+        if idx < 0:
             return
-        if self._slots[idx].active:
-            self._slots[idx].reset()
+        if idx >= len(self._slots):
+            self._grow_to(idx + 1)
+        var ptr = self._slots.unsafe_ptr().unsafe_offset(idx)
+        var was_active = ptr[].active
+        ptr[].reset()
+        if was_active:
             for i in range(len(self._active_fds)):
                 if self._active_fds[i] == fd:
                     var last = len(self._active_fds) - 1
@@ -355,14 +424,17 @@ struct FdTable(not Movable):
                     break
 
     def cancel_op(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut canceled_ops: IntrusiveOpQueue,
     ) -> Bool:
-        var target_addr = UInt(Int(target_op))
         for i in range(len(self._active_fds)):
             var idx = Int(self._active_fds[i])
-            if idx >= 0 and idx < len(self._slots) and self._slots[idx].active:
-                if self._slots[idx].cancel_op(target_addr):
-                    return True
+            if idx >= 0 and idx < len(self._slots):
+                var ptr = self._slots.unsafe_ptr().unsafe_offset(idx)
+                if ptr[].active:
+                    if ptr[].cancel_op(target_op, canceled_ops):
+                        return True
         return False
 
 
@@ -1098,17 +1170,30 @@ struct ReadinessAdapter(Deinitable, not Movable):
         if slot[].read_ready and not slot[].has_read_waiter():
             while True:
                 var n = recv(fd, buf.unsafe_bitcast[NoneType](), length, 0)
-                if n >= 0:
+                if n > 0:
                     self.inline_read_completions += 1
                     if n < length:
-                        slot[].read_ready = False
-                        slot[].read_avail_hint = -1
-                    elif length > 0 and slot[].read_avail_hint >= 0:
-                        slot[].read_avail_hint -= Int64(n)
-                        if slot[].read_avail_hint <= 0:
+                        if not slot[].peer_eof:
                             slot[].read_ready = False
                             slot[].read_avail_hint = -1
+                    elif length > 0 and slot[].read_avail_hint >= 0:
+                        var rem = Int64(slot[].read_avail_hint) - Int64(n)
+                        if rem <= 0:
+                            if not slot[].peer_eof:
+                                slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                        else:
+                            slot[].read_avail_hint = Int32(rem)
                     run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                if n == 0:
+                    self.inline_read_completions += 1
+                    if length > 0:
+                        slot[].peer_eof = True
+                    elif not slot[].peer_eof:
+                        slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    run_or_defer(worker, op, Int32(0), 0)
                     return ReadinessArmMask.NONE.bits
                 var err = IoError.from_errno(errno_val())
                 if err == IoError.INTR:
@@ -1165,13 +1250,17 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 if n > 0:
                     self.inline_read_completions += 1
                     if n < READINESS_BUF_SIZE:
-                        slot[].read_ready = False
-                        slot[].read_avail_hint = -1
-                    elif slot[].read_avail_hint >= 0:
-                        slot[].read_avail_hint -= Int64(n)
-                        if slot[].read_avail_hint <= 0:
+                        if not slot[].peer_eof:
                             slot[].read_ready = False
                             slot[].read_avail_hint = -1
+                    elif slot[].read_avail_hint >= 0:
+                        var rem = Int64(slot[].read_avail_hint) - Int64(n)
+                        if rem <= 0:
+                            if not slot[].peer_eof:
+                                slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                        else:
+                            slot[].read_avail_hint = Int32(rem)
                     var b = Int(bid) % READINESS_BUF_COUNT
                     self.active_leases[b] += 1
                     self.allocated_slabs += 1
@@ -1182,7 +1271,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     return ReadinessArmMask.NONE.bits
                 if n == 0:
                     self._release_bid_to_free_stack(bid)
-                    slot[].read_ready = False
+                    slot[].peer_eof = True
                     slot[].read_avail_hint = -1
                     run_or_defer(worker, op, 0, 0)
                     return ReadinessArmMask.NONE.bits
@@ -1379,10 +1468,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
             or target_op[].state == OpStateCode.INIT
         ):
             return
-        if self.fd_table.cancel_op(target_op):
-            target_op[].res = IoError.CANCELED.code
-            target_op[].flags = 0
-            self._canceled_ops.push_back(target_op)
+        _ = self.fd_table.cancel_op(target_op, self._canceled_ops)
 
     # ===-------------------------------------------------------------------===#
     # Completion Harvesting & Readiness Event Dispatch
@@ -1427,6 +1513,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
         has_error: Bool,
         mut worker: WorkerHandle,
         read_avail_hint: Int64 = -1,
+        has_eof: Bool = False,
     ) -> Int:
         """Processes a readiness notification for `fd`, draining parked waiters.
         """
@@ -1434,12 +1521,20 @@ struct ReadinessAdapter(Deinitable, not Movable):
         guard case .some(init_slot) = slot_opt else:
             return 0
 
+        var init_gen = init_slot[].gen
         var dispatched = 0
 
         if can_read or has_error:
             init_slot[].read_ready = True
-            if not has_error and not init_slot[].is_listener:
-                init_slot[].read_avail_hint = read_avail_hint
+            if has_eof:
+                init_slot[].peer_eof = True
+            if not has_error and not has_eof and not init_slot[].is_listener:
+                if read_avail_hint > Int64(Int32.max):
+                    init_slot[].read_avail_hint = Int32.max
+                elif read_avail_hint >= 0:
+                    init_slot[].read_avail_hint = Int32(read_avail_hint)
+                else:
+                    init_slot[].read_avail_hint = -1
             else:
                 init_slot[].read_avail_hint = -1
             var slot = init_slot
@@ -1448,6 +1543,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 if not first_read_iter:
                     var cur_opt = self.fd_table.get_slot(fd)
                     guard case .some(cur_slot) = cur_opt else:
+                        break
+                    if cur_slot[].gen != init_gen:
                         break
                     slot = cur_slot
                 first_read_iter = False
@@ -1462,21 +1559,37 @@ struct ReadinessAdapter(Deinitable, not Movable):
                         var keep_reading = True
                         while True:
                             var n = recv(fd, mbuf, item.length, 0)
-                            if n >= 0:
+                            if n > 0:
                                 if n < item.length:
-                                    slot[].read_ready = False
-                                    slot[].read_avail_hint = -1
-                                    keep_reading = False
+                                    if not slot[].peer_eof:
+                                        slot[].read_ready = False
+                                        slot[].read_avail_hint = -1
+                                        keep_reading = False
                                 elif (
                                     item.length > 0
                                     and slot[].read_avail_hint >= 0
                                 ):
-                                    slot[].read_avail_hint -= Int64(n)
-                                    if slot[].read_avail_hint <= 0:
-                                        slot[].read_ready = False
+                                    var rem = Int64(
+                                        slot[].read_avail_hint
+                                    ) - Int64(n)
+                                    if rem <= 0:
+                                        if not slot[].peer_eof:
+                                            slot[].read_ready = False
+                                            keep_reading = False
                                         slot[].read_avail_hint = -1
-                                        keep_reading = False
+                                    else:
+                                        slot[].read_avail_hint = Int32(rem)
                                 run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            if n == 0:
+                                if item.length > 0:
+                                    slot[].peer_eof = True
+                                elif not slot[].peer_eof:
+                                    slot[].read_ready = False
+                                    keep_reading = False
+                                slot[].read_avail_hint = -1
+                                run_or_defer(worker, op, Int32(0), 0)
                                 dispatched += 1
                                 break
                             var err = IoError.from_errno(errno_val())
@@ -1516,15 +1629,21 @@ struct ReadinessAdapter(Deinitable, not Movable):
                         )
                         if n > 0:
                             if n < READINESS_BUF_SIZE:
-                                slot[].read_ready = False
-                                slot[].read_avail_hint = -1
-                                keep_reading = False
-                            elif slot[].read_avail_hint >= 0:
-                                slot[].read_avail_hint -= Int64(n)
-                                if slot[].read_avail_hint <= 0:
+                                if not slot[].peer_eof:
                                     slot[].read_ready = False
                                     slot[].read_avail_hint = -1
                                     keep_reading = False
+                            elif slot[].read_avail_hint >= 0:
+                                var rem = Int64(slot[].read_avail_hint) - Int64(
+                                    n
+                                )
+                                if rem <= 0:
+                                    if not slot[].peer_eof:
+                                        slot[].read_ready = False
+                                        keep_reading = False
+                                    slot[].read_avail_hint = -1
+                                else:
+                                    slot[].read_avail_hint = Int32(rem)
                             var b = Int(bid) % READINESS_BUF_COUNT
                             self.active_leases[b] += 1
                             self.allocated_slabs += 1
@@ -1536,9 +1655,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                             break
                         if n == 0:
                             self._release_bid_to_free_stack(bid)
-                            slot[].read_ready = False
+                            slot[].peer_eof = True
                             slot[].read_avail_hint = -1
-                            keep_reading = False
                             run_or_defer(worker, op, 0, 0)
                             dispatched += 1
                             break
@@ -1567,7 +1685,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                         if cfd >= 0:
                             self._configure_accepted_fd(Int32(cfd))
                             if case .some(lslot) = self.fd_table.get_slot(fd):
-                                lslot[].read_ready = True
+                                if lslot[].gen == init_gen:
+                                    lslot[].read_ready = True
                             run_or_defer(worker, op, Int32(cfd), 0)
                             dispatched += 1
                             break
@@ -1589,7 +1708,13 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
         if can_write or has_error:
             if case .some(slot) = self.fd_table.get_slot(fd):
-                if slot[].connect_pending and slot[].has_write_waiter():
+                if slot[].gen != init_gen:
+                    return dispatched
+                if (
+                    slot[].connect_pending
+                    and slot[].has_write_waiter()
+                    and slot[].write_waiter.op_kind == OpKind.CONNECT
+                ):
                     var item = slot[].pop_write_waiter()
                     slot[].connect_pending = False
                     var so_err: c_int = 0
@@ -1623,6 +1748,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                             var fslot_opt = self.fd_table.get_slot(fd)
                             guard case .some(fslot) = fslot_opt else:
                                 break
+                            if fslot[].gen != init_gen:
+                                break
                             if fslot[].has_write_waiter():
                                 var witem = fslot[].pop_write_waiter()
                                 if case .some(wop) = witem.op:
@@ -1637,11 +1764,14 @@ struct ReadinessAdapter(Deinitable, not Movable):
                                 continue
                             break
                 else:
+                    slot[].connect_pending = False
                     slot[].write_ready = True
 
             while True:
                 var cur_opt = self.fd_table.get_slot(fd)
                 guard case .some(slot) = cur_opt else:
+                    break
+                if slot[].gen != init_gen:
                     break
                 if not slot[].write_ready or not slot[].has_write_waiter():
                     break

@@ -19,8 +19,9 @@ from std.sys import (
     size_of,
 )
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
+from std.time import sleep
 
-from perno.core.combinators import Just
+from perno.core.combinators import Just, SleepSender
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -53,10 +54,11 @@ from perno.fiber.stack_pool import (
     StackPool,
     VirtualStack,
 )
+from perno.io.tcp import RecvSender
 from perno.io.traits import IoGroup
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
-from perno.proactor.traits import ProactorConfig
+from perno.proactor.traits import Proactor, ProactorConfig
 from perno.sched.worker import CoreShard
 from perno.sys.arch import os_page_size
 from perno.sys.socket import (
@@ -1511,6 +1513,164 @@ def test_fiber_executor_deinit_reclaims_abandoned_mid_yield_and_io() raises:
     assert_equal(shard.proactor_ref().pending_count(), 0)
     _ = survivor
     _ = shard^
+
+
+def _r2_sleeping_async_op_entry[
+    P: Proactor
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    try:
+        _ = io[].async_op(SleepSender(UInt64(5_000_000)))
+    except:
+        pass
+
+
+def _r2_recv_async_op_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    var fd = arg.unsafe_bitcast[Int32]()[]
+    var buf = Array[UInt8, 16](fill=UInt8(0))
+    try:
+        _ = io[].async_op(
+            RecvSender[SimProactor](
+                io[].proactor_ptr(),
+                fd,
+                buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                16,
+            )
+        )
+    except:
+        pass
+
+
+def _r2_abandon_sleep_async_op[P: Proactor](mut shard: CoreShard[P]) raises:
+    var dummy = 0
+    var dp = (
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var exec = FiberExecutor(shard)
+    _ = exec.spawn_fiber(_r2_sleeping_async_op_entry[P], dp)
+    _ = exec.run_one_tick()
+    assert_equal(exec.active_fibers, 1)
+    assert_equal(shard.wheel.active_count(), 1)
+    _ = dummy
+    _ = exec^
+
+
+def _r2_abandon_recv_async_op(
+    mut shard: CoreShard[SimProactor], fd: Int32
+) raises:
+    var fd_val = fd
+    var fp = (
+        Pointer(to=fd_val)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var exec = FiberExecutor(shard)
+    _ = exec.spawn_fiber(_r2_recv_async_op_entry, fp)
+    _ = exec.run_one_tick()
+    assert_equal(exec.active_fibers, 1)
+    assert_true(shard.proactor_ref().pending_count() >= 1)
+    _ = fd_val
+    _ = exec^
+
+
+def test_fiber_executor_deinit_cancels_abandoned_async_op_r2_edge_04() raises:
+    """R2-EDGE-04 regression: `FiberExecutor.__deinit__` must stop & unlink
+    stack-resident `async_op` `OperationState`s (`SleepSender` `TimerNode`,
+    `RecvSender` proactor op) BEFORE unmapping an abandoned fiber's `VirtualStack`.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    _r2_abandon_sleep_async_op(shard)
+    assert_equal(
+        shard.wheel.active_count(),
+        0,
+        (
+            "Abandoned async_op(SleepSender) left dangling TimerNode in"
+            " shard.wheel"
+        ),
+    )
+    sleep(0.015)
+    _ = shard.run_one_tick()
+    _ = shard^
+
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var pair = sim_shard.proactor_ref().create_socket_pair()
+    _r2_abandon_recv_async_op(sim_shard, pair[0])
+    assert_equal(
+        sim_shard.proactor_ref().pending_count(),
+        0,
+        "Abandoned async_op(RecvSender) left dangling op in proactor",
+    )
+    _ = sim_shard.run_one_tick()
+    _ = sim_shard^
+
+
+def _r2_inc_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var cnt = arg.unsafe_bitcast[Int]()
+    cnt[] += 1
+
+
+def _r2_multi_yield_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    var cnt = arg.unsafe_bitcast[Int]()
+    try:
+        cnt[] += 1
+        io[].io_yield()
+        var v = io[].async_op(Just(40))
+        cnt[] += v
+        io[].io_yield()
+        io[].io_sleep_ns(UInt64(1_000))
+        cnt[] += 1
+    except:
+        pass
+
+
+def test_fiber_direct_entry_restore_and_multi_yield_r2_perf_04() raises:
+    """R2-PERF-04 regression: exercises zero-RAS-drift direct fiber entry
+    (`_enter_new_fiber_impl`), one-way exit (`_restore_context_impl`), `PinnedSlot`
+    cold fields, and subsequent `switch_context` resumes across single, batch,
+    and multi-yield/async_op fibers."""
+    var sim = SimProactor(seed=42)
+    var exec = FiberExecutor(sim, max_cached_stacks=32, warm_stack_watermark=16)
+    var count = 0
+    var cp = (
+        Pointer(to=count)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    # 1. Rapid single spawn+run+recycle (64 rounds, 1 stack reused)
+    for _ in range(64):
+        _ = exec.spawn_fiber(_r2_inc_entry, cp)
+        exec.run_until_idle()
+    assert_equal(count, 64)
+    assert_equal(exec.pool.total_allocated(), 1)
+
+    # 2. Batch of 16 concurrent multi-yield + async_op + sleep fibers
+    count = 0
+    for _ in range(16):
+        _ = exec.spawn_fiber(_r2_multi_yield_entry, cp)
+    exec.run_until_idle()
+    assert_equal(count, 16 * 42)
+    assert_equal(exec.active_fibers, 0)
+    assert_equal(exec.pool.cached_count(), 16)
+    _ = exec^
+    _ = sim^
 
 
 def main() raises:

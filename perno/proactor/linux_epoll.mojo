@@ -453,7 +453,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         comptime if CompilationTarget.is_linux():
             if self._epfd >= 0:
                 var op = EPOLL_CTL_ADD if prev == 0 else EPOLL_CTL_MOD
-                var ev = _make_epoll_event(desired, UInt64(fd))
+                var gen = self.adapter.fd_table.slot_gen(fd)
+                var packed_data = (UInt64(gen) << 32) | UInt64(UInt32(fd))
+                var ev = _make_epoll_event(desired, packed_data)
                 _ = epoll_ctl(
                     self._epfd,
                     op,
@@ -651,22 +653,27 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         mut self, n_events: Int, mut worker: WorkerHandle
     ) -> Int:
         var dispatched = 0
+        var evs = self._events.unsafe_ptr()
         for i in range(n_events):
-            ref ev = self._events[i]
+            ref ev = evs.unsafe_offset(i)[]
             var data = _epoll_ev_data(ev)
             if data == EPOLL_DOORBELL_DATA:
                 _drain_eventfd(self._wakeup_efd)
                 self.doorbell_wake_events += 1
                 continue
-            var fd = Int32(data)
+            var fd = Int32(data & UInt64(0xFFFF_FFFF))
+            var ev_gen = UInt32(data >> 32)
+            if self.adapter.fd_table.is_stale_event(fd, ev_gen):
+                continue
             var ev_bits = _epoll_ev_events(ev)
             var has_error = (ev_bits & (EPOLLERR | EPOLLHUP)) != 0
+            var has_eof = (ev_bits & (EPOLLRDHUP | EPOLLHUP)) != 0
             var can_read = (
                 ev_bits & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)
             ) != 0
             var can_write = (ev_bits & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0
             dispatched += self.adapter.on_fd_event(
-                fd, can_read, can_write, has_error, worker
+                fd, can_read, can_write, has_error, worker, Int64(-1), has_eof
             )
         return dispatched
 

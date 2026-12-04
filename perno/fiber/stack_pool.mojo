@@ -12,7 +12,7 @@ Specifications:
 """
 
 from std.atomic import Atomic
-from std.collections import Array, List
+from std.collections import Array
 from std.ffi import c_int, c_size_t, c_ssize_t, external_call
 from std.math import align_up
 from std.memory import (
@@ -550,10 +550,63 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
                 )
 
 
+@inline(.never)
+def _stack_pool_acquire_slow(
+    pool: MutPointer[StackPool, MutUntrackedOrigin],
+    usable_bytes: Int,
+) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
+    """Cold `StackPool.acquire` path (allocates + `mmap`s a fresh `VirtualStack`).
+    """
+    var st_alloc = alloc(Layout[VirtualStack](length=1))
+    var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _mk_uninit() -> VirtualStack:
+        return VirtualStack()
+
+    st_ptr.unsafe_write(init_with=_mk_uninit)
+    try:
+        st_ptr[].init_mapped(usable_bytes)
+    except e:
+        st_ptr.unsafe_deinit_pointee()
+        dealloc(st_alloc^)
+        raise e^
+    _ = st_alloc^.unsafe_leak()
+    pool[]._total_allocated += 1
+    return st_ptr
+
+
+@inline(.never)
+def _stack_pool_release_slow(
+    pool: MutPointer[StackPool, MutUntrackedOrigin],
+    stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+):
+    """Cold `StackPool.release` path (`madvise` reclamation or `munmap` eviction).
+    """
+    if (
+        stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
+        and pool[]._len < pool[]._max_cached
+    ):
+        stack[].reclaim_pages()
+        pool[]._total_reclaimed += 1
+        pool[]._buf.unsafe_offset(pool[]._len)[] = stack
+        pool[]._len += 1
+    else:
+        stack.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=stack,
+                layout=Layout[VirtualStack](length=1),
+            )
+        )
+
+
 struct StackPool(Deinitable, not Movable):
     """Per-shard pool of guard-protected 64 KiB `VirtualStack` instances."""
 
-    var _free: List[MutPointer[VirtualStack, MutUntrackedOrigin]]
+    var _buf: MutPointer[
+        MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+    ]
+    var _len: Int
     var _max_cached: Int
     var _warm_watermark: Int
     var _total_allocated: Int
@@ -565,10 +618,14 @@ struct StackPool(Deinitable, not Movable):
         max_cached: Int = 64,
         warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
     ):
-        self._free = List[MutPointer[VirtualStack, MutUntrackedOrigin]](
-            capacity=max_cached if max_cached > 0 else 8
+        var cap = max_cached if max_cached > 0 else 1
+        var mem = alloc(
+            Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](length=cap)
         )
-        self._max_cached = max_cached if max_cached > 0 else 1
+        self._buf = mem.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        _ = mem^.unsafe_leak()
+        self._len = 0
+        self._max_cached = cap
         var wm = warm_watermark if warm_watermark >= 0 else 0
         self._warm_watermark = (
             wm if wm <= self._max_cached else self._max_cached
@@ -579,7 +636,7 @@ struct StackPool(Deinitable, not Movable):
 
     @inline(.always)
     def cached_count(self) -> Int:
-        return len(self._free)
+        return self._len
 
     @inline(.always)
     def warm_watermark(self) -> Int:
@@ -600,31 +657,19 @@ struct StackPool(Deinitable, not Movable):
             self._alt_stack = Optional(setup_thread_sigaltstack())
         install_fiber_signal_handler()
 
+    @inline(.always)
     def acquire(
         mut self, usable_bytes: Int = FIBER_STACK_USABLE_BYTES
     ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
-        if len(self._free) > 0 and usable_bytes == FIBER_STACK_USABLE_BYTES:
-            return self._free.pop()
+        if self._len > 0 and usable_bytes == FIBER_STACK_USABLE_BYTES:
+            self._len -= 1
+            return self._buf.unsafe_offset(self._len)[]
+        return _stack_pool_acquire_slow(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            usable_bytes,
+        )
 
-        var st_alloc = alloc(Layout[VirtualStack](length=1))
-        var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-
-        def _mk_uninit() -> VirtualStack:
-            return VirtualStack()
-
-        st_ptr.unsafe_write(init_with=_mk_uninit)
-        try:
-            st_ptr[].init_mapped(usable_bytes)
-        except e:
-            st_ptr.unsafe_deinit_pointee()
-            dealloc(st_alloc^)
-            raise e^
-        _ = st_alloc^.unsafe_leak()
-        self._total_allocated += 1
-        return st_ptr
-
+    @inline(.always)
     def release(
         mut self,
         stack: MutPointer[VirtualStack, MutUntrackedOrigin],
@@ -632,23 +677,17 @@ struct StackPool(Deinitable, not Movable):
         """Returns `stack` to the pool, invoking `madvise` lazily ONLY when
         the free cache exceeds `_warm_watermark` (zero syscalls on hot reuse).
         """
-        var cached = len(self._free)
         if (
-            stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
-            and cached < self._max_cached
+            self._len < self._warm_watermark
+            and stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
         ):
-            if cached >= self._warm_watermark:
-                stack[].reclaim_pages()
-                self._total_reclaimed += 1
-            self._free.append(stack)
-        else:
-            stack.unsafe_deinit_pointee()
-            dealloc(
-                Allocation(
-                    unsafe_owned_ptr=stack,
-                    layout=Layout[VirtualStack](length=1),
-                )
-            )
+            self._buf.unsafe_offset(self._len)[] = stack
+            self._len += 1
+            return
+        _stack_pool_release_slow(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            stack,
+        )
 
     def release(
         mut self,
@@ -662,9 +701,10 @@ struct StackPool(Deinitable, not Movable):
             self._total_reclaimed += 1
         if (
             stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
-            and len(self._free) < self._max_cached
+            and self._len < self._max_cached
         ):
-            self._free.append(stack)
+            self._buf.unsafe_offset(self._len)[] = stack
+            self._len += 1
         else:
             stack.unsafe_deinit_pointee()
             dealloc(
@@ -677,14 +717,14 @@ struct StackPool(Deinitable, not Movable):
     def reclaim_excess(mut self):
         """Reclaims OS backing pages for cached stacks above `_warm_watermark`.
         """
-        var n = len(self._free)
+        var n = self._len
         for i in range(self._warm_watermark, n):
-            self._free[i][].reclaim_pages()
+            self._buf.unsafe_offset(i)[][].reclaim_pages()
             self._total_reclaimed += 1
 
     def __deinit__(deinit self):
-        for i in range(len(self._free)):
-            var st = self._free[i]
+        for i in range(self._len):
+            var st = self._buf.unsafe_offset(i)[]
             st.unsafe_deinit_pointee()
             dealloc(
                 Allocation(
@@ -692,6 +732,14 @@ struct StackPool(Deinitable, not Movable):
                     layout=Layout[VirtualStack](length=1),
                 )
             )
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=self._buf,
+                layout=Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
+                    length=self._max_cached
+                ),
+            )
+        )
         if case .some(alt_ptr) = self._alt_stack:
             comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
                 comptime if CompilationTarget.is_macos():

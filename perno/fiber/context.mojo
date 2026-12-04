@@ -33,12 +33,16 @@ comptime PERNO_FIBER_USE_ASM_ORACLE: Bool = get_defined_bool[
 ]()
 
 # At -O1/-O2/-O3 without ASan, LLVM emits zero prologue/epilogue for
-# `@inline(.never) _switch_context_impl` when `isStackAligned=False` and `x30`
-# is not clobbered, allowing direct `ret` (RAS-friendly, ~8 ns/switch).
-# At -O0 or under ASan, LLVM allocates a stack frame before the inline asm, so
-# we use the frame-safe `adr x9, 1f` + `br x9` sequence instead.
-comptime _USE_NAKED_ARM64_SWITCH: Bool = (
+# `@inline(.never)` switch primitives when `isStackAligned=False` and no
+# callee-saved register or `x30` is clobbered, allowing direct `ret`/`retq`
+# (RAS/RSB-friendly) plus zero-RAS-drift `_enter_new_fiber_impl` /
+# `_restore_context_impl`. At -O0 or under ASan, LLVM allocates a stack frame
+# before inline asm, so we fall back to the frame-safe label/jump sequence.
+comptime _USE_NAKED_SWITCH: Bool = (
     OptimizationLevel.level >= 1 and not SanitizeAddress
+)
+comptime USE_DIRECT_FIBER_ENTRY: Bool = (
+    not PERNO_FIBER_USE_ASM_ORACLE and _USE_NAKED_SWITCH
 )
 
 comptime FiberEntryFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
@@ -188,33 +192,27 @@ comptime FiberContext = (
 
 @inline(.never)
 def _mojo_fiber_trampoline():
-    """Pure-Mojo entry trampoline matching `.s` oracle register convention.
+    """Zero-spill entry trampoline matching `.s` oracle register convention.
 
     On ARM64: `x19 = entry_fn`, `x20 = arg_ptr`, `sp % 16 == 0`.
     On x86_64: `r12 = entry_fn`, `r13 = arg_ptr`, `rsp % 16 == 8`.
     """
-    var fn_addr: UInt64 = 0
-    var arg_addr: UInt64 = 0
-    var fn_ptr = Pointer(to=fn_addr).unsafe_origin_cast[MutUntrackedOrigin]()
-    var arg_out = Pointer(to=arg_addr).unsafe_origin_cast[MutUntrackedOrigin]()
-
     comptime if CompilationTarget.is_arm():
-        _inline_asm_aligned[
-            "str x19, [$0]\nstr x20, [$1]",
-            constraints="r,r,~{memory}",
-        ](fn_ptr, arg_out)
+        _inline_asm_naked[
+            "mov x0, x20\nbr x19",
+            constraints="~{x0},~{memory}",
+        ]()
     elif CompilationTarget.is_x86():
-        _inline_asm_aligned[
-            "movq %r12, ($0)\nmovq %r13, ($1)",
-            constraints="r,r,~{memory}",
-        ](fn_ptr, arg_out)
-
-    var entry_fn = Pointer(to=fn_addr).unsafe_bitcast[FiberEntryFn]()[]
-    var arg_ptr = MutOpaquePointer[MutUntrackedOrigin](
-        unsafe_from_address=Int(arg_addr)
-    )
-    entry_fn(arg_ptr)
-    llvm_intrinsic["llvm.trap", NoneType]()
+        comptime if _USE_NAKED_SWITCH:
+            _inline_asm_naked[
+                "movq %r13, %rdi\njmpq *%r12",
+                constraints="~{rdi},~{memory}",
+            ]()
+        else:
+            _inline_asm_aligned[
+                "andq $$-16, %rsp\nmovq %r13, %rdi\ncallq *%r12\nud2",
+                constraints="~{rdi},~{memory}",
+            ]()
 
 
 @inline(.always)
@@ -324,7 +322,7 @@ def _switch_context_impl(
             external_call["perno_fiber_switch", NoneType](from_ctx, to_ctx)
     else:
         comptime if CompilationTarget.is_arm():
-            comptime if _USE_NAKED_ARM64_SWITCH:
+            comptime if _USE_NAKED_SWITCH:
                 # Zero-prologue AAPCS64 call boundary: x0=from_ctx, x1=to_ctx,
                 # x30=caller return PC. Ending with direct `ret` uses the CPU
                 # Return Address Stack instead of mispredicting `br x9`.
@@ -392,30 +390,182 @@ def _switch_context_impl(
                     constraints="{x0},{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{nzcv},~{memory}",
                 ](from_ctx, to_ctx)
         elif CompilationTarget.is_x86():
-            _inline_asm_aligned[
-                (
-                    "movq %rbx, 0x00(%rdi)\n"
-                    "movq %rbp, 0x08(%rdi)\n"
-                    "movq %r12, 0x10(%rdi)\n"
-                    "movq %r13, 0x18(%rdi)\n"
-                    "movq %r14, 0x20(%rdi)\n"
-                    "movq %r15, 0x28(%rdi)\n"
-                    "movq %rsp, 0x30(%rdi)\n"
-                    "leaq 1f(%rip), %rax\n"
-                    "movq %rax, 0x38(%rdi)\n"
-                    "movq 0x00(%rsi), %rbx\n"
-                    "movq 0x08(%rsi), %rbp\n"
-                    "movq 0x10(%rsi), %r12\n"
-                    "movq 0x18(%rsi), %r13\n"
-                    "movq 0x20(%rsi), %r14\n"
-                    "movq 0x28(%rsi), %r15\n"
-                    "movq 0x30(%rsi), %rsp\n"
-                    "movq 0x38(%rsi), %rax\n"
-                    "jmpq *%rax\n"
-                    "1:\n"
-                ),
-                constraints="{rdi},{rsi},~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",
-            ](from_ctx, to_ctx)
+            comptime if _USE_NAKED_SWITCH:
+                # Zero-prologue SysV x86_64 call boundary: rdi=from_ctx,
+                # rsi=to_ctx, (%rsp)=caller return RIP, %rsp+8=caller 16B stack.
+                # Restoring with `pushq 0x38(%rsi); retq` uses the hardware RSB
+                # instead of mispredicting indirect `jmpq *%rax`.
+                _inline_asm_naked[
+                    (
+                        "movq %rbx, 0x00(%rdi)\n"
+                        "movq %rbp, 0x08(%rdi)\n"
+                        "movq %r12, 0x10(%rdi)\n"
+                        "movq %r13, 0x18(%rdi)\n"
+                        "movq %r14, 0x20(%rdi)\n"
+                        "movq %r15, 0x28(%rdi)\n"
+                        "leaq 8(%rsp), %rax\n"
+                        "movq %rax, 0x30(%rdi)\n"
+                        "movq (%rsp), %rax\n"
+                        "movq %rax, 0x38(%rdi)\n"
+                        "movq 0x00(%rsi), %rbx\n"
+                        "movq 0x08(%rsi), %rbp\n"
+                        "movq 0x10(%rsi), %r12\n"
+                        "movq 0x18(%rsi), %r13\n"
+                        "movq 0x20(%rsi), %r14\n"
+                        "movq 0x28(%rsi), %r15\n"
+                        "movq 0x30(%rsi), %rsp\n"
+                        "pushq 0x38(%rsi)\n"
+                        "retq\n"
+                    ),
+                    constraints="{rdi},{rsi},~{rax},~{memory}",
+                ](from_ctx, to_ctx)
+            else:
+                _inline_asm_aligned[
+                    (
+                        "movq %rbx, 0x00(%rdi)\n"
+                        "movq %rbp, 0x08(%rdi)\n"
+                        "movq %r12, 0x10(%rdi)\n"
+                        "movq %r13, 0x18(%rdi)\n"
+                        "movq %r14, 0x20(%rdi)\n"
+                        "movq %r15, 0x28(%rdi)\n"
+                        "movq %rsp, 0x30(%rdi)\n"
+                        "leaq 1f(%rip), %rax\n"
+                        "movq %rax, 0x38(%rdi)\n"
+                        "movq 0x00(%rsi), %rbx\n"
+                        "movq 0x08(%rsi), %rbp\n"
+                        "movq 0x10(%rsi), %r12\n"
+                        "movq 0x18(%rsi), %r13\n"
+                        "movq 0x20(%rsi), %r14\n"
+                        "movq 0x28(%rsi), %r15\n"
+                        "movq 0x30(%rsi), %rsp\n"
+                        "movq 0x38(%rsi), %rax\n"
+                        "jmpq *%rax\n"
+                        "1:\n"
+                    ),
+                    constraints="{rdi},{rsi},~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",
+                ](from_ctx, to_ctx)
+
+
+@inline(.never)
+def _enter_new_fiber_impl(
+    caller_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    fiber_sp: UInt64,
+    entry_fn: UInt64,
+    arg_u64: UInt64,
+):
+    """Zero-RAS-drift first-entry switch: saves `caller_ctx`, swaps `sp`, and
+    jumps directly to `entry_fn(arg_u64)` via `br`/`jmpq` so the caller return
+    PC remains matched on the hardware RAS/RSB when the fiber exits via
+    `_restore_context_impl`.
+    """
+    comptime if CompilationTarget.is_arm():
+        _inline_asm_naked[
+            (
+                "stp x19, x20, [x0, #0]\n"
+                "stp x21, x22, [x0, #16]\n"
+                "stp x23, x24, [x0, #32]\n"
+                "stp x25, x26, [x0, #48]\n"
+                "stp x27, x28, [x0, #64]\n"
+                "stp x29, x30, [x0, #80]\n"
+                "mov x9, sp\n"
+                "str x9, [x0, #96]\n"
+                "stp d8, d9, [x0, #112]\n"
+                "stp d10, d11, [x0, #128]\n"
+                "stp d12, d13, [x0, #144]\n"
+                "stp d14, d15, [x0, #160]\n"
+                "mov sp, x1\n"
+                "mov x29, #0\n"
+                "mov x0, x3\n"
+                "br x2\n"
+            ),
+            constraints="{x0},{x1},{x2},{x3},~{x9},~{memory}",
+        ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+    elif CompilationTarget.is_x86():
+        _inline_asm_naked[
+            (
+                "movq %rbx, 0x00(%rdi)\n"
+                "movq %rbp, 0x08(%rdi)\n"
+                "movq %r12, 0x10(%rdi)\n"
+                "movq %r13, 0x18(%rdi)\n"
+                "movq %r14, 0x20(%rdi)\n"
+                "movq %r15, 0x28(%rdi)\n"
+                "leaq 8(%rsp), %rax\n"
+                "movq %rax, 0x30(%rdi)\n"
+                "movq (%rsp), %rax\n"
+                "movq %rax, 0x38(%rdi)\n"
+                "leaq -8(%rsi), %rsp\n"
+                "xorl %ebp, %ebp\n"
+                "movq %rcx, %rdi\n"
+                "jmpq *%rdx\n"
+            ),
+            constraints="{rdi},{rsi},{rdx},{rcx},~{rax},~{memory}",
+        ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+
+
+@inline(.never)
+def _restore_context_impl(
+    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+):
+    """One-way context restore on fiber exit: skips dead-fiber register saves
+    and returns via RAS/RSB-predicted `ret`/`retq`.
+    """
+    comptime if CompilationTarget.is_arm():
+        _inline_asm_naked[
+            (
+                "ldp x19, x20, [x0, #0]\n"
+                "ldp x21, x22, [x0, #16]\n"
+                "ldp x23, x24, [x0, #32]\n"
+                "ldp x25, x26, [x0, #48]\n"
+                "ldp x27, x28, [x0, #64]\n"
+                "ldp x29, x30, [x0, #80]\n"
+                "ldr x9, [x0, #96]\n"
+                "mov sp, x9\n"
+                "ldp d8, d9, [x0, #112]\n"
+                "ldp d10, d11, [x0, #128]\n"
+                "ldp d12, d13, [x0, #144]\n"
+                "ldp d14, d15, [x0, #160]\n"
+                "ret\n"
+            ),
+            constraints="{x0},~{x9},~{memory}",
+        ](to_ctx)
+    elif CompilationTarget.is_x86():
+        _inline_asm_naked[
+            (
+                "movq 0x00(%rdi), %rbx\n"
+                "movq 0x08(%rdi), %rbp\n"
+                "movq 0x10(%rdi), %r12\n"
+                "movq 0x18(%rdi), %r13\n"
+                "movq 0x20(%rdi), %r14\n"
+                "movq 0x28(%rdi), %r15\n"
+                "movq 0x30(%rdi), %rsp\n"
+                "pushq 0x38(%rdi)\n"
+                "retq\n"
+            ),
+            constraints="{rdi},~{memory}",
+        ](to_ctx)
+
+
+@inline(.always)
+def enter_new_fiber(
+    caller_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    fiber_sp: UInt64,
+    entry_fn: FiberEntryFn,
+    arg_ptr: MutOpaquePointer[MutUntrackedOrigin],
+):
+    """Enters a brand-new fiber directly on `fiber_sp` (zero `init_context` stores, zero RAS push).
+    """
+    var fn_val = entry_fn
+    var fn_u64 = Pointer(to=fn_val).unsafe_bitcast[UInt64]()[]
+    _enter_new_fiber_impl(caller_ctx, fiber_sp, fn_u64, UInt64(Int(arg_ptr)))
+
+
+@inline(.always)
+def restore_context(
+    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+):
+    """One-way restore back to `to_ctx` on fiber exit (zero dead-fiber saves).
+    """
+    _restore_context_impl(to_ctx)
 
 
 @inline(.always)

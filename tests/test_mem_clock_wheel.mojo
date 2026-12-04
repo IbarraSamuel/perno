@@ -13,6 +13,7 @@ from std.time import sleep
 
 from perno.core.header import (
     IntrusiveOpHeader,
+    OpKind,
     OpStateCode,
     TimerNode,
     WorkerHandle,
@@ -26,12 +27,19 @@ from perno.mem.arena import (
 from perno.mem.clock import CalibratedClock
 from perno.mem.slab import (
     ENABLE_SLAB_STATS,
+    SLAB_NUM_CLASSES,
     SLAB_SEGMENT_MASK,
     SegmentHeader,
     SlabAllocator,
     verify_slab_abi,
 )
-from perno.mem.wheel import MAX_WHEEL_TICK, TICK_NS, TICK_SHIFT, TimingWheel
+from perno.mem.wheel import (
+    MAX_WHEEL_TICK,
+    OVERFLOW_SPAN_TICKS,
+    TICK_NS,
+    TICK_SHIFT,
+    TimingWheel,
+)
 from perno.sys.arch import cpu_relax, read_cntfrq_hz, read_raw_counter
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.posix import CLOCK_UPTIME_RAW, clock_gettime_nsec_np
@@ -964,6 +972,224 @@ def test_timing_wheel_overflow_delay0_reinsert_and_1day_jump_bl19() raises:
     _ = one_day_ns
     _ = hits
     _ = hits_j
+
+
+struct _R2WheelProbe(not Movable):
+    var hdr: IntrusiveOpHeader
+    var node: TimerNode
+    var wheel_ptr: MutPointer[TimingWheel, MutUntrackedOrigin]
+    var action: Int  # 0=count, 1=check_next_deadline, 2=reentrant_advance
+    var fires: Int
+    var observed_next_ns: Int64
+    var reentrant_now_ns: UInt64
+
+    def __init__(
+        out self,
+        wheel_ptr: MutPointer[TimingWheel, MutUntrackedOrigin],
+        action: Int = 0,
+    ):
+        self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, _r2_wheel_probe_cb)
+        self.node = TimerNode()
+        self.wheel_ptr = wheel_ptr
+        self.action = action
+        self.fires = 0
+        self.observed_next_ns = -2
+        self.reentrant_now_ns = 0
+
+
+def _r2_wheel_probe_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    op[].res = res
+    op[].state = OpStateCode.DONE
+    var p = op.unsafe_bitcast[_R2WheelProbe]()
+    p[].fires += 1
+    if p[].action == 1:
+        var nd = (
+            p[]
+            .wheel_ptr[]
+            .next_deadline_ns(p[].wheel_ptr[].current_tick * TICK_NS)
+        )
+        if case .some(ns) = nd:
+            p[].observed_next_ns = Int64(ns)
+        else:
+            p[].observed_next_ns = -1
+    elif p[].action == 2:
+        _ = p[].wheel_ptr[].advance(p[].reentrant_now_ns, worker)
+
+
+def test_r2_edge11_edge17_wheel_reentrant_advance_and_next_deadline() raises:
+    """R2-EDGE-11, R2-EDGE-17, & R2-PERF-08 regressions: _firing_head visibility, re-entrant advance, branchless levels.
+    """
+    var now: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now))
+
+    # 1. R2-EDGE-17: next_deadline_ns() returns 0 (not None) while sibling timer is pending in _firing_head
+    var w1 = TimingWheel(0)
+    var w1_ptr = Pointer(to=w1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_sib = _R2WheelProbe(w1_ptr, 0)
+    var p_chk = _R2WheelProbe(w1_ptr, 1)
+    var p_sib_ptr = Pointer(to=p_sib).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_chk_ptr = Pointer(to=p_chk).unsafe_origin_cast[MutUntrackedOrigin]()
+    w1.insert(
+        Pointer(to=p_sib_ptr[].node).unsafe_origin_cast[MutUntrackedOrigin](),
+        p_sib_ptr.unsafe_bitcast[IntrusiveOpHeader](),
+        TICK_NS,
+        0,
+    )
+    w1.insert(
+        Pointer(to=p_chk_ptr[].node).unsafe_origin_cast[MutUntrackedOrigin](),
+        p_chk_ptr.unsafe_bitcast[IntrusiveOpHeader](),
+        TICK_NS,
+        0,
+    )
+    assert_equal(w1.advance(TICK_NS, wh), 2)
+    assert_equal(p_chk_ptr[].observed_next_ns, Int64(0))
+    assert_equal(p_sib_ptr[].fires, 1)
+    assert_equal(p_chk_ptr[].fires, 1)
+    assert_equal(w1.active_count(), 0)
+    _ = p_sib.fires
+    _ = p_chk.fires
+
+    # 2. R2-EDGE-11: Re-entrant advance() inside callback must NOT clobber _firing_head or move current_tick backwards
+    var w2 = TimingWheel(0)
+    var w2_ptr = Pointer(to=w2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_lost = _R2WheelProbe(w2_ptr, 0)
+    var p_reent = _R2WheelProbe(w2_ptr, 2)
+    p_reent.reentrant_now_ns = 2 * TICK_NS
+    var p_later = _R2WheelProbe(w2_ptr, 0)
+    var p_lost_ptr = Pointer(to=p_lost).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_reent_ptr = Pointer(to=p_reent).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var p_later_ptr = Pointer(to=p_later).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    w2.insert(
+        Pointer(to=p_lost_ptr[].node).unsafe_origin_cast[MutUntrackedOrigin](),
+        p_lost_ptr.unsafe_bitcast[IntrusiveOpHeader](),
+        TICK_NS,
+        0,
+    )
+    w2.insert(
+        Pointer(to=p_reent_ptr[].node).unsafe_origin_cast[MutUntrackedOrigin](),
+        p_reent_ptr.unsafe_bitcast[IntrusiveOpHeader](),
+        TICK_NS,
+        0,
+    )
+    w2.insert(
+        Pointer(to=p_later_ptr[].node).unsafe_origin_cast[MutUntrackedOrigin](),
+        p_later_ptr.unsafe_bitcast[IntrusiveOpHeader](),
+        2 * TICK_NS,
+        0,
+    )
+    _ = w2.advance(TICK_NS, wh)
+    assert_equal(p_reent_ptr[].fires, 1)
+    assert_equal(p_lost_ptr[].fires, 1)
+    assert_equal(p_later_ptr[].fires, 1)
+    assert_equal(w2.active_count(), 0)
+    assert_false(p_lost_ptr[].node.active)
+    assert_equal(w2.current_tick, UInt64(2))
+    _ = p_lost.fires
+    _ = p_reent.fires
+    _ = p_later.fires
+
+    # 3. R2-PERF-08: Verify exact branchless level assignment at all boundaries
+    var w3 = TimingWheel(0)
+    var w3_ptr = Pointer(to=w3).unsafe_origin_cast[MutUntrackedOrigin]()
+    var b_ticks: List[UInt64] = [
+        UInt64(0),
+        UInt64(63),
+        UInt64(64),
+        UInt64(4095),
+        UInt64(4096),
+        UInt64(262143),
+        UInt64(262144),
+        OVERFLOW_SPAN_TICKS,
+    ]
+    var expected_lvl: List[UInt8] = [0, 0, 1, 1, 2, 2, 3, 4]
+    var p_b = _R2WheelProbe(w3_ptr, 0)
+    var p_b_ptr = Pointer(to=p_b).unsafe_origin_cast[MutUntrackedOrigin]()
+    for i in range(len(b_ticks)):
+        var np = Pointer(to=p_b_ptr[].node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var hp = p_b_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        w3.insert(np, hp, b_ticks[i] * TICK_NS, 0)
+        assert_equal(p_b_ptr[].node.level, expected_lvl[i])
+        w3.cancel(np)
+    assert_equal(w3.active_count(), 0)
+    _ = p_b.fires
+    _ = now
+
+
+struct _SlabTest256(Defaultable):
+    var data: Array[UInt64, 32]
+
+    def __init__(out self):
+        self.data = Array[UInt64, 32](fill=UInt64(0))
+
+
+def test_r2_perf09_slab_hot_free_class_and_typed() raises:
+    """R2-PERF-09 regression: 2-hop _hot_free, free_class, free_typed[T], and exact count_free/stats.
+    """
+    verify_slab_abi()
+    var slab0 = SlabAllocator(UInt16(0))
+    var slab1 = SlabAllocator(UInt16(1))
+
+    # 1. alloc_class + free_class across all 7 size classes (burst + LIFO)
+    for cls in range(SLAB_NUM_CLASSES):
+        var burst = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=16)
+        for _ in range(16):
+            var p_opt = slab0.alloc_class(cls)
+            guard case .some(p) = p_opt else:
+                raise Error("alloc_class failed")
+            burst.append(p)
+        for i in range(len(burst)):
+            slab0.free_class(cls, burst[i])
+        # Verify LIFO reuse via _hot_free[cls]
+        var p_again = slab0.alloc_class(cls).value()
+        assert_equal(Int(p_again), Int(burst[len(burst) - 1]))
+        slab0.free_class(cls, p_again)
+
+    # 2. alloc[T] + free_typed[T] for small (UInt64 -> cls 0) and medium (_SlabTest256 -> cls 2)
+    var p_u64 = slab0.alloc[UInt64]().value()
+    p_u64[] = UInt64(0x1234_5678_9ABC_DEF0)
+    assert_equal(p_u64[], UInt64(0x1234_5678_9ABC_DEF0))
+    slab0.free_typed(p_u64)
+
+    var p_256 = slab0.alloc[_SlabTest256]().value()
+    p_256.unsafe_write(_SlabTest256())
+    slab0.free_typed(p_256)
+
+    # 3. Cross-shard free_class & free_typed route wait-free to owner's remote_free_queue
+    var remote_u64 = slab0.alloc[UInt64]().value()
+    var remote_raw = slab0.alloc_class(1).value()
+    slab1.free_typed(remote_u64)
+    slab1.free_class(1, remote_raw)
+    assert_equal(slab1.remote_frees(), 2)
+    assert_equal(slab0.reclaim_remote_frees(), 2)
+    assert_equal(slab0.remote_reclaimed(), 2)
+
+    # 4. Every segment reports count_free() == capacity (including blocks in _hot_free[cls]!)
+    var seg_opt = slab0._all_segments_head
+    var segs_checked = 0
+    while case .some(seg) = seg_opt:
+        assert_equal(seg[].count_free(), seg[].capacity)
+        comptime if ENABLE_SLAB_STATS:
+            assert_equal(seg[].free_count, seg[].capacity)
+        segs_checked += 1
+        seg_opt = seg[].next_all_seg
+    assert_true(segs_checked >= SLAB_NUM_CLASSES)
+    comptime if ENABLE_SLAB_STATS:
+        assert_equal(
+            slab0.local_allocs(),
+            slab0.local_frees() + slab0.remote_reclaimed(),
+        )
 
 
 def main() raises:

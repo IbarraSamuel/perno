@@ -24,7 +24,7 @@ def _inflight_complete_cb(
     res: Int32,
     flags: UInt32,
 ):
-    """Completion callback with dynamic `CQE_F_MORE` -> `WAIT_NOTIF` -> `CQE_F_NOTIF` handling.
+    """Completion callback with dynamic `CQE_F_MORE` -> `WAIT_NOTIF` / multishot handling.
     """
     if (flags & IORING_CQE_F_NOTIF) != 0:
         if op_ptr[].state != OpStateCode.WAIT_NOTIF:
@@ -35,9 +35,14 @@ def _inflight_complete_cb(
 
     op_ptr[].res = res
     op_ptr[].flags = flags
-    if op_ptr[].op_kind == OpKind.SEND_ZC and (flags & IORING_CQE_F_MORE) != 0:
-        # Kernel still retains user buffer until the subsequent CQE_F_NOTIF arrives.
-        op_ptr[].state = OpStateCode.WAIT_NOTIF
+    if (flags & IORING_CQE_F_MORE) != 0:
+        if op_ptr[].op_kind == OpKind.SEND_ZC:
+            # Kernel still retains user buffer until the subsequent CQE_F_NOTIF arrives.
+            op_ptr[].state = OpStateCode.WAIT_NOTIF
+        elif op_ptr[].state != OpStateCode.CANCEL_PENDING:
+            # Multishot SQE (ACCEPT, RECV_BUFFERED, POLL, etc.): kernel still holds
+            # op_ptr until a terminating CQE without IORING_CQE_F_MORE arrives.
+            op_ptr[].state = OpStateCode.SUBMITTED
     else:
         op_ptr[].state = OpStateCode.DONE
 
@@ -49,9 +54,15 @@ def _pump_until_done[
     mut proactor: P,
     mut worker: WorkerHandle,
 ):
-    while header_ptr[].state != OpStateCode.DONE:
+    while (
+        header_ptr[].state != OpStateCode.DONE
+        or (header_ptr[].flags & IORING_CQE_F_MORE) != 0
+    ):
         var n = proactor.harvest_completions(64, worker)
-        if header_ptr[].state == OpStateCode.DONE:
+        if (
+            header_ptr[].state == OpStateCode.DONE
+            and (header_ptr[].flags & IORING_CQE_F_MORE) == 0
+        ):
             break
         if n == 0:
             _ = proactor.poll_and_wait(None, worker)
@@ -86,7 +97,7 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         op_kind: UInt8 = OpKind.RECV,
     ):
         self._header = IntrusiveOpHeader(op_kind, _inflight_complete_cb)
-        self._header.state = OpStateCode.SUBMITTED
+        self._header.state = OpStateCode.INIT
         self._pinned_hdr = None
         self._buf_ptr = buf_ptr
         self._buf_len = buf_len
@@ -106,8 +117,14 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
     @inline(.always)
     def is_done(self) -> Bool:
         if case .some(p) = self._pinned_hdr:
-            return p[].state == OpStateCode.DONE
-        return self._header.state == OpStateCode.DONE
+            return (
+                p[].state == OpStateCode.DONE
+                and (p[].flags & IORING_CQE_F_MORE) == 0
+            )
+        return (
+            self._header.state == OpStateCode.DONE
+            and (self._header.flags & IORING_CQE_F_MORE) == 0
+        )
 
     @inline(.always)
     def state_code(self) -> UInt8:
@@ -160,6 +177,8 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         var hdr_ptr = self._pinned_hdr.or_else(
             Pointer(to=self._header).unsafe_origin_cast[MutUntrackedOrigin]()
         )
+        if hdr_ptr[].state == OpStateCode.INIT:
+            raise IoError.INVAL
         _pump_until_done(hdr_ptr, proactor, worker)
         var res = hdr_ptr[].res
         if res < 0:
@@ -172,7 +191,12 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         """Cancels if submitted and not `DONE`, draining until `DONE`."""
         guard case .some(hdr_ptr) = self._pinned_hdr else:
             return None
-        if hdr_ptr[].state == OpStateCode.DONE:
+        if hdr_ptr[].state == OpStateCode.INIT:
+            return None
+        if (
+            hdr_ptr[].state == OpStateCode.DONE
+            and (hdr_ptr[].flags & IORING_CQE_F_MORE) == 0
+        ):
             return Optional(Int(hdr_ptr[].res))
 
         if hdr_ptr[].state != OpStateCode.WAIT_NOTIF:
@@ -267,6 +291,8 @@ struct ScopedInFlightOp[
                 MutUntrackedOrigin
             ]()
         )
+        if hdr_ptr[].state == OpStateCode.INIT:
+            raise IoError.INVAL
         _pump_until_done(hdr_ptr, self._proactor[], self._worker[])
         var res = hdr_ptr[].res
         if res < 0:
@@ -319,7 +345,7 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
             return IntrusiveOpHeader(op_kind, _inflight_complete_cb)
 
         slab_header.unsafe_write(init_with=make_hdr)
-        slab_header[].state = OpStateCode.SUBMITTED
+        slab_header[].state = OpStateCode.INIT
         self.slab_header = slab_header
         self.buf_ptr = buf_ptr
         self.buf_len = buf_len
@@ -333,13 +359,18 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
 
     @inline(.always)
     def is_done(self) -> Bool:
-        return self.slab_header[].state == OpStateCode.DONE
+        return (
+            self.slab_header[].state == OpStateCode.DONE
+            and (self.slab_header[].flags & IORING_CQE_F_MORE) == 0
+        )
 
     def await_complete(
         deinit self, mut proactor: Self.P, mut worker: WorkerHandle
     ) raises IoError -> Int:
         """Drains completions until `DONE` (caller still retains slab cleanup responsibility).
         """
+        if self.slab_header[].state == OpStateCode.INIT:
+            raise IoError.INVAL
         _pump_until_done(self.slab_header, proactor, worker)
         var res = self.slab_header[].res
         if res < 0:
@@ -355,11 +386,17 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
     ):
         """Non-blocking cancellation: moves only the slab pointer into `CancelQuarantine`.
         """
-        if self.slab_header[].state == OpStateCode.DONE:
+        if self.slab_header[].state == OpStateCode.INIT or (
+            self.slab_header[].state == OpStateCode.DONE
+            and (self.slab_header[].flags & IORING_CQE_F_MORE) == 0
+        ):
             cleanup_fn(self.slab_header, cleanup_ctx)
             return
 
-        if self.slab_header[].state != OpStateCode.WAIT_NOTIF:
+        if (
+            self.slab_header[].state != OpStateCode.WAIT_NOTIF
+            and self.slab_header[].state != OpStateCode.CANCEL_PENDING
+        ):
             self.slab_header[].state = OpStateCode.CANCEL_PENDING
             proactor.submit_cancel(self.slab_header)
         quarantine.push(self.slab_header, cleanup_fn, cleanup_ctx)

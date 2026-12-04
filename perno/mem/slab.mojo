@@ -60,6 +60,11 @@ struct SegmentHeader:
     var next_all_seg: Optional[MutPointer[SegmentHeader, MutUntrackedOrigin]]
     var capacity: UInt32
     var free_count: UInt32
+    var owner_hot_free: Optional[
+        MutPointer[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+        ]
+    ]
 
     def __init__(
         out self,
@@ -68,6 +73,12 @@ struct SegmentHeader:
         block_size: UInt32,
         capacity: UInt32,
         owner_remote_queue: MutPointer[VyukovMpscQueue, MutUntrackedOrigin],
+        owner_hot_free: Optional[
+            MutPointer[
+                Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                MutUntrackedOrigin,
+            ]
+        ] = None,
     ):
         self.owner_shard_id = owner_shard_id
         self.size_class = size_class
@@ -79,9 +90,10 @@ struct SegmentHeader:
         self.next_all_seg = None
         self.capacity = capacity
         self.free_count = capacity
+        self.owner_hot_free = owner_hot_free
 
     def count_free(self) -> UInt32:
-        """O(n) cold diagnostic returning exact free blocks currently in `local_free` (`0..capacity`).
+        """O(n) cold diagnostic returning exact free blocks currently owned by this segment (`0..capacity`).
         """
         var count: UInt32 = 0
         var cur = self.local_free
@@ -92,6 +104,17 @@ struct SegmentHeader:
                 MutUntrackedOrigin,
             ](unsafe_from_address=Int(blk))
             cur = next_slot[]
+        if case .some(hot_head_ptr) = self.owner_hot_free:
+            var self_addr = UInt(Int(Pointer(to=self)))
+            var hcur = hot_head_ptr[]
+            while case .some(hblk) = hcur:
+                if (UInt(Int(hblk)) & SLAB_SEGMENT_MASK) == self_addr:
+                    count += 1
+                var next_slot = MutPointer[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    MutUntrackedOrigin,
+                ](unsafe_from_address=Int(hblk))
+                hcur = next_slot[]
         return count
 
 
@@ -99,9 +122,12 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
     """Per-shard zero-lock local slab allocator with single MPSC remote-free queue.
     """
 
-    # Pack hot shard-local metadata into the leading cache line before `arena`
-    # and the 128B-aligned `remote_free_queue`.
+    # Pack hot shard-local metadata (2-hop `_hot_free` + shard_id) into the
+    # leading cache line before `_class_heads`, `arena`, and `remote_free_queue`.
     var shard_id: UInt16
+    var _hot_free: Array[
+        Optional[MutOpaquePointer[MutUntrackedOrigin]], SLAB_NUM_CLASSES
+    ]
     var _class_heads: Array[
         Optional[MutPointer[SegmentHeader, MutUntrackedOrigin]],
         SLAB_NUM_CLASSES,
@@ -119,6 +145,9 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
 
     def __init__(out self):
         self.shard_id = 0
+        self._hot_free = Array[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]], SLAB_NUM_CLASSES
+        ](fill=None)
         self._class_heads = Array[
             Optional[MutPointer[SegmentHeader, MutUntrackedOrigin]],
             SLAB_NUM_CLASSES,
@@ -134,6 +163,9 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
 
     def __init__(out self, shard_id: UInt16):
         self.shard_id = shard_id
+        self._hot_free = Array[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]], SLAB_NUM_CLASSES
+        ](fill=None)
         self._class_heads = Array[
             Optional[MutPointer[SegmentHeader, MutUntrackedOrigin]],
             SLAB_NUM_CLASSES,
@@ -192,6 +224,11 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
         var queue_ptr = Pointer(to=self.remote_free_queue).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        var hot_ptr = (
+            self._hot_free.unsafe_ptr()
+            .unsafe_offset(cls)
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         seg_hdr.unsafe_write(
             SegmentHeader(
                 self.shard_id,
@@ -199,6 +236,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
                 UInt32(block_sz),
                 UInt32(cap),
                 queue_ptr,
+                Optional(hot_ptr),
             )
         )
 
@@ -227,9 +265,11 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
         return seg_hdr
 
     @inline(.always)
-    def _pop_from_segment(
-        mut self, seg: MutPointer[SegmentHeader, MutUntrackedOrigin]
+    def _refill_hot_from_segment(
+        mut self, cls: Int, seg: MutPointer[SegmentHeader, MutUntrackedOrigin]
     ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+        """Moves `seg[].local_free` into `_hot_free[cls]` in O(1) and pops the head block.
+        """
         var head_opt = seg[].local_free
         if case .some(blk) = head_opt:
             var blk_ptr = blk
@@ -237,7 +277,8 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
                 Optional[MutOpaquePointer[MutUntrackedOrigin]],
                 MutUntrackedOrigin,
             ](unsafe_from_address=Int(blk_ptr))
-            seg[].local_free = next_slot[]
+            seg[].local_free = None
+            self._hot_free.unsafe_ptr().unsafe_offset(cls)[] = next_slot[]
             comptime if ENABLE_SLAB_STATS:
                 seg[].free_count -= 1
                 self._local_allocs += 1
@@ -267,53 +308,52 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
         if cls < 0 or cls >= SLAB_NUM_CLASSES:
             return None
 
-        # Walk remaining segments in this class
+        # Walk segments in this class and refill `_hot_free[cls]` in O(1).
         var cur = self._class_heads[cls]
         while True:
             if case .some(seg_ptr) = cur:
                 if Bool(seg_ptr[].local_free):
-                    return self._pop_from_segment(seg_ptr)
+                    return self._refill_hot_from_segment(cls, seg_ptr)
                 cur = seg_ptr[].next_class_seg
             else:
                 break
 
-        # Reclaim remote frees and retry class scan
+        # Reclaim remote frees and retry class scan.
         if self.reclaim_remote_frees() > 0:
             cur = self._class_heads[cls]
             while True:
                 if case .some(seg_ptr) = cur:
                     if Bool(seg_ptr[].local_free):
-                        return self._pop_from_segment(seg_ptr)
+                        return self._refill_hot_from_segment(cls, seg_ptr)
                     cur = seg_ptr[].next_class_seg
                 else:
                     break
 
-        # Multi-segment growth: carve a fresh 64 KiB segment from HugeArena
+        # Multi-segment growth: carve a fresh 64 KiB segment from HugeArena.
         var new_seg_opt = self._grow_class(cls)
         if case .some(new_seg) = new_seg_opt:
-            return self._pop_from_segment(new_seg)
+            return self._refill_hot_from_segment(cls, new_seg)
         return None
 
     @inline(.always)
     def alloc_class(
         mut self, cls: Int
     ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
-        """Allocates a block from size class `0..6` (`64..4096` B)."""
+        """Allocates a block from size class `0..6` (`64..4096` B) via 2-hop `_hot_free[cls]`.
+        """
         if cls >= 0 and cls < SLAB_NUM_CLASSES:
-            var head_opt = self._class_heads.unsafe_ptr().unsafe_offset(cls)[]
-            if case .some(head_seg) = head_opt:
-                var blk_opt = head_seg[].local_free
-                if case .some(blk) = blk_opt:
-                    var blk_ptr = blk
-                    var next_slot = MutPointer[
-                        Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                        MutUntrackedOrigin,
-                    ](unsafe_from_address=Int(blk_ptr))
-                    head_seg[].local_free = next_slot[]
-                    comptime if ENABLE_SLAB_STATS:
-                        head_seg[].free_count -= 1
-                        self._local_allocs += 1
-                    return blk_ptr
+            var slot = self._hot_free.unsafe_ptr().unsafe_offset(cls)
+            if case .some(blk) = slot[]:
+                var blk_ptr = blk
+                var next_slot = MutPointer[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    MutUntrackedOrigin,
+                ](unsafe_from_address=Int(blk_ptr))
+                slot[] = next_slot[]
+                comptime if ENABLE_SLAB_STATS:
+                    Self.segment_for_ptr(blk_ptr)[].free_count -= 1
+                    self._local_allocs += 1
+                return blk_ptr
         return self._alloc_class_slow(cls)
 
     @inline(.always)
@@ -359,6 +399,43 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
         node[].reset()
         seg[].owner_remote_queue[].push(node)
         self._remote_frees += 1
+
+    @inline(.always)
+    def free_class(
+        mut self, cls: Int, ptr: MutOpaquePointer[MutUntrackedOrigin]
+    ):
+        """Fast known-class free pushing directly to `_hot_free[cls]` (zero `size_class` load).
+        """
+        var seg = Self.segment_for_ptr(ptr)
+        if seg[].owner_shard_id == self.shard_id:
+            if cls >= 0 and cls < SLAB_NUM_CLASSES:
+                var slot = self._hot_free.unsafe_ptr().unsafe_offset(cls)
+                var next_slot = MutPointer[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    MutUntrackedOrigin,
+                ](unsafe_from_address=Int(ptr))
+                next_slot[] = slot[]
+                slot[] = ptr
+                comptime if ENABLE_SLAB_STATS:
+                    seg[].free_count += 1
+                    self._local_frees += 1
+            else:
+                self._push_to_segment(seg, ptr)
+        else:
+            self._free_remote(seg, ptr)
+
+    @inline(.always)
+    def free_typed[
+        T: AnyType
+    ](mut self, ptr: MutPointer[T, MutUntrackedOrigin]):
+        """Fast typed free resolving size class at compile time (zero `size_class` load).
+        """
+        comptime cls = size_class_for_bytes(size_of[T]())
+        comptime assert cls >= 0, (
+            "SlabAllocator.free_typed[T]: size_of[T]() exceeds SLAB_MAX_BYTES"
+            " (4096)"
+        )
+        self.free_class(cls, ptr.unsafe_bitcast[NoneType]())
 
     @inline(.always)
     def free(mut self, ptr: MutOpaquePointer[MutUntrackedOrigin]):

@@ -739,35 +739,168 @@ def step_down_tier(
 # IOU_PBUF_RING_INC Refcounted Buffer Ring State Machine (All Platforms)
 # ===-----------------------------------------------------------------------===#
 
+comptime _BUF_F_KERNEL_DONE: UInt8 = 1
+comptime _BUF_F_IN_RING: UInt8 = 2
+
+# Internal per-CQE slice-offset tag packed into unused CQE flags bits [5..15]
+# (kernel IORING_CQE_F_* uses bits [0..4]; buffer ID uses bits [16..31]).
+comptime _URING_SLICE_TAG_BIT: UInt32 = 1 << 15
+comptime _URING_SLICE_IDX_SHIFT: UInt32 = 5
+comptime _URING_SLICE_RING_LEN: Int = 1024
+comptime _URING_SLICE_IDX_MASK: UInt32 = UInt32(_URING_SLICE_RING_LEN - 1)
+comptime _URING_SLICE_CLEAR_MASK: UInt32 = ~UInt32(0xFFE0)
+
+
+struct _BufSlotMeta(Copyable, Movable):
+    """Packed 16-byte per-buffer-ID metadata (single cache-line touch, `shl 4` indexing).
+    """
+
+    var active_leases: UInt32
+    var cqe_offset: Int32
+    var take_offset: Int32
+    var flags: UInt8
+    var _pad0: UInt8
+    var _pad1: UInt16
+
+    @inline(.always)
+    def __init__(out self):
+        self.active_leases = 0
+        self.cqe_offset = 0
+        self.take_offset = 0
+        self.flags = _BUF_F_KERNEL_DONE | _BUF_F_IN_RING
+        self._pad0 = 0
+        self._pad1 = 0
+
+
+struct _UringActiveLeasesView(TrivialRegisterPassable):
+    """Zero-allocation indexed view of `active_leases[bid]` over `_BufSlotMeta`.
+    """
+
+    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _mask: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        mask: Int,
+    ):
+        self._meta = meta
+        self._mask = mask
+
+    @inline(.always)
+    def __getitem__(self, idx: Int) -> UInt32:
+        return self._meta.unsafe_offset(idx & self._mask)[].active_leases
+
+
+struct _UringConsumedOffsetView(TrivialRegisterPassable):
+    """Zero-allocation indexed view of `consumed_offset[bid]` over `_BufSlotMeta`.
+    """
+
+    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _mask: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        mask: Int,
+    ):
+        self._meta = meta
+        self._mask = mask
+
+    @inline(.always)
+    def __getitem__(self, idx: Int) -> Int:
+        var m = self._meta.unsafe_offset(idx & self._mask)
+        var c = m[].cqe_offset
+        var t = m[].take_offset
+        return Int(c if c >= t else t)
+
+
+struct _UringKernelDoneView(TrivialRegisterPassable):
+    """Zero-allocation indexed view of `kernel_done[bid]` over `_BufSlotMeta`.
+    """
+
+    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _mask: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        mask: Int,
+    ):
+        self._meta = meta
+        self._mask = mask
+
+    @inline(.always)
+    def __getitem__(self, idx: Int) -> Bool:
+        return (
+            self._meta.unsafe_offset(idx & self._mask)[].flags
+            & _BUF_F_KERNEL_DONE
+        ) != 0
+
+
+struct _UringInKernelRingView(TrivialRegisterPassable):
+    """Zero-allocation indexed view of `in_kernel_ring[bid]` over `_BufSlotMeta`.
+    """
+
+    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _mask: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        mask: Int,
+    ):
+        self._meta = meta
+        self._mask = mask
+
+    @inline(.always)
+    def __getitem__(self, idx: Int) -> Bool:
+        return (
+            self._meta.unsafe_offset(idx & self._mask)[].flags & _BUF_F_IN_RING
+        ) != 0
+
 
 struct UringBufRingState(Deinitable, not Movable):
     """Refcounted `IOU_PBUF_RING` / `IOU_PBUF_RING_INC` pool state machine.
 
-    Tracks `active_leases[bid]` and `kernel_done[bid]` on all platforms so
-    macOS policy tests validate incremental buffer recycling directly.
+    Uses a single contiguous 16-byte AoS `_BufSlotMeta` allocation with
+    power-of-2 bitmask indexing (zero `idiv`, zero `List` bounds checks) and
+    tracks per-CQE incremental slice offsets so batched or out-of-order CQE
+    completions never clobber one another or read out of bounds.
     """
 
-    var bgid: UInt16
-    var ring_entries: Int
+    # Hot fields packed together in the leading cache line
+    var _ring_mask: Int
     var buf_size: Int
-    var incremental: Bool
-    var registered_on_kernel: Bool
-    var kernel_mmap_ring: Bool
-
-    var active_leases: List[UInt32]
-    var consumed_offset: List[Int]
-    var _last_slice_offset: List[Int]
-    var _has_cqe_slice_offset: List[Bool]
-    var kernel_done: List[Bool]
-    var in_kernel_ring: List[Bool]
-    var _local_tail: UInt16
-    var _recycled_count: Int
+    var _buf_base_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _meta_ptr: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
     var _acquired_count: Int
+    var _recycled_count: Int
+    var registered_on_kernel: Bool
+    var incremental: Bool
+    var kernel_mmap_ring: Bool
+    var bgid: UInt16
+    var _local_tail: UInt16
+    var ring_entries: Int
 
     var _ring_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
     var _ring_mmap_len: Int
     var _buf_mem: Allocation[UInt8]
-    var _buf_base_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _meta_mem: Allocation[_BufSlotMeta]
+
+    # Zero-alloc compatibility views (cold; untouched by hot paths)
+    var active_leases: _UringActiveLeasesView
+    var consumed_offset: _UringConsumedOffsetView
+    var kernel_done: _UringKernelDoneView
+    var in_kernel_ring: _UringInKernelRingView
+
+    # Per-CQE incremental slice offset ring (indexed by bits [5..14] of flags)
+    var _cqe_slice_seq: UInt32
+    var _cqe_slice_offsets: Array[Int32, _URING_SLICE_RING_LEN]
 
     def __init__(
         out self,
@@ -785,46 +918,58 @@ struct UringBufRingState(Deinitable, not Movable):
             pow2 <<= 1
         entries = pow2
 
-        self.bgid = bgid
-        self.ring_entries = entries
+        self._ring_mask = entries - 1
         self.buf_size = buf_size if buf_size > 0 else 4096
-        self.incremental = incremental
-        self.registered_on_kernel = False
-        self.kernel_mmap_ring = False
-
-        self.active_leases = List[UInt32]()
-        self.active_leases.resize(entries, UInt32(0))
-        self.consumed_offset = List[Int]()
-        self.consumed_offset.resize(entries, 0)
-        self._last_slice_offset = List[Int]()
-        self._last_slice_offset.resize(entries, 0)
-        self._has_cqe_slice_offset = List[Bool]()
-        self._has_cqe_slice_offset.resize(entries, False)
-        self.kernel_done = List[Bool]()
-        self.kernel_done.resize(entries, True)
-        self.in_kernel_ring = List[Bool]()
-        self.in_kernel_ring.resize(entries, True)
-        self._local_tail = UInt16(entries)
-        self._recycled_count = 0
-        self._acquired_count = 0
-
-        self._ring_ptr = None
-        self._ring_mmap_len = 0
         self._buf_mem = alloc(Layout[UInt8](length=entries * self.buf_size))
         self._buf_base_ptr = self._buf_mem.unsafe_ptr().unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        self._meta_mem = alloc(Layout[_BufSlotMeta](length=entries))
+        self._meta_ptr = self._meta_mem.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        for i in range(entries):
+            self._meta_ptr.unsafe_offset(i).unsafe_write(_BufSlotMeta())
+
+        self._acquired_count = 0
+        self._recycled_count = 0
+        self.registered_on_kernel = False
+        self.incremental = incremental
+        self.kernel_mmap_ring = False
+        self.bgid = bgid
+        self._local_tail = UInt16(entries)
+        self.ring_entries = entries
+
+        self._ring_ptr = None
+        self._ring_mmap_len = 0
+
+        self.active_leases = _UringActiveLeasesView(
+            self._meta_ptr, self._ring_mask
+        )
+        self.consumed_offset = _UringConsumedOffsetView(
+            self._meta_ptr, self._ring_mask
+        )
+        self.kernel_done = _UringKernelDoneView(self._meta_ptr, self._ring_mask)
+        self.in_kernel_ring = _UringInKernelRingView(
+            self._meta_ptr, self._ring_mask
+        )
+
+        self._cqe_slice_seq = 0
+        self._cqe_slice_offsets = Array[Int32, _URING_SLICE_RING_LEN](
+            fill=Int32(0)
+        )
 
     def __deinit__(deinit self):
         comptime if CompilationTarget.is_linux():
             if self.kernel_mmap_ring:
                 if case .some(rp) = self._ring_ptr:
                     _ = munmap(rp, self._ring_mmap_len)
+        dealloc(self._meta_mem^)
         dealloc(self._buf_mem^)
 
     @inline(.always)
     def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
-        var b = Int(bid) % self.ring_entries
+        var b = Int(bid) & self._ring_mask
         return self._buf_base_ptr.unsafe_offset(b * self.buf_size)
 
     def register_on_ring(
@@ -920,26 +1065,90 @@ struct UringBufRingState(Deinitable, not Movable):
                 self.registered_on_kernel = False
 
     @inline(.always)
+    def on_cqe_buffer_offset(
+        mut self, bid: UInt16, flags: UInt32, res: Int32 = 0
+    ) -> Int:
+        """Updates slot refcount/cursor on a buffered CQE and returns this CQE's exact byte offset.
+        """
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        var leases = m[].active_leases
+        if leases < UInt32.max:
+            m[].active_leases = leases + 1
+        self._acquired_count += 1
+        var f = m[].flags & ~_BUF_F_IN_RING
+        var slice_off = Int(m[].cqe_offset)
+        if res > 0:
+            var next_off = slice_off + Int(res)
+            if next_off > self.buf_size:
+                next_off = self.buf_size
+            m[].cqe_offset = Int32(next_off)
+        # Under IOU_PBUF_RING_INC, IORING_CQE_F_BUF_MORE means kernel still holds remaining slice.
+        if (flags & IORING_CQE_F_BUF_MORE) != 0:
+            f &= ~_BUF_F_KERNEL_DONE
+        else:
+            f |= _BUF_F_KERNEL_DONE
+        m[].flags = f
+        return slice_off
+
+    @inline(.always)
     def on_cqe_buffer(mut self, bid: UInt16, flags: UInt32, res: Int32 = 0):
         """Updates `active_leases[bid]`, `consumed_offset[bid]`, and `kernel_done[bid]` on a buffered CQE.
         """
-        var b = Int(bid) % self.ring_entries
-        if self.active_leases[b] < UInt32.max:
-            self.active_leases[b] += 1
-        self._acquired_count += 1
-        self.in_kernel_ring[b] = False
-        if res > 0:
-            var slice_off = self.consumed_offset[b]
-            self._last_slice_offset[b] = slice_off
-            self._has_cqe_slice_offset[b] = True
-            self.consumed_offset[b] += Int(res)
-            if self.consumed_offset[b] > self.buf_size:
-                self.consumed_offset[b] = self.buf_size
-        # Under IOU_PBUF_RING_INC, IORING_CQE_F_BUF_MORE means kernel still holds remaining slice.
-        if (flags & IORING_CQE_F_BUF_MORE) != 0:
-            self.kernel_done[b] = False
+        _ = self.on_cqe_buffer_offset(bid, flags, res)
+
+    @inline(.always)
+    def record_cqe_slice_offset(
+        mut self, slice_off: Int, raw_flags: UInt32
+    ) -> UInt32:
+        """Stores per-CQE `slice_off` in the ring and returns tagged `flags` for deferred extraction.
+        """
+        var idx = self._cqe_slice_seq & _URING_SLICE_IDX_MASK
+        self._cqe_slice_seq += 1
+        self._cqe_slice_offsets.unsafe_ptr().unsafe_offset(Int(idx))[] = Int32(
+            slice_off
+        )
+        return (
+            (raw_flags & _URING_SLICE_CLEAR_MASK)
+            | _URING_SLICE_TAG_BIT
+            | (idx << _URING_SLICE_IDX_SHIFT)
+        )
+
+    @inline(.always)
+    def resolve_cqe_slice(
+        mut self, bid: UInt16, res: Int, flags: UInt32
+    ) -> Tuple[MutPointer[UInt8, MutUntrackedOrigin], Int]:
+        """Resolves `(ptr, clamped_len)` for a buffered CQE, preventing OOB bleed past `buf_size`.
+        """
+        var b = Int(bid) & self._ring_mask
+        var slice_off: Int
+        if (flags & _URING_SLICE_TAG_BIT) != 0:
+            var idx = Int(
+                (flags >> _URING_SLICE_IDX_SHIFT) & _URING_SLICE_IDX_MASK
+            )
+            slice_off = Int(
+                self._cqe_slice_offsets.unsafe_ptr().unsafe_offset(idx)[]
+            )
         else:
-            self.kernel_done[b] = True
+            var m = self._meta_ptr.unsafe_offset(b)
+            slice_off = Int(m[].take_offset)
+            if res > 0:
+                var next_off = slice_off + res
+                if next_off > self.buf_size:
+                    next_off = self.buf_size
+                m[].take_offset = Int32(next_off)
+        if slice_off < 0:
+            slice_off = 0
+        elif slice_off > self.buf_size:
+            slice_off = self.buf_size
+        var avail = self.buf_size - slice_off
+        var clamped_len = res if res <= avail else avail
+        if clamped_len < 0:
+            clamped_len = 0
+        var ptr = self._buf_base_ptr.unsafe_offset(
+            b * self.buf_size + slice_off
+        )
+        return (ptr, clamped_len)
 
     @inline(.always)
     def take_slice_ptr(
@@ -947,66 +1156,72 @@ struct UringBufRingState(Deinitable, not Movable):
     ) -> MutPointer[UInt8, MutUntrackedOrigin]:
         """Returns the pointer for the current incremental buffer slice of `bid`.
         """
-        var b = Int(bid) % self.ring_entries
-        var slice_off: Int
-        if self._has_cqe_slice_offset[b]:
-            self._has_cqe_slice_offset[b] = False
-            slice_off = self._last_slice_offset[b]
-        else:
-            slice_off = self.consumed_offset[b]
-            if length > 0:
-                self.consumed_offset[b] += length
-                if self.consumed_offset[b] > self.buf_size:
-                    self.consumed_offset[b] = self.buf_size
-        return self.buf_ptr(bid).unsafe_offset(slice_off)
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        var slice_off = Int(m[].take_offset)
+        if length > 0:
+            var next_off = slice_off + length
+            if next_off > self.buf_size:
+                next_off = self.buf_size
+            m[].take_offset = Int32(next_off)
+        return self._buf_base_ptr.unsafe_offset(b * self.buf_size + slice_off)
 
     @inline(.always)
     def on_cqe_buffer_empty(mut self, bid: UInt16, flags: UInt32):
         """Handles a `res <= 0` CQE carrying `IORING_CQE_F_BUFFER` without leaking a lease.
         """
-        var b = Int(bid) % self.ring_entries
-        self.in_kernel_ring[b] = False
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        m[].flags &= ~_BUF_F_IN_RING
         if (flags & IORING_CQE_F_BUF_MORE) == 0:
             self.mark_kernel_done(UInt16(b))
+        else:
+            m[].flags &= ~_BUF_F_KERNEL_DONE
 
     @inline(.always)
     def mark_kernel_done(mut self, bid: UInt16):
         """Explicitly marks kernel finished with `bid`; recycles if `active_leases[bid] == 0`.
         """
-        var b = Int(bid) % self.ring_entries
-        self.kernel_done[b] = True
-        if self.active_leases[b] == 0 and not self.in_kernel_ring[b]:
-            self._push_back_to_ring(UInt16(b))
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        var f = m[].flags | _BUF_F_KERNEL_DONE
+        m[].flags = f
+        if m[].active_leases == 0 and (f & _BUF_F_IN_RING) == 0:
+            self._push_back_to_ring_slot(b, UInt16(b))
 
     @inline(.always)
     def recycle_buf(mut self, bid: UInt16):
         """Decrements `active_leases[bid]`; recycles ONLY when `active == 0 and kernel_done`.
         """
-        var b = Int(bid) % self.ring_entries
-        if self.active_leases[b] > 0:
-            self.active_leases[b] -= 1
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        var leases = m[].active_leases
+        if leases == 0:
+            return
+        leases -= 1
+        m[].active_leases = leases
         if (
-            self.active_leases[b] == 0
-            and self.kernel_done[b]
-            and not self.in_kernel_ring[b]
+            leases == 0
+            and (m[].flags & (_BUF_F_KERNEL_DONE | _BUF_F_IN_RING))
+            == _BUF_F_KERNEL_DONE
         ):
-            self._push_back_to_ring(UInt16(b))
+            self._push_back_to_ring_slot(b, UInt16(b))
 
     @inline(.always)
-    def _push_back_to_ring(mut self, bid: UInt16):
-        var b = Int(bid) % self.ring_entries
-        self.in_kernel_ring[b] = True
-        self.consumed_offset[b] = 0
-        self._last_slice_offset[b] = 0
-        self._has_cqe_slice_offset[b] = False
+    def _push_back_to_ring_slot(mut self, b: Int, bid: UInt16):
+        var m = self._meta_ptr.unsafe_offset(b)
+        m[].flags = _BUF_F_KERNEL_DONE | _BUF_F_IN_RING
+        m[].cqe_offset = 0
+        m[].take_offset = 0
         self._recycled_count += 1
 
         if self.registered_on_kernel:
             if case .some(ring_raw) = self._ring_ptr:
-                var mask = UInt16(self.ring_entries - 1)
-                var slot = Int(self._local_tail & mask)
+                var slot = Int(self._local_tail) & self._ring_mask
                 var bufs = ring_raw.unsafe_bitcast[io_uring_buf]()
-                bufs[unsafe_offset=slot].addr = UInt64(Int(self.buf_ptr(bid)))
+                bufs[unsafe_offset=slot].addr = UInt64(
+                    Int(self._buf_base_ptr.unsafe_offset(b * self.buf_size))
+                )
                 bufs[unsafe_offset=slot].len = UInt32(self.buf_size)
                 bufs[unsafe_offset=slot].bid = bid
                 bufs[unsafe_offset=slot].resv = 0
@@ -1020,10 +1235,15 @@ struct UringBufRingState(Deinitable, not Movable):
                 tail_ptr[].store[ordering=Ordering.release](self._local_tail)
 
     @inline(.always)
+    def _push_back_to_ring(mut self, bid: UInt16):
+        var b = Int(bid) & self._ring_mask
+        self._push_back_to_ring_slot(b, UInt16(b))
+
+    @inline(.always)
     def active_lease_total(self) -> Int:
         var total = 0
         for i in range(self.ring_entries):
-            total += Int(self.active_leases[i])
+            total += Int(self._meta_ptr.unsafe_offset(i)[].active_leases)
         return total
 
     @inline(.always)
@@ -1151,17 +1371,23 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     var _sq_flags_off: UInt32
     var _sq_array_off: UInt32
     var _local_sq_tail: UInt32
+    var _cached_sq_head: UInt32
     var _sq_unsubmitted: UInt32
+    var _sqe_stride: UInt
+    var _use_sq_array: Bool
 
     var _cq_head_off: UInt32
     var _cq_tail_off: UInt32
     var _cq_mask: UInt32
     var _cq_entries: UInt32
     var _cq_cqes_off: UInt32
+    var _cqe_stride: UInt
 
     # Sparse fixed-file table (IORING_REGISTER_FILES2 + ACCEPT_DIRECT)
     var _fixed_files_registered: Bool
+    var _fixed_active_count: Int
     var _fixed_file_slots: List[Int32]
+    var _fd_to_fixed_slot: List[Int32]
     var _next_fixed_slot: Int
 
     # Buffer ring (IOU_PBUF_RING_INC refcount state machine)
@@ -1210,16 +1436,22 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self._sq_flags_off = 0
         self._sq_array_off = 0
         self._local_sq_tail = 0
+        self._cached_sq_head = 0
         self._sq_unsubmitted = 0
+        self._sqe_stride = UInt(size_of[io_uring_sqe]())
+        self._use_sq_array = True
 
         self._cq_head_off = 0
         self._cq_tail_off = 0
         self._cq_mask = 0
         self._cq_entries = 0
         self._cq_cqes_off = 0
+        self._cqe_stride = UInt(size_of[io_uring_cqe]())
 
         self._fixed_files_registered = False
+        self._fixed_active_count = 0
         self._fixed_file_slots = List[Int32]()
+        self._fd_to_fixed_slot = List[Int32]()
         self._next_fixed_slot = 0
 
         self.pbuf_pool = UringBufRingState(
@@ -1503,7 +1735,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             self._sq_flags_off = params.sq_off.flags
             self._sq_array_off = params.sq_off.array
             self._local_sq_tail = self._read_u32(sq_ptr, params.sq_off.tail)
+            self._cached_sq_head = self._read_u32(sq_ptr, params.sq_off.head)
             self._sq_unsubmitted = 0
+            self._sqe_stride = UInt(sqe_stride)
+            self._use_sq_array = (
+                self.plan.setup_flags & IORING_SETUP_NO_SQARRAY
+            ) == 0
 
             if case .some(cq_ptr) = self._cq_ring_ptr:
                 self._cq_head_off = params.cq_off.head
@@ -1513,6 +1750,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     cq_ptr, params.cq_off.ring_entries
                 )
                 self._cq_cqes_off = params.cq_off.cqes
+                self._cqe_stride = UInt(cqe_stride)
 
             return IoError.OK
         else:
@@ -1547,6 +1785,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             cap = URING_MAX_FIXED_FILES
         self._fixed_file_slots = List[Int32]()
         self._fixed_file_slots.resize(cap, Int32(-1))
+        self._fd_to_fixed_slot.clear()
+        self._fixed_active_count = 0
         self._next_fixed_slot = 0
 
         comptime if CompilationTarget.is_linux():
@@ -1577,12 +1817,25 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     def register_fixed_fd(mut self, raw_fd: Int32) -> Int32:
         """Inserts `raw_fd` into the sparse fixed-file table, returning its slot index.
         """
+        if raw_fd < 0:
+            return -1
         var n = len(self._fixed_file_slots)
         for step in range(n):
             var idx = (self._next_fixed_slot + step) % n
             if self._fixed_file_slots[idx] < 0:
                 self._fixed_file_slots[idx] = raw_fd
                 self._next_fixed_slot = (idx + 1) % n
+                var fidx = Int(raw_fd)
+                if fidx >= len(self._fd_to_fixed_slot):
+                    var new_len = len(self._fd_to_fixed_slot) * 2
+                    if new_len < 256:
+                        new_len = 256
+                    while new_len <= fidx:
+                        new_len *= 2
+                    self._fd_to_fixed_slot.resize(new_len, Int32(-1))
+                if self._fd_to_fixed_slot[fidx] < 0:
+                    self._fixed_active_count += 1
+                self._fd_to_fixed_slot[fidx] = Int32(idx)
                 comptime if CompilationTarget.is_linux():
                     if self._fixed_files_registered and self.ring_fd >= 0:
                         var fd_val = raw_fd
@@ -1606,16 +1859,26 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     def release_fixed_slot(mut self, slot: Int32):
         var idx = Int(slot)
         if idx >= 0 and idx < len(self._fixed_file_slots):
+            var old_fd = self._fixed_file_slots[idx]
             self._fixed_file_slots[idx] = -1
+            if old_fd >= 0:
+                var fidx = Int(old_fd)
+                if (
+                    fidx < len(self._fd_to_fixed_slot)
+                    and self._fd_to_fixed_slot[fidx] == slot
+                ):
+                    self._fd_to_fixed_slot[fidx] = -1
+                    if self._fixed_active_count > 0:
+                        self._fixed_active_count -= 1
 
     @inline(.always)
     def lookup_fixed_slot(self, raw_fd: Int32) -> Int32:
-        """Returns fixed slot if `raw_fd` is registered, else `-1`."""
-        if not self._fixed_files_registered:
+        """Returns fixed slot if `raw_fd` is registered, else `-1` (O(1))."""
+        if self._fixed_active_count == 0 or not self._fixed_files_registered:
             return -1
-        for i in range(len(self._fixed_file_slots)):
-            if self._fixed_file_slots[i] == raw_fd:
-                return Int32(i)
+        var f = Int(raw_fd)
+        if UInt(f) < UInt(len(self._fd_to_fixed_slot)):
+            return self._fd_to_fixed_slot.unsafe_ptr().unsafe_offset(f)[]
         return -1
 
     # ===-------------------------------------------------------------------===#
@@ -1685,6 +1948,29 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     # SQE Acquisition & MSG_RING Cross-Ring Doorbell
     # ===-------------------------------------------------------------------===#
 
+    @inline(.never)
+    def _acquire_sqe_flush_slow(
+        mut self, sq_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    ) -> Bool:
+        """Cold SQ-full path: refreshes cached `sq_head`, flushes if still full.
+        """
+        comptime if CompilationTarget.is_linux():
+            var head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
+                ordering=Ordering.acquire
+            ]()
+            self._cached_sq_head = head
+            if (self._local_sq_tail - head) < self._sq_entries:
+                return True
+            _ = self.flush_sq()
+            head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
+                ordering=Ordering.acquire
+            ]()
+            self._cached_sq_head = head
+            return (self._local_sq_tail - head) < self._sq_entries
+        else:
+            return False
+
+    @inline(.always)
     def _acquire_sqe(
         mut self,
     ) -> Optional[MutPointer[io_uring_sqe, MutUntrackedOrigin]]:
@@ -1700,30 +1986,22 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 unsafe_from_address=Int(sqes_ref)
             )
 
-            var head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
-                ordering=Ordering.acquire
-            ]()
-            if (self._local_sq_tail - head) >= self._sq_entries:
-                _ = self.flush_sq()
-                head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
-                    ordering=Ordering.acquire
-                ]()
-                if (self._local_sq_tail - head) >= self._sq_entries:
+            var tail = self._local_sq_tail
+            if (tail - self._cached_sq_head) >= self._sq_entries:
+                if not self._acquire_sqe_flush_slow(sq_ptr):
                     return None
+                tail = self._local_sq_tail
 
-            var idx = self._local_sq_tail & self._sq_mask
-            var sqe_stride = size_of[
-                io_uring_sqe128
-            ]() if self.plan.use_sqe128 else size_of[io_uring_sqe]()
+            var idx = tail & self._sq_mask
             var sqe_addr = Int(
-                UInt(Int(sqes_ptr)) + UInt(idx) * UInt(sqe_stride)
+                UInt(Int(sqes_ptr)) + UInt(idx) * self._sqe_stride
             )
             var sqe_ptr = MutPointer[io_uring_sqe, MutUntrackedOrigin](
                 unsafe_from_address=sqe_addr
             )
             sqe_ptr[] = io_uring_sqe()
 
-            if (self.plan.setup_flags & IORING_SETUP_NO_SQARRAY) == 0:
+            if self._use_sq_array:
                 var arr_addr = Int(
                     UInt(Int(sq_ptr))
                     + UInt(self._sq_array_off)
@@ -1733,7 +2011,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     unsafe_from_address=arr_addr
                 )[] = idx
 
-            self._local_sq_tail += 1
+            self._local_sq_tail = tail + 1
             self._sq_unsubmitted += 1
             return sqe_ptr
         else:
@@ -2002,15 +2280,23 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         """
         self.pbuf_pool.recycle_buf(bid)
 
+    @inline(.always)
     def take_lease_from_cqe(
         mut self, bgid: UInt16, res: Int32, flags: UInt32
     ) -> Optional[BufLease]:
         if res <= 0 or (flags & IORING_CQE_F_BUFFER) == 0:
             return None
         var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
-        var ptr = self.pbuf_pool.take_slice_ptr(bid, Int(res))
-        return BufLease(bgid, bid, ptr, Int(res), flags)
+        var resolved = self.pbuf_pool.resolve_cqe_slice(bid, Int(res), flags)
+        return BufLease(
+            bgid,
+            bid,
+            resolved[0],
+            resolved[1],
+            flags & _URING_SLICE_CLEAR_MASK,
+        )
 
+    @inline(.always)
     def take_lease_or_raise(
         mut self, bgid: UInt16, res: Int32, flags: UInt32
     ) raises IoError -> BufLease:
@@ -2019,8 +2305,14 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         if res == 0 or (flags & IORING_CQE_F_BUFFER) == 0:
             raise IoError.EOF
         var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
-        var ptr = self.pbuf_pool.take_slice_ptr(bid, Int(res))
-        return BufLease(bgid, bid, ptr, Int(res), flags)
+        var resolved = self.pbuf_pool.resolve_cqe_slice(bid, Int(res), flags)
+        return BufLease(
+            bgid,
+            bid,
+            resolved[0],
+            resolved[1],
+            flags & _URING_SLICE_CLEAR_MASK,
+        )
 
     @inline(.always)
     def active_lease_total(self) -> Int:
@@ -2064,6 +2356,37 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             return IoError.NOT_SUPPORTED
 
+    @inline(.never)
+    def _process_control_cqe_slow(mut self, user_data: UInt64) -> Bool:
+        if is_cancel_cqe_user_data(user_data):
+            self._cancel_cqes_ignored += 1
+        return False
+
+    @inline(.never)
+    def _process_send_zc_cqe_slow(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        prev_state: UInt8,
+        res: Int32,
+        flags: UInt32,
+        mut worker: WorkerHandle,
+    ) -> Bool:
+        if (flags & IORING_CQE_F_MORE) != 0 and (
+            flags & IORING_CQE_F_NOTIF
+        ) == 0:
+            apply_send_zc_cqe(op, res, flags)
+            return True
+        var dispatch_res = res
+        if (
+            flags & IORING_CQE_F_NOTIF
+        ) != 0 and prev_state == OpStateCode.WAIT_NOTIF:
+            dispatch_res = op[].res
+        run_or_defer(worker, op, dispatch_res, flags)
+        if (prev_state != OpStateCode.DONE) and self._inflight_ops > 0:
+            self._inflight_ops -= 1
+        return True
+
+    @inline(.always)
     def process_cqe(
         mut self,
         user_data: UInt64,
@@ -2076,25 +2399,27 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         Returns `True` if a user operation callback was dispatched, `False` if
         the CQE was an internal cancel/doorbell control completion.
         """
-        if is_cancel_cqe_user_data(user_data):
-            self._cancel_cqes_ignored += 1
-            return False
-
         if (
-            user_data == URING_DOORBELL_USER_DATA
-            or user_data == URING_CANCEL_ANY_USER_DATA
+            (user_data & CANCEL_TAG_BIT) != 0
             or user_data == 0
+            or user_data >= URING_CANCEL_ANY_USER_DATA
         ):
-            return False
+            return self._process_control_cqe_slow(user_data)
 
         var op = MutPointer[IntrusiveOpHeader, MutUntrackedOrigin](
             unsafe_from_address=Int(user_data)
         )
 
+        var dispatch_flags = flags
         if (flags & IORING_CQE_F_BUFFER) != 0:
             var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
             if res > 0:
-                self.pbuf_pool.on_cqe_buffer(bid, flags, res)
+                var slice_off = self.pbuf_pool.on_cqe_buffer_offset(
+                    bid, flags, res
+                )
+                dispatch_flags = self.pbuf_pool.record_cqe_slice_offset(
+                    slice_off, flags
+                )
             else:
                 self.pbuf_pool.on_cqe_buffer_empty(bid, flags)
 
@@ -2103,25 +2428,18 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         if multishot_needs_rearm(op_kind, prev_state, res, flags):
             self._multishot_rearms += 1
 
+        if (flags & IORING_CQE_F_NOTIF) != 0 or (
+            op_kind == OpKind.SEND_ZC and (flags & IORING_CQE_F_MORE) != 0
+        ):
+            return self._process_send_zc_cqe_slow(
+                op, prev_state, res, dispatch_flags, worker
+            )
+
         var is_multi_active = (
             op_kind == OpKind.ACCEPT or op_kind == OpKind.RECV_BUFFERED
         ) and (flags & IORING_CQE_F_MORE) != 0
-        var is_wait_notif = (
-            op_kind == OpKind.SEND_ZC
-            and (flags & IORING_CQE_F_MORE) != 0
-            and (flags & IORING_CQE_F_NOTIF) == 0
-        )
-        if is_wait_notif:
-            apply_send_zc_cqe(op, res, flags)
-            return True
 
-        var dispatch_res = res
-        if (
-            flags & IORING_CQE_F_NOTIF
-        ) != 0 and prev_state == OpStateCode.WAIT_NOTIF:
-            dispatch_res = op[].res
-
-        run_or_defer(worker, op, dispatch_res, flags)
+        run_or_defer(worker, op, res, dispatch_flags)
 
         # Decrement inflight count only when operation fully terminates (never
         # dereferencing `op` after `run_or_defer` in case callback freed `op`).
@@ -2151,17 +2469,13 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 ordering=Ordering.acquire
             ]()
 
-            var cqe_stride = size_of[
-                io_uring_cqe32
-            ]() if self.plan.use_cqe32 else size_of[io_uring_cqe]()
+            var cqe_stride = self._cqe_stride
+            var cq_mask = self._cq_mask
+            var cqes_base = UInt(Int(cq_ptr)) + UInt(self._cq_cqes_off)
             var count = 0
             while head != tail and count < max_events:
-                var idx = head & self._cq_mask
-                var cqe_addr = Int(
-                    UInt(Int(cq_ptr))
-                    + UInt(self._cq_cqes_off)
-                    + UInt(idx) * UInt(cqe_stride)
-                )
+                var idx = head & cq_mask
+                var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
                 var cqe = MutPointer[io_uring_cqe, MutUntrackedOrigin](
                     unsafe_from_address=cqe_addr
                 )[]
@@ -2271,3 +2585,4 @@ def verify_linux_uring_proactor_abi():
     comptime assert size_of[io_uring_rsrc_update2]() == 32
     comptime assert align_of[io_uring_rsrc_update2]() == 8
     comptime assert size_of[utsname_linux]() == 390
+    comptime assert size_of[_BufSlotMeta]() == 16

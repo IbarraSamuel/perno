@@ -7,6 +7,34 @@ from std.memory import MaybeUninit, forget_deinit
 from std.sys import align_of, size_of
 
 
+@inline(.always)
+def _spsc_copy_elem[
+    T: Movable, src_mut: Bool, src_origin: Origin[mut=src_mut], //
+](
+    dst_slot: MutPointer[T, _],
+    src_elem: Pointer[T, src_origin],
+) where conforms_to(T, Copyable):
+    var item_copy = src_elem.unsafe_bitcast[downcast[T, Copyable]]()[].copy()
+    dst_slot.unsafe_write(
+        Pointer(to=item_copy).unsafe_bitcast[T]().unsafe_take_pointee()
+    )
+    forget_deinit(item_copy^)
+
+
+@inline(.always)
+def _spsc_pop_elem[
+    T: Movable,
+](
+    src_slot: MutPointer[T, _],
+    dst_elem: MutPointer[T, _],
+) where conforms_to(
+    T, Deinitable
+):
+    var val = src_slot.unsafe_take_pointee()
+    dst_elem.unsafe_bitcast[downcast[T, Deinitable]]().unsafe_deinit_pointee()
+    dst_elem.unsafe_write(val^)
+
+
 @align(128)
 struct _SpscProducerLine(Defaultable, Movable):
     """Producer-owned cache line (128B aligned & sized)."""
@@ -119,12 +147,14 @@ struct RigtorpSpsc[T: Movable, CAP: Int = 256](
 
     @inline(.always)
     def len(self) -> Int:
-        """Returns the approximate number of queued elements."""
+        """Returns the approximate number of queued elements (wraparound-safe).
+        """
         var t = self._prod.tail.load[ordering=Ordering.acquire]()
         var h = self._cons.head.load[ordering=Ordering.acquire]()
-        if t <= h:
+        var diff = t - h
+        if diff > UInt64(Self.CAP):
             return 0
-        return Int(t - h)
+        return Int(diff)
 
     @inline(.always)
     def try_push_or_return(mut self, var item: Self.T) -> Optional[Self.T]:
@@ -222,34 +252,25 @@ struct RigtorpSpsc[T: Movable, CAP: Int = 256](
             self._prod.cached_head = h
             avail = new_avail
         var count = n if n < avail else avail
-        var start_idx = Int(t & UInt64(Self.CAP - 1))
-        var first = Self.CAP - start_idx
-        if first > count:
-            first = count
-        for i in range(first):
-            var item_copy = (
-                src.unsafe_offset(i)
-                .unsafe_bitcast[downcast[Self.T, Copyable]]()[]
-                .copy()
+        comptime MASK = UInt64(Self.CAP - 1)
+        var base = self._storage.slot_ptr(0)
+        var i = 0
+        while i + 4 <= count:
+            var idx0 = Int((t + UInt64(i)) & MASK)
+            var idx1 = Int((t + UInt64(i + 1)) & MASK)
+            var idx2 = Int((t + UInt64(i + 2)) & MASK)
+            var idx3 = Int((t + UInt64(i + 3)) & MASK)
+            _spsc_copy_elem(base.unsafe_offset(idx0), src.unsafe_offset(i))
+            _spsc_copy_elem(base.unsafe_offset(idx1), src.unsafe_offset(i + 1))
+            _spsc_copy_elem(base.unsafe_offset(idx2), src.unsafe_offset(i + 2))
+            _spsc_copy_elem(base.unsafe_offset(idx3), src.unsafe_offset(i + 3))
+            i += 4
+        while i < count:
+            _spsc_copy_elem(
+                base.unsafe_offset(Int((t + UInt64(i)) & MASK)),
+                src.unsafe_offset(i),
             )
-            self._storage.slot_ptr(start_idx + i).unsafe_write(
-                Pointer(to=item_copy)
-                .unsafe_bitcast[Self.T]()
-                .unsafe_take_pointee()
-            )
-            forget_deinit(item_copy^)
-        for i in range(first, count):
-            var item_copy = (
-                src.unsafe_offset(i)
-                .unsafe_bitcast[downcast[Self.T, Copyable]]()[]
-                .copy()
-            )
-            self._storage.slot_ptr(i - first).unsafe_write(
-                Pointer(to=item_copy)
-                .unsafe_bitcast[Self.T]()
-                .unsafe_take_pointee()
-            )
-            forget_deinit(item_copy^)
+            i += 1
         self._prod.tail.store[ordering=Ordering.release](t + UInt64(count))
         return count
 
@@ -271,26 +292,25 @@ struct RigtorpSpsc[T: Movable, CAP: Int = 256](
             self._cons.cached_tail = t
             avail = new_avail
         var count = max_n if max_n < avail else avail
-        var start_idx = Int(h & UInt64(Self.CAP - 1))
-        var first = Self.CAP - start_idx
-        if first > count:
-            first = count
-        for i in range(first):
-            var val = self._storage.slot_ptr(
-                start_idx + i
-            ).unsafe_take_pointee()
-            var out_p = dst.unsafe_offset(i)
-            out_p.unsafe_bitcast[
-                downcast[Self.T, Deinitable]
-            ]().unsafe_deinit_pointee()
-            out_p.unsafe_write(val^)
-        for i in range(first, count):
-            var val = self._storage.slot_ptr(i - first).unsafe_take_pointee()
-            var out_p = dst.unsafe_offset(i)
-            out_p.unsafe_bitcast[
-                downcast[Self.T, Deinitable]
-            ]().unsafe_deinit_pointee()
-            out_p.unsafe_write(val^)
+        comptime MASK = UInt64(Self.CAP - 1)
+        var base = self._storage.slot_ptr(0)
+        var i = 0
+        while i + 4 <= count:
+            var idx0 = Int((h + UInt64(i)) & MASK)
+            var idx1 = Int((h + UInt64(i + 1)) & MASK)
+            var idx2 = Int((h + UInt64(i + 2)) & MASK)
+            var idx3 = Int((h + UInt64(i + 3)) & MASK)
+            _spsc_pop_elem(base.unsafe_offset(idx0), dst.unsafe_offset(i))
+            _spsc_pop_elem(base.unsafe_offset(idx1), dst.unsafe_offset(i + 1))
+            _spsc_pop_elem(base.unsafe_offset(idx2), dst.unsafe_offset(i + 2))
+            _spsc_pop_elem(base.unsafe_offset(idx3), dst.unsafe_offset(i + 3))
+            i += 4
+        while i < count:
+            _spsc_pop_elem(
+                base.unsafe_offset(Int((h + UInt64(i)) & MASK)),
+                dst.unsafe_offset(i),
+            )
+            i += 1
         self._cons.head.store[ordering=Ordering.release](h + UInt64(count))
         return count
 

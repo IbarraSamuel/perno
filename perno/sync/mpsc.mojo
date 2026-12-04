@@ -190,11 +190,14 @@ struct VyukovMpscQueue(Defaultable):
         """Returns `True` if any item OR an in-flight producer push exists.
 
         Used before parking in Step I.3 so `RETRY_LATER` is treated as non-empty
-        and the shard never parks over an in-flight `next` publication gap.
+        and the shard never parks over an in-flight `next` publication gap or a
+        single remaining real node (`head == tail != stub`).
         """
         var stub_addr = self._stub_addr()
         var head_addr = self._head.value
         var effective_head = stub_addr if head_addr == 0 else head_addr
+        if effective_head != stub_addr:
+            return True
         var tail_addr = self._tail.value.load[ordering=.acquire]()
         var effective_tail = stub_addr if tail_addr == 0 else tail_addr
         if effective_head != effective_tail:

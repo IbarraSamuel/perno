@@ -7,9 +7,11 @@ Methodology (`SPEC.md` SS 5.1, post-BL-17 audit):
   - Raw wall-clock timing via `CalibratedClock` with ZERO invalid OOO loop-overhead
     subtraction; DCE prevented with `inlined_assembly` `"r,~{memory}"` / `"=r,0"` barriers
   - `RigtorpSpsc` measured via escaped 1T pointer (verified real `ldar`/`stlr` in ASM),
-    2T cross-core single stream, 2T cross-core `B=16` batched stream, and 2T cross-core RTT
-  - `Heartbeat ComputeCtx` measured on both frameless `join_pure` unpromoted fast path
-    and real recursive tree-sum via `join_recurse` (1T unpromoted & multi-core parallel)
+    2T cross-core single stream, 2T cross-core `B=16` & `B=64` batched streams, and 2T RTT
+  - `SlabAllocator` measured on both 1-block LIFO (`free`) and Burst64 (`free_class`)
+  - `TimingWheel` measured on both L0+L1 monotonic sweep and realistic mixed L0..L3 (`RandL0-3`)
+  - `Heartbeat ComputeCtx` measured on frameless `join_pure` unpromoted fast path,
+    real recursive tree-sum via `join_recurse` (1T & multi-core), and `Runtime.compute()` RTT
   - Layer-0 `OpState` reports both static fused `Just|Then` and realistic
     `LetValue + PinnedSlot + 2x IntrusiveOpHeader` indirect callback dispatch
   - Fiber suite reports both `FiberContext` switch (`pop.inline_asm` naked direct-`ret`
@@ -54,11 +56,13 @@ from perno.io.tcp import TcpStream
 from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
 from perno.mem.wheel import TimingWheel
+from perno.proactor import DefaultProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.readiness import FdSlot
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import ProactorConfig
 from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot
+from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
 from perno.sync.spsc import RigtorpSpsc
 from perno.sys.arch import cpu_relax
@@ -75,13 +79,18 @@ from perno.sys.thread import (
 comptime WARMUP_ITERS: Int = 100_000
 comptime MEASURE_ITERS: Int = 10_000_000
 comptime SERIAL_CLOCK_ITERS: Int = 2_000_000
+comptime SLAB_BURST_LEN: Int = 64
 comptime SPSC_STREAM_SINGLE_ITERS: Int = 4_000_000
 comptime SPSC_STREAM_BATCH_ITERS: Int = 10_000_000
+comptime SPSC_STREAM_BATCH64_ITERS: Int = 20_000_000
 comptime SPSC_BATCH_SIZE: Int = 16
+comptime SPSC_BATCH_SIZE_64: Int = 64
 comptime SPSC_RTT_ITERS: Int = 1_000_000
 comptime FIBER_SWITCH_ITERS: Int = 1_000_000
 comptime FIBER_SPAWN_ITERS: Int = 20_000
 comptime HB_TREE_N: Int = 16_777_216
+comptime RT_COMPUTE_WARMUP: Int = 200
+comptime RT_COMPUTE_ITERS: Int = 2_000
 
 
 @inline(.always)
@@ -409,13 +418,13 @@ def _bench_l0_opstate(
 
 
 # ===-----------------------------------------------------------------------===#
-# 3. SlabAllocator Local Alloc + Free (Raw)
+# 3. SlabAllocator Local Alloc + Free: Single LIFO & Burst64 (`free_class`)
 # ===-----------------------------------------------------------------------===#
 
 
 def _bench_slab_alloc_free(
     clock: CalibratedClock, spy: _AllocSpy
-) raises -> Tuple[Float64, UInt64]:
+) raises -> Tuple[Float64, Float64, UInt64]:
     var slab = SlabAllocator(shard_id=0)
     var acc: UInt64 = 0
 
@@ -433,19 +442,49 @@ def _bench_slab_alloc_free(
             slab.free(p)
         _keep_u64(acc)
     var t1 = clock.now_raw()
+    var single_ns = Float64(clock.elapsed_ns(t0, t1)) / Float64(MEASURE_ITERS)
+
+    # 3b. Burst64 alloc_class + free_class (R2-PERF-09 2-hop `_hot_free[cls]`)
+    var burst_ptrs = Array[
+        Optional[MutOpaquePointer[MutUntrackedOrigin]], SLAB_BURST_LEN
+    ](fill=None)
+    for _ in range(256):
+        for j in range(SLAB_BURST_LEN):
+            burst_ptrs[j] = slab.alloc_class(0)
+        for j in range(SLAB_BURST_LEN):
+            if case .some(p) = burst_ptrs[j]:
+                acc ^= UInt64(Int(p))
+                slab.free_class(0, p)
+        _keep_u64(acc)
+
+    var bursts = MEASURE_ITERS // SLAB_BURST_LEN
+    t0 = clock.now_raw()
+    for _ in range(bursts):
+        for j in range(SLAB_BURST_LEN):
+            burst_ptrs[j] = slab.alloc_class(0)
+        for j in range(SLAB_BURST_LEN):
+            if case .some(p) = burst_ptrs[j]:
+                acc ^= UInt64(Int(p))
+                slab.free_class(0, p)
+        _keep_u64(acc)
+    t1 = clock.now_raw()
+    var burst64_ns = Float64(clock.elapsed_ns(t0, t1)) / Float64(
+        bursts * SLAB_BURST_LEN
+    )
+
     var allocs = spy.count()
     _keep_u64(acc)
-    return (Float64(clock.elapsed_ns(t0, t1)) / Float64(MEASURE_ITERS), allocs)
+    return (single_ns, burst64_ns, allocs)
 
 
 # ===-----------------------------------------------------------------------===#
-# 4. TimingWheel O(1) Insert + Cancel (Raw)
+# 4. TimingWheel O(1) Insert + Cancel: L0+L1 Sweep & Realistic Mixed L0..L3
 # ===-----------------------------------------------------------------------===#
 
 
 def _bench_wheel_insert_cancel(
     clock: CalibratedClock, spy: _AllocSpy
-) raises -> Tuple[Float64, UInt64]:
+) raises -> Tuple[Float64, Float64, UInt64]:
     var now_ns: UInt64 = 1_000_000_000
     var wheel = TimingWheel(now_ns)
     var hdr = IntrusiveOpHeader()
@@ -470,11 +509,48 @@ def _bench_wheel_insert_cancel(
         wheel.cancel(node_ptr)
         _keep_u64(acc)
     var t1 = clock.now_raw()
+    var sweep_ns = Float64(clock.elapsed_ns(t0, t1)) / Float64(MEASURE_ITERS)
+
+    # 4b. Realistic mixed L0..L3 timeouts (branchless level select, R2-PERF-08)
+    var rand_delays = Array[UInt64, 1024](fill=UInt64(0))
+    var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+    for i in range(1024):
+        rng ^= rng << UInt64(13)
+        rng ^= rng >> UInt64(7)
+        rng ^= rng << UInt64(17)
+        var lvl = Int(rng & UInt64(3))
+        var ticks: UInt64
+        if lvl == 0:
+            ticks = ((rng >> UInt64(8)) & UInt64(63)) + UInt64(1)
+        elif lvl == 1:
+            ticks = ((rng >> UInt64(8)) & UInt64(4095)) + UInt64(64)
+        elif lvl == 2:
+            ticks = ((rng >> UInt64(8)) & UInt64(262143)) + UInt64(4096)
+        else:
+            ticks = ((rng >> UInt64(8)) & UInt64(8388607)) + UInt64(262144)
+        rand_delays[i] = ticks << UInt64(18)
+
+    var dptr = rand_delays.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    for i in range(WARMUP_ITERS):
+        wheel.insert(node_ptr, hdr_ptr, dptr[unsafe_offset=i & 1023], now_ns)
+        acc ^= UInt64(wheel.active_count())
+        wheel.cancel(node_ptr)
+        _keep_u64(acc)
+
+    t0 = clock.now_raw()
+    for i in range(MEASURE_ITERS):
+        wheel.insert(node_ptr, hdr_ptr, dptr[unsafe_offset=i & 1023], now_ns)
+        acc ^= UInt64(wheel.active_count())
+        wheel.cancel(node_ptr)
+        _keep_u64(acc)
+    t1 = clock.now_raw()
+    var rand_l03_ns = Float64(clock.elapsed_ns(t0, t1)) / Float64(MEASURE_ITERS)
+
     var allocs = spy.count()
     _keep_u64(acc)
     _ = hdr
     _ = node
-    return (Float64(clock.elapsed_ns(t0, t1)) / Float64(MEASURE_ITERS), allocs)
+    return (sweep_ns, rand_l03_ns, allocs)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -597,15 +673,19 @@ struct _SpscStreamBatchArgs(Copyable, Movable):
     var exit_ok: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
 
 
-def _spsc_stream_batch_prod(
+def _spsc_stream_batch_prod[
+    B: Int
+](
     arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
     comptime if CompilationTarget.is_macos():
-        _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
+        _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
     elif CompilationTarget.is_linux():
         _ = set_current_thread_affinity(1)
     var a = arg.unsafe_bitcast[_SpscStreamBatchArgs]()
-    var batch = Array[UInt64, SPSC_BATCH_SIZE](fill=UInt64(0))
+    var batch = Array[UInt64, B](fill=UInt64(0))
     var bptr = batch.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     a[].ready[].store[ordering=Ordering.release](UInt8(1))
     while a[].go[].load[ordering=Ordering.acquire]() == UInt8(0):
@@ -614,9 +694,7 @@ def _spsc_stream_batch_prod(
     var n = a[].n
     var sent = 0
     while sent < n:
-        var chunk = SPSC_BATCH_SIZE if (n - sent) >= SPSC_BATCH_SIZE else (
-            n - sent
-        )
+        var chunk = B if (n - sent) >= B else (n - sent)
         for j in range(chunk):
             bptr[unsafe_offset=j] = UInt64(sent + j)
         var off = 0
@@ -669,22 +747,28 @@ def _spsc_rtt_pong(
 
 def _bench_rigtorp_spsc_suite(
     clock: CalibratedClock, spy: _AllocSpy
-) raises -> Tuple[Float64, Float64, Float64, Float64, UInt64]:
+) raises -> Tuple[Float64, Float64, Float64, Float64, Float64, UInt64]:
     var r256_a = alloc(Layout[RigtorpSpsc[UInt64, 256]](length=1))
     var r256_b = alloc(Layout[RigtorpSpsc[UInt64, 256]](length=1))
     var r1024_a = alloc(Layout[RigtorpSpsc[UInt64, 1024]](length=1))
+    var r1024_b = alloc(Layout[RigtorpSpsc[UInt64, 1024]](length=1))
     var ring_a = r256_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var ring_b = r256_b.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var ring_batch = r1024_a.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
+    var ring_batch64 = r1024_b.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
     ring_a.unsafe_write(RigtorpSpsc[UInt64, 256]())
     ring_b.unsafe_write(RigtorpSpsc[UInt64, 256]())
     ring_batch.unsafe_write(RigtorpSpsc[UInt64, 1024]())
+    ring_batch64.unsafe_write(RigtorpSpsc[UInt64, 1024]())
 
     var esc_1t_ns: Float64
     var stream_single_ns: Float64
     var stream_batch_ns: Float64
+    var stream_batch64_ns: Float64
     var rtt_ns: Float64
     var total_allocs: UInt64 = 0
 
@@ -735,7 +819,9 @@ def _bench_rigtorp_spsc_suite(
             SPSC_STREAM_SINGLE_ITERS
         )
 
-        # 6c. 2T Cross-Core Batched Stream (B=16, CAP=1024)
+        # 6c. 2T Cross-Core Batched Stream (B=16, CAP=1024, P+P QoS)
+        comptime if CompilationTarget.is_macos():
+            _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
         var ready2 = _PaddedAtomicU8()
         var go2 = _PaddedAtomicU8()
         var exit2 = _PaddedAtomicU8()
@@ -751,7 +837,7 @@ def _bench_rigtorp_spsc_suite(
             MutUntrackedOrigin
         ]()
         var th2 = Thread.spawn(
-            _spsc_stream_batch_prod,
+            _spsc_stream_batch_prod[SPSC_BATCH_SIZE],
             Pointer(to=b_args)
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin](),
@@ -781,9 +867,55 @@ def _bench_rigtorp_spsc_suite(
             SPSC_STREAM_BATCH_ITERS
         )
 
-        # 6d. 2T Cross-Core Ping-Pong RTT (try_pop_into, CAP=256)
-        comptime if CompilationTarget.is_macos():
-            _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
+        # 6d. 2T Cross-Core Batched Stream (B=64, CAP=1024, R2-PERF-06)
+        var ready2b = _PaddedAtomicU8()
+        var go2b = _PaddedAtomicU8()
+        var exit2b = _PaddedAtomicU8()
+        var b64_args = _SpscStreamBatchArgs(
+            ring_batch64,
+            SPSC_STREAM_BATCH64_ITERS,
+            Pointer(to=ready2b.val).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=go2b.val).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=exit2b.val).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var pop_buf64 = Array[UInt64, SPSC_BATCH_SIZE_64](fill=UInt64(0))
+        var pop_ptr64 = pop_buf64.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var th2b = Thread.spawn(
+            _spsc_stream_batch_prod[SPSC_BATCH_SIZE_64],
+            Pointer(to=b64_args)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        while ready2b.val.load[ordering=Ordering.acquire]() == UInt8(0):
+            cpu_relax()
+        spy.reset()
+        t0 = clock.now_raw()
+        go2b.val.store[ordering=Ordering.release](UInt8(1))
+        var b64_acc: UInt64 = 0
+        var got64 = 0
+        while got64 < SPSC_STREAM_BATCH64_ITERS:
+            var popped = ring_batch64[].try_pop_batch(
+                pop_ptr64, SPSC_BATCH_SIZE_64
+            )
+            for j in range(popped):
+                b64_acc ^= pop_ptr64[unsafe_offset=j]
+            got64 += popped
+        t1 = clock.now_raw()
+        total_allocs += spy.count()
+        exit2b.val.store[ordering=Ordering.release](UInt8(1))
+        _ = th2b.join()
+        _ = b64_args
+        _ = ready2b
+        _ = go2b
+        _ = exit2b
+        _keep_u64(b64_acc)
+        stream_batch64_ns = Float64(clock.elapsed_ns(t0, t1)) / Float64(
+            SPSC_STREAM_BATCH64_ITERS
+        )
+
+        # 6e. 2T Cross-Core Ping-Pong RTT (try_pop_into, CAP=256)
         var ready3 = _PaddedAtomicU8()
         var go3 = _PaddedAtomicU8()
         var exit3 = _PaddedAtomicU8()
@@ -830,11 +962,20 @@ def _bench_rigtorp_spsc_suite(
         ring_a.unsafe_deinit_pointee()
         ring_b.unsafe_deinit_pointee()
         ring_batch.unsafe_deinit_pointee()
+        ring_batch64.unsafe_deinit_pointee()
         dealloc(r256_a^)
         dealloc(r256_b^)
         dealloc(r1024_a^)
+        dealloc(r1024_b^)
 
-    return (esc_1t_ns, stream_single_ns, stream_batch_ns, rtt_ns, total_allocs)
+    return (
+        esc_1t_ns,
+        stream_single_ns,
+        stream_batch_ns,
+        stream_batch64_ns,
+        rtt_ns,
+        total_allocs,
+    )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1063,6 +1204,44 @@ def _bench_heartbeat_suite(
     )
 
 
+def _rt_short_compute_task(mut ctx: ComputeCtx) -> Int:
+    return Int(ctx.worker_id) + 1
+
+
+def _bench_runtime_compute_rtt(
+    clock: CalibratedClock, spy: _AllocSpy
+) raises -> Tuple[Float64, UInt64]:
+    """Benchmarks `Runtime.compute()` short-task RTT (R2-PERF-03, 0 allocs)."""
+    var cfg = RuntimeConfig()
+    var n_p = detect_p_core_count()
+    cfg.num_p_shards = 4 if n_p >= 4 else (2 if n_p >= 2 else 1)
+    var rt = Runtime[DefaultProactor](cfg)
+    rt.start()
+    var acc: UInt64 = 0
+    var us_per_call: Float64
+    var allocs: UInt64
+    try:
+        for _ in range(RT_COMPUTE_WARMUP):
+            acc ^= UInt64(rt.compute(_rt_short_compute_task))
+            _keep_u64(acc)
+        spy.reset()
+        var t0 = clock.now_raw()
+        for _ in range(RT_COMPUTE_ITERS):
+            acc ^= UInt64(rt.compute(_rt_short_compute_task))
+            _keep_u64(acc)
+        var t1 = clock.now_raw()
+        allocs = spy.count()
+        us_per_call = (
+            Float64(clock.elapsed_ns(t0, t1))
+            / Float64(RT_COMPUTE_ITERS)
+            / 1000.0
+        )
+    finally:
+        rt.shutdown()
+    _keep_u64(acc)
+    return (us_per_call, allocs)
+
+
 # ===-----------------------------------------------------------------------===#
 # 8. Stackful Fiber Suite: Context Switch (BL-16) & Spawn+Run+Recycle (BL-12)
 # ===-----------------------------------------------------------------------===#
@@ -1249,6 +1428,7 @@ def main() raises:
     var r_lifo = _bench_shard_lifo(clock, spy)
     var r_spsc = _bench_rigtorp_spsc_suite(clock, spy)
     var r_hb = _bench_heartbeat_suite(clock, spy)
+    var r_rt_rtt = _bench_runtime_compute_rtt(clock, spy)
     var r_fiber = _bench_fiber_switch(clock, spy)
     var r_fspawn = _bench_fiber_spawn_recycle(clock, spy)
     var idle_conn_bytes = _measure_idle_conn_bytes()
@@ -1256,18 +1436,20 @@ def main() raises:
     var spsc_1t_m = 1000.0 / r_spsc[0] if r_spsc[0] > 0.0 else 0.0
     var spsc_2t_single_m = 1000.0 / r_spsc[1] if r_spsc[1] > 0.0 else 0.0
     var spsc_2t_batch_m = 1000.0 / r_spsc[2] if r_spsc[2] > 0.0 else 0.0
-    var spsc_one_way_ns = r_spsc[3] / 2.0
+    var spsc_2t_batch64_m = 1000.0 / r_spsc[3] if r_spsc[3] > 0.0 else 0.0
+    var spsc_one_way_ns = r_spsc[4] / 2.0
     var hb_speedup = r_hb[1] / r_hb[3] if r_hb[3] > 0.0 else 0.0
     var hb_1t_ratio = r_hb[2] / r_hb[1] if r_hb[1] > 0.0 else 0.0
 
     var total_allocs = (
         r_clock[3]
         + r_l0[2]
-        + r_slab[1]
-        + r_wheel[1]
+        + r_slab[2]
+        + r_wheel[2]
         + r_lifo[1]
-        + r_spsc[4]
+        + r_spsc[5]
         + r_hb[5]
+        + r_rt_rtt[1]
         + r_fiber[1]
         + r_fspawn[1]
     )
@@ -1292,20 +1474,22 @@ def main() raises:
     )
     print(t"2b. L0 OpState dynamic (LetVal+Pin+2xHdrCB) : {r_l0[1]} ns/op")
     print(
-        t"3.  SlabAllocator local alloc+free (raw)    : {r_slab[0]} ns/op"
-        t" (allocs={r_slab[1]})"
+        t"3a. SlabAllocator local alloc+free (raw)    : {r_slab[0]} ns/op"
+        t" (allocs={r_slab[2]})"
     )
+    print(t"3b. SlabAllocator Burst64 (free_class, raw) : {r_slab[1]} ns/op")
     print(
-        t"4.  TimingWheel insert + cancel (raw)       : {r_wheel[0]} ns/op"
-        t" (allocs={r_wheel[1]})"
+        t"4a. TimingWheel sweep insert+cancel (raw)   : {r_wheel[0]} ns/op"
+        t" (allocs={r_wheel[2]})"
     )
+    print(t"4b. TimingWheel RandL0-3 insert+cancel      : {r_wheel[1]} ns/op")
     print(
         t"5.  CoreShard spawn + LIFO dispatch (raw)   : {r_lifo[0]} ns/op"
         t" (allocs={r_lifo[1]})"
     )
     print(
         t"6a. RigtorpSpsc 1T escaped (real atomics)   : {r_spsc[0]} ns/op"
-        t" ({spsc_1t_m} M/s, allocs={r_spsc[4]})"
+        t" ({spsc_1t_m} M/s, allocs={r_spsc[5]})"
     )
     print(
         t"6b. RigtorpSpsc 2T stream (single, CAP=256) : {r_spsc[1]} ns/op"
@@ -1316,7 +1500,11 @@ def main() raises:
         t" ({spsc_2t_batch_m} M/s)"
     )
     print(
-        t"6d. RigtorpSpsc 2T cross-core RTT           : {r_spsc[3]} ns RTT"
+        t"6d. RigtorpSpsc 2T stream (B=64, CAP=1024)  : {r_spsc[3]} ns/op"
+        t" ({spsc_2t_batch64_m} M/s)"
+    )
+    print(
+        t"6e. RigtorpSpsc 2T cross-core RTT           : {r_spsc[4]} ns RTT"
         t" ({spsc_one_way_ns} ns 1-way)"
     )
     print(
@@ -1327,6 +1515,10 @@ def main() raises:
         t"7b. Heartbeat join_recurse Tree-Sum ({HB_TREE_N}) : seq={r_hb[1]} ms"
         t" | 1T={r_hb[2]} ms ({hb_1t_ratio}x) | {r_hb[4]}T={r_hb[3]} ms"
         t" ({hb_speedup}x speedup)"
+    )
+    print(
+        t"7c. Runtime.compute() short-task RTT        : {r_rt_rtt[0]} us/call"
+        t" (allocs={r_rt_rtt[1]})"
     )
     print(
         t"8a. FiberContext switch                     : {r_fiber[0]} ns/switch"

@@ -48,7 +48,12 @@ from perno.io import (
     UdpSocket,
     io_select,
 )
-from perno.io.tcp import ClosingListener, ClosingStream
+from perno.io.tcp import (
+    ClosingListener,
+    ClosingStream,
+    RecvSender,
+    ScopedIoLease,
+)
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import ProactorConfig
@@ -1229,6 +1234,140 @@ def test_bl30_bl32_bl38_bl39_ergonomics_and_zero_leaks() raises:
     finally:
         _unlink_file(p_proactor)
         _unlink_file(p_fiber)
+
+
+def _r2_clobber_stack() -> Int:
+    var junk = Array[UInt64, 64](fill=UInt64(0xDEADBEEFCAFEBABE))
+    var acc: UInt64 = 0
+    for i in range(64):
+        acc ^= junk[i]
+    return Int(acc & 1)
+
+
+def _r2_add_one(var x: Int) -> Int:
+    return x + 1
+
+
+def _r2_double(var x: Int) -> Int:
+    return x * 2
+
+
+def _r2_try_eager_recv(
+    mut kq: KqueueProactor,
+    fd: Int32,
+    buf: MutPointer[UInt8, MutUntrackedOrigin],
+) -> IoError:
+    var eager = EagerIo()
+    var kp = Pointer(to=kq).unsafe_origin_cast[MutUntrackedOrigin]()
+    try:
+        _ = eager.async_op(RecvSender[KqueueProactor](kp, fd, buf, 64))
+        return IoError(0)
+    except err:
+        return err
+
+
+def _r2_try_eager_then_recv(
+    mut kq: KqueueProactor,
+    fd: Int32,
+    buf: MutPointer[UInt8, MutUntrackedOrigin],
+) -> IoError:
+    var eager = EagerIo()
+    var kp = Pointer(to=kq).unsafe_origin_cast[MutUntrackedOrigin]()
+    try:
+        _ = eager.async_op(
+            Then(RecvSender[KqueueProactor](kp, fd, buf, 64), _r2_add_one)
+        )
+        return IoError(0)
+    except err:
+        return err
+
+
+def test_r2_edge_05_eager_io_async_op_no_dangling_uaf() raises:
+    """R2-EDGE-05 regression: EagerIo.async_op rejects async senders without leaving dangling stack ops.
+    """
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var kq = KqueueProactor(ProactorConfig())
+    var pio = ProactorIo(kq)
+    var listener = TcpListener.bind(pio, SockAddr.loopback(0))
+    var addr = listener.local_addr()
+    var cli = TcpStream.connect(pio, addr)
+    var srv = listener.accept(pio)
+
+    var rx_buf = Array[UInt8, 64](fill=0)
+    var rx_ptr = rx_buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Direct StopAwareSender (RecvSender) -> CONCURRENCY_UNAVAILABLE & no waiter parked
+    var err1 = _r2_try_eager_recv(kq, srv.fd, rx_ptr)
+    assert_equal(err1, IoError.CONCURRENCY_UNAVAILABLE)
+    assert_false(kq.adapter.fd_table.ensure_slot(srv.fd)[].has_read_waiter())
+    assert_true(kq.adapter._canceled_ops.is_empty())
+
+    # 2. Nested Then(RecvSender, fn) -> CONCURRENCY_UNAVAILABLE via pre-stopped StopToken & no waiter parked
+    var err2 = _r2_try_eager_then_recv(kq, srv.fd, rx_ptr)
+    assert_equal(err2, IoError.CONCURRENCY_UNAVAILABLE)
+    assert_false(kq.adapter.fd_table.ensure_slot(srv.fd)[].has_read_waiter())
+    assert_true(kq.adapter._canceled_ops.is_empty())
+
+    # 3. Overwrite recycled stack frame and close + harvest (would SIGSEGV if any dangling op remained)
+    _ = _r2_clobber_stack()
+    srv^.close(pio)
+    cli^.close(pio)
+    listener^.close(pio)
+
+    var now_ns: UInt64 = 1_000_000
+    var wh = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = kq.harvest_completions(16, wh)
+    assert_true(kq.verify_zero_leaks())
+
+    # 4. Synchronous senders still work cleanly on EagerIo.async_op
+    var eager = EagerIo()
+    assert_equal(eager.async_op(Just(42)), 42)
+    assert_equal(eager.async_op(Then(Just(21), _r2_double)), 42)
+
+    _ = rx_buf
+    _ = now_ns
+
+
+def test_r2_edge_14_scoped_io_lease_post_exit_empty_span() raises:
+    """R2-EDGE-14 regression: ScopedIoLease.as_span() and re-entry after __exit__ return empty span.
+    """
+    var sim = SimProactor(seed=7)
+    var io = ProactorIo(sim)
+
+    var b0 = sim.buf_ptr(UInt16(0))
+    for i in range(8):
+        b0[unsafe_offset=i] = UInt8(65 + i)
+
+    var lease1 = sim.acquire_buf_lease(UInt16(0), UInt16(0), 8)
+    var scoped = ScopedIoLease(lease1^, io)
+    var before_len: Int
+    var before_first: UInt8
+    with scoped as s1:
+        before_len = len(s1)
+        before_first = s1[0]
+    assert_equal(before_len, 8)
+    assert_equal(before_first, UInt8(65))
+    assert_false(scoped._active)
+
+    # Recycle buffer for Connection 2 and overwrite with 'Z'
+    var lease2 = sim.acquire_buf_lease(UInt16(0), UInt16(0), 8)
+    for i in range(8):
+        b0[unsafe_offset=i] = UInt8(90)
+
+    # Post-__exit__ as_span() and second `with scoped as s2:` must return empty span (never Conn 2 data!)
+    var stale_len = len(scoped.as_span())
+    var reenter_len: Int
+    with scoped as s2:
+        reenter_len = len(s2)
+    lease2^.release(io)
+
+    assert_equal(stale_len, 0)
+    assert_equal(reenter_len, 0)
+    assert_true(sim.verify_zero_leaks())
 
 
 def main() raises:

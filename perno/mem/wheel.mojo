@@ -108,6 +108,34 @@ struct TimingWheel(Defaultable, not Movable):
         node[].slot = 0
         node[].active = True
 
+    @inline(.never)
+    def _cancel_reinsert(
+        mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
+    ):
+        self.cancel(node)
+
+    @inline(.never)
+    def _cancel_special(
+        mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
+    ):
+        var prev_opt = node[].prev
+        var next_opt = node[].next
+        var lvl = Int(node[].level)
+        if case .some(p) = prev_opt:
+            p[].next = next_opt
+        elif lvl == Int(OVERFLOW_LEVEL):
+            self._overflow = next_opt
+        elif lvl == Int(FIRING_LEVEL):
+            self._firing_head = next_opt
+        else:
+            self._deferred_head = next_opt
+        if case .some(n) = next_opt:
+            n[].prev = prev_opt
+        node[].prev = None
+        node[].next = None
+        node[].active = False
+        self._active_count -= 1
+
     @inline(.always)
     def _place_node(mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
         var deadline = node[].deadline_tick
@@ -116,18 +144,15 @@ struct TimingWheel(Defaultable, not Movable):
             > self.current_tick else UInt64(0)
         )
 
-        if delta < UInt64(64):
-            var slot = UInt8(deadline & WHEEL_SLOT_MASK)
-            self._link_bucket(node, 0, slot)
-        elif delta < UInt64(4096):
-            var slot = UInt8((deadline >> LEVEL1_SHIFT) & WHEEL_SLOT_MASK)
-            self._link_bucket(node, 1, slot)
-        elif delta < UInt64(262144):
-            var slot = UInt8((deadline >> LEVEL2_SHIFT) & WHEEL_SLOT_MASK)
-            self._link_bucket(node, 2, slot)
-        elif delta < OVERFLOW_SPAN_TICKS:
-            var slot = UInt8((deadline >> LEVEL3_SHIFT) & WHEEL_SLOT_MASK)
-            self._link_bucket(node, 3, slot)
+        if delta < OVERFLOW_SPAN_TICKS:
+            # 2-cycle parallel branchless level selection across all 4 levels [0..3].
+            var lvl = (
+                Int(delta >= UInt64(64))
+                + Int(delta >= UInt64(4096))
+                + Int(delta >= UInt64(262144))
+            )
+            var slot = Int((deadline >> UInt64(lvl * 6)) & WHEEL_SLOT_MASK)
+            self._link_bucket(node, UInt8(lvl), UInt8(slot))
         else:
             self._link_overflow(node)
 
@@ -141,7 +166,7 @@ struct TimingWheel(Defaultable, not Movable):
     ):
         """Inserts `node` to fire after `delay_ns` from `now_ns` in O(1)."""
         if node[].active:
-            self.cancel(node)
+            self._cancel_reinsert(node)
 
         var deadline_tick: UInt64
         if delay_ns == 0:
@@ -174,33 +199,24 @@ struct TimingWheel(Defaultable, not Movable):
         """Unlinks `node` in O(1)."""
         if not node[].active:
             return
+        var lvl = Int(node[].level)
+        if lvl >= WHEEL_LEVELS:
+            self._cancel_special(node)
+            return
         var prev_opt = node[].prev
         var next_opt = node[].next
-        var lvl = Int(node[].level)
-        if lvl < WHEEL_LEVELS:
-            var sl = Int(node[].slot)
-            if case .some(p) = prev_opt:
-                p[].next = next_opt
-            else:
-                self._buckets.unsafe_ptr().unsafe_offset(
-                    (lvl << 6) | sl
-                )[] = next_opt
-                if not Bool(next_opt):
-                    var bm_ptr = self._bitmaps.unsafe_ptr().unsafe_offset(lvl)
-                    bm_ptr[] = bm_ptr[] & ~(UInt64(1) << UInt64(sl))
-            if case .some(n) = next_opt:
-                n[].prev = prev_opt
+        var sl = Int(node[].slot)
+        if case .some(p) = prev_opt:
+            p[].next = next_opt
         else:
-            if case .some(p) = prev_opt:
-                p[].next = next_opt
-            elif lvl == Int(OVERFLOW_LEVEL):
-                self._overflow = next_opt
-            elif lvl == Int(FIRING_LEVEL):
-                self._firing_head = next_opt
-            else:
-                self._deferred_head = next_opt
-            if case .some(n) = next_opt:
-                n[].prev = prev_opt
+            self._buckets.unsafe_ptr().unsafe_offset(
+                (lvl << 6) | sl
+            )[] = next_opt
+            if not Bool(next_opt):
+                var bm_ptr = self._bitmaps.unsafe_ptr().unsafe_offset(lvl)
+                bm_ptr[] = bm_ptr[] & ~(UInt64(1) << UInt64(sl))
+        if case .some(n) = next_opt:
+            n[].prev = prev_opt
 
         node[].prev = None
         node[].next = None
@@ -225,7 +241,7 @@ struct TimingWheel(Defaultable, not Movable):
         """
         if self._active_count == 0:
             return None
-        if Bool(self._deferred_head):
+        if Bool(self._deferred_head) or Bool(self._firing_head):
             return UInt64(0)
 
         var has_best = False
@@ -296,6 +312,32 @@ struct TimingWheel(Defaultable, not Movable):
             cur = nxt
 
     @staticmethod
+    @inline(.always)
+    def _drain_firing_list(
+        wheel: MutPointer[Self, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ) -> Int:
+        var fired = 0
+        while True:
+            var fh = wheel[]._firing_head
+            guard case .some(n) = fh else:
+                break
+            var nxt = n[].next
+            wheel[]._firing_head = nxt
+            if case .some(nxt_ptr) = nxt:
+                nxt_ptr[].prev = None
+            n[].prev = None
+            n[].next = None
+            n[].active = False
+            wheel[]._active_count -= 1
+            fired += 1
+            var hdr_opt = n[].header
+            if case .some(hdr) = hdr_opt:
+                var hdr_ptr = hdr
+                hdr_ptr[].complete(worker, IoError.TIMED_OUT.code, 0)
+        return fired
+
+    @staticmethod
     def _advance_ptr(
         wheel: MutPointer[Self, MutUntrackedOrigin],
         now_ns: UInt64,
@@ -313,6 +355,12 @@ struct TimingWheel(Defaultable, not Movable):
         if wheel[]._active_count == 0:
             wheel[].current_tick = target_tick
             return 0
+
+        # On re-entrant advance(), drain already-due siblings from `_firing_head`
+        # before advancing `current_tick` so they fire in chronological order and
+        # are never overwritten or orphaned.
+        if Bool(wheel[]._firing_head):
+            fired += Self._drain_firing_list(wheel, worker)
 
         while wheel[].current_tick <= target_tick:
             if wheel[]._active_count == 0:
@@ -361,28 +409,18 @@ struct TimingWheel(Defaultable, not Movable):
                 var bm0_ptr = wheel[]._bitmaps.unsafe_ptr()
                 bm0_ptr[] = bm0_ptr[] & ~(UInt64(1) << UInt64(slot0))
                 var mark = snap_head
+                var snap_tail = snap_head
                 while case .some(m) = mark:
                     m[].level = FIRING_LEVEL
+                    snap_tail = m
                     mark = m[].next
+                if case .some(old_fh) = wheel[]._firing_head:
+                    if case .some(tail_ptr) = snap_tail:
+                        tail_ptr[].next = old_fh
+                        old_fh[].prev = tail_ptr
                 wheel[]._firing_head = snap_head
 
-                while True:
-                    var fh = wheel[]._firing_head
-                    guard case .some(n) = fh else:
-                        break
-                    var nxt = n[].next
-                    wheel[]._firing_head = nxt
-                    if case .some(nxt_ptr) = nxt:
-                        nxt_ptr[].prev = None
-                    n[].prev = None
-                    n[].next = None
-                    n[].active = False
-                    wheel[]._active_count -= 1
-                    fired += 1
-                    var hdr_opt = n[].header
-                    if case .some(hdr) = hdr_opt:
-                        var hdr_ptr = hdr
-                        hdr_ptr[].complete(worker, IoError.TIMED_OUT.code, 0)
+                fired += Self._drain_firing_list(wheel, worker)
 
                 # If a callback re-inserted a delay_ns=0 timer into this slot0
                 # while more ticks remain, stash it in _deferred_head until
@@ -402,7 +440,7 @@ struct TimingWheel(Defaultable, not Movable):
                         wheel[]._deferred_head = rn
                         re_head = rn_next
 
-            if wheel[].current_tick == target_tick:
+            if wheel[].current_tick >= target_tick:
                 break
 
             if wheel[]._active_count == 0:
