@@ -5,7 +5,7 @@ channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [tasks]
-format = "mojo format perno perno_gpu tests bench"
+format = "mojo format perno perno_gpu tests bench examples"
 build-alloc-spy = "clang -O2 -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.dylib 2>/dev/null || clang -O2 -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.so"
 build-fiber-asm = "clang -c perno/fiber/asm/switch_aarch64_darwin.s -o /tmp/perno_fiber_switch.o"
 test-abi = "mojo run -I . tests/test_abi.mojo"
@@ -23,7 +23,8 @@ test-gpu = "mojo run -I . -I perno_gpu tests/test_gpu_bridge.mojo"
 test-challenger = "mojo run -I . -I perno_gpu tests/test_challenger_concurrency.mojo"
 test-regressions = "mojo run -I . tests/test_gate2_regressions.mojo"
 test-quickstart = "mojo run -I . tests/test_readme_quickstart.mojo"
-test = { depends-on = ["test-abi", "test-mem", "test-sync", "test-core", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-gpu", "test-challenger", "test-regressions", "test-quickstart"] }
+test-examples = "sh -c 'for f in examples/tcp_echo.mojo examples/rpc_timeout_cancel.mojo examples/udp_and_fs.mojo examples/parallel_quicksort.mojo examples/dst_protocol_test.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
+test = { depends-on = ["test-abi", "test-mem", "test-sync", "test-core", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-gpu", "test-challenger", "test-regressions", "test-quickstart", "test-examples"] }
 test-dst = "mojo run -I . tests/test_dst_sim.mojo"
 test-compile-fail = "mojo run -I . tests/compile_fail/runner.mojo"
 test-cross = "mojo run -I . tests/test_cross_compile.mojo"

@@ -1,6 +1,7 @@
 """Perno Level 7 Monomorphized `Io`, TCP, UDP, and File APIs."""
 
 from perno.io.fs import (
+    ClosingFile,
     File,
     FileReadAtSender,
     FileSyncSender,
@@ -34,4 +35,4 @@ from perno.io.traits import (
     ProactorIo,
     io_select,
 )
-from perno.io.udp import UdpSocket
+from perno.io.udp import ClosingUdpSocket, UdpSocket

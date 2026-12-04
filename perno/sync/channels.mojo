@@ -27,7 +27,16 @@ from perno.core.header import (
     OpStateCode,
     WorkerHandle,
 )
-from perno.core.traits import OperationState, Receiver, Send, Sender
+from perno.core.traits import (
+    OperationState,
+    Receiver,
+    Send,
+    SendBytes,
+    Sender,
+    SendInt,
+    SendScalar,
+    SendString,
+)
 from perno.core.waker import DoorbellHandle, ShardWaker, WaitNode
 from perno.mem.slab import SlabAllocator
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
@@ -117,6 +126,21 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
         self._sender_bit_mask = UInt64(1) << UInt64(sender_id & 63)
 
     @inline(.always)
+    def bind(
+        mut self,
+        doorbell: DoorbellHandle,
+        mut sender_bits: Atomic[UInt64],
+        sender_id: UInt8,
+    ):
+        """Safe overload binding consumer doorbell and `sender_bits` without raw pointers.
+        """
+        self.bind(
+            doorbell,
+            Pointer(to=sender_bits).unsafe_origin_cast[MutUntrackedOrigin](),
+            sender_id,
+        )
+
+    @inline(.always)
     def capacity(self) -> Int:
         return self._ring.capacity()
 
@@ -139,6 +163,26 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
         return self._ring.try_push(item^)
 
     @inline(.always)
+    def try_send_batch(
+        mut self, src: Span[Self.T, _]
+    ) -> Int where conforms_to(Self.T, Copyable):
+        """Enqueues up to `len(src)` items with a single amortized release store.
+        """
+        if len(src) == 0:
+            return 0
+        return self._ring.try_push_batch(src.unsafe_ptr(), len(src))
+
+    @inline(.always)
+    def try_send_batch[
+        mut: Bool, origin: Origin[mut=mut], //
+    ](mut self, src: Pointer[Self.T, origin], n: Int) -> Int where conforms_to(
+        Self.T, Copyable
+    ):
+        """Pointer overload forwarding directly to `RigtorpSpsc.try_push_batch`.
+        """
+        return self._ring.try_push_batch(src, n)
+
+    @inline(.always)
     def send_and_wake(
         mut self, var item: Self.T
     ) -> Bool where conforms_to(Self.T, Deinitable):
@@ -153,8 +197,48 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
         return True
 
     @inline(.always)
+    def send_batch_and_wake(
+        mut self, src: Span[Self.T, _]
+    ) -> Int where conforms_to(Self.T, Copyable):
+        """Enqueues up to `len(src)` items and rings consumer doorbell once if any were sent.
+        """
+        if len(src) == 0:
+            return 0
+        var sent = self._ring.try_push_batch(src.unsafe_ptr(), len(src))
+        if sent > 0:
+            if case .some(bits_ptr) = self._sender_bits:
+                _atomic_set_bit(bits_ptr, self._sender_bit_mask)
+            if case .some(db) = self._doorbell:
+                db.ring_if_parked()
+        return sent
+
+    @inline(.always)
     def try_recv(mut self) -> Optional[Self.T]:
         return self._ring.try_pop()
+
+    @inline(.always)
+    def try_recv_into(
+        mut self, mut out_val: Self.T
+    ) -> Bool where conforms_to(Self.T, Deinitable):
+        return self._ring.try_pop_into(out_val)
+
+    @inline(.always)
+    def try_recv_batch(
+        mut self, dst: Span[mut=True, Self.T, _]
+    ) -> Int where conforms_to(Self.T, Deinitable):
+        """Dequeues up to `len(dst)` items into `dst` with a single amortized release store.
+        """
+        if len(dst) == 0:
+            return 0
+        return self._ring.try_pop_batch(dst.unsafe_ptr(), len(dst))
+
+    @inline(.always)
+    def try_recv_batch(
+        mut self, dst: MutPointer[Self.T, _], max_n: Int
+    ) -> Int where conforms_to(Self.T, Deinitable):
+        """Pointer overload forwarding directly to `RigtorpSpsc.try_pop_batch`.
+        """
+        return self._ring.try_pop_batch(dst, max_n)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -178,6 +262,7 @@ def _notify_oneshot_waiter(
     waiter_ptr: MutOpaquePointer[MutUntrackedOrigin],
     waker_opt: Optional[ShardWaker],
     doorbell_opt: Optional[DoorbellHandle],
+    local_worker_opt: Optional[WorkerHandle],
     has_value: Bool,
 ):
     if waiter_kind == _WAITER_OP_HEADER:
@@ -185,6 +270,10 @@ def _notify_oneshot_waiter(
         hdr_ptr[].res = Int32(0) if has_value else IoError.CANCELED.code
         if case .some(wk) = waker_opt:
             wk.wake_header(hdr_ptr)
+        elif case .some(var lw) = local_worker_opt:
+            lw.push_fifo(hdr_ptr)
+            if case .some(db) = doorbell_opt:
+                db.ring_if_parked()
         elif case .some(db) = doorbell_opt:
             db.ring_if_parked()
     elif waiter_kind == _WAITER_WAIT_NODE:
@@ -210,6 +299,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
     var waiter_ptr: MutOpaquePointer[MutUntrackedOrigin]
     var waker: Optional[ShardWaker]
     var doorbell: Optional[DoorbellHandle]
+    var local_worker: Optional[WorkerHandle]
     var value: MaybeUninit[Self.T]
 
     def __init__(out self):
@@ -223,6 +313,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         )
         self.waker = None
         self.doorbell = None
+        self.local_worker = None
         self.value = MaybeUninit[Self.T]()
 
     def __init__(
@@ -244,6 +335,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         else:
             self.doorbell = None
         self.waker = waker^
+        self.local_worker = None
         self.value = MaybeUninit[Self.T]()
 
     def __deinit__(deinit self):
@@ -310,10 +402,11 @@ def _notify_parked_oneshot[
     var w_ptr = slot_ptr[].waiter_ptr
     var wk_opt = slot_ptr[].waker.copy()
     var db_opt = slot_ptr[].doorbell.copy()
+    var lw_opt = slot_ptr[].local_worker
 
     # Complete all writes to WaitNode / IntrusiveOpHeader and doorbell BEFORE
     # publishing VALUE_READY / CLOSED so the receiver cannot UAF WaitNode.
-    _notify_oneshot_waiter(w_kind, w_ptr, wk_opt, db_opt, has_value)
+    _notify_oneshot_waiter(w_kind, w_ptr, wk_opt, db_opt, lw_opt, has_value)
     slot_ptr[].state.store[ordering=.release](final_state)
     if owns_alloc:
         _release_oneshot_slot(slot_ptr)
@@ -506,6 +599,8 @@ struct OneshotOpState[T: Send & Deinitable, R: Receiver](
         ]()
         self._slot[].waiter_kind = _WAITER_OP_HEADER
         self._slot[].waiter_ptr = hdr_ptr.unsafe_bitcast[NoneType]()
+        if not Bool(self._slot[].waker):
+            self._slot[].local_worker = Optional(worker)
         self.header.state = OpStateCode.SUBMITTED
 
         var expected = ONESHOT_INIT

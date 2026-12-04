@@ -42,8 +42,11 @@ from perno.sys.linux_uring import verify_linux_uring_abi
 from perno.sys.linux_epoll import verify_linux_epoll_abi
 from perno.sys.macos_kqueue import verify_macos_kqueue_abi
 from perno.sys.windows_iocp import verify_windows_iocp_abi
-from perno.sync.mpsc import VyukovMpscNode
+from perno.core.duration import Duration, verify_duration_abi
+from perno.core.traits import SendBytes, SendInt, SendScalar, SendString
 from perno.mem.clock import CalibratedClock
+from perno.sched.heartbeat import DisjointSpan
+from perno.sync.mpsc import VyukovMpscNode
 
 
 def test_sys_abi_verifiers() raises:
@@ -190,6 +193,26 @@ def test_calibrated_clock_uint128_edge_values() raises:
     assert_equal(clk.elapsed_ns(UInt64(100), UInt64(100)), UInt64(0))
     assert_equal(
         clk.elapsed_ns(UInt64(100), UInt64(100) + one_hour_ticks), ns_1h
+    )
+
+
+def test_r3_ux_zero_cost_abi_layouts() raises:
+    verify_duration_abi()
+    comptime assert size_of[Duration]() == 8
+    comptime assert size_of[Duration]() == size_of[UInt64]()
+    comptime assert size_of[SendInt]() == size_of[Int]()
+    comptime assert size_of[SendScalar[DType.float64]]() == size_of[Float64]()
+    comptime assert size_of[SendScalar[DType.int32]]() == size_of[Int32]()
+    comptime assert size_of[SendString]() == size_of[String]()
+    comptime assert size_of[SendBytes]() == size_of[List[UInt8]]()
+    comptime assert (
+        size_of[DisjointSpan[Int]]() == size_of[Span[Int, MutUntrackedOrigin]]()
+    )
+    assert_equal(size_of[Duration](), 8)
+    assert_equal(size_of[SendInt](), size_of[Int]())
+    assert_equal(size_of[SendScalar[DType.float64]](), 8)
+    assert_equal(
+        size_of[DisjointSpan[Int]](), size_of[Span[Int, MutUntrackedOrigin]]()
     )
 
 

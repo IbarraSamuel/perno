@@ -1,4 +1,4 @@
-"""Zero-vtable P2300 combinators (`Just`, `JustError`, `SleepSender`, `Then`, `LetValue`, `WhenAll`, `IoSelect`, `WithTimeout`)."""
+"""Zero-vtable P2300 combinators (`Just`, `JustError`, `SleepSender`, `Then`, `LetValue`, `WhenAll`, `IoSelect`, `WithTimeout`, `WithStopToken`)."""
 
 from std.builtin.rebind import downcast, rebind_var
 from std.memory import MaybeUninit, MutPointer, Pointer, forget_deinit
@@ -6,6 +6,7 @@ from std.os import abort
 from std.sys import size_of
 from std.traits import IsTriviallyDeinitable
 
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -1379,8 +1380,13 @@ struct SleepSender(Sender, StopAwareSender):
 
     var delay_ns: UInt64
 
+    @inline(.always)
     def __init__(out self, delay_ns: UInt64):
         self.delay_ns = delay_ns
+
+    @inline(.always)
+    def __init__(out self, duration: Duration):
+        self.delay_ns = duration.as_ns()
 
     def connect[
         R: Receiver
@@ -1667,12 +1673,21 @@ struct WithTimeout[S: Sender](Sender) where conforms_to(
     var _sender: Self.S
     var _delay_ns: UInt64
 
+    @inline(.always)
     def __init__(out self, var sender: Self.S, delay_ns: UInt64):
         comptime assert (
             Self.S.Error == IoError
         ), "WithTimeout requires S.Error == IoError"
         self._sender = sender^
         self._delay_ns = delay_ns
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, duration: Duration):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "WithTimeout requires S.Error == IoError"
+        self._sender = sender^
+        self._delay_ns = duration.as_ns()
 
     def connect[
         R: Receiver
@@ -1682,3 +1697,100 @@ struct WithTimeout[S: Sender](Sender) where conforms_to(
         ), "WithTimeout requires S.Error == IoError"
         op = Self.OpState[R](self._delay_ns, receiver^)
         op.init_inner(self._sender^)
+
+
+# ===-----------------------------------------------------------------------===#
+# WithStopToken[S] (zero-allocation stop-token injection for StopAwareSenders)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _WithStopTokenRecv[R: Receiver](Receiver, StopTokenProvider):
+    var _r: Self.R
+    var _tok: StopToken
+
+    @inline(.always)
+    def __init__(out self, var r: Self.R, tok: StopToken):
+        self._r = r^
+        self._tok = tok.copy()
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self._r^.set_value(worker, value^)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self._r^.set_error(worker, err^)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        return self._tok.copy()
+
+
+struct WithStopTokenOp[S: Sender, R: Receiver](not Movable, OperationState):
+    """Pinned zero-allocation operation state for `WithStopToken[S]`."""
+
+    var _inner: PinnedSlot[Self.S.OpState[_WithStopTokenRecv[Self.R]]]
+
+    @inline(.always)
+    def __init__(
+        out self, var sender: Self.S, tok: StopToken, var recv: Self.R
+    ):
+        self._inner = PinnedSlot[Self.S.OpState[_WithStopTokenRecv[Self.R]]]()
+        var st_s = MaybeUninit[Self.S](sender^)
+        var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
+            _WithStopTokenRecv[Self.R](recv^, tok)
+        )
+        var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk() {
+            imm sp, imm rp
+        } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self._inner.unsafe_write(init_with=_mk)
+        st_s^.unsafe_forget()
+        st_r^.unsafe_forget()
+
+    @inline(.always)
+    def start(mut self, mut worker: WorkerHandle):
+        self._inner.unsafe_assume_init().start(worker)
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        self._inner^.unsafe_deinit()
+
+
+struct WithStopToken[S: Sender](Sender):
+    """Zero-allocation combinator attaching a `StopToken` to any `Sender`.
+
+    When wrapping a `StopAwareSender` (`SleepSender`, `AcceptSender`,
+    `RecvSender`, `RecvTimeoutSender`, etc.), requesting stop on the paired
+    `StopSource` cancels the in-flight operation with zero heap allocations.
+    """
+
+    comptime Value = Self.S.Value
+    comptime Error = Self.S.Error
+    comptime OpState[R: Receiver] = WithStopTokenOp[Self.S, R]
+
+    var _sender: Self.S
+    var _tok: StopToken
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, tok: StopToken):
+        self._sender = sender^
+        self._tok = tok.copy()
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._sender^, self._tok, receiver^)

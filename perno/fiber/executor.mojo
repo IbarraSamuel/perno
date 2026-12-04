@@ -6,6 +6,7 @@ overlay on `Fiber`) and `WaitNode` (`SuspensionHook`), with zero ambient TLS (`L
 
 from std.builtin.rebind import rebind_var
 from std.collections import Array
+from std.ffi import c_int
 from std.memory import (
     ImmOpaquePointer,
     ImmPointer,
@@ -17,7 +18,7 @@ from std.memory import (
 )
 from std.sys import align_of, inlined_assembly, size_of
 
-from perno.core.combinators import PinnedSlot
+from perno.core.combinators import PinnedSlot, WithStopToken
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -50,15 +51,28 @@ from perno.fiber.stack_pool import (
 from perno.io.traits import (
     Io,
     IoSpawnEntryFn,
+    _IoAcceptSender,
+    _IoRecvTimeoutSender,
     _WaitOpReceiver,
     _WaitOpState,
+    _posix_file_open,
+    _posix_tcp_bind,
+    _posix_tcp_connect,
     take_proactor_lease_or_raise,
 )
 from perno.mem.clock import CalibratedClock
 from perno.mem.wheel import TimingWheel
+from perno.proactor import DefaultProactor
+from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor
 from perno.sched.worker import COOP_BUDGET, LIFO_STREAK_CAP, CoreShard
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
+from perno.sys.socket import (
+    make_sockaddr_in_ipv4,
+    sockaddr_in,
+    sockaddr_in_port,
+    sockaddr_storage,
+)
 
 
 comptime FIBER_READY: UInt8 = 0
@@ -255,7 +269,7 @@ def fiber_suspend(
 
 
 comptime _ErasedFiberExecutor[P: Proactor] = FiberExecutor[
-    P, MutUntrackedOrigin
+    origin=MutUntrackedOrigin, P=P
 ]
 
 
@@ -290,7 +304,7 @@ def _exec_sched_timer[
 ):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     if case .some(hdr) = node[].header:
-        ex[]._now_ns = ex[].clock.now_ns()
+        ex[]._now_ns = ex[]._read_now_ns()
         ex[].wheel.insert(node, hdr, delay_ns, ex[]._now_ns)
 
 
@@ -367,7 +381,15 @@ def _exec_shard_drain_ready[
         dispatched += s[].tick_poll_hook.poll(wh_ptr[])
 
     if s[].wheel.active_count() > 0:
-        s[].now_ns = s[].cal_clock.now_ns()
+        comptime if P == SimProactor:
+            s[].now_ns = (
+                s[]
+                .proactor_ptr()
+                .unsafe_bitcast[SimProactor]()[]
+                .virtual_now_ns
+            )
+        else:
+            s[].now_ns = s[].cal_clock.now_ns()
         dispatched += s[].wheel.advance(s[].now_ns, wh_ptr[])
     _ = s[].quarantine.reap()
     _ = s[].slab.reclaim_remote_frees()
@@ -388,7 +410,12 @@ def _exec_shard_next_deadline[
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     if s[].wheel.active_count() == 0:
         return None
-    s[].now_ns = s[].cal_clock.now_ns()
+    comptime if P == SimProactor:
+        s[].now_ns = (
+            s[].proactor_ptr().unsafe_bitcast[SimProactor]()[].virtual_now_ns
+        )
+    else:
+        s[].now_ns = s[].cal_clock.now_ns()
     return s[].wheel.next_deadline_ns(s[].now_ns)
 
 
@@ -506,9 +533,9 @@ def _fiber_resume_cb[
 
 
 def spawn_fiber[
-    P: Proactor, origin: MutOrigin
+    origin: MutOrigin, //, P: Proactor
 ](
-    mut exec: FiberExecutor[P, origin],
+    mut exec: FiberExecutor[origin=origin, P=P],
     entry: IoSpawnEntryFn,
     arg: MutOpaquePointer[MutUntrackedOrigin],
     done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None,
@@ -673,7 +700,9 @@ def _run_box_ret_pure_entry[
         bp[].has_result = True
 
 
-struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
+struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
+    Deinitable, not Movable
+):
     """Per-shard stackful fiber executor bridging `StackPool` onto `Proactor` / `CoreShard`.
 
     Origin-tracked via `origin: MutOrigin` bound to the borrowed `CoreShard[P]` or
@@ -721,7 +750,12 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
         self.proactor = Pointer(to=proactor)
         self.pool = StackPool(max_cached_stacks, warm_stack_watermark)
         self.clock = CalibratedClock()
-        self._now_ns = self.clock.now_ns()
+        comptime if Self.P == SimProactor:
+            self._now_ns = self.proactor.unsafe_bitcast[
+                SimProactor
+            ]()[].virtual_now_ns
+        else:
+            self._now_ns = self.clock.now_ns()
         self.wheel = TimingWheel(self._now_ns)
         self._wh = WorkerHandle.standalone(
             MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8),
@@ -748,7 +782,12 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
         self.proactor = shard.proactor_ptr().unsafe_origin_cast[Self.origin]()
         self.pool = StackPool(max_cached_stacks, warm_stack_watermark)
         self.clock = CalibratedClock()
-        self._now_ns = shard.now_ns
+        comptime if Self.P == SimProactor:
+            self._now_ns = self.proactor.unsafe_bitcast[
+                SimProactor
+            ]()[].virtual_now_ns
+        else:
+            self._now_ns = shard.now_ns
         self.wheel = TimingWheel(self._now_ns)
         self._wh = shard.worker_handle()
         self._lifo_slot = None
@@ -790,6 +829,13 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
                 schedule_timer_fn=_exec_sched_timer[Self.P],
                 cancel_timer_fn=_exec_cancel_timer[Self.P],
             )
+
+    @inline(.always)
+    def _read_now_ns(self) -> UInt64:
+        comptime if Self.P == SimProactor:
+            return self.proactor.unsafe_bitcast[SimProactor]()[].virtual_now_ns
+        else:
+            return self.clock.now_ns()
 
     @inline(.always)
     def _ensure_pinned(mut self):
@@ -923,7 +969,7 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
             if self._has_local_ready():
                 work += self._drain_standalone_ready()
         if self.wheel.active_count() > 0:
-            self._now_ns = self.clock.now_ns()
+            self._now_ns = self._read_now_ns()
             work += self.wheel.advance(self._now_ns, self._wh)
         if self.proactor[].should_flush_sq():
             _ = self.proactor[].flush_sq()
@@ -941,7 +987,7 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
                 return dl_fn(sp)
         if self.wheel.active_count() == 0:
             return None
-        self._now_ns = self.clock.now_ns()
+        self._now_ns = self._read_now_ns()
         return self.wheel.next_deadline_ns(self._now_ns)
 
     def run_until_idle(mut self):
@@ -968,7 +1014,7 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
                     return
                 continue
             if self.wheel.active_count() > 0:
-                self._now_ns = self.clock.now_ns()
+                self._now_ns = self._read_now_ns()
                 _ = self.wheel.advance(self._now_ns, self._wh)
                 if Bool(self._lifo_slot) or not self._fifo_queue.is_empty():
                     continue
@@ -1000,7 +1046,7 @@ struct FiberExecutor[P: Proactor, origin: MutOrigin](Deinitable, not Movable):
                 if node[].is_done():
                     break
             if self.wheel.active_count() > 0:
-                self._now_ns = self.clock.now_ns()
+                self._now_ns = self._read_now_ns()
                 _ = self.wheel.advance(self._now_ns, self._wh)
                 if node[].is_done():
                     break
@@ -1304,7 +1350,7 @@ struct _FiberAsyncOpReceiver[V: Movable, E: Movable & Deinitable](
         return self.stop_token.copy()
 
 
-struct FiberIo[P: Proactor](Io, not Movable):
+struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     """Monomorphized `Io` capability backed by a Layer 1 stackful `Fiber`."""
 
     comptime Fd = Self.P.Fd
@@ -1325,7 +1371,7 @@ struct FiberIo[P: Proactor](Io, not Movable):
 
     def __init__[
         exec_origin: MutOrigin
-    ](out self, mut exec: FiberExecutor[Self.P, exec_origin]):
+    ](out self, mut exec: FiberExecutor[origin=exec_origin, P=Self.P]):
         self._fiber = None
         self._proactor = exec.proactor.unsafe_origin_cast[MutUntrackedOrigin]()
         self._exec = (
@@ -1727,3 +1773,91 @@ struct FiberIo[P: Proactor](Io, not Movable):
             self._await_or_pump(wn_ptr)
             _ = tn
         _ = fb
+
+    @inline(.always)
+    def io_tcp_bind(
+        mut self,
+        addr_storage: sockaddr_storage,
+        addr_len: UInt32,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
+        comptime if Self.P == SimProactor:
+            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
+            var req_port = sockaddr_in_port(sa_ptr[])
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var vfd = sim[].virtual_tcp_bind(req_port)
+            var bound_port = sim[].virtual_tcp_local_port(vfd)
+            var out_storage = sockaddr_storage()
+            var bound_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), bound_port)
+            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
+                bound_sa^
+            )
+            return (
+                rebind[Self.Fd](vfd),
+                out_storage^,
+                UInt32(size_of[sockaddr_in]()),
+            )
+        else:
+            return _posix_tcp_bind[Self.Fd](
+                addr_storage, addr_len, reuse_port, backlog
+            )
+
+    @inline(.always)
+    def io_tcp_connect(
+        mut self,
+        addr_storage: sockaddr_storage,
+        addr_len: UInt32,
+    ) raises IoError -> Self.Fd:
+        comptime if Self.P == SimProactor:
+            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
+            var target_port = sockaddr_in_port(sa_ptr[])
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var vfd = sim[].virtual_tcp_connect(target_port)
+            var addr_copy = addr_storage.copy()
+            var raw_addr = (
+                Pointer(to=addr_copy)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            self.io_connect(rebind[Self.Fd](vfd), raw_addr, addr_len)
+            _ = addr_copy
+            return rebind[Self.Fd](vfd)
+        else:
+            return _posix_tcp_connect(self, addr_storage, addr_len)
+
+    @inline(.always)
+    def io_file_open(
+        mut self, path: String, flags: c_int, mode: c_int = 0o644
+    ) raises IoError -> Self.Fd:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            return rebind[Self.Fd](sim[].virtual_file_open(path, flags))
+        else:
+            return _posix_file_open[Self.Fd](path, flags, mode)
+
+    def io_recv_timeout(
+        mut self,
+        fd: Self.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        timeout_ns: UInt64,
+    ) raises IoError -> Int:
+        self._exec[]._ensure_pinned()
+        return self.async_op(
+            _IoRecvTimeoutSender[Self.P](
+                self._proactor, fd, buf, length, timeout_ns
+            )
+        )
+
+    def io_accept_stoppable(
+        mut self, listen_fd: Self.Fd, stop_token: StopToken
+    ) raises IoError -> Self.Fd:
+        self._exec[]._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoAcceptSender[Self.P](self._proactor, listen_fd),
+                stop_token,
+            )
+        )

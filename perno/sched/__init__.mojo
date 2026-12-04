@@ -3,11 +3,13 @@
 from perno.sched.heartbeat import (
     ComputeCtx,
     ComputeWorkerSlot,
+    DisjointSpan,
     ForkFrame,
     HeartbeatMonitor,
     join,
     join_pure,
     join_recurse,
+    join_recurse_raises,
     parallel_for_chunks,
     parallel_for_pure,
     parallel_reduce,

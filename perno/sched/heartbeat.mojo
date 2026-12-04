@@ -1482,6 +1482,58 @@ struct ComputeCtx(Copyable, Movable):
         )
         return (lv^, rv^)
 
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(mut ComputeCtx, Int, Int) -> None
+    ](mut self, start: Int, end: Int, min_chunk: Int, body: BodyFn):
+        """Convenience method forwarding to `parallel_for_pure(self, ...)`."""
+        parallel_for_pure(self, start, end, min_chunk, body)
+
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(mut ComputeCtx, Int, Int) raises -> None
+    ](mut self, start: Int, end: Int, min_chunk: Int, body: BodyFn) raises:
+        """Convenience method forwarding to `parallel_for_chunks(self, ...)`."""
+        parallel_for_chunks(self, start, end, min_chunk, body)
+
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        mut self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+    ) -> T:
+        """Convenience method forwarding to `parallel_reduce(self, ...)`."""
+        return parallel_reduce(
+            self, start, end, min_chunk, identity, map_chunk, combine
+        )
+
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        mut self,
+        start: Int,
+        end: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+        min_chunk: Int = 1,
+    ) -> T:
+        """Convenience `parallel_reduce` overload with defaulted `min_chunk`."""
+        return parallel_reduce(
+            self, start, end, min_chunk, identity, map_chunk, combine
+        )
+
 
 # ===-----------------------------------------------------------------------===#
 # Free-Function Fork-Join & Span Utilities
@@ -1524,6 +1576,106 @@ def join_recurse[
     """Free-function wrapper for runtime-recursive `ctx.join_recurse(func, arg_l, arg_r)`.
     """
     return ctx.join_recurse(func, arg_l, arg_r)
+
+
+@inline(.always)
+def join_recurse_raises[
+    Arg: Copyable & Deinitable,
+    R: Movable & Deinitable,
+](
+    mut ctx: ComputeCtx,
+    func: def(mut ComputeCtx, Arg) thin raises -> R,
+    arg_l: Arg,
+    arg_r: Arg,
+) raises -> Tuple[R, R]:
+    """Free-function wrapper for raising `ctx.join_recurse_raises(func, arg_l, arg_r)`.
+    """
+    return ctx.join_recurse_raises(func, arg_l, arg_r)
+
+
+struct DisjointSpan[T: AnyType](ImplicitlyCopyable, Sized):
+    """Zero-cost mutable slice handle for fork-join divide-and-conquer (`join_recurse`).
+
+    Encapsulates the mutable origin boundary once at construction from a
+    `Span[mut=True, T, _]` and enforces non-overlapping splits via clamped
+    `split_disjoint(left_len, right_start)` / `split_at(mid)`, eliminating
+    `MutUntrackedOrigin` and `.unsafe_origin_cast` from user parallel code
+    with identical `-O3` machine code.
+    """
+
+    var _span: Span[Self.T, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self, span: Span[mut=True, Self.T, _]):
+        self._span = Span[Self.T, MutUntrackedOrigin](
+            unsafe_ptr=span.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ](),
+            length=len(span),
+        )
+
+    @staticmethod
+    @inline(.always)
+    def _from_raw(
+        ptr: MutPointer[Self.T, MutUntrackedOrigin], length: Int
+    ) -> Self:
+        return Self(
+            Span[Self.T, MutUntrackedOrigin](unsafe_ptr=ptr, length=length)
+        )
+
+    @inline(.always)
+    def __len__(self) -> Int:
+        return len(self._span)
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return len(self._span) == 0
+
+    @inline(.always)
+    def __getitem__(self, idx: Int) -> ref[MutUntrackedOrigin] Self.T:
+        return self._span[idx]
+
+    @inline(.always)
+    def unsafe_ptr(self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+        return self._span.unsafe_ptr()
+
+    @inline(.always)
+    def slice(self, start: Int, end: Int) -> Self:
+        """Returns a clamped sub-slice `[lo, hi)` of this `DisjointSpan`."""
+        var n = len(self._span)
+        var lo = start if start >= 0 else 0
+        if lo > n:
+            lo = n
+        var hi = end if end >= lo else lo
+        if hi > n:
+            hi = n
+        return Self._from_raw(
+            self._span.unsafe_ptr().unsafe_offset(lo), hi - lo
+        )
+
+    @inline(.always)
+    def split_disjoint(
+        self, left_len: Int, right_start: Int
+    ) -> Tuple[Self, Self]:
+        """Splits into clamped non-overlapping `[0, l_len)` and `[r_start, n)`.
+        """
+        var base = self._span.unsafe_ptr()
+        var n = len(self._span)
+        var l_len = left_len if left_len >= 0 else 0
+        if l_len > n:
+            l_len = n
+        var r_start = right_start if right_start >= l_len else l_len
+        if r_start > n:
+            r_start = n
+        return (
+            Self._from_raw(base, l_len),
+            Self._from_raw(base.unsafe_offset(r_start), n - r_start),
+        )
+
+    @inline(.always)
+    def split_at(self, mid: Int) -> Tuple[Self, Self]:
+        """Splits into clamped non-overlapping `[0, mid)` and `[mid, n)`."""
+        return self.split_disjoint(mid, mid)
 
 
 @inline(.always)

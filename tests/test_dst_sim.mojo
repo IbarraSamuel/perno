@@ -1,6 +1,8 @@
 from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.testing import assert_equal, assert_true, TestSuite
+from std.sys import CompilationTarget
+from std.testing import TestSuite, assert_equal, assert_true
 
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -10,10 +12,18 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.linear import BufLease, InFlightOp, OwnedInFlightOp
+from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.io.fs import File
+from perno.io.tcp import SockAddr, TcpListener, TcpStream
+from perno.io.traits import Io, IoGroup
 from perno.mem.arena import CancelQuarantine
+from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
 from perno.mem.wheel import TICK_NS, TimingWheel
+from perno.proactor import DefaultProactor
 from perno.proactor.sim import SimFaultConfig, SimProactor
+from perno.proactor.traits import ProactorConfig
+from perno.sched.worker import CoreShard
 
 
 comptime NUM_DST_SEEDS: Int = 10_240
@@ -279,6 +289,8 @@ def _run_seeded_scenario(
 
         var io_hdr = io_mem.unsafe_bitcast[IntrusiveOpHeader]()
         io_hdr.unsafe_write(init_with=_init_hdr)
+        var s4_byte = UInt8((seed >> 5) & 0xFF)
+        sim.push_rx_bytes(fd_a, Pointer(to=s4_byte), 1)
         sim.submit_recv(
             io_hdr, fd_a, rx_mem.unsafe_bitcast[UInt8](), 256, worker
         )
@@ -353,6 +365,115 @@ def test_dst_bit_exact_seed_replay() raises:
     )
     assert_equal(
         slab_b.local_allocs(), slab_b.local_frees() + slab_b.remote_reclaimed()
+    )
+
+
+def _r3_generic_protocol[
+    I: Io
+](mut io: I, delay: Duration, vpath: String, use_file: Bool) raises -> Int:
+    """ONE unmodified generic protocol running on BOTH DefaultProactor AND SimProactor DST.
+    """
+    var echoed = 0
+    with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as listener:
+        var addr = listener[].local_addr()
+        var grp = IoGroup.for_io(io)
+
+        # Server fiber runs accept + recv FIRST (exercises parked accept & parked recv on SimProactor!)
+        def _server(mut sio: I) raises {var listener, mut echoed}:
+            with listener[].accept(sio).closing(sio) as srv:
+                var rx = List[UInt8](length=22, fill=UInt8(0))
+                srv[].recv_exact(sio, Span(rx))
+                echoed = srv[].send_all(sio, Span(rx))
+
+        def _client(mut cio: I) raises {imm addr, imm delay}:
+            cio.yield_now()
+            with TcpStream.connect(cio, addr).closing(cio) as cli:
+                cio.sleep(delay)
+                var req = StaticString("PERNO-DST-PROTOCOL-OK!")
+                _ = cli[].send_all(cio, req)
+                var reply = List[UInt8](length=22, fill=UInt8(0))
+                cli[].recv_exact(cio, Span(reply))
+                var req_bytes = req.as_bytes()
+                for i in range(22):
+                    if reply[i] != req_bytes[i]:
+                        raise Error("generic protocol echo mismatch")
+
+        grp.spawn(io, _server)
+        grp.spawn(io, _client)
+        grp^.wait_all_raising(io)
+
+    if use_file:
+        with File.create(io, vpath).closing(io) as f:
+            var nw = f[].write_all_at(io, 0, "sim-vfs-ok")
+            f[].sync_all(io, full_sync=False)
+            if nw != 10:
+                raise Error("virtual file write_all_at mismatch")
+        with File.open_read(io, vpath).closing(io) as f2:
+            var rbuf = List[UInt8](length=10, fill=UInt8(0))
+            f2[].read_exact_at(io, 0, Span(rbuf))
+            if rbuf[0] != UInt8(ord("s")) or rbuf[9] != UInt8(ord("k")):
+                raise Error("virtual file read_exact_at mismatch")
+    return echoed
+
+
+def test_r3_ux_04_dual_default_and_sim_proactor_250_sim_secs() raises:
+    """R3-UX-04 regression: ONE generic `my_protocol[I: Io]` runs seamlessly on BOTH
+    live `DefaultProactor` AND 50 deterministic `SimProactor` seeds (50 x 5s = 250
+    simulated seconds) with 60% short-I/O & 30% reorder in < 10 ms real wall time!
+    """
+    var clock = CalibratedClock()
+
+    # 1. Run on LIVE DefaultProactor (macOS kqueue loopback)
+    comptime if CompilationTarget.is_macos():
+        var live_shard = CoreShard(shard_id=UInt16(0))
+        var live_exec = FiberExecutor(live_shard)
+
+        def _run_live(mut io: FiberIo[]) raises -> Int:
+            return _r3_generic_protocol(
+                io, Duration.ms(1), String(""), use_file=False
+            )
+
+        var live_echoed = live_exec.run_fiber(_run_live)
+        assert_equal(live_echoed, 22)
+        _ = live_exec^
+        _ = live_shard^
+
+    # 2. Run the EXACT SAME generic protocol across 50 deterministic SimProactor seeds
+    #    with ProactorConfig.sim_faults (60% short-I/O, 30% reorder) + virtual FS +
+    #    5 simulated seconds per seed = 250 SIMULATED SECONDS total!
+    var faults = SimFaultConfig(
+        short_io_pct=UInt8(60),
+        reorder_pct=UInt8(30),
+        min_delay_ns=UInt64(500),
+        max_delay_ns=UInt64(5_000),
+    )
+    var t0 = clock.now_ns()
+    var total_echoed = 0
+    for s in range(50):
+        var cfg = ProactorConfig(seed=UInt64(5000 + s), sim_faults=faults)
+        var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+        var sim_exec = FiberExecutor(sim_shard)
+
+        def _run_sim(mut io: FiberIo[SimProactor]) raises -> Int:
+            return _r3_generic_protocol(
+                io, Duration.secs(5), String("/sim/proto.dat"), use_file=True
+            )
+
+        total_echoed += sim_exec.run_fiber(_run_sim)
+        var last_vnow = sim_shard.proactor_ref().virtual_now_ns
+        assert_true(last_vnow >= Duration.secs(5).as_ns())
+        assert_true(sim_shard.proactor_ref().verify_zero_leaks())
+        _ = sim_exec^
+        _ = sim_shard^
+
+    var wall_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    assert_equal(total_echoed, 50 * 22)
+    assert_true(
+        wall_ms < 10.0,
+        String(
+            t"250 simulated seconds took {wall_ms} ms real wall time (expected"
+            t" < 10 ms)"
+        ),
     )
 
 

@@ -288,7 +288,9 @@ def test_regression_sim_recv_buffered_empty_eof_zero_leak() raises:
     buffer lease or `bid` when `take_lease_or_raise()` raises `IoError.EOF`."""
     var sim = SimProactor(UInt64(123), SimFaultConfig())
     var pair = sim.create_socket_pair()
+    var fd_a = pair[0]
     var fd_b = pair[1]
+    sim.close_fd(fd_a)  # peer closes so fd_b receives true EOF (res == 0)
     var now_ns: UInt64 = 0
     var worker = WorkerHandle.standalone(
         Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()

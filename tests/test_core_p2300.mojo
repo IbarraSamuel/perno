@@ -24,8 +24,10 @@ from perno.core.combinators import (
     SleepSender,
     Then,
     WhenAll,
+    WithStopToken,
     WithTimeout,
 )
+from perno.core.duration import Duration, verify_duration_abi
 from perno.core.error import IoError
 from perno.core.header import (
     CANCEL_TAG_BIT,
@@ -1638,6 +1640,186 @@ def test_r2_edge12_edge13_multishot_f_more_and_scoped_pre_submit_unwind() raises
     finally:
         dealloc(buf_alloc^)
         dealloc(hdr_alloc^)
+    _ = env
+
+
+struct _StopStatusBox:
+    var values: Int
+    var errors: Int
+    var stopped: Int
+    var last_val: Int
+    var last_err: Int32
+
+    def __init__(out self):
+        self.values = 0
+        self.errors = 0
+        self.stopped = 0
+        self.last_val = 0
+        self.last_err = 0
+
+
+struct _StopStatusReceiver(Receiver):
+    var box: MutPointer[_StopStatusBox, MutUntrackedOrigin]
+
+    def __init__(out self, box: MutPointer[_StopStatusBox, MutUntrackedOrigin]):
+        self.box = box
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self.box[].values += 1
+        comptime if T == Int:
+            self.box[].last_val = rebind[Int](value)
+        forget_deinit(value^)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self.box[].errors += 1
+        comptime if E == IoError:
+            self.box[].last_err = rebind[IoError](err).code
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.box[].stopped += 1
+
+
+def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
+    """R3-UX-01 & R3-UX-05 regressions: Duration, complete IoError.write_to, and zero-alloc WithStopToken.
+    """
+    # 1. Duration constructors, arithmetic, comparisons, and Writable formatting
+    verify_duration_abi()
+    assert_true(Duration.ZERO.is_zero())
+    assert_true(Duration.zero().is_zero())
+    assert_equal(Duration.zero(), Duration.ZERO)
+
+    var n_int: Int = 5
+    var n_u64: UInt64 = 5
+    assert_equal(Duration.ns(100).as_ns(), UInt64(100))
+    assert_equal(Duration.ns(n_int).as_ns(), UInt64(5))
+    assert_equal(Duration.ns(n_u64).as_ns(), UInt64(5))
+    assert_equal(Duration.ns(-7).as_ns(), UInt64(0))
+    assert_equal(Duration.from_ns(250).as_ns(), UInt64(250))
+    assert_equal(Duration.us(150).as_us(), UInt64(150))
+    assert_equal(Duration.ms(50).as_ms(), UInt64(50))
+    assert_equal(Duration.secs(2).as_secs(), UInt64(2))
+
+    var sum_d = Duration.ms(25) + Duration.us(500)
+    assert_equal(sum_d.as_ns(), UInt64(25_500_000))
+    assert_equal((sum_d - Duration.us(500)), Duration.ms(25))
+    assert_equal((Duration.ms(1) - Duration.ms(5)), Duration.ZERO)
+    assert_equal((Duration.ms(5) * 3), Duration.ms(15))
+    assert_equal((3 * Duration.ms(5)), Duration.ms(15))
+    assert_equal((Duration.ms(15) // UInt64(3)), Duration.ms(5))
+    assert_true(Duration.us(10) < Duration.ms(1))
+    assert_true(Duration.secs(1) >= Duration.ms(1000))
+    assert_true(Duration.secs(2) > Duration.ms(1999))
+    assert_equal(String(Duration.zero()), "0ns")
+    assert_equal(String(Duration.ns(1234)), "1234ns")
+    assert_equal(String(Duration.us(150)), "150us")
+    assert_equal(String(Duration.ms(50)), "50ms")
+    assert_equal(String(Duration.secs(2)), "2s")
+
+    # 2. R3-UX-01: Complete IoError.write_to human-readable names
+    assert_equal(String(IoError.FAULT), "IoError(EFAULT)")
+    assert_equal(String(IoError.NOMEM), "IoError(ENOMEM)")
+    assert_equal(String(IoError.ACCES), "IoError(EACCES)")
+    assert_equal(String(IoError.EXIST), "IoError(EEXIST)")
+    assert_equal(String(IoError.MFILE), "IoError(EMFILE)")
+    assert_equal(String(IoError.ADDRINUSE), "IoError(EADDRINUSE)")
+    assert_equal(String(IoError.ADDRNOTAVAIL), "IoError(EADDRNOTAVAIL)")
+    assert_equal(String(IoError.CONNABORTED), "IoError(ECONNABORTED)")
+    assert_equal(String(IoError.ISCONN), "IoError(EISCONN)")
+    assert_equal(String(IoError.NOTCONN), "IoError(ENOTCONN)")
+    assert_equal(String(IoError.INTR), "IoError(EINTR)")
+    assert_equal(String(IoError.IO), "IoError(EIO)")
+    assert_equal(String(IoError.OPNOTSUPP), "IoError(EOPNOTSUPP)")
+    assert_equal(String(IoError.ALREADY), "IoError(EALREADY)")
+    assert_equal(String(IoError.NETRESET), "IoError(ENETRESET)")
+    assert_equal(String(IoError.CONNREFUSED), "IoError(ECONNREFUSED)")
+    assert_equal(String(IoError.PIPE), "IoError(EPIPE)")
+    assert_equal(String(IoError.CONNRESET), "IoError(ECONNRESET)")
+    assert_equal(String(IoError.TIMED_OUT), "IoError(ETIMEDOUT)")
+    assert_equal(String(IoError.CANCELED), "IoError(ECANCELED)")
+    assert_equal(String(IoError.BADF), "IoError(EBADF)")
+    assert_equal(String(IoError.NO_BUFS), "IoError(ENOBUFS)")
+    assert_equal(String(IoError.AGAIN), "IoError(EAGAIN)")
+
+    # 3. SleepSender(Duration) & WithTimeout(..., Duration) + WithStopToken[S]
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var worker = _make_worker(env)
+    var st = _StopStatusBox()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 3a. WithStopToken forwards value and error when not stopped
+    var src_ok = StopSource()
+    var op_val = WithStopToken(Just(Int(77)), src_ok.token()).connect(
+        _StopStatusReceiver(st_ptr)
+    )
+    op_val.start(worker)
+    _drain_worker(worker)
+    _ = op_val
+    assert_equal(st.values, 1)
+    assert_equal(st.last_val, 77)
+
+    var op_err = WithStopToken(
+        JustError[IoError](IoError.INVAL), src_ok.token()
+    ).connect(_StopStatusReceiver(st_ptr))
+    op_err.start(worker)
+    _drain_worker(worker)
+    _ = op_err
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.INVAL.code)
+
+    # 3b. WithTimeout with Duration overload expires SleepSender(Duration)
+    var op_tmo = WithTimeout(
+        SleepSender(Duration.secs(5)), Duration.ms(2)
+    ).connect(_StopStatusReceiver(st_ptr))
+    op_tmo.start(worker)
+    env.now_ns += Duration.ms(3).as_ns()
+    _ = env.wheel.advance(env.now_ns, worker)
+    _drain_worker(worker)
+    _ = op_tmo
+    assert_equal(st.errors, 2)
+    assert_equal(st.last_err, IoError.TIMED_OUT.code)
+    assert_true(env.wheel.is_empty())
+
+    # 3c. WithStopToken cancels in-flight 10s SleepSender(Duration) AND pre-stopped token with 0 allocs!
+    var dl = OwnedDLHandle()
+    var spy_active = dl.check_symbol(
+        "perno_alloc_spy_count"
+    ) and dl.check_symbol("perno_alloc_spy_reset")
+    if spy_active:
+        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+
+    for _ in range(200):
+        var src_cancel = StopSource()
+        var op_slp = WithStopToken(
+            SleepSender(Duration.secs(10)), src_cancel.token()
+        ).connect(_StopStatusReceiver(st_ptr))
+        op_slp.start(worker)
+        _ = src_cancel.request_stop(worker)
+        _drain_worker(worker)
+        _ = op_slp
+
+        # Pre-stopped token also completes stopped with 0 heap allocs
+        var op_pre = WithStopToken(
+            SleepSender(Duration.secs(10)), src_cancel.token()
+        ).connect(_StopStatusReceiver(st_ptr))
+        op_pre.start(worker)
+        _drain_worker(worker)
+        _ = op_pre
+
+    if spy_active:
+        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"WithStopToken allocated {allocs} times on heap!"),
+        )
+    assert_equal(st.stopped, 400)
+    assert_true(env.wheel.is_empty())
+    _ = src_ok
+    _ = st
     _ = env
 
 

@@ -26,7 +26,15 @@ from std.testing import (
 )
 from std.time import sleep
 
-from perno.core.combinators import Just, JustError, Then
+from perno.core.combinators import (
+    Just,
+    JustError,
+    SleepSender,
+    Then,
+    WithStopToken,
+    WithTimeout,
+)
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -36,7 +44,17 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.stop import StopCallbackNode, StopSource
-from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
+from perno.core.traits import (
+    OperationState,
+    Receiver,
+    Send,
+    SendBytes,
+    Sender,
+    SendInt,
+    SendScalar,
+    SendString,
+    Sync,
+)
 from perno.core.waker import (
     DoorbellHandle,
     PARK_PARKED,
@@ -46,19 +64,22 @@ from perno.core.waker import (
     TickPollHook,
     WaitNode,
 )
-from perno.fiber.executor import FiberIo
+from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.io.traits import IoGroup
 from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
+from perno.proactor import DefaultProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor, Xoshiro256StarStar
-from perno.proactor.traits import ProactorConfig
+from perno.proactor.traits import ProactorConfig, SimFaultConfig
 from perno.sched.heartbeat import (
     ComputeCtx,
     ComputeWorkerSlot,
+    DisjointSpan,
     HeartbeatMonitor,
     join_pure,
     join_recurse,
+    join_recurse_raises,
     parallel_for_chunks,
     parallel_for_pure,
     parallel_reduce,
@@ -76,6 +97,7 @@ from perno.sched.worker import (
 from perno.sync.channels import (
     CoreMpscChannel,
     CoreSpscChannel,
+    OneshotChannel,
     OneshotReceiver,
     OneshotSender,
     oneshot_channel,
@@ -845,11 +867,11 @@ def test_core_shard_lifo_streak_32_coop_64_wheel_and_hook() raises:
     wh.schedule_timer(tc_ptr, UInt64(500_000))
     wh.cancel_timer(tc_ptr)
 
-    for _ in range(500):
+    for _ in range(20):
         _ = shard.run_one_tick()
         if ctx.timer_fires >= 1:
             break
-        sleep(0.0001)
+        shard.proactor_ref().advance_clock(UInt64(100_000))
 
     _pin_keep_alive(
         Pointer(to=fire_task)
@@ -3187,6 +3209,334 @@ def test_runtime_compute_adaptive_wait_r2_perf_03() raises:
     finally:
         rt.shutdown()
     _ = rt^
+
+
+def _r3_qsort_disjoint(
+    mut ctx: ComputeCtx, span: DisjointSpan[Int]
+) -> NoneType:
+    """Parallel quicksort with ZERO `MutUntrackedOrigin` or `unsafe_origin_cast`.
+    """
+    var n = len(span)
+    if n <= 32:
+        for i in range(1, n):
+            var key = span[i]
+            var j = i - 1
+            while j >= 0 and span[j] > key:
+                span[j + 1] = span[j]
+                j -= 1
+            span[j + 1] = key
+        return NoneType()
+    var pivot = span[n // 2]
+    var i = 0
+    var j = n - 1
+    while i <= j:
+        while span[i] < pivot:
+            i += 1
+        while span[j] > pivot:
+            j -= 1
+        if i <= j:
+            var tmp = span[i]
+            span[i] = span[j]
+            span[j] = tmp
+            i += 1
+            j -= 1
+    var halves = span.split_disjoint(j + 1, i)
+    _ = ctx.join_recurse(_r3_qsort_disjoint, halves[0], halves[1])
+    return NoneType()
+
+
+def _r3_sum_raises(mut ctx: ComputeCtx, r: Tuple[Int, Int]) raises -> Int:
+    var lo = r[0]
+    var hi = r[1]
+    if lo < 0:
+        raise Error("neg_range")
+    if hi - lo <= 8:
+        var s = 0
+        for i in range(lo, hi):
+            s += i
+        return s
+    var mid = lo + (hi - lo) // 2
+    var pair = join_recurse_raises(ctx, _r3_sum_raises, (lo, mid), (mid, hi))
+    return pair[0] + pair[1]
+
+
+struct _CrossShardOneshotArgs:
+    var tx: Optional[OneshotSender[SendInt]]
+
+    def __init__(out self, var tx: OneshotSender[SendInt]):
+        self.tx = Optional(tx^)
+
+
+def _cross_shard_oneshot_sender_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    sleep(0.002)
+    var a = arg.unsafe_bitcast[_CrossShardOneshotArgs]()
+    if a[].tx:
+        var tx = a[].tx.take()
+        tx^.send(SendInt(99))
+    return arg
+
+
+def test_r3_ux03_oneshot_async_park_wake_and_shard_helpers() raises:
+    """R3-UX-03 regression: oneshot_channel() + io.async_op(rx^) wakes cleanly after parking (no deadlock!).
+    """
+    var shard = CoreShard()
+    var exec = FiberExecutor(shard)
+
+    def _same_shard_oneshot(mut io: FiberIo[DefaultProactor]) raises -> Int:
+        # 1. Consumer parks BEFORE producer sends on standalone `oneshot_channel()`
+        var tx_raw, rx = oneshot_channel[SendInt]()
+        var tx_slot = Optional(tx_raw^)
+        var tx_ptr = Pointer(to=tx_slot).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp = IoGroup[FiberIo[DefaultProactor]]()
+
+        def _producer(mut pio: FiberIo[DefaultProactor]) raises {var tx_ptr}:
+            pio.io_sleep_ns(Duration.ms(2).as_ns())
+            if tx_ptr[]:
+                var tx = tx_ptr[].take()
+                tx^.send(SendInt(42))
+
+        grp.spawn(io, _producer)
+        var got = io.async_op(rx^)
+        grp^.wait_all_raising(io)
+        _ = tx_slot^
+
+        # 2. Sender drops/closes AFTER consumer parks on stack-pinned `OneshotChannel`
+        var pinned = OneshotChannel[SendInt]()
+        var tx2_raw, rx2 = pinned.split()
+        var tx2_slot = Optional(tx2_raw^)
+        var tx2_ptr = Pointer(to=tx2_slot).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp2 = IoGroup[FiberIo[DefaultProactor]]()
+
+        def _closer(mut pio: FiberIo[DefaultProactor]) raises {var tx2_ptr}:
+            pio.io_sleep_ns(Duration.ms(2).as_ns())
+            if tx2_ptr[]:
+                var tx = tx2_ptr[].take()
+                tx^.close()
+
+        grp2.spawn(io, _closer)
+        var saw_canceled = False
+        try:
+            _ = io.async_op(rx2^)
+        except err:
+            saw_canceled = err == IoError.CANCELED
+        grp2^.wait_all_raising(io)
+        _ = tx2_slot^
+        _ = pinned
+        if not saw_canceled:
+            raise Error("expected IoError.CANCELED on sender close")
+        return got.value
+
+    var val = exec.run_fiber(_same_shard_oneshot)
+    assert_equal(val, 42)
+
+    # 3. `shard.oneshot[SendInt]()` cross-thread wake + `shard.bind_spsc()`
+    var sp_tx, sp_rx = shard.oneshot[SendInt]()
+    var args = _CrossShardOneshotArgs(sp_tx^)
+    var th = Thread.spawn(
+        _cross_shard_oneshot_sender_entry,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var cross_got = shard.block_on(sp_rx^)
+    _ = th.join()
+    _ = args
+    assert_equal(cross_got.value, 99)
+
+    var spsc = CoreSpscChannel[SendInt, 16]()
+    shard.bind_spsc(spsc, sender_id=UInt8(3))
+    var batch = [SendInt(7), SendInt(8), SendInt(9)]
+    assert_equal(spsc.send_batch_and_wake(Span(batch)), 3)
+    var out = List[SendInt](length=3, fill=SendInt(0))
+    assert_equal(spsc.try_recv_batch(Span(out)), 3)
+    assert_equal(out[0], SendInt(7))
+    assert_equal(out[2], SendInt(9))
+    _ = exec^
+    _ = shard^
+
+
+def test_r3_ux04_sim_proactor_virtual_clock_and_with_stop_token() raises:
+    """R3-UX-04 & R3-UX-05 regressions: CoreShard[SimProactor] virtual clock runs 250 sim-secs in < 50 ms!
+    """
+    var pcfg = ProactorConfig(
+        seed=UInt64(1234),
+        sim_faults=SimFaultConfig(
+            short_io_pct=UInt8(60),
+            reorder_pct=UInt8(30),
+            min_delay_ns=UInt64(500),
+            max_delay_ns=UInt64(5_000),
+        ),
+    )
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0), config=pcfg)
+    assert_equal(sim_shard.proactor_ref().faults.short_io_pct, UInt8(60))
+    assert_equal(sim_shard.proactor_ref().faults.reorder_pct, UInt8(30))
+
+    var clock = CalibratedClock()
+    var t0 = clock.now_ns()
+    for _ in range(50):
+        _ = sim_shard.block_on(SleepSender(Duration.secs(5)))
+    var wall_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    var vnow = sim_shard.proactor_ref().virtual_now_ns
+    assert_true(
+        vnow >= UInt64(250_000_000_000),
+        String(t"expected >= 250s virtual clock, got {vnow}"),
+    )
+    assert_true(
+        wall_ms < 50.0,
+        String(t"CoreShard[SimProactor] spun on wall clock: wall_ms={wall_ms}"),
+    )
+    _ = sim_shard^
+
+    # Also verify WithStopToken cancels a 10s sleep promptly on live DefaultProactor
+    var live_shard = CoreShard()
+    var exec = FiberExecutor(live_shard)
+    var t1 = clock.now_ns()
+
+    def _cancel_10s(mut io: FiberIo[DefaultProactor]) raises -> Bool:
+        var stop_src = StopSource()
+        var tok = stop_src.token()
+        var src_ptr = Pointer(to=stop_src).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp = IoGroup[FiberIo[DefaultProactor]]()
+
+        def _canceler(
+            mut cio: FiberIo[DefaultProactor],
+        ) raises {var src_ptr}:
+            cio.io_sleep_ns(Duration.ms(2).as_ns())
+            _ = src_ptr[].request_stop(cio.worker())
+
+        grp.spawn(io, _canceler)
+        var stopped = False
+        try:
+            _ = io.async_op(WithStopToken(SleepSender(Duration.secs(10)), tok))
+        except err:
+            stopped = err == IoError.STOPPED
+        grp^.wait_all_raising(io)
+        _ = stop_src
+        return stopped
+
+    var was_stopped = exec.run_fiber(_cancel_10s)
+    var cancel_ms = Float64(clock.now_ns() - t1) / 1_000_000.0
+    assert_true(was_stopped)
+    assert_true(
+        cancel_ms < 500.0,
+        String(t"10s sleep cancel took too long: {cancel_ms} ms"),
+    )
+    _ = exec^
+    _ = live_shard^
+
+
+def test_r3_ux08_defaults_config_kwargs_with_runtime_and_reduce() raises:
+    """R3-UX-08 regression: DefaultProactor default param, RuntimeConfig partial kwargs, `with Runtime`, parallel_reduce default min_chunk.
+    """
+    var cfg_sim = RuntimeConfig(
+        num_p_shards=1, sim_faults=SimFaultConfig.chaos()
+    )
+    assert_equal(cfg_sim.num_p_shards, 1)
+    assert_equal(cfg_sim.proactor_config.sim_faults.short_io_pct, UInt8(35))
+
+    def _map_sum(lo: Int, hi: Int) -> Int64:
+        var acc: Int64 = 0
+        for i in range(lo, hi):
+            acc += Int64(i)
+        return acc
+
+    def _comb_add(a: Int64, b: Int64) -> Int64:
+        return a + b
+
+    # 1. `with Runtime(...) as rt:` normal lifecycle (no `[DefaultProactor]` needed!)
+    with Runtime(RuntimeConfig(num_p_shards=2, minimal_spin=True)) as rt:
+        assert_equal(rt[].num_p_shards(), 2)
+        # Defaulted `min_chunk` overload on `Runtime.parallel_reduce`
+        var total = rt[].parallel_reduce(0, 1000, Int64(0), _map_sum, _comb_add)
+        assert_equal(total, Int64(1000 * 999 // 2))
+
+        # `ComputeCtx.parallel_reduce` & `ComputeCtx.parallel_for`
+        def _ctx_work(mut ctx: ComputeCtx) -> Int64:
+            return ctx.parallel_reduce(0, 200, Int64(0), _map_sum, _comb_add)
+
+        assert_equal(rt[].compute(_ctx_work), Int64(200 * 199 // 2))
+
+        # `Runtime.oneshot` & `Runtime.bind_spsc`
+        var ch = CoreSpscChannel[SendInt, 16]()
+        rt[].bind_spsc(ch, shard_idx=0, sender_id=UInt8(1))
+        assert_true(ch.send_and_wake(SendInt(55)))
+        assert_equal(ch.try_recv().or_else(SendInt(0)), SendInt(55))
+
+        var os_tx, os_rx = rt[].oneshot[SendInt](0)
+        os_tx^.send(SendInt(123))
+        assert_equal(rt[].block_on(os_rx^).value, 123)
+
+    # 2. `with Runtime(...) as rt:` cleanly shuts down and triggers registered StopSource on raise!
+    var stop_src = StopSource()
+    var caught = False
+    try:
+        with Runtime(RuntimeConfig(num_p_shards=2)) as rt2:
+            rt2[].register_stop_source(stop_src)
+            assert_false(stop_src.stop_requested())
+            raise Error("with_runtime_boom")
+    except e:
+        if String(e) == "with_runtime_boom":
+            caught = True
+    assert_true(caught)
+    assert_true(stop_src.stop_requested())
+    _ = stop_src
+
+
+def test_r3_ux09_disjoint_span_parallel_quicksort_and_join_recurse_raises() raises:
+    """R3-UX-09 regression: DisjointSpan parallel quicksort with zero MutUntrackedOrigin + join_recurse_raises.
+    """
+    var arr = List[Int](capacity=4096)
+    for k in range(4096):
+        arr.append(((k * 1103515245 + 12345) >> 4) & 0xFFFF)
+
+    # Clamping edge cases on DisjointSpan
+    var probe_buf = [10, 20, 30, 40]
+    var ds = DisjointSpan(Span(probe_buf))
+    assert_false(ds.is_empty())
+    var sp_mid = ds.split_at(2)
+    assert_equal(len(sp_mid[0]), 2)
+    assert_equal(len(sp_mid[1]), 2)
+    var sp_clamp = ds.split_disjoint(-5, 100)
+    assert_true(sp_clamp[0].is_empty())
+    assert_true(sp_clamp[1].is_empty())
+    var sub = ds.slice(1, 3)
+    assert_equal(len(sub), 2)
+    assert_equal(sub[0], 20)
+    assert_equal(sub[1], 30)
+
+    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
+        var span = DisjointSpan(Span(arr))
+
+        def _sort(mut ctx: ComputeCtx) {imm span} -> NoneType:
+            return _r3_qsort_disjoint(ctx, span)
+
+        _ = rt[].compute(_sort)
+
+        def _sum_ok(mut ctx: ComputeCtx) raises -> Int:
+            return _r3_sum_raises(ctx, (0, 64))
+
+        assert_equal(rt[].compute(_sum_ok), 64 * 63 // 2)
+
+        def _sum_fail(mut ctx: ComputeCtx) raises -> Int:
+            return _r3_sum_raises(ctx, (-1, 64))
+
+        var saw_err = False
+        try:
+            _ = rt[].compute(_sum_fail)
+        except e:
+            saw_err = String(e) == "neg_range"
+        assert_true(saw_err)
+
+    for k in range(1, len(arr)):
+        assert_true(arr[k] >= arr[k - 1])
 
 
 def main() raises:

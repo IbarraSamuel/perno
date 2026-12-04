@@ -472,13 +472,8 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
     var rs = srv.recv_stream(pio, bgid=UInt16(0))
     var saw_rst_or_eof = False
     try:
-        var item = rs.next(pio)
-        if not Bool(item):
-            item^.deinit_assert_empty()
-            saw_rst_or_eof = True
-        else:
-            var l = item^._unsafe_take_element()
-            l^.release(shard.proactor_ref())
+        var l = rs.next_or_eof(pio)
+        l^.release(shard.proactor_ref())
     except err:
         assert_true(err == IoError.CONNRESET or err == IoError.EOF)
         saw_rst_or_eof = True

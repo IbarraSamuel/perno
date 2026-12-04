@@ -33,13 +33,14 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.stop import StopSource
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import OperationState, Receiver, Send, Sender
 from perno.core.trampoline import dispatch_deferred
 from perno.core.waker import ShardWaker
 from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.fiber.stack_pool import FIBER_STACK_USABLE_BYTES
 from perno.mem.clock import CalibratedClock
-from perno.proactor.traits import Proactor, ProactorConfig
+from perno.proactor import DefaultProactor
+from perno.proactor.traits import Proactor, ProactorConfig, SimFaultConfig
 from perno.sched.heartbeat import (
     ComputeCtx,
     HeartbeatMonitor,
@@ -52,6 +53,12 @@ from perno.sched.worker import (
     CoreShard,
     DEFAULT_STALL_WATCHDOG_NS,
     ShardSpscRing,
+)
+from perno.sync.channels import (
+    CoreSpscChannel,
+    OneshotReceiver,
+    OneshotSender,
+    oneshot_channel,
 )
 from perno.sync.mpsc import VyukovMpscQueue
 from perno.sys.arch import cpu_relax
@@ -70,8 +77,7 @@ from perno.sys.thread import (
 comptime MAX_RUNTIME_SHARDS: Int = 64
 
 
-@fieldwise_init
-struct RuntimeConfig(Copyable, Defaultable, Movable):
+struct RuntimeConfig(Copyable, Movable):
     """Configuration for `Runtime[P: Proactor]` topology, QoS, and tuning."""
 
     var num_p_shards: Int
@@ -83,15 +89,28 @@ struct RuntimeConfig(Copyable, Defaultable, Movable):
     var proactor_config: ProactorConfig
     var stall_watchdog_ns: UInt64
 
-    def __init__(out self):
-        self.num_p_shards = 0
-        self.num_e_workers = 0
-        self.enable_ecore_offload = False
-        self.minimal_spin = False
-        self.enable_heartbeat = True
-        self.heartbeat_interval_us = 150
-        self.proactor_config = ProactorConfig()
-        self.stall_watchdog_ns = DEFAULT_STALL_WATCHDOG_NS
+    def __init__(
+        out self,
+        num_p_shards: Int = 0,
+        num_e_workers: Int = 0,
+        enable_ecore_offload: Bool = False,
+        minimal_spin: Bool = False,
+        enable_heartbeat: Bool = True,
+        heartbeat_interval_us: Int = 150,
+        proactor_config: ProactorConfig = ProactorConfig(),
+        stall_watchdog_ns: UInt64 = DEFAULT_STALL_WATCHDOG_NS,
+        sim_faults: Optional[SimFaultConfig] = None,
+    ):
+        self.num_p_shards = num_p_shards
+        self.num_e_workers = num_e_workers
+        self.enable_ecore_offload = enable_ecore_offload
+        self.minimal_spin = minimal_spin
+        self.enable_heartbeat = enable_heartbeat
+        self.heartbeat_interval_us = heartbeat_interval_us
+        self.proactor_config = proactor_config.copy()
+        if case .some(ref faults) = sim_faults:
+            self.proactor_config.sim_faults = faults.copy()
+        self.stall_watchdog_ns = stall_watchdog_ns
 
 
 # ===-----------------------------------------------------------------------===#
@@ -744,7 +763,7 @@ def _rt_shutdown_stop_cb(
 # ===-----------------------------------------------------------------------===#
 
 
-struct Runtime[P: Proactor](Deinitable, not Movable):
+struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     """Asymmetric hybrid TPC + Heartbeat + opt-in E-core offload runtime."""
 
     var config: RuntimeConfig
@@ -948,6 +967,29 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
     def waker(mut self, idx: Int) -> ShardWaker:
         return self._shards[idx][].waker()
 
+    def oneshot[
+        T: Send & Deinitable
+    ](mut self, shard_idx: Int = 0) -> Tuple[
+        OneshotSender[T], OneshotReceiver[T]
+    ]:
+        """Creates a cross-shard-safe oneshot channel pre-bound to shard `shard_idx`.
+        """
+        return self._shards[self._clamp_shard_idx(shard_idx)][].oneshot[T]()
+
+    def bind_spsc[
+        T: Send, CAP: Int
+    ](
+        mut self,
+        mut ch: CoreSpscChannel[T, CAP],
+        shard_idx: Int = 0,
+        sender_id: UInt8 = 0,
+    ):
+        """Binds `ch` to shard `shard_idx`'s doorbell and `non_empty_senders` bitmask.
+        """
+        self._shards[self._clamp_shard_idx(shard_idx)][].bind_spsc(
+            ch, sender_id
+        )
+
     def schedule_on(mut self, target_idx: Int) -> ScheduleOn:
         var idx = target_idx if (
             target_idx >= 0 and target_idx < self._num_p
@@ -958,6 +1000,14 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
         mut self, src: MutPointer[StopSource, MutUntrackedOrigin]
     ):
         self._stop_sources.append(src)
+
+    @inline(.always)
+    def register_stop_source(mut self, mut src: StopSource):
+        """Safe overload registering `src` for automatic shutdown quiescing without raw pointers.
+        """
+        self._stop_sources.append(
+            Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
 
     def submit_send_task(
         mut self,
@@ -1439,6 +1489,27 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
         _rt_pin_keep_alive(cp)
         return out^
 
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        mut self,
+        start: Int,
+        end: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+        min_chunk: Int = 0,
+        shard_idx: Int = 0,
+    ) -> T:
+        """Non-raising parallel map-reduce with defaulted `min_chunk` matching `parallel_for`.
+        """
+        return self.parallel_reduce(
+            start, end, min_chunk, identity, map_chunk, combine, shard_idx
+        )
+
     def block_on[
         S: Sender
     ](mut self, var sender: S, shard_idx: Int = 0) raises -> S.Value:
@@ -1744,6 +1815,15 @@ struct Runtime[P: Proactor](Deinitable, not Movable):
 
         self._global_idle[].store[ordering=.release](0)
         self._started = False
+
+    def __enter__(mut self) raises -> MutPointer[Self, origin_of(self)]:
+        """Starts the runtime on `with Runtime(...) as rt:` entry."""
+        self.start()
+        return Pointer(to=self)
+
+    def __exit__(mut self):
+        """Cleanly shuts down the runtime on `with` exit or exception unwind."""
+        self.shutdown()
 
     def __deinit__(deinit self):
         if not self._shutdown_done:

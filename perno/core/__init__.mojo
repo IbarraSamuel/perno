@@ -11,8 +11,11 @@ from perno.core.combinators import (
     SleepSender,
     Then,
     WhenAll,
+    WithStopToken,
+    WithStopTokenOp,
     WithTimeout,
 )
+from perno.core.duration import Duration, verify_duration_abi
 from perno.core.error import IoError
 from perno.core.header import (
     CANCEL_TAG_BIT,
@@ -33,6 +36,7 @@ from perno.core.linear import (
     ScopedInFlightOp,
 )
 from perno.core.stop import (
+    OptionalStopSlot,
     StopAwareSender,
     StopCallbackFn,
     StopCallbackNode,
@@ -51,7 +55,11 @@ from perno.core.traits import (
     RawIoBuffer,
     Receiver,
     Send,
+    SendBytes,
     Sender,
+    SendInt,
+    SendScalar,
+    SendString,
     Sync,
 )
 from perno.core.trampoline import (
@@ -72,4 +80,3 @@ from perno.core.waker import (
     WaitNode,
     WakeFn,
 )
-from perno.io.tcp import RecvBufferedTimeoutSender, RecvTimeoutSender

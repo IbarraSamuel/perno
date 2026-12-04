@@ -191,12 +191,10 @@ struct UdpSocket[Fd: TrivialRegisterPassable = Int32](Movable):
     @inline(.always)
     def recv_from[
         I: Io
-    ](mut self, mut io: I, buf: Span[UInt8, _]) raises IoError -> Tuple[
-        Int, SockAddr
-    ] where (I.Fd == Self.Fd):
-        return self.recv_from(
-            io, buf.unsafe_ptr().unsafe_mut_cast[True](), len(buf)
-        )
+    ](
+        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
+    ) raises IoError -> Tuple[Int, SockAddr] where (I.Fd == Self.Fd):
+        return self.recv_from(io, buf.unsafe_ptr(), len(buf))
 
     def send_to[
         I: Io
@@ -274,8 +272,76 @@ struct UdpSocket[Fd: TrivialRegisterPassable = Int32](Movable):
             io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data), addr
         )
 
+    @inline(.always)
+    def send_to[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: StringSpan,
+        addr: SockAddr,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.send_to(io, data.as_bytes(), addr)
+
+    @inline(.always)
+    def closing[
+        io_origin: MutOrigin, //, I: Io
+    ](var self, ref[io_origin] io: I) -> ClosingUdpSocket[
+        io_origin=io_origin, I=I
+    ] where (I.Fd == Self.Fd):
+        """Moves this UDP socket into a linear `with` guard closing the FD on normal and `raise` exits.
+        """
+        var u = UdpSocket[I.Fd](rebind[I.Fd](self.fd))
+        u._closed = self._closed
+        return ClosingUdpSocket[io_origin=io_origin, I=I](u^, io)
+
     def close[
         I: Io
     ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
         if not self._closed:
             io.io_close(rebind[I.Fd](self.fd))
+
+
+struct ClosingUdpSocket[io_origin: MutOrigin, //, I: Io](
+    not Deinitable else (
+        "ClosingUdpSocket must be consumed via a `with` statement (e.g. `with"
+        " sock^.closing(io) as s:` so the socket FD is closed on normal and"
+        " `raise` exits)"
+    ),
+    Movable,
+):
+    """Linear, origin-tracked `with` guard closing `UdpSocket` on normal or `raise` exit.
+    """
+
+    var socket: UdpSocket[Self.I.Fd]
+    var _io: MutPointer[Self.I, Self.io_origin]
+
+    @inline(.always)
+    def __init__[
+        Fd: TrivialRegisterPassable
+    ](
+        out self,
+        var socket: UdpSocket[Fd],
+        ref[Self.io_origin] io: Self.I,
+    ) where (Self.I.Fd == Fd):
+        var u = UdpSocket[Self.I.Fd](rebind[Self.I.Fd](socket.fd))
+        u._closed = socket._closed
+        self.socket = u^
+        self._io = Pointer(to=io)
+
+    @inline(.always)
+    def __enter__(
+        mut self,
+    ) -> MutPointer[UdpSocket[Self.I.Fd], origin_of(self.socket)] __accesses(
+        none Self.io_origin
+    ):
+        return Pointer(to=self.socket)
+
+    @inline(.always)
+    def __exit__(deinit self):
+        if not self.socket._closed:
+            var fd = self.socket.fd
+            try:
+                self._io[].io_close(fd)
+            except:
+                pass

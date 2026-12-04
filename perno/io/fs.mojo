@@ -53,6 +53,50 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         self.append = False
         self.mode = c_int(0o644)
 
+    @staticmethod
+    @inline(.always)
+    def read_only() -> Self:
+        """Opens an existing file for reading only (`O_RDONLY`)."""
+        return Self()
+
+    @staticmethod
+    @inline(.always)
+    def write_create() -> Self:
+        """Opens or creates a file for writing, truncating existing contents."""
+        return (
+            Self()
+            .with_read(False)
+            .with_write(True)
+            .with_create(True)
+            .with_truncate(True)
+        )
+
+    @staticmethod
+    @inline(.always)
+    def read_write_create() -> Self:
+        """Opens or creates a file for reading and writing, truncating existing contents.
+        """
+        return (
+            Self()
+            .with_read(True)
+            .with_write(True)
+            .with_create(True)
+            .with_truncate(True)
+        )
+
+    @staticmethod
+    @inline(.always)
+    def append_create() -> Self:
+        """Opens or creates a file for appending (`O_WRONLY | O_CREAT | O_APPEND`).
+        """
+        return (
+            Self()
+            .with_read(False)
+            .with_write(True)
+            .with_create(True)
+            .with_append(True)
+        )
+
     def with_read(self, enabled: Bool = True) -> Self:
         var copy_self = self.copy()
         copy_self.read = enabled
@@ -82,6 +126,10 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         var copy_self = self.copy()
         copy_self.mode = mode
         return copy_self^
+
+    @inline(.always)
+    def with_mode(self, mode: Int) -> Self:
+        return self.with_mode(c_int(mode))
 
     def to_posix_flags(self) -> c_int:
         var flags: c_int
@@ -449,15 +497,30 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
     ](
         mut io: I, path: String, flags: c_int, mode: c_int = 0o644
     ) raises IoError -> File[I.Fd]:
-        """Opens a file typed to `I.Fd` (no `where I.Fd == Int32` needed)."""
-        return File[I.Fd].open(path, flags, mode)
+        """Opens a file via `io` (supports both POSIX backends and `SimProactor` virtual FS).
+        """
+        return File[I.Fd](io.io_file_open(path, flags, mode))
 
     @staticmethod
     def open[
         I: Io
     ](mut io: I, path: String, opts: OpenOptions) raises IoError -> File[I.Fd]:
-        """Opens a file using `OpenOptions`, typed to `I.Fd`."""
-        return File[I.Fd].open(path, opts)
+        """Opens a file using `OpenOptions` via `io`."""
+        return File[I.Fd](
+            io.io_file_open(path, opts.to_posix_flags(), opts.mode)
+        )
+
+    @staticmethod
+    @inline(.always)
+    def create[I: Io](mut io: I, path: String) raises IoError -> File[I.Fd]:
+        """Creates/truncates a read-write file via `io`."""
+        return File.open(io, path, OpenOptions.read_write_create())
+
+    @staticmethod
+    @inline(.always)
+    def open_read[I: Io](mut io: I, path: String) raises IoError -> File[I.Fd]:
+        """Opens an existing file read-only via `io`."""
+        return File.open(io, path, OpenOptions.read_only())
 
     def read_at_sender[
         P: Proactor
@@ -475,6 +538,30 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
             buf.unsafe_origin_cast[MutUntrackedOrigin](),
             length,
             offset,
+        )
+
+    @inline(.always)
+    def read_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) -> FileReadAtSender[P] where (P.Fd == Self.Fd):
+        return self.read_at_sender(proactor, offset, buf.unsafe_ptr(), len(buf))
+
+    @inline(.always)
+    def read_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) -> FileReadAtSender[P] where (P.Fd == Self.Fd):
+        return self.read_at_sender(
+            proactor, Int64(offset), buf.unsafe_ptr(), len(buf)
         )
 
     def write_at_sender[
@@ -495,6 +582,60 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
             offset,
         )
 
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+        return self.write_at_sender(
+            proactor,
+            offset,
+            data.unsafe_ptr().unsafe_mut_cast[False](),
+            len(data),
+        )
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+        return self.write_at_sender(
+            proactor,
+            Int64(offset),
+            data.unsafe_ptr().unsafe_mut_cast[False](),
+            len(data),
+        )
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        data: StringSpan,
+    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+        return self.write_at_sender(proactor, offset, data.as_bytes())
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        data: StringSpan,
+    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+        return self.write_at_sender(proactor, Int64(offset), data.as_bytes())
+
     def fsync_sender[
         P: Proactor
     ](self, mut proactor: P, full_sync: Bool = True) -> FileSyncSender[
@@ -502,6 +643,18 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
     ] where (P.Fd == Self.Fd):
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return FileSyncSender[P](pp, rebind[P.Fd](self.fd), full_sync)
+
+    @inline(.always)
+    def closing[
+        io_origin: MutOrigin, //, I: Io
+    ](var self, ref[io_origin] io: I) -> ClosingFile[
+        io_origin=io_origin, I=I
+    ] where (I.Fd == Self.Fd):
+        """Moves this file into a linear `with` guard closing the FD on normal and `raise` exits.
+        """
+        var f = File[I.Fd](rebind[I.Fd](self.fd))
+        f._closed = self._closed
+        return ClosingFile[io_origin=io_origin, I=I](f^, io)
 
     def read_at[
         I: Io
@@ -529,11 +682,60 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut self,
         mut io: I,
         offset: Int64,
-        buf: Span[UInt8, _],
+        buf: Span[mut=True, UInt8, _],
     ) raises IoError -> Int where (I.Fd == Self.Fd):
-        return self.read_at(
-            io, offset, buf.unsafe_ptr().unsafe_mut_cast[True](), len(buf)
-        )
+        return self.read_at(io, offset, buf.unsafe_ptr(), len(buf))
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.read_at(io, Int64(offset), buf.unsafe_ptr(), len(buf))
+
+    def read_exact_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError where (I.Fd == Self.Fd):
+        """Reads exactly `len(buf)` bytes starting at `offset`, looping over short reads.
+        """
+        var done = 0
+        var total = len(buf)
+        var typed_fd = rebind[I.Fd](self.fd)
+        var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        while done < total:
+            var ptr = base_ptr.unsafe_offset(done)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            var n = io.io_file_read(
+                typed_fd, ptr, total - done, offset + Int64(done)
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            if n <= 0:
+                raise IoError.EOF
+            done += n
+
+    @inline(.always)
+    def read_exact_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError where (I.Fd == Self.Fd):
+        self.read_exact_at(io, Int64(offset), buf)
 
     def write_at[
         I: Io
@@ -567,6 +769,111 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
             io, offset, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
 
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_at(
+            io,
+            Int64(offset),
+            data.unsafe_ptr().unsafe_mut_cast[False](),
+            len(data),
+        )
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int64,
+        data: StringSpan,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_at(io, offset, data.as_bytes())
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        data: StringSpan,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_at(io, Int64(offset), data.as_bytes())
+
+    def write_all_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        """Writes all bytes of `data` starting at `offset`, looping over short writes.
+        """
+        var done = 0
+        var total = len(data)
+        var typed_fd = rebind[I.Fd](self.fd)
+        var base_ptr = (
+            data.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        while done < total:
+            var ptr = base_ptr.unsafe_offset(done)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            var n = io.io_file_write(
+                typed_fd, ptr, total - done, offset + Int64(done)
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            if n <= 0:
+                raise IoError.IO
+            done += n
+        return done
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_all_at(io, Int64(offset), data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int64,
+        data: StringSpan,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_all_at(io, offset, data.as_bytes())
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        offset: Int,
+        data: StringSpan,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        return self.write_all_at(io, Int64(offset), data.as_bytes())
+
     def sync_all[
         I: Io
     ](mut self, mut io: I, full_sync: Bool = True) raises IoError where (
@@ -579,3 +886,50 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
     ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
         if not self._closed:
             io.io_close(rebind[I.Fd](self.fd))
+
+
+struct ClosingFile[io_origin: MutOrigin, //, I: Io](
+    not Deinitable else (
+        "ClosingFile must be consumed via a `with` statement (e.g. `with"
+        " file^.closing(io) as f:` so the file FD is closed on normal and"
+        " `raise` exits)"
+    ),
+    Movable,
+):
+    """Linear, origin-tracked `with` guard closing `File` on normal or `raise` exit.
+    """
+
+    var file: File[Self.I.Fd]
+    var _io: MutPointer[Self.I, Self.io_origin]
+
+    @inline(.always)
+    def __init__[
+        Fd: TrivialRegisterPassable
+    ](
+        out self,
+        var file: File[Fd],
+        ref[Self.io_origin] io: Self.I,
+    ) where (
+        Self.I.Fd == Fd
+    ):
+        var f = File[Self.I.Fd](rebind[Self.I.Fd](file.fd))
+        f._closed = file._closed
+        self.file = f^
+        self._io = Pointer(to=io)
+
+    @inline(.always)
+    def __enter__(
+        mut self,
+    ) -> MutPointer[File[Self.I.Fd], origin_of(self.file)] __accesses(
+        none Self.io_origin
+    ):
+        return Pointer(to=self.file)
+
+    @inline(.always)
+    def __exit__(deinit self):
+        if not self.file._closed:
+            var fd = self.file.fd
+            try:
+                self._io[].io_close(fd)
+            except:
+                pass

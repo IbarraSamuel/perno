@@ -17,6 +17,142 @@ trait Sync:
     pass
 
 
+# ===-----------------------------------------------------------------------===#
+# Safe Zero-Cost `Send` Value Wrappers (Explicitly Whitelisted — Never Raw Ptrs)
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct SendInt(
+    Comparable, Defaultable, Equatable, Send, TrivialRegisterPassable, Writable
+):
+    """Zero-cost `Send` wrapper for `Int` (`size_of[SendInt]() == size_of[Int]()`).
+    """
+
+    var value: Int
+
+    @inline(.always)
+    def __init__(out self):
+        self.value = 0
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.value == other.value
+
+    @inline(.always)
+    def __ne__(self, other: Self) -> Bool:
+        return self.value != other.value
+
+    @inline(.always)
+    def __lt__(self, other: Self) -> Bool:
+        return self.value < other.value
+
+    @inline(.always)
+    def __le__(self, other: Self) -> Bool:
+        return self.value <= other.value
+
+    @inline(.always)
+    def __gt__(self, other: Self) -> Bool:
+        return self.value > other.value
+
+    @inline(.always)
+    def __ge__(self, other: Self) -> Bool:
+        return self.value >= other.value
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.value)
+
+
+@fieldwise_init
+struct SendScalar[dt: DType](
+    Defaultable, Equatable, Send, TrivialRegisterPassable, Writable
+):
+    """Zero-cost `Send` wrapper for `Scalar[dt]` (`size_of == size_of[Scalar[dt]]()`).
+    """
+
+    var value: Scalar[Self.dt]
+
+    @inline(.always)
+    def __init__(out self):
+        self.value = Scalar[Self.dt](0)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.value == other.value
+
+    @inline(.always)
+    def __ne__(self, other: Self) -> Bool:
+        return self.value != other.value
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.value)
+
+
+struct SendString(
+    Copyable, Defaultable, Deinitable, Equatable, Movable, Send, Writable
+):
+    """Zero-cost `Send` wrapper for owned `String`."""
+
+    var value: String
+
+    @inline(.always)
+    def __init__(out self):
+        self.value = String()
+
+    @inline(.always)
+    def __init__(out self, var value: String):
+        self.value = value^
+
+    @inline(.always)
+    def __init__(out self, value: StringSpan):
+        self.value = String(value)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.value == other.value
+
+    @inline(.always)
+    def __ne__(self, other: Self) -> Bool:
+        return self.value != other.value
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.value)
+
+
+struct SendBytes(
+    Copyable, Defaultable, Deinitable, Equatable, Movable, Send, Sized, Writable
+):
+    """Zero-cost `Send` wrapper for owned `List[UInt8]`."""
+
+    var data: List[UInt8]
+
+    @inline(.always)
+    def __init__(out self):
+        self.data = List[UInt8]()
+
+    @inline(.always)
+    def __init__(out self, var data: List[UInt8]):
+        self.data = data^
+
+    @inline(.always)
+    def __len__(self) -> Int:
+        return len(self.data)
+
+    def __eq__(self, other: Self) -> Bool:
+        if len(self.data) != len(other.data):
+            return False
+        for i in range(len(self.data)):
+            if self.data[i] != other.data[i]:
+                return False
+        return True
+
+    def __ne__(self, other: Self) -> Bool:
+        return not (self == other)
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("SendBytes(len=", len(self.data), ")")
+
+
 trait BufferRecycler:
     """Leaf trait allowing `BufLease` to recycle buffers without importing `proactor`.
     """

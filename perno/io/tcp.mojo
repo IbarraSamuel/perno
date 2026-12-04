@@ -1,6 +1,7 @@
 """Layer 5 monomorphized TCP APIs (`SockAddr`, `TcpListener`, `TcpStream`, `RecvStream`) and Layer 0 Senders."""
 
 from std.builtin.rebind import downcast
+from std.collections import Array
 from std.ffi import c_int, c_uint
 from std.memory import (
     ImmOpaquePointer,
@@ -13,6 +14,7 @@ from std.memory import (
 )
 from std.sys import CompilationTarget, inlined_assembly, size_of
 
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -41,12 +43,15 @@ from perno.sys.socket import (
     getsockname,
     listen as sys_listen,
     make_sockaddr_in_ipv4,
+    ntohl,
     set_nonblocking,
     set_nosigpipe,
     set_reuseaddr,
     set_reuseport,
     set_tcp_nodelay,
     sockaddr_in,
+    sockaddr_in_linux,
+    sockaddr_in_macos,
     sockaddr_in_port,
     sockaddr_storage,
     socket as sys_socket,
@@ -58,7 +63,7 @@ from perno.sys.socket import (
 # ===-----------------------------------------------------------------------===#
 
 
-struct SockAddr(Copyable, Defaultable, Movable, Writable):
+struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
     """OS-normalized `sockaddr_storage` + length wrapper (IPv4 / IPv6 / Unix).
     """
 
@@ -83,12 +88,48 @@ struct SockAddr(Copyable, Defaultable, Movable, Writable):
         return out^
 
     @staticmethod
+    @inline(.always)
     def loopback(port: UInt16 = 0) -> Self:
         return Self.ipv4(UInt32(0x7F000001), port)
 
     @staticmethod
+    @inline(.always)
+    def loopback(port: Int) -> Self:
+        return Self.ipv4(UInt32(0x7F000001), UInt16(port))
+
+    @staticmethod
+    @inline(.always)
+    def localhost(port: UInt16 = 0) -> Self:
+        """Alias for `SockAddr.loopback(port)` (`127.0.0.1:port`)."""
+        return Self.loopback(port)
+
+    @staticmethod
+    @inline(.always)
+    def localhost(port: Int) -> Self:
+        """Alias for `SockAddr.loopback(port)` (`127.0.0.1:port`)."""
+        return Self.loopback(UInt16(port))
+
+    @staticmethod
+    @inline(.always)
     def any_ipv4(port: UInt16 = 0) -> Self:
         return Self.ipv4(UInt32(0x00000000), port)
+
+    @staticmethod
+    @inline(.always)
+    def any_ipv4(port: Int) -> Self:
+        return Self.ipv4(UInt32(0x00000000), UInt16(port))
+
+    @staticmethod
+    @inline(.always)
+    def any(port: UInt16 = 0) -> Self:
+        """Alias for `SockAddr.any_ipv4(port)` (`0.0.0.0:port`)."""
+        return Self.any_ipv4(port)
+
+    @staticmethod
+    @inline(.always)
+    def any(port: Int) -> Self:
+        """Alias for `SockAddr.any_ipv4(port)` (`0.0.0.0:port`)."""
+        return Self.any_ipv4(UInt16(port))
 
     @staticmethod
     def from_ipv4_octets(
@@ -98,6 +139,56 @@ struct SockAddr(Copyable, Defaultable, Movable, Writable):
             (UInt32(a) << 24) | (UInt32(b) << 16) | (UInt32(c) << 8) | UInt32(d)
         )
         return Self.ipv4(ip, port)
+
+    @staticmethod
+    def parse(text: StringSpan) raises IoError -> Self:
+        """Zero-allocation IPv4 `a.b.c.d:port` parser."""
+        var bytes = text.as_bytes()
+        var n = len(bytes)
+        var octets = Array[UInt8, 4](fill=UInt8(0))
+        var oct_idx = 0
+        var cur = 0
+        var digits = 0
+        var seen_colon = False
+        var port_val = 0
+        var port_digits = 0
+
+        for i in range(n):
+            var ch = bytes[i]
+            if not seen_colon:
+                if ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")):
+                    cur = cur * 10 + Int(ch - UInt8(ord("0")))
+                    digits += 1
+                    if cur > 255 or digits > 3:
+                        raise IoError.INVAL
+                elif ch == UInt8(ord(".")):
+                    if digits == 0 or oct_idx >= 3:
+                        raise IoError.INVAL
+                    octets[oct_idx] = UInt8(cur)
+                    oct_idx += 1
+                    cur = 0
+                    digits = 0
+                elif ch == UInt8(ord(":")):
+                    if digits == 0 or oct_idx != 3:
+                        raise IoError.INVAL
+                    octets[3] = UInt8(cur)
+                    seen_colon = True
+                else:
+                    raise IoError.INVAL
+            else:
+                if ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")):
+                    port_val = port_val * 10 + Int(ch - UInt8(ord("0")))
+                    port_digits += 1
+                    if port_val > 65535 or port_digits > 5:
+                        raise IoError.INVAL
+                else:
+                    raise IoError.INVAL
+
+        if not seen_colon or port_digits == 0:
+            raise IoError.INVAL
+        return Self.from_ipv4_octets(
+            octets[0], octets[1], octets[2], octets[3], UInt16(port_val)
+        )
 
     @inline(.always)
     def port(self) -> UInt16:
@@ -111,16 +202,77 @@ struct SockAddr(Copyable, Defaultable, Movable, Writable):
         else:
             return self.storage.ss_family
 
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        if self.addr_len != other.addr_len or self.family() != other.family():
+            return False
+        if self.family() == UInt16(AF_INET):
+            comptime if CompilationTarget.is_macos():
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_macos
+                ]()[]
+                ref sb = Pointer(to=other.storage).unsafe_bitcast[
+                    sockaddr_in_macos
+                ]()[]
+                return (
+                    sa.sin_port == sb.sin_port
+                    and sa.sin_addr.s_addr == sb.sin_addr.s_addr
+                )
+            else:
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_linux
+                ]()[]
+                ref sb = Pointer(to=other.storage).unsafe_bitcast[
+                    sockaddr_in_linux
+                ]()[]
+                return (
+                    sa.sin_port == sb.sin_port
+                    and sa.sin_addr.s_addr == sb.sin_addr.s_addr
+                )
+        var pa = Pointer(to=self.storage).unsafe_bitcast[UInt8]()
+        var pb = Pointer(to=other.storage).unsafe_bitcast[UInt8]()
+        var cmp_len = Int(self.addr_len)
+        if cmp_len > size_of[sockaddr_storage]():
+            cmp_len = size_of[sockaddr_storage]()
+        for i in range(cmp_len):
+            if pa[unsafe_offset=i] != pb[unsafe_offset=i]:
+                return False
+        return True
+
     def write_to(self, mut writer: Some[Writer]):
-        writer.write(
-            "SockAddr(family=",
-            self.family(),
-            ", port=",
-            self.port(),
-            ", len=",
-            self.addr_len,
-            ")",
-        )
+        if self.family() == UInt16(AF_INET):
+            var ip: UInt32
+            comptime if CompilationTarget.is_macos():
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_macos
+                ]()[]
+                ip = ntohl(sa.sin_addr.s_addr)
+            else:
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_linux
+                ]()[]
+                ip = ntohl(sa.sin_addr.s_addr)
+            writer.write(
+                (ip >> 24) & 0xFF,
+                ".",
+                (ip >> 16) & 0xFF,
+                ".",
+                (ip >> 8) & 0xFF,
+                ".",
+                ip & 0xFF,
+                ":",
+                self.port(),
+            )
+        else:
+            writer.write(
+                "SockAddr(family=",
+                self.family(),
+                ", port=",
+                self.port(),
+                ", len=",
+                self.addr_len,
+                ")",
+            )
 
 
 def _fd_to_int32[Fd: TrivialRegisterPassable](fd: Fd) -> Int32:
@@ -517,6 +669,20 @@ struct RecvSender[P: Proactor](Sender, StopAwareSender):
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
 
+    @inline(.always)
+    def __init__(
+        out self,
+        mut proactor: Self.P,
+        fd: Self.P.Fd,
+        buf: Span[mut=True, UInt8, _],
+    ):
+        self.proactor = Pointer(to=proactor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self.fd = fd
+        self.buf = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.length = len(buf)
+
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
@@ -802,6 +968,43 @@ struct SendSender[P: Proactor](Sender, StopAwareSender):
     var fd: Self.P.Fd
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        mut proactor: Self.P,
+        fd: Self.P.Fd,
+        data: Span[UInt8, _],
+    ):
+        self.proactor = Pointer(to=proactor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self.fd = fd
+        self.buf = (
+            data.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        self.length = len(data)
+
+    @inline(.always)
+    def __init__(
+        out self,
+        mut proactor: Self.P,
+        fd: Self.P.Fd,
+        data: StringSpan,
+    ):
+        var sp = data.as_bytes()
+        self.proactor = Pointer(to=proactor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self.fd = fd
+        self.buf = (
+            sp.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        self.length = len(sp)
 
     def __init__(
         out self,
@@ -1123,7 +1326,8 @@ struct _TcpTimeoutTimerBox(Defaultable, not Movable):
 
 
 struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
-    """Zero-allocation cancel-aware `recv` with `TimingWheel` deadline."""
+    """Zero-allocation cancel- and stop-aware `recv` with `TimingWheel` deadline.
+    """
 
     var io_header: IntrusiveOpHeader
     var timer_box: _TcpTimeoutTimerBox
@@ -1136,9 +1340,11 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var io_done: Bool
     var timer_done: Bool
     var timed_out: Bool
+    var stopped: Bool
     var io_res: Int32
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -1160,9 +1366,33 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.io_done = False
         self.timer_done = False
         self.timed_out = False
+        self.stopped = False
         self.io_res = 0
         self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        if not sp[].io_done:
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
 
     @staticmethod
     def _on_io(
@@ -1203,9 +1433,13 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def _try_complete(mut self, mut worker: WorkerHandle):
         if not self.io_done or not self.timer_done or not self.has_recv:
             return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
         self.has_recv = False
         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
-        if self.timed_out and self.io_res == IoError.CANCELED.code:
+        if self.stopped and self.io_res == IoError.CANCELED.code:
+            r^.set_stopped(worker)
+        elif self.timed_out and self.io_res == IoError.CANCELED.code:
             r^.set_error(worker, IoError.TIMED_OUT)
         elif self.io_res < 0:
             r^.set_error(worker, IoError(self.io_res))
@@ -1213,6 +1447,7 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             r^.set_value(worker, Int(self.io_res))
 
     def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1220,15 +1455,20 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
                     .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
                     .get_stop_token()
                 )
-                if tok.stop_requested():
-                    self.io_header.state = OpStateCode.DONE
-                    self.io_done = True
-                    self.timer_done = True
-                    self.has_recv = False
-                    var r = self.recv.unsafe_ptr().unsafe_take_pointee()
-                    r^.set_stopped(worker)
-                    return
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.io_header.state = OpStateCode.DONE
+                        self.io_done = True
+                        self.timer_done = True
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
@@ -1245,14 +1485,23 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.proactor[].submit_recv(
             hdr_ptr, self.fd, self.buf, self.length, worker
         )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                not self.io_done
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
 
     def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
 
 
-struct RecvTimeoutSender[P: Proactor](Sender):
+struct RecvTimeoutSender[P: Proactor](Sender, StopAwareSender):
     """Zero-allocation `recv` sender with `TimingWheel` cancellation timeout."""
 
     comptime Value = Int
@@ -1265,24 +1514,37 @@ struct RecvTimeoutSender[P: Proactor](Sender):
     var length: Int
     var timeout_ns: UInt64
 
+    @inline(.always)
     def __init__(
         out self,
         mut proactor: Self.P,
         fd: Self.P.Fd,
-        buf: Span[UInt8, _],
+        buf: Span[mut=True, UInt8, _],
         timeout_ns: UInt64,
     ):
         self.proactor = Pointer(to=proactor).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         self.fd = fd
-        self.buf = (
-            buf.unsafe_ptr()
-            .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        self.buf = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         self.length = len(buf)
         self.timeout_ns = timeout_ns
+
+    @inline(.always)
+    def __init__(
+        out self,
+        mut proactor: Self.P,
+        fd: Self.P.Fd,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Duration,
+    ):
+        self.proactor = Pointer(to=proactor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self.fd = fd
+        self.buf = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.length = len(buf)
+        self.timeout_ns = timeout.as_ns()
 
     def __init__(
         out self,
@@ -1297,6 +1559,21 @@ struct RecvTimeoutSender[P: Proactor](Sender):
         self.buf = buf
         self.length = length
         self.timeout_ns = timeout_ns
+
+    @inline(.always)
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        timeout: Duration,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.timeout_ns = timeout.as_ns()
 
     def connect[
         R: Receiver
@@ -1314,7 +1591,7 @@ struct RecvTimeoutSender[P: Proactor](Sender):
 struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     not Movable, OperationState
 ):
-    """Zero-allocation cancel-aware buffered `recv` yielding linear `BufLease`.
+    """Zero-allocation cancel- and stop-aware buffered `recv` yielding linear `BufLease`.
     """
 
     var io_header: IntrusiveOpHeader
@@ -1327,10 +1604,12 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     var io_done: Bool
     var timer_done: Bool
     var timed_out: Bool
+    var stopped: Bool
     var io_res: Int32
     var io_flags: UInt32
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
@@ -1350,10 +1629,34 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         self.io_done = False
         self.timer_done = False
         self.timed_out = False
+        self.stopped = False
         self.io_res = 0
         self.io_flags = 0
         self.recv = MaybeUninit[Self.R](recv^)
         self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        if not sp[].io_done:
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
 
     @staticmethod
     def _on_io(
@@ -1395,8 +1698,21 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     def _try_complete(mut self, mut worker: WorkerHandle):
         if not self.io_done or not self.timer_done or not self.has_recv:
             return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
         self.has_recv = False
         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+        if self.stopped:
+            if self.io_res > 0:
+                try:
+                    var late_lease = take_proactor_lease_or_raise(
+                        self.proactor, self.bgid, self.io_res, self.io_flags
+                    )
+                    late_lease^.release(self.proactor[])
+                except:
+                    pass
+            r^.set_stopped(worker)
+            return
         if self.timed_out:
             if self.io_res > 0:
                 try:
@@ -1420,6 +1736,7 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
             r^.set_error(worker, err)
 
     def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1427,15 +1744,20 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
                     .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
                     .get_stop_token()
                 )
-                if tok.stop_requested():
-                    self.io_header.state = OpStateCode.DONE
-                    self.io_done = True
-                    self.timer_done = True
-                    self.has_recv = False
-                    var r = self.recv.unsafe_ptr().unsafe_take_pointee()
-                    r^.set_stopped(worker)
-                    return
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.io_header.state = OpStateCode.DONE
+                        self.io_done = True
+                        self.timer_done = True
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
@@ -1452,14 +1774,23 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         self.proactor[].submit_recv_buffered(
             hdr_ptr, self.fd, self.bgid, worker
         )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                not self.io_done
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
 
     def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
         if self.has_recv:
             self.recv.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.recv^)
 
 
-struct RecvBufferedTimeoutSender[P: Proactor](Sender):
+struct RecvBufferedTimeoutSender[P: Proactor](Sender, StopAwareSender):
     """Zero-allocation buffered `recv` sender with `TimingWheel` timeout returning `BufLease`.
     """
 
@@ -1486,6 +1817,21 @@ struct RecvBufferedTimeoutSender[P: Proactor](Sender):
         self.bgid = bgid
         self.timeout_ns = timeout_ns
 
+    @inline(.always)
+    def __init__(
+        out self,
+        mut proactor: Self.P,
+        fd: Self.P.Fd,
+        timeout: Duration,
+        bgid: UInt16 = 0,
+    ):
+        self.proactor = Pointer(to=proactor).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self.fd = fd
+        self.bgid = bgid
+        self.timeout_ns = timeout.as_ns()
+
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
@@ -1497,6 +1843,19 @@ struct RecvBufferedTimeoutSender[P: Proactor](Sender):
         self.fd = fd
         self.bgid = bgid
         self.timeout_ns = timeout_ns
+
+    @inline(.always)
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        timeout: Duration,
+        bgid: UInt16 = 0,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.bgid = bgid
+        self.timeout_ns = timeout.as_ns()
 
     def connect[
         R: Receiver
@@ -1579,11 +1938,16 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         reuse_port: Bool = True,
         backlog: Int32 = 128,
     ) raises IoError -> TcpListener[I.Fd]:
-        """Binds a non-blocking TCP listener typed to `I.Fd` (no `where I.Fd == Int32` needed).
+        """Binds a non-blocking TCP listener via `io` (supports both POSIX backends and `SimProactor` DST).
         """
-        return TcpListener[I.Fd].bind(addr, reuse_port, backlog)
+        var bound = io.io_tcp_bind(
+            addr.storage, addr.addr_len, reuse_port, backlog
+        )
+        return TcpListener[I.Fd](bound[0], SockAddr(bound[1], bound[2]))
 
     def local_addr(self) raises IoError -> SockAddr:
+        if self.addr.port() != UInt16(0):
+            return self.addr.copy()
         return _query_local_addr(_fd_to_int32(self.fd))
 
     @inline(.always)
@@ -1610,6 +1974,19 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         I.Fd == Self.Fd
     ):
         var client_fd = io.io_accept(rebind[I.Fd](self.fd))
+        return TcpStream[Self.Fd](rebind[Self.Fd](client_fd))
+
+    @inline(.always)
+    def accept_stoppable[
+        I: Io
+    ](mut self, mut io: I, stop_token: StopToken) raises IoError -> TcpStream[
+        Self.Fd
+    ] where (I.Fd == Self.Fd):
+        """Accepts the next connection or raises `IoError.STOPPED` / `IoError.CANCELED` when `stop_token` triggers.
+        """
+        var client_fd = io.io_accept_stoppable(
+            rebind[I.Fd](self.fd), stop_token
+        )
         return TcpStream[Self.Fd](rebind[Self.Fd](client_fd))
 
     def close[
@@ -1641,53 +2018,10 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
     def connect[
         I: Io
     ](mut io: I, addr: SockAddr) raises IoError -> TcpStream[I.Fd]:
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
-            if raw_fd < 0:
-                raise IoError.from_errno(errno_val())
-            _ = set_nonblocking(raw_fd)
-            _ = set_nosigpipe(raw_fd, True)
-            _ = set_tcp_nodelay(raw_fd, True)
-
-            var typed_fd = _int32_to_fd[I.Fd](Int32(raw_fd))
-            var sa = addr.copy()
-            var addr_ptr = (
-                Pointer(to=sa.storage)
-                .unsafe_bitcast[NoneType]()
-                .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-            try:
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](addr_ptr)
-                io.io_connect(typed_fd, addr_ptr, sa.addr_len)
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](addr_ptr)
-            except err:
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](addr_ptr)
-                _ = sa
-                try:
-                    io.io_close(typed_fd)
-                except:
-                    _ = sys_close(raw_fd)
-                raise err
-            _ = sa
-            return TcpStream[I.Fd](typed_fd)
-        else:
-            raise IoError.NOT_SUPPORTED
+        """Connects a TCP stream via `io` (supports both POSIX backends and `SimProactor` DST).
+        """
+        var fd = io.io_tcp_connect(addr.storage, addr.addr_len)
+        return TcpStream[I.Fd](fd)
 
     def recv_sender[
         P: Proactor
@@ -1705,6 +2039,18 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
             length,
         )
 
+    @inline(.always)
+    def recv_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        buf: Span[mut=True, UInt8, _],
+    ) -> RecvSender[
+        P
+    ] where (P.Fd == Self.Fd):
+        return RecvSender[P](proactor, rebind[P.Fd](self.fd), buf)
+
     def recv_buffered_sender[
         P: Proactor
     ](self, mut proactor: P, bgid: UInt16 = 0) -> RecvBufferedSender[P] where (
@@ -1718,11 +2064,24 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
     ](
         self,
         mut proactor: P,
-        buf: Span[UInt8, _],
+        buf: Span[mut=True, UInt8, _],
         timeout_ns: UInt64,
     ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
         return RecvTimeoutSender[P](
             proactor, rebind[P.Fd](self.fd), buf, timeout_ns
+        )
+
+    @inline(.always)
+    def recv_timeout_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Duration,
+    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
+        return RecvTimeoutSender[P](
+            proactor, rebind[P.Fd](self.fd), buf, timeout
         )
 
     def recv_timeout_sender[
@@ -1743,6 +2102,18 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
             timeout_ns,
         )
 
+    @inline(.always)
+    def recv_timeout_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+        timeout: Duration,
+    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
+        return self.recv_timeout_sender(proactor, buf, length, timeout.as_ns())
+
     def recv_buffered_timeout_sender[
         P: Proactor
     ](
@@ -1753,6 +2124,19 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
     ) -> RecvBufferedTimeoutSender[P] where (P.Fd == Self.Fd):
         return RecvBufferedTimeoutSender[P](
             proactor, rebind[P.Fd](self.fd), timeout_ns, bgid
+        )
+
+    @inline(.always)
+    def recv_buffered_timeout_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        timeout: Duration,
+        bgid: UInt16 = 0,
+    ) -> RecvBufferedTimeoutSender[P] where (P.Fd == Self.Fd):
+        return RecvBufferedTimeoutSender[P](
+            proactor, rebind[P.Fd](self.fd), timeout, bgid
         )
 
     def send_sender[
@@ -1770,6 +2154,30 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
             length,
         )
+
+    @inline(.always)
+    def send_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        data: Span[UInt8, _],
+    ) -> SendSender[P] where (
+        P.Fd == Self.Fd
+    ):
+        return SendSender[P](proactor, rebind[P.Fd](self.fd), data)
+
+    @inline(.always)
+    def send_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        data: StringSpan,
+    ) -> SendSender[P] where (
+        P.Fd == Self.Fd
+    ):
+        return SendSender[P](proactor, rebind[P.Fd](self.fd), data)
 
     def send_lease_sender[
         P: Proactor
@@ -1790,6 +2198,12 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
         var s = TcpStream[I.Fd](rebind[I.Fd](self.fd))
         s._closed = self._closed
         return ClosingStream[io_origin=io_origin, I=I](s^, io)
+
+    @inline(.always)
+    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream[Self.Fd]:
+        """Creates a buffered `RecvStream` over this socket (`bgid=0` default).
+        """
+        return RecvStream[Self.Fd](self.fd, bgid)
 
     def recv_stream[
         I: Io
@@ -1819,22 +2233,18 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
     @inline(.always)
     def recv[
         I: Io
-    ](mut self, mut io: I, buf: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](
+        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
         return self.recv_span(io, buf)
 
     @inline(.always)
     def recv_span[
         I: Io
-    ](mut self, mut io: I, buf: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var ptr = (
-            buf.unsafe_ptr()
-            .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+    ](
+        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -1845,19 +2255,51 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
         return n
 
     @inline(.always)
+    def recv_timeout[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Duration,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        """Receives up to `len(buf)` bytes or raises `IoError.TIMED_OUT` after `timeout`.
+        """
+        return self.recv_timeout(io, buf, timeout.as_ns())
+
+    @inline(.always)
+    def recv_timeout[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout_ns: UInt64,
+    ) raises IoError -> Int where (I.Fd == Self.Fd):
+        """Receives up to `len(buf)` bytes or raises `IoError.TIMED_OUT` after `timeout_ns`.
+        """
+        var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_recv_timeout(
+            rebind[I.Fd](self.fd), ptr, len(buf), timeout_ns
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    @inline(.always)
     def recv_exact[
         I: Io
-    ](mut self, mut io: I, buf: Span[UInt8, _]) raises IoError where (
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError where (
         I.Fd == Self.Fd
     ):
         var got = 0
         var total = len(buf)
         var typed_fd = rebind[I.Fd](self.fd)
-        var base_ptr = (
-            buf.unsafe_ptr()
-            .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         while got < total:
             var ptr = base_ptr.unsafe_offset(got)
             inlined_assembly[
@@ -1899,6 +2341,14 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
             io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
 
+    @inline(.always)
+    def send[
+        I: Io
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
+        I.Fd == Self.Fd
+    ):
+        return self.send(io, data.as_bytes())
+
     def send_all[
         I: Io
     ](
@@ -1934,6 +2384,14 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](Movable):
         return self.send_all(
             io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
+
+    @inline(.always)
+    def send_all[
+        I: Io
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
+        I.Fd == Self.Fd
+    ):
+        return self.send_all(io, data.as_bytes())
 
     def send_lease[
         I: Io
@@ -2140,6 +2598,10 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         self._eof = move._eof
         self._canceled = move._canceled
 
+    @deprecated(
+        "use next_scoped(io) for `while case .some(var chunk)` loops or"
+        " next_or_eof(io) for direct linear BufLease"
+    )
     def next[
         I: Io
     ](mut self, mut io: I) raises IoError -> Optional[BufLease] where (

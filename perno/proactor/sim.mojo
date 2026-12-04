@@ -2,16 +2,17 @@
 
 from std.atomic import Atomic
 from std.collections import Array
+from std.ffi import c_int
 from std.memory import (
+    Allocation,
     ImmOpaquePointer,
     ImmPointer,
+    Layout,
     MutOpaquePointer,
     MutPointer,
     Pointer,
     alloc,
     dealloc,
-    Layout,
-    Allocation,
 )
 
 from perno.core.error import IoError
@@ -24,7 +25,12 @@ from perno.core.header import (
 from perno.core.linear import BufLease
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle
-from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
+from perno.proactor.traits import (
+    KernelCaps,
+    Proactor,
+    ProactorConfig,
+    SimFaultConfig,
+)
 from perno.sys.linux_uring import (
     IORING_CQE_BUFFER_SHIFT,
     IORING_CQE_F_BUFFER,
@@ -32,6 +38,7 @@ from perno.sys.linux_uring import (
     IORING_CQE_F_MORE,
     IORING_CQE_F_NOTIF,
 )
+from perno.sys.socket import O_CREAT, O_TRUNC
 
 
 comptime SIM_BUF_COUNT: Int = 64
@@ -96,46 +103,6 @@ struct Xoshiro256StarStar(Copyable, Movable):
 
 
 @fieldwise_init
-struct SimFaultConfig(Copyable, Defaultable, Movable):
-    """Configurable fault-injection probabilities (`0..100`) and virtual latencies.
-    """
-
-    var short_io_pct: UInt8
-    var reorder_pct: UInt8
-    var enobufs_pct: UInt8
-    var delayed_notif_pct: UInt8
-    var cancel_race_pct: UInt8
-    var buf_inc_pct: UInt8
-    var min_delay_ns: UInt64
-    var max_delay_ns: UInt64
-
-    def __init__(out self):
-        self.short_io_pct = 0
-        self.reorder_pct = 0
-        self.enobufs_pct = 0
-        self.delayed_notif_pct = 0
-        self.cancel_race_pct = 0
-        self.buf_inc_pct = 0
-        self.min_delay_ns = 1_000
-        self.max_delay_ns = 50_000
-
-    @staticmethod
-    def chaos() -> Self:
-        """Preset exercising short I/O, reordering, -ENOBUFS, delayed NOTIF, and cancel races.
-        """
-        var cfg = Self()
-        cfg.short_io_pct = 35
-        cfg.reorder_pct = 40
-        cfg.enobufs_pct = 15
-        cfg.delayed_notif_pct = 75
-        cfg.cancel_race_pct = 30
-        cfg.buf_inc_pct = 25
-        cfg.min_delay_ns = 500
-        cfg.max_delay_ns = 100_000
-        return cfg^
-
-
-@fieldwise_init
 struct _SimEvent(Copyable, Movable):
     var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     var deliver_at_ns: UInt64
@@ -148,23 +115,65 @@ struct _SimEvent(Copyable, Movable):
     var seq: UInt64
 
 
+@fieldwise_init
+struct _SimRecvWaiter(Copyable, Movable):
+    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var length: Int
+
+
+@fieldwise_init
+struct _SimRecvBufWaiter(Copyable, Movable):
+    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var bgid: UInt16
+
+
+struct _SimVFile(Copyable, Movable):
+    var path: String
+    var data: List[UInt8]
+
+    def __init__(out self, path: String):
+        self.path = path
+        self.data = List[UInt8]()
+
+
 struct _SimFdEntry(Copyable, Movable):
     """Virtual socket, listener, or disk file backing `SimProactor` I/O."""
 
     var kind: UInt8  # 0=closed, 1=socket, 2=listener, 3=file
     var peer_fd: Int32
+    var port: UInt16
+    var vfile_idx: Int
     var closed: Bool
+    var peer_closed: Bool
     var rx_buf: List[UInt8]
     var disk_buf: List[UInt8]
     var accept_queue: List[Int32]
+    var accept_waiters: List[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var recv_waiters: List[_SimRecvWaiter]
+    var recv_buf_waiters: List[_SimRecvBufWaiter]
 
-    def __init__(out self, kind: UInt8 = 0, peer_fd: Int32 = -1):
+    def __init__(
+        out self,
+        kind: UInt8 = 0,
+        peer_fd: Int32 = -1,
+        port: UInt16 = 0,
+        vfile_idx: Int = -1,
+    ):
         self.kind = kind
         self.peer_fd = peer_fd
+        self.port = port
+        self.vfile_idx = vfile_idx
         self.closed = False
+        self.peer_closed = False
         self.rx_buf = List[UInt8]()
         self.disk_buf = List[UInt8]()
         self.accept_queue = List[Int32]()
+        self.accept_waiters = List[
+            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        ]()
+        self.recv_waiters = List[_SimRecvWaiter]()
+        self.recv_buf_waiters = List[_SimRecvBufWaiter]()
 
 
 def _sim_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
@@ -183,8 +192,10 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     var rng: Xoshiro256StarStar
     var virtual_now_ns: UInt64
     var _next_seq: UInt64
+    var _next_ephemeral_port: UInt16
     var _pending: List[_SimEvent]
     var _fds: List[_SimFdEntry]
+    var _vfiles: List[_SimVFile]
     var _doorbell_wakes: Int
     var _sq_pending: Int
     var _sq_flushes: Int
@@ -201,17 +212,82 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     def __init__(
         out self,
         seed: UInt64 = 0x9E3779B97F4A7C15,
-        faults: SimFaultConfig = SimFaultConfig(),
+        config: ProactorConfig = ProactorConfig(),
+    ):
+        var actual_seed = (
+            seed if seed != UInt64(0x9E3779B97F4A7C15) else config.seed
+        )
+        self.config = config.copy()
+        self.config.seed = actual_seed
+        self.faults = config.sim_faults.copy()
+        self.rng = Xoshiro256StarStar(actual_seed)
+        self.virtual_now_ns = 0
+        self._next_seq = 1
+        self._next_ephemeral_port = 40000
+        self._pending = List[_SimEvent]()
+        self._fds = List[_SimFdEntry]()
+        self._vfiles = List[_SimVFile]()
+        self._doorbell_wakes = 0
+        self._sq_pending = 0
+        self._sq_flushes = 0
+
+        self._pool_mem = alloc(
+            Layout[UInt8](length=SIM_BUF_COUNT * SIM_BUF_SIZE)
+        )
+        self.allocated_slabs = 0
+        self.freed_slabs = 0
+        self.active_leases = Array[UInt16, SIM_BUF_COUNT](fill=UInt16(0))
+        self.kernel_done = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self._buf_in_pool = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self._next_bid = 0
+
+    def __init__(
+        out self,
+        seed: UInt64,
+        faults: SimFaultConfig,
         config: ProactorConfig = ProactorConfig(),
     ):
         self.config = config.copy()
         self.config.seed = seed
+        self.config.sim_faults = faults.copy()
         self.faults = faults.copy()
         self.rng = Xoshiro256StarStar(seed)
         self.virtual_now_ns = 0
         self._next_seq = 1
+        self._next_ephemeral_port = 40000
         self._pending = List[_SimEvent]()
         self._fds = List[_SimFdEntry]()
+        self._vfiles = List[_SimVFile]()
+        self._doorbell_wakes = 0
+        self._sq_pending = 0
+        self._sq_flushes = 0
+
+        self._pool_mem = alloc(
+            Layout[UInt8](length=SIM_BUF_COUNT * SIM_BUF_SIZE)
+        )
+        self.allocated_slabs = 0
+        self.freed_slabs = 0
+        self.active_leases = Array[UInt16, SIM_BUF_COUNT](fill=UInt16(0))
+        self.kernel_done = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self._buf_in_pool = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self._next_bid = 0
+
+    def __init__(
+        out self,
+        *,
+        faults: SimFaultConfig,
+        config: ProactorConfig = ProactorConfig(),
+    ):
+        self.config = config.copy()
+        self.config.sim_faults = faults.copy()
+        self.faults = faults.copy()
+        self.rng = Xoshiro256StarStar(config.seed)
+        self.virtual_now_ns = 0
+        self._next_seq = 1
+        self._next_ephemeral_port = 40000
+        self._pending = List[_SimEvent]()
+        self._fds = List[_SimFdEntry]()
+        self._vfiles = List[_SimVFile]()
         self._doorbell_wakes = 0
         self._sq_pending = 0
         self._sq_flushes = 0
@@ -241,7 +317,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def pending_count(self) -> Int:
-        return len(self._pending)
+        var total = len(self._pending)
+        for i in range(len(self._fds)):
+            total += (
+                len(self._fds[i].recv_waiters)
+                + len(self._fds[i].recv_buf_waiters)
+                + len(self._fds[i].accept_waiters)
+            )
+        return total
 
     @inline(.always)
     def doorbell_wake_count(self) -> Int:
@@ -316,7 +399,144 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     def enqueue_incoming_conn(mut self, listen_fd: Int32, accepted_fd: Int32):
         var idx = Int(listen_fd)
         if idx >= 0 and idx < len(self._fds):
-            self._fds[idx].accept_queue.append(accepted_fd)
+            if len(self._fds[idx].accept_waiters) > 0:
+                var op = self._fds[idx].accept_waiters[0]
+                for i in range(1, len(self._fds[idx].accept_waiters)):
+                    self._fds[idx].accept_waiters[i - 1] = self._fds[
+                        idx
+                    ].accept_waiters[i]
+                _ = self._fds[idx].accept_waiters.pop()
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, accepted_fd, 0)
+            else:
+                self._fds[idx].accept_queue.append(accepted_fd)
+
+    def virtual_tcp_bind(
+        mut self, port_req: UInt16 = 0
+    ) raises IoError -> Int32:
+        """Binds a virtual listener socket in `SimProactor`'s deterministic port table.
+        """
+        var port = port_req
+        if port == UInt16(0):
+            for _ in range(65535):
+                var cand = self._next_ephemeral_port
+                self._next_ephemeral_port += 1
+                if self._next_ephemeral_port < UInt16(1024):
+                    self._next_ephemeral_port = UInt16(40000)
+                var in_use = False
+                for i in range(len(self._fds)):
+                    if (
+                        self._fds[i].kind == 2
+                        and not self._fds[i].closed
+                        and self._fds[i].port == cand
+                    ):
+                        in_use = True
+                        break
+                if not in_use:
+                    port = cand
+                    break
+            if port == UInt16(0):
+                raise IoError.ADDRINUSE
+        else:
+            for i in range(len(self._fds)):
+                if (
+                    self._fds[i].kind == 2
+                    and not self._fds[i].closed
+                    and self._fds[i].port == port
+                ):
+                    raise IoError.ADDRINUSE
+        var fd = Int32(len(self._fds))
+        self._fds.append(_SimFdEntry(kind=2, peer_fd=-1, port=port))
+        return fd
+
+    def virtual_tcp_local_port(self, listen_fd: Int32) raises IoError -> UInt16:
+        """Returns the virtual bound port for `listen_fd`."""
+        var idx = Int(listen_fd)
+        if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 2:
+            return self._fds[idx].port
+        raise IoError.BADF
+
+    def virtual_tcp_connect(
+        mut self, target_port: UInt16
+    ) raises IoError -> Int32:
+        """Connects a virtual client socket to a virtual listener bound on `target_port`.
+        """
+        var lfd: Int32 = -1
+        for i in range(len(self._fds)):
+            if (
+                self._fds[i].kind == 2
+                and not self._fds[i].closed
+                and self._fds[i].port == target_port
+            ):
+                lfd = Int32(i)
+                break
+        if lfd < 0:
+            raise IoError.CONNREFUSED
+        var pair = self.create_socket_pair()
+        var cli_fd = pair[0]
+        var srv_fd = pair[1]
+        self.enqueue_incoming_conn(lfd, srv_fd)
+        return cli_fd
+
+    def virtual_file_open(
+        mut self, path: String, flags: c_int
+    ) raises IoError -> Int32:
+        """Opens or creates an in-memory virtual file in `SimProactor`'s virtual FS.
+        """
+        var vidx = -1
+        for i in range(len(self._vfiles)):
+            if self._vfiles[i].path == path:
+                vidx = i
+                break
+        if vidx < 0:
+            if (flags & O_CREAT) == c_int(0):
+                raise IoError.NOENT
+            vidx = len(self._vfiles)
+            self._vfiles.append(_SimVFile(path))
+        elif (flags & O_TRUNC) != c_int(0):
+            self._vfiles[vidx].data.clear()
+        var fd = Int32(len(self._fds))
+        self._fds.append(
+            _SimFdEntry(kind=3, peer_fd=-1, port=0, vfile_idx=vidx)
+        )
+        return fd
+
+    def close_fd(mut self, fd: Int32):
+        """Immediately closes `fd`, notifies its peer of EOF, and wakes parked waiters.
+        """
+        var idx = Int(fd)
+        if idx < 0 or idx >= len(self._fds):
+            return
+        self._fds[idx].closed = True
+        while len(self._fds[idx].recv_waiters) > 0:
+            var w = self._fds[idx].recv_waiters[0].copy()
+            for i in range(1, len(self._fds[idx].recv_waiters)):
+                self._fds[idx].recv_waiters[i - 1] = (
+                    self._fds[idx].recv_waiters[i].copy()
+                )
+            _ = self._fds[idx].recv_waiters.pop()
+            self._schedule_event(w.op, UInt64(0), IoError.CANCELED.code, 0)
+        while len(self._fds[idx].recv_buf_waiters) > 0:
+            var w = self._fds[idx].recv_buf_waiters[0].copy()
+            for i in range(1, len(self._fds[idx].recv_buf_waiters)):
+                self._fds[idx].recv_buf_waiters[i - 1] = (
+                    self._fds[idx].recv_buf_waiters[i].copy()
+                )
+            _ = self._fds[idx].recv_buf_waiters.pop()
+            self._schedule_event(w.op, UInt64(0), IoError.CANCELED.code, 0)
+        while len(self._fds[idx].accept_waiters) > 0:
+            var aop = self._fds[idx].accept_waiters[0]
+            for i in range(1, len(self._fds[idx].accept_waiters)):
+                self._fds[idx].accept_waiters[i - 1] = self._fds[
+                    idx
+                ].accept_waiters[i]
+            _ = self._fds[idx].accept_waiters.pop()
+            self._schedule_event(aop, UInt64(0), IoError.CANCELED.code, 0)
+        if self._fds[idx].kind == 1:
+            var peer = Int(self._fds[idx].peer_fd)
+            if peer >= 0 and peer < len(self._fds):
+                self._fds[peer].peer_closed = True
+                self._drain_recv_waiters(peer)
 
     def create_file(mut self, initial_size: Int = 0) -> Int32:
         var fd = Int32(len(self._fds))
@@ -329,6 +549,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     def file_size(self, fd: Int32) -> Int:
         var idx = Int(fd)
         if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 3:
+            var vidx = self._fds[idx].vfile_idx
+            if vidx >= 0 and vidx < len(self._vfiles):
+                return len(self._vfiles[vidx].data)
             return len(self._fds[idx].disk_buf)
         return 0
 
@@ -339,6 +562,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         if idx >= 0 and idx < len(self._fds):
             for i in range(length):
                 self._fds[idx].rx_buf.append(ptr[unsafe_offset=i])
+            self._drain_recv_waiters(idx)
 
     # ===-------------------------------------------------------------------===#
     # Buffer Pool & IOU_PBUF_RING_INC Accounting
@@ -478,6 +702,126 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             return 1 + Int(self.rng.next_bound(UInt64(total - 1)))
         return total
 
+    def _drain_recv_waiters(mut self, idx: Int):
+        """Wakes parked `recv` and `recv_buffered` waiters when data or peer EOF arrives.
+        """
+        if idx < 0 or idx >= len(self._fds) or self._fds[idx].kind != 1:
+            return
+        while (
+            len(self._fds[idx].recv_waiters) > 0
+            or len(self._fds[idx].recv_buf_waiters) > 0
+        ):
+            var progressed = False
+            if len(self._fds[idx].recv_waiters) > 0:
+                var avail = len(self._fds[idx].rx_buf)
+                if avail > 0:
+                    var w = self._fds[idx].recv_waiters[0].copy()
+                    for i in range(1, len(self._fds[idx].recv_waiters)):
+                        self._fds[idx].recv_waiters[i - 1] = (
+                            self._fds[idx].recv_waiters[i].copy()
+                        )
+                    _ = self._fds[idx].recv_waiters.pop()
+                    var n = self._apply_short_len(
+                        w.length if w.length <= avail else avail
+                    )
+                    for i in range(n):
+                        w.buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
+                    var rem = avail - n
+                    for i in range(rem):
+                        self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]
+                    for _ in range(n):
+                        _ = self._fds[idx].rx_buf.pop()
+                    var delay = self._sample_delay()
+                    self._schedule_event(w.op, delay, Int32(n), 0)
+                    progressed = True
+                elif self._fds[idx].peer_closed:
+                    var w = self._fds[idx].recv_waiters[0].copy()
+                    for i in range(1, len(self._fds[idx].recv_waiters)):
+                        self._fds[idx].recv_waiters[i - 1] = (
+                            self._fds[idx].recv_waiters[i].copy()
+                        )
+                    _ = self._fds[idx].recv_waiters.pop()
+                    var delay = self._sample_delay()
+                    self._schedule_event(w.op, delay, 0, 0)
+                    progressed = True
+
+            if len(self._fds[idx].recv_buf_waiters) > 0:
+                var avail = len(self._fds[idx].rx_buf)
+                if avail > 0:
+                    var w = self._fds[idx].recv_buf_waiters[0].copy()
+                    for i in range(1, len(self._fds[idx].recv_buf_waiters)):
+                        self._fds[idx].recv_buf_waiters[i - 1] = (
+                            self._fds[idx].recv_buf_waiters[i].copy()
+                        )
+                    _ = self._fds[idx].recv_buf_waiters.pop()
+                    self._complete_recv_buffered_from_rx(idx, w.op, w.bgid)
+                    progressed = True
+                elif self._fds[idx].peer_closed:
+                    var w = self._fds[idx].recv_buf_waiters[0].copy()
+                    for i in range(1, len(self._fds[idx].recv_buf_waiters)):
+                        self._fds[idx].recv_buf_waiters[i - 1] = (
+                            self._fds[idx].recv_buf_waiters[i].copy()
+                        )
+                    _ = self._fds[idx].recv_buf_waiters.pop()
+                    var delay = self._sample_delay()
+                    self._schedule_event(w.op, delay, 0, 0)
+                    progressed = True
+
+            if not progressed:
+                break
+
+    def _complete_recv_buffered_from_rx(
+        mut self,
+        idx: Int,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        bgid: UInt16,
+    ):
+        var bid_opt = self._alloc_bid()
+        guard case .some(bid) = bid_opt else:
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
+            return
+
+        var dst = self.buf_ptr(bid)
+        var avail = len(self._fds[idx].rx_buf)
+        var actual = self._apply_short_len(
+            avail if avail <= SIM_BUF_SIZE else SIM_BUF_SIZE
+        )
+        for i in range(actual):
+            dst[unsafe_offset=i] = self._fds[idx].rx_buf[i]
+        if actual > 0:
+            var rem = avail - actual
+            for i in range(rem):
+                self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[actual + i]
+            for _ in range(actual):
+                _ = self._fds[idx].rx_buf.pop()
+
+        if actual <= 0:
+            self._buf_in_pool[Int(bid)] = True
+            self.kernel_done[Int(bid)] = True
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, Int32(actual), 0)
+            return
+
+        var inc_more = self.rng.chance_pct(self.faults.buf_inc_pct)
+        self.kernel_done[Int(bid)] = not inc_more
+        var flags = IORING_CQE_F_BUFFER | (
+            UInt32(bid) << IORING_CQE_BUFFER_SHIFT
+        )
+        if inc_more:
+            flags |= IORING_CQE_F_BUF_MORE
+        var delay = self._sample_delay()
+        self._schedule_event(
+            op,
+            delay,
+            Int32(actual),
+            flags,
+            is_notif=False,
+            bid=bid,
+            has_bid=True,
+            inc_more=inc_more,
+        )
+
     # ===-------------------------------------------------------------------===#
     # Proactor Submissions
     # ===-------------------------------------------------------------------===#
@@ -492,23 +836,25 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         op[].state = OpStateCode.SUBMITTED
         self._sq_pending += 1
         var idx = Int(listen_fd)
-        var accepted: Int32
         if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 2:
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
             if len(self._fds[idx].accept_queue) > 0:
-                accepted = self._fds[idx].accept_queue[0]
-                # Pop front
+                var accepted = self._fds[idx].accept_queue[0]
                 for i in range(1, len(self._fds[idx].accept_queue)):
                     self._fds[idx].accept_queue[i - 1] = self._fds[
                         idx
                     ].accept_queue[i]
                 _ = self._fds[idx].accept_queue.pop()
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, accepted, 0)
             else:
-                var pair = self.create_socket_pair()
-                accepted = pair[0]
-        else:
-            accepted = 100
+                self._fds[idx].accept_waiters.append(op)
+            return
         var delay = self._sample_delay()
-        self._schedule_event(op, delay, accepted, 0)
+        self._schedule_event(op, delay, Int32(100), 0)
 
     def submit_recv(
         mut self,
@@ -527,25 +873,38 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
             return
 
-        var n = self._apply_short_len(length)
         var idx = Int(fd)
-        var actual: Int
         if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 1:
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
             var avail = len(self._fds[idx].rx_buf)
-            actual = n if n <= avail else avail
-            for i in range(actual):
+            if avail == 0:
+                if self._fds[idx].peer_closed:
+                    var delay = self._sample_delay()
+                    self._schedule_event(op, delay, 0, 0)
+                    return
+                self._fds[idx].recv_waiters.append(
+                    _SimRecvWaiter(op, buf, length)
+                )
+                return
+            var n = self._apply_short_len(length if length <= avail else avail)
+            for i in range(n):
                 buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
-            if actual > 0:
-                var rem = avail - actual
+            if n > 0:
+                var rem = avail - n
                 for i in range(rem):
-                    self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[actual + i]
-                for _ in range(actual):
+                    self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]
+                for _ in range(n):
                     _ = self._fds[idx].rx_buf.pop()
-        else:
-            actual = n
-            for i in range(actual):
-                buf[unsafe_offset=i] = UInt8((i + Int(fd)) & 0xFF)
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, Int32(n), 0)
+            return
 
+        var actual = self._apply_short_len(length)
+        for i in range(actual):
+            buf[unsafe_offset=i] = UInt8((i + Int(fd)) & 0xFF)
         var delay = self._sample_delay()
         self._schedule_event(op, delay, Int32(actual), 0)
 
@@ -565,16 +924,22 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
             return
 
-        var max_len = SIM_BUF_SIZE
         var idx = Int(fd)
-        if (
-            idx >= 0
-            and idx < len(self._fds)
-            and self._fds[idx].kind == 1
-            and len(self._fds[idx].rx_buf) == 0
-        ):
-            var delay = self._sample_delay()
-            self._schedule_event(op, delay, 0, 0)
+        if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 1:
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
+            if len(self._fds[idx].rx_buf) == 0:
+                if self._fds[idx].peer_closed:
+                    var delay = self._sample_delay()
+                    self._schedule_event(op, delay, 0, 0)
+                    return
+                self._fds[idx].recv_buf_waiters.append(
+                    _SimRecvBufWaiter(op, bgid)
+                )
+                return
+            self._complete_recv_buffered_from_rx(idx, op, bgid)
             return
 
         var bid_opt = self._alloc_bid()
@@ -584,26 +949,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             return
 
         var dst = self.buf_ptr(bid)
-        var actual: Int
-        if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 1:
-            var avail = len(self._fds[idx].rx_buf)
-            var cap = self._apply_short_len(
-                avail if avail <= max_len else max_len
-            )
-            actual = cap
-            for i in range(actual):
-                dst[unsafe_offset=i] = self._fds[idx].rx_buf[i]
-            if actual > 0:
-                var rem = avail - actual
-                for i in range(rem):
-                    self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[actual + i]
-                for _ in range(actual):
-                    _ = self._fds[idx].rx_buf.pop()
-        else:
-            actual = self._apply_short_len(64)
-            for i in range(actual):
-                dst[unsafe_offset=i] = UInt8((i + Int(bid)) & 0xFF)
-
+        var actual = self._apply_short_len(64)
+        for i in range(actual):
+            dst[unsafe_offset=i] = UInt8((i + Int(bid)) & 0xFF)
         if actual <= 0:
             self._buf_in_pool[Int(bid)] = True
             self.kernel_done[Int(bid)] = True
@@ -658,10 +1006,19 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         var sent = self._apply_short_len(length)
         var idx = Int(fd)
         if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 1:
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
+            if self._fds[idx].peer_closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.PIPE.code, 0)
+                return
             var peer = Int(self._fds[idx].peer_fd)
             if peer >= 0 and peer < len(self._fds):
                 for i in range(sent):
                     self._fds[peer].rx_buf.append(buf[unsafe_offset=i])
+                self._drain_recv_waiters(peer)
 
         var delay = self._sample_delay()
         if is_zc and (
@@ -709,13 +1066,23 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         var actual = 0
         if idx >= 0 and idx < len(self._fds) and self._fds[idx].kind == 3:
             var off = Int(offset)
-            var fsize = len(self._fds[idx].disk_buf)
-            if off >= 0 and off < fsize:
-                var avail = fsize - off
-                var want = self._apply_short_len(length)
-                actual = want if want <= avail else avail
-                for i in range(actual):
-                    buf[unsafe_offset=i] = self._fds[idx].disk_buf[off + i]
+            var vidx = self._fds[idx].vfile_idx
+            if vidx >= 0 and vidx < len(self._vfiles):
+                var fsize = len(self._vfiles[vidx].data)
+                if off >= 0 and off < fsize:
+                    var avail = fsize - off
+                    var want = self._apply_short_len(length)
+                    actual = want if want <= avail else avail
+                    for i in range(actual):
+                        buf[unsafe_offset=i] = self._vfiles[vidx].data[off + i]
+            else:
+                var fsize = len(self._fds[idx].disk_buf)
+                if off >= 0 and off < fsize:
+                    var avail = fsize - off
+                    var want = self._apply_short_len(length)
+                    actual = want if want <= avail else avail
+                    for i in range(actual):
+                        buf[unsafe_offset=i] = self._fds[idx].disk_buf[off + i]
         else:
             actual = self._apply_short_len(length)
             for i in range(actual):
@@ -742,10 +1109,17 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             if off < 0:
                 off = 0
             var needed = off + written
-            if needed > len(self._fds[idx].disk_buf):
-                self._fds[idx].disk_buf.resize(needed, UInt8(0))
-            for i in range(written):
-                self._fds[idx].disk_buf[off + i] = buf[unsafe_offset=i]
+            var vidx = self._fds[idx].vfile_idx
+            if vidx >= 0 and vidx < len(self._vfiles):
+                if needed > len(self._vfiles[vidx].data):
+                    self._vfiles[vidx].data.resize(needed, UInt8(0))
+                for i in range(written):
+                    self._vfiles[vidx].data[off + i] = buf[unsafe_offset=i]
+            else:
+                if needed > len(self._fds[idx].disk_buf):
+                    self._fds[idx].disk_buf.resize(needed, UInt8(0))
+                for i in range(written):
+                    self._fds[idx].disk_buf[off + i] = buf[unsafe_offset=i]
         var delay = self._sample_delay()
         self._schedule_event(op, delay, Int32(written), 0)
 
@@ -771,9 +1145,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         op[].op_kind = OpKind.CLOSE
         op[].state = OpStateCode.SUBMITTED
         self._sq_pending += 1
-        var idx = Int(fd)
-        if idx >= 0 and idx < len(self._fds):
-            self._fds[idx].closed = True
+        self.close_fd(fd)
         var delay = self._sample_delay()
         self._schedule_event(op, delay, 0, 0)
 
@@ -826,6 +1198,58 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     # Cancel raced and lost: deliver original completion immediately.
                     self._pending[i].deliver_at_ns = self.virtual_now_ns
             i -= 1
+
+        # Also cancel parked waiters on virtual sockets/listeners immediately.
+        for fidx in range(len(self._fds)):
+            var rj = len(self._fds[fidx].recv_waiters) - 1
+            while rj >= 0:
+                if (
+                    UInt(Int(self._fds[fidx].recv_waiters[rj].op))
+                    == target_addr
+                ):
+                    var w = self._fds[fidx].recv_waiters[rj].copy()
+                    for k in range(rj + 1, len(self._fds[fidx].recv_waiters)):
+                        self._fds[fidx].recv_waiters[k - 1] = (
+                            self._fds[fidx].recv_waiters[k].copy()
+                        )
+                    _ = self._fds[fidx].recv_waiters.pop()
+                    self._schedule_event(
+                        w.op, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                rj -= 1
+
+            var bj = len(self._fds[fidx].recv_buf_waiters) - 1
+            while bj >= 0:
+                if (
+                    UInt(Int(self._fds[fidx].recv_buf_waiters[bj].op))
+                    == target_addr
+                ):
+                    var w = self._fds[fidx].recv_buf_waiters[bj].copy()
+                    for k in range(
+                        bj + 1, len(self._fds[fidx].recv_buf_waiters)
+                    ):
+                        self._fds[fidx].recv_buf_waiters[k - 1] = (
+                            self._fds[fidx].recv_buf_waiters[k].copy()
+                        )
+                    _ = self._fds[fidx].recv_buf_waiters.pop()
+                    self._schedule_event(
+                        w.op, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                bj -= 1
+
+            var aj = len(self._fds[fidx].accept_waiters) - 1
+            while aj >= 0:
+                if UInt(Int(self._fds[fidx].accept_waiters[aj])) == target_addr:
+                    var aop = self._fds[fidx].accept_waiters[aj]
+                    for k in range(aj + 1, len(self._fds[fidx].accept_waiters)):
+                        self._fds[fidx].accept_waiters[k - 1] = self._fds[
+                            fidx
+                        ].accept_waiters[k]
+                    _ = self._fds[fidx].accept_waiters.pop()
+                    self._schedule_event(
+                        aop, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                aj -= 1
 
     def harvest_completions(
         mut self, max_events: Int, mut worker: WorkerHandle

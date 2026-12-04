@@ -4,9 +4,21 @@ from std.memory import Layout, alloc, dealloc
 from std.sys.info import size_of, align_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
-from perno.core.traits import Send
+from perno.core.traits import (
+    Send,
+    SendBytes,
+    SendInt,
+    SendScalar,
+    SendString,
+)
+from perno.core.waker import DoorbellHandle, PARK_PARKED
 from perno.mem.slab import SlabAllocator
-from perno.sync.channels import CoreMpscChannel
+from perno.sync.channels import (
+    CoreMpscChannel,
+    CoreSpscChannel,
+    OneshotChannel,
+    oneshot_channel,
+)
 from perno.sys.arch import cpu_relax
 from perno.sys.thread import Thread
 from perno.sync.spsc import RigtorpSpsc, verify_spsc_abi
@@ -751,6 +763,101 @@ def test_spsc_len_u64_wraparound_and_unrolled_batch_r2_edge_18_perf_06() raises:
     finally:
         _ = sring_ptr.unsafe_take_pointee()
         dealloc(sring_alloc^)
+
+
+def _sync_test_wake_cb(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    var p = ctx.unsafe_bitcast[Int]()
+    p[] += 1
+
+
+def test_r3_ux03_send_wrappers_and_spsc_batch_bind() raises:
+    """R3-UX-03 regression: zero-cost SendInt/SendScalar/SendString/SendBytes and SPSC batch/bind helpers.
+    """
+    # 1. SendInt, SendScalar, SendString, SendBytes value semantics & channels
+    var si = SendInt(42)
+    assert_equal(si, SendInt(42))
+    assert_true(SendInt(1) < si)
+    assert_equal(String(si), "42")
+
+    var sf = SendScalar[DType.float64](3.5)
+    assert_equal(sf, SendScalar[DType.float64](3.5))
+    var sb_bool = SendScalar[DType.bool](True)
+    assert_equal(sb_bool, SendScalar[DType.bool](True))
+
+    var ss1 = SendString(String("hello"))
+    var ss2 = SendString("hello")
+    assert_equal(ss1, ss2)
+    assert_equal(String(ss1), "hello")
+
+    var raw_bytes = List[UInt8]()
+    raw_bytes.append(UInt8(1))
+    raw_bytes.append(UInt8(2))
+    raw_bytes.append(UInt8(3))
+    var sbytes = SendBytes(raw_bytes^)
+    assert_equal(len(sbytes), 3)
+
+    # Round-trip through CoreMpscChannel and OneshotChannel
+    var mpsc = CoreMpscChannel[SendString]()
+    assert_true(mpsc.send_and_wake(SendString("cross-core")))
+    assert_equal(
+        mpsc.try_recv().or_else(SendString()), SendString("cross-core")
+    )
+
+    var mpsc_b = CoreMpscChannel[SendBytes]()
+    assert_true(mpsc_b.send_and_wake(sbytes.copy()))
+    var got_b = mpsc_b.try_recv().or_else(SendBytes())
+    assert_equal(got_b, sbytes)
+
+    var os_ch = OneshotChannel[SendScalar[DType.float64]]()
+    var tx_s, rx_s = os_ch.split()
+    tx_s^.send(SendScalar[DType.float64](9.25))
+    assert_equal(
+        rx_s.try_recv().or_else(SendScalar[DType.float64](0.0)),
+        SendScalar[DType.float64](9.25),
+    )
+    _ = os_ch
+
+    # 2. CoreSpscChannel Span batch helpers + safe bind(doorbell, sender_bits, id)
+    var park_state = Atomic[UInt8](PARK_PARKED)
+    var sender_bits = Atomic[UInt64](0)
+    var wakes = 0
+    var db = DoorbellHandle(
+        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin](),
+        _sync_test_wake_cb,
+        Pointer(to=wakes)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var ch = CoreSpscChannel[SendInt, 32]()
+    ch.bind(db, sender_bits, UInt8(5))
+
+    var tx_batch = List[SendInt]()
+    for i in range(10):
+        tx_batch.append(SendInt(i * 10))
+    var sent = ch.send_batch_and_wake(Span(tx_batch))
+    assert_equal(sent, 10)
+    assert_equal(ch.len(), 10)
+    assert_equal(sender_bits.load[ordering=Ordering.acquire](), UInt64(1) << 5)
+    assert_equal(wakes, 1)
+
+    var rx_batch = List[SendInt](length=10, fill=SendInt(-1))
+    var recvd = ch.try_recv_batch(Span(rx_batch))
+    assert_equal(recvd, 10)
+    assert_true(ch.is_empty())
+    for i in range(10):
+        assert_equal(rx_batch[i], SendInt(i * 10))
+
+    # try_send_batch + try_recv_into
+    assert_equal(ch.try_send_batch(Span(tx_batch)), 10)
+    var single = SendInt(-1)
+    assert_true(ch.try_recv_into(single))
+    assert_equal(single, SendInt(0))
+    assert_equal(ch.len(), 9)
+
+    _ = park_state
+    _ = sender_bits
+    _ = wakes
 
 
 def main() raises:

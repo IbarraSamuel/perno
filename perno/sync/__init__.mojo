@@ -8,6 +8,10 @@ from perno.sync.channels import (
     OneshotReceiver,
     OneshotSender,
     OneshotSlot,
+    SendBytes,
+    SendInt,
+    SendScalar,
+    SendString,
     oneshot_channel,
 )
 from perno.sync.mpsc import (

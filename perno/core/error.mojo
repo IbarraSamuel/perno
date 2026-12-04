@@ -171,28 +171,58 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("IoError(EPERM)")
             case == Self.NOENT.code:
                 writer.write("IoError(ENOENT)")
+            case == Self.INTR.code:
+                writer.write("IoError(EINTR)")
+            case == Self.IO.code:
+                writer.write("IoError(EIO)")
             case == Self.BADF.code:
                 writer.write("IoError(EBADF)")
+            case == Self.NOMEM.code:
+                writer.write("IoError(ENOMEM)")
+            case == Self.ACCES.code:
+                writer.write("IoError(EACCES)")
+            case == Self.FAULT.code:
+                writer.write("IoError(EFAULT)")
+            case == Self.EXIST.code:
+                writer.write("IoError(EEXIST)")
             case == Self.AGAIN.code:
                 writer.write("IoError(EAGAIN)")
             case == Self.INVAL.code:
                 writer.write("IoError(EINVAL)")
+            case == Self.MFILE.code:
+                writer.write("IoError(EMFILE)")
             case == Self.PIPE.code:
                 writer.write("IoError(EPIPE)")
             case == Self.NOSYS.code:
                 writer.write("IoError(ENOSYS)")
-            case == Self.NO_BUFS.code:
-                writer.write("IoError(ENOBUFS)")
-            case == Self.TIMED_OUT.code:
-                writer.write("IoError(ETIMEDOUT)")
-            case == Self.CANCELED.code:
-                writer.write("IoError(ECANCELED)")
+            case == Self.OPNOTSUPP.code:
+                writer.write("IoError(EOPNOTSUPP)")
+            case == Self.ADDRINUSE.code:
+                writer.write("IoError(EADDRINUSE)")
+            case == Self.ADDRNOTAVAIL.code:
+                writer.write("IoError(EADDRNOTAVAIL)")
+            case == Self.NETRESET.code:
+                writer.write("IoError(ENETRESET)")
+            case == Self.CONNABORTED.code:
+                writer.write("IoError(ECONNABORTED)")
             case == Self.CONNRESET.code:
                 writer.write("IoError(ECONNRESET)")
+            case == Self.NO_BUFS.code:
+                writer.write("IoError(ENOBUFS)")
+            case == Self.ISCONN.code:
+                writer.write("IoError(EISCONN)")
+            case == Self.NOTCONN.code:
+                writer.write("IoError(ENOTCONN)")
+            case == Self.TIMED_OUT.code:
+                writer.write("IoError(ETIMEDOUT)")
             case == Self.CONNREFUSED.code:
                 writer.write("IoError(ECONNREFUSED)")
+            case == Self.ALREADY.code:
+                writer.write("IoError(EALREADY)")
             case == Self.INPROGRESS.code:
                 writer.write("IoError(EINPROGRESS)")
+            case == Self.CANCELED.code:
+                writer.write("IoError(ECANCELED)")
             case == Self.WIN_IO_PENDING.code:
                 writer.write("IoError(ERROR_IO_PENDING)")
             case == Self.CONCURRENCY_UNAVAILABLE.code:

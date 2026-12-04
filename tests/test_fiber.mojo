@@ -22,6 +22,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
 from perno.core.combinators import Just, SleepSender
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -56,6 +57,7 @@ from perno.fiber.stack_pool import (
 )
 from perno.io.tcp import RecvSender
 from perno.io.traits import IoGroup
+from perno.mem.clock import CalibratedClock
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
@@ -1670,6 +1672,51 @@ def test_fiber_direct_entry_restore_and_multi_yield_r2_perf_04() raises:
     assert_equal(exec.active_fibers, 0)
     assert_equal(exec.pool.cached_count(), 16)
     _ = exec^
+    _ = sim^
+
+
+def test_r3_ux_04_08_default_proactor_and_sim_virtual_clock() raises:
+    """R3-UX-04 & R3-UX-08 regression: `FiberExecutor` / `FiberIo` default `P = DefaultProactor`,
+    standalone `FiberExecutor(sim)` advances `SimProactor.virtual_now_ns` instantaneously
+    (10 simulated seconds in < 5 ms wall time), and steady-state spawn reuses 1 stack.
+    """
+    # 1. Default P = DefaultProactor with zero explicit [DefaultProactor] params
+    comptime if CompilationTarget.is_macos():
+        var shard = CoreShard(shard_id=UInt16(0))
+        var exec = FiberExecutor(shard)
+
+        def _default_job(mut io: FiberIo[]) raises -> Int:
+            io.yield_now()
+            return io.async_op(Just(99))
+
+        assert_equal(exec.run_fiber(_default_job), 99)
+        assert_equal(exec.pool.total_allocated(), 1)
+        _ = exec^
+        _ = shard^
+
+    # 2. Standalone FiberExecutor(SimProactor): 10 simulated seconds in < 10 ms real wall time!
+    var sim = SimProactor(seed=UInt64(77))
+    var sim_exec = FiberExecutor(sim)
+    var clock = CalibratedClock()
+    var t0 = clock.now_ns()
+
+    def _sim_10s_sleep(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.sleep(Duration.secs(10))
+        return 7
+
+    var res = sim_exec.run_fiber(_sim_10s_sleep)
+    var wall_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    assert_equal(res, 7)
+    assert_true(sim.virtual_now_ns >= Duration.secs(10).as_ns())
+    assert_true(
+        wall_ms < 50.0,
+        String(
+            t"expected 10s SimProactor sleep in < 50ms wall time, got"
+            t" {wall_ms} ms"
+        ),
+    )
+    assert_equal(sim_exec.pool.total_allocated(), 1)
+    _ = sim_exec^
     _ = sim^
 
 

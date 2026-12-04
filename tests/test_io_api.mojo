@@ -16,7 +16,8 @@ from std.memory import (
 from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno.core.combinators import Just, Then
+from perno.core.combinators import Just, SleepSender, Then, WithStopToken
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -26,6 +27,7 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.linear import BufLease, InFlightOp
+from perno.core.stop import StopSource, StopToken
 from perno.core.traits import (
     BufferRecycler,
     OperationState,
@@ -48,12 +50,19 @@ from perno.io import (
     UdpSocket,
     io_select,
 )
+from perno.io.fs import ClosingFile
 from perno.io.tcp import (
     ClosingListener,
     ClosingStream,
+    RecvBufferedTimeoutSender,
     RecvSender,
+    RecvTimeoutSender,
     ScopedIoLease,
+    SendSender,
 )
+from perno.io.udp import ClosingUdpSocket
+from perno.mem.clock import CalibratedClock
+from perno.proactor import DefaultProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import ProactorConfig
@@ -484,7 +493,11 @@ def test_io_group_and_io_select_race() raises:
 
     exec.run_fiber(_fiber_group_select)
     assert_equal(fiber_sum, 20)
-    assert_true(shard.proactor_ref().verify_zero_leaks())
+    assert_true(
+        shard.proactor_ptr()
+        .unsafe_bitcast[KqueueProactor]()[]
+        .verify_zero_leaks()
+    )
     _ = fiber_sum
 
 
@@ -508,11 +521,7 @@ def _run_tcp_echo_scenario[I: Io](mut io: I) raises IoError where I.Fd == Int32:
         var l_view = TcpListener[Int32].from_fd(lfd)
         var srv_stream = l_view.accept(sio)
         var rstream = srv_stream.recv_stream(sio, bgid=UInt16(0))
-        var lease_opt = rstream.next(sio)
-        if not Bool(lease_opt):
-            lease_opt^.deinit_assert_empty()
-            raise IoError.EOF
-        var lease = lease_opt^._unsafe_take_element()
+        var lease = rstream.next_or_eof(sio)
         var ok_len = lease.len == 128
         var mismatch = False
         if ok_len:
@@ -601,11 +610,7 @@ def _run_tcp_echo_sequential[
         raise IoError.IO
 
     var rstream = srv_stream.recv_stream(io, bgid=UInt16(0))
-    var lease_opt = rstream.next(io)
-    if not Bool(lease_opt):
-        lease_opt^.deinit_assert_empty()
-        raise IoError.EOF
-    var lease = lease_opt^._unsafe_take_element()
+    var lease = rstream.next_or_eof(io)
     var ok_len = lease.len == 128
     var mismatch = False
     if ok_len:
@@ -1368,6 +1373,405 @@ def test_r2_edge_14_scoped_io_lease_post_exit_empty_span() raises:
     assert_equal(stale_len, 0)
     assert_equal(reenter_len, 0)
     assert_true(sim.verify_zero_leaks())
+
+
+# ===-----------------------------------------------------------------------===#
+# Round 3 Zero-Cost UX Regression Tests (R3-UX-01, 02, 05, 06, 07, 08)
+# ===-----------------------------------------------------------------------===#
+
+
+def test_r3_ux_01_06_07_spans_stringspan_sockaddr_closing_file_udp() raises:
+    """Verifies R3-UX-01 (MutSpan + StringSpan), R3-UX-06 (SockAddr), R3-UX-07 (ClosingFile/ClosingUdpSocket/OpenOptions/write_all_at/read_exact_at).
+    """
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    # 1. R3-UX-06: SockAddr.parse, localhost/any, Int port, Equatable, IPv4 write_to
+    var a1 = SockAddr.parse("127.0.0.1:8080")
+    var port_int: Int = 8080
+    var a2 = SockAddr.localhost(port_int)
+    var a3 = SockAddr.loopback(port_int)
+    assert_true(a1 == a2)
+    assert_true(a2 == a3)
+    assert_equal(String(a1), "127.0.0.1:8080")
+
+    var any_a = SockAddr.any(9090)
+    assert_equal(String(any_a), "0.0.0.0:9090")
+    assert_false(a1 == any_a)
+
+    var saw_bad_octet = False
+    try:
+        _ = SockAddr.parse("999.0.0.1:80")
+    except err:
+        saw_bad_octet = err == IoError.INVAL
+    assert_true(saw_bad_octet)
+
+    var saw_missing_port = False
+    try:
+        _ = SockAddr.parse("127.0.0.1")
+    except err:
+        saw_missing_port = err == IoError.INVAL
+    assert_true(saw_missing_port)
+
+    # 2. TCP StringSpan send/send_all, MutSpan recv/recv_exact, 0-arg recv_stream(),
+    #    ClosingUdpSocket + ClosingFile (normal + raise unwind FD close), OpenOptions presets.
+    var pid = getpid()
+    var path = String(t"/tmp/perno_r3_ux_01_07_{pid}.bin")
+    _unlink_file(path)
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _ux_body(mut io: FiberIo[]) raises {imm path} -> Int:
+        var total = 0
+
+        # TCP: StringSpan writes + MutSpan reads + 0-arg recv_stream()
+        with TcpListener.bind(io, SockAddr.parse("127.0.0.1:0")).closing(
+            io
+        ) as l:
+            var addr = l[].local_addr()
+            with TcpStream.connect(io, addr).closing(io) as cli:
+                with l[].accept(io).closing(io) as srv:
+                    var owned_str = String("perno!")
+                    _ = cli[].send(io, "hi ")
+                    _ = cli[].send_all(io, owned_str)
+                    var rx = List[UInt8](length=9, fill=UInt8(0))
+                    srv[].recv_exact(io, Span(rx))
+                    _ = srv[].send_all(io, Span(rx))
+                    var rstream = cli[].recv_stream()
+                    if case .some(var chunk) = rstream.next_scoped(io):
+                        with chunk^ as data:
+                            total += len(data)
+
+        # UDP: ClosingUdpSocket + StringSpan send_to + MutSpan recv_from + Equatable peer_addr
+        with UdpSocket.bind(io, SockAddr.localhost(0)).closing(io) as srv_u:
+            var saddr = srv_u[].local_addr()
+            with UdpSocket.bind(io, SockAddr.localhost(0)).closing(io) as cli_u:
+                var caddr = cli_u[].local_addr()
+                var sent = cli_u[].send_to(io, "udp-ping", saddr)
+                if sent != 8:
+                    raise Error("udp send_to length mismatch")
+                var ubuf = List[UInt8](length=16, fill=UInt8(0))
+                var res = srv_u[].recv_from(io, Span(ubuf))
+                if res[0] != 8 or not (res[1] == caddr):
+                    raise Error("udp recv_from mismatch")
+                total += res[0]
+
+        # ClosingUdpSocket closes FD on raise unwind
+        var leaked_ufd: Int32 = -1
+        var saw_uerr: Bool
+        try:
+            with UdpSocket.bind(io, SockAddr.localhost(0)).closing(io) as u:
+                leaked_ufd = rebind[Int32](u[].fd)
+                raise Error("udp_unwind")
+        except e:
+            saw_uerr = String(e) == "udp_unwind"
+        if not saw_uerr or fcntl(c_int(leaked_ufd), F_GETFL, 0) >= c_int(0):
+            raise Error("ClosingUdpSocket leaked FD on raise")
+
+        # File: ClosingFile + OpenOptions presets + write_all_at/read_exact_at (Int offset & StringSpan)
+        var opts_ro = OpenOptions.read_only()
+        var opts_wc = OpenOptions.write_create().with_mode(0o600)
+        var opts_rw = OpenOptions.read_write_create()
+        var opts_ap = OpenOptions.append_create()
+        if (
+            not opts_ro.read
+            or not opts_wc.write
+            or not opts_rw.truncate
+            or not opts_ap.append
+        ):
+            raise Error("OpenOptions presets mismatch")
+
+        var leaked_ffd: Int32 = -1
+        var saw_ferr: Bool
+        try:
+            with File.create(io, path).closing(io) as f:
+                leaked_ffd = rebind[Int32](f[].fd)
+                var off: Int = 0
+                var nw = f[].write_all_at(io, off, "hello-")
+                nw += f[].write_all_at(io, 6, String("file!"))
+                f[].sync_all(io, full_sync=False)
+                var fbuf = List[UInt8](length=11, fill=UInt8(0))
+                f[].read_exact_at(io, off, Span(fbuf))
+                if fbuf[0] != UInt8(ord("h")) or fbuf[10] != UInt8(ord("!")):
+                    raise Error("File read_exact_at payload mismatch")
+                total += nw
+                raise Error("file_unwind")
+        except e:
+            saw_ferr = String(e) == "file_unwind"
+        if not saw_ferr or fcntl(c_int(leaked_ffd), F_GETFL, 0) >= c_int(0):
+            raise Error("ClosingFile leaked FD on raise")
+
+        # Re-open read-only + exercise Span/StringSpan file senders
+        with File.open_read(io, path).closing(io) as f_ro:
+            var rbuf = List[UInt8](length=11, fill=UInt8(0))
+            var nr = io.async_op(
+                f_ro[].read_at_sender(io.proactor_ptr()[], 0, Span(rbuf))
+            )
+            if nr != 11:
+                raise Error("File.read_at_sender Span mismatch")
+
+        return total
+
+    try:
+        var tot = exec.run_fiber(_ux_body)
+        assert_equal(tot, 9 + 8 + 11)
+    finally:
+        _unlink_file(path)
+    _ = exec^
+    _ = shard^
+
+
+def test_r3_ux_02_iogroup_spawn_move_arg_and_for_io() raises:
+    """Verifies R3-UX-02 (`IoGroup.for_io(io)` + `IoGroup.spawn(io, arg^, handler)`)
+    moving non-Copyable `TcpStream` and loop indices with zero loop aliasing, plus
+    `TcpListener.accept_stoppable(io, tok)` graceful shutdown."""
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _multi_client_server(mut io: FiberIo[]) raises -> Int:
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+            io
+        ) as listener:
+            var addr = listener[].local_addr()
+            var stop_src = StopSource()
+            var stop_tok = stop_src.token()
+            var srv_grp = IoGroup.for_io(io)
+            var total_echoed = 0
+
+            def _accept_loop(
+                mut sio: FiberIo[], var tok: StopToken
+            ) raises {var listener, mut total_echoed}:
+                var conn_grp = IoGroup.for_io(sio)
+                while True:
+                    var stream: TcpStream[DefaultProactor.Fd]
+                    try:
+                        stream = listener[].accept_stoppable(sio, tok)
+                    except err:
+                        if err == IoError.STOPPED or err == IoError.CANCELED:
+                            break
+                        raise err
+
+                    def _handle_client(
+                        mut cio: FiberIo[],
+                        var conn: TcpStream[DefaultProactor.Fd],
+                    ) raises {mut total_echoed}:
+                        with conn^.closing(cio) as c:
+                            var rstream = c[].recv_stream()
+                            while case .some(var chunk) = rstream.next_scoped(
+                                cio
+                            ):
+                                with chunk^ as data:
+                                    total_echoed += c[].send_all(cio, data)
+
+                    conn_grp.spawn(sio, stream^, _handle_client)
+                conn_grp^.wait_all_raising(sio)
+
+            srv_grp.spawn(io, stop_tok.copy(), _accept_loop)
+
+            # Spawn 4 concurrent clients moving loop index `idx` by value (zero aliasing!)
+            var cli_grp = IoGroup.for_io(io)
+            var seen_mask = 0
+            for idx in range(4):
+
+                def _client(
+                    mut cio: FiberIo[], var cid: Int
+                ) raises {imm addr, mut seen_mask}:
+                    with TcpStream.connect(cio, addr).closing(cio) as client:
+                        var req = String(t"HELLO-{cid}")
+                        _ = client[].send_all(cio, req)
+                        var reply = List[UInt8](
+                            length=req.byte_length(), fill=UInt8(0)
+                        )
+                        client[].recv_exact(cio, Span(reply))
+                        if reply[6] != UInt8(ord("0") + cid):
+                            raise Error("client echo cid mismatch")
+                        seen_mask |= 1 << cid
+
+                cli_grp.spawn(io, idx, _client)
+
+            cli_grp^.wait_all_raising(io)
+            if seen_mask != 0xF:
+                raise Error(String(t"expected seen_mask=15, got {seen_mask}"))
+
+            # Trigger graceful shutdown of accept_stoppable loop!
+            _ = stop_src.request_stop(io.worker())
+            srv_grp^.wait_all_raising(io)
+
+            # Also verify `raises IoError` and infallible arg-spawn overloads
+            var g2 = IoGroup.for_io(io)
+            var acc = 0
+
+            def _infallible_arg(mut cio: FiberIo[], var v: Int) {mut acc}:
+                acc += v
+
+            def _ioerr_arg(
+                mut cio: FiberIo[], var v: Int
+            ) raises IoError {mut acc}:
+                acc += v
+                if v < 0:
+                    raise IoError.INVAL
+
+            g2.spawn(io, 10, _infallible_arg)
+            g2.spawn(io, 5, _ioerr_arg)
+            g2^.wait_all(io)
+            if acc != 15:
+                raise Error("infallible/ioerr arg-spawn mismatch")
+
+            return total_echoed
+
+    var echoed = exec.run_fiber(_multi_client_server)
+    assert_equal(echoed, 28)
+    _ = exec^
+    _ = shard^
+
+
+def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
+    """Verifies R3-UX-05 (`Io.sleep(Duration)`, `Io.yield_now()`, `TcpStream.recv_timeout`,
+    `Span` sender overloads, and in-flight `OptionalStopSlot` on `RecvTimeoutOp` &
+    `RecvBufferedTimeoutOp`)."""
+    comptime if not CompilationTarget.is_macos():
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+    var clock = CalibratedClock()
+
+    def _r3_ux_05_body(mut io: FiberIo[]) raises -> Int:
+        io.yield_now()
+        io.sleep(Duration.ms(2))
+
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+            var addr = l[].local_addr()
+            with TcpStream.connect(io, addr).closing(io) as cli:
+                with l[].accept(io).closing(io) as srv:
+                    # 1. TcpStream.recv_timeout expires with TIMED_OUT when peer stays silent
+                    var rx = List[UInt8](length=16, fill=UInt8(0))
+                    var saw_tmo = False
+                    try:
+                        _ = srv[].recv_timeout(io, Span(rx), Duration.ms(5))
+                    except err:
+                        saw_tmo = err == IoError.TIMED_OUT
+                    if not saw_tmo:
+                        raise Error(
+                            "expected IoError.TIMED_OUT from recv_timeout"
+                        )
+
+                    # 2. SendSender(StringSpan) + RecvSender(Span[mut=True]) + recv_timeout success
+                    var sent = io.async_op(
+                        cli[].send_sender(io.proactor_ptr()[], "ping-ok")
+                    )
+                    if sent != 7:
+                        raise Error("send_sender(StringSpan) mismatch")
+                    var got = srv[].recv_timeout(io, Span(rx), Duration.secs(1))
+                    if got != 7:
+                        raise Error("recv_timeout success mismatch")
+
+                    var sent2 = io.async_op(
+                        srv[].send_sender(io.proactor_ptr()[], Span(rx)[0:7])
+                    )
+                    if sent2 != 7:
+                        raise Error("send_sender(Span) mismatch")
+                    var rx2 = List[UInt8](length=7, fill=UInt8(0))
+                    var got2 = io.async_op(
+                        cli[].recv_sender(io.proactor_ptr()[], Span(rx2))
+                    )
+                    if got2 != 7:
+                        raise Error("recv_sender(Span) mismatch")
+
+                    # 3. In-flight OptionalStopSlot cancels 10s RecvTimeoutSender in < 200ms!
+                    var stop1 = StopSource()
+                    var tok1 = stop1.token()
+                    var stop1_ptr = Pointer(to=stop1).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    var grp1 = IoGroup.for_io(io)
+
+                    def _cancel_after_2ms(
+                        mut cio: FiberIo[],
+                        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+                    ) raises:
+                        cio.sleep(Duration.ms(2))
+                        _ = sp[].request_stop(cio.worker())
+
+                    grp1.spawn(io, stop1_ptr, _cancel_after_2ms)
+                    var stopped1 = False
+                    try:
+                        _ = io.async_op(
+                            WithStopToken(
+                                srv[].recv_timeout_sender(
+                                    io.proactor_ptr()[],
+                                    Span(rx),
+                                    Duration.secs(10),
+                                ),
+                                tok1,
+                            )
+                        )
+                    except err:
+                        stopped1 = (
+                            err == IoError.STOPPED or err == IoError.CANCELED
+                        )
+                    grp1^.wait_all_raising(io)
+                    _ = stop1
+                    if not stopped1:
+                        raise Error(
+                            "RecvTimeoutSender OptionalStopSlot did not cancel"
+                        )
+
+                    # 4. In-flight OptionalStopSlot cancels 10s RecvBufferedTimeoutSender in < 200ms!
+                    var stop2 = StopSource()
+                    var tok2 = stop2.token()
+                    var stop2_ptr = Pointer(to=stop2).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    var grp2 = IoGroup.for_io(io)
+                    grp2.spawn(io, stop2_ptr, _cancel_after_2ms)
+                    var stopped2 = False
+                    try:
+                        var lease = io.async_op(
+                            WithStopToken(
+                                srv[].recv_buffered_timeout_sender(
+                                    io.proactor_ptr()[],
+                                    Duration.secs(10),
+                                ),
+                                tok2,
+                            )
+                        )
+                        lease^.release(io)
+                    except err:
+                        stopped2 = (
+                            err == IoError.STOPPED or err == IoError.CANCELED
+                        )
+                    grp2^.wait_all_raising(io)
+                    _ = stop2
+                    if not stopped2:
+                        raise Error(
+                            "RecvBufferedTimeoutSender OptionalStopSlot did not"
+                            " cancel"
+                        )
+
+                    return got + got2
+
+    var t0 = clock.now_ns()
+    var total = exec.run_fiber(_r3_ux_05_body)
+    var elapsed_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    assert_equal(total, 14)
+    assert_true(
+        elapsed_ms < 500.0,
+        String(
+            t"expected 10s RecvTimeout cancel in < 500ms, took {elapsed_ms} ms"
+        ),
+    )
+    assert_true(
+        shard.proactor_ptr()
+        .unsafe_bitcast[KqueueProactor]()[]
+        .verify_zero_leaks()
+    )
+    _ = exec^
+    _ = shard^
 
 
 def main() raises:

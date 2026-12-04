@@ -40,7 +40,7 @@ from perno.core.header import (
     TimerNode,
     WorkerHandle,
 )
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import OperationState, Receiver, Send, Sender
 from perno.core.trampoline import dispatch_deferred
 from perno.core.waker import (
     DoorbellHandle,
@@ -55,6 +55,7 @@ from perno.mem.arena import CancelQuarantine
 from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
 from perno.mem.wheel import TimingWheel
+from perno.proactor import DefaultProactor
 from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
@@ -62,6 +63,12 @@ from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
 from perno.proactor.windows_iocp import WindowsIocpProactor
 from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot
+from perno.sync.channels import (
+    CoreSpscChannel,
+    OneshotReceiver,
+    OneshotSender,
+    oneshot_channel,
+)
 from perno.sync.mpsc import VyukovMpscQueue
 from perno.sync.spsc import RigtorpSpsc
 from perno.sys.arch import cpu_relax, ctz64
@@ -264,7 +271,7 @@ struct _ShardBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
 
 
 @align(128)
-struct CoreShard[P: Proactor](Deinitable, not Movable):
+struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     """Per-core thread-per-core reactor shard executing the 9-step loop."""
 
     var shard_id: UInt16
@@ -345,7 +352,9 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
 
                 def _mk_sim() {imm cfg_ptr} -> SimProactor:
                     return SimProactor(
-                        seed=cfg_ptr[].seed, config=cfg_ptr[].copy()
+                        seed=cfg_ptr[].seed,
+                        faults=cfg_ptr[].sim_faults,
+                        config=cfg_ptr[].copy(),
                     )
 
                 self._proactor.unsafe_ptr().unsafe_bitcast[
@@ -395,7 +404,14 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
         _ = cfg_copy^
 
         self.cal_clock = CalibratedClock()
-        self.now_ns = self.cal_clock.now_ns()
+        comptime if Self.P == SimProactor:
+            self.now_ns = (
+                self._proactor.unsafe_ptr()
+                .unsafe_bitcast[SimProactor]()[]
+                .virtual_now_ns
+            )
+        else:
+            self.now_ns = self.cal_clock.now_ns()
         self.wheel = TimingWheel(self.now_ns)
         self.slab = SlabAllocator(shard_id)
         self.quarantine = CancelQuarantine()
@@ -481,6 +497,17 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
         self._wh.shard_id = self.shard_id
         self._wh.inline_depth = UInt8(0)
         self._wh.in_block_on = self.in_block_on
+
+    @inline(.always)
+    def _now_ns(self) -> UInt64:
+        comptime if Self.P == SimProactor:
+            return (
+                self._proactor.unsafe_ptr()
+                .unsafe_bitcast[SimProactor]()[]
+                .virtual_now_ns
+            )
+        else:
+            return self.cal_clock.now_ns()
 
     @inline(.always)
     def proactor_ref(ref self) -> ref[self] Self.P:
@@ -579,6 +606,20 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
             MutUntrackedOrigin
         ]()
         return ShardWaker(q_ptr, db^)
+
+    def oneshot[
+        T: Send & Deinitable
+    ](mut self) -> Tuple[OneshotSender[T], OneshotReceiver[T]]:
+        """Creates a cross-shard-safe oneshot channel pre-bound to this shard's `ShardWaker`.
+        """
+        return oneshot_channel[T](self.waker())
+
+    def bind_spsc[
+        T: Send, CAP: Int
+    ](mut self, mut ch: CoreSpscChannel[T, CAP], sender_id: UInt8 = 0):
+        """Binds `ch` to this shard's doorbell and `non_empty_senders` bitmask without raw pointers.
+        """
+        ch.bind(self.doorbell(), self.non_empty_senders_ptr(), sender_id)
 
     @inline(.always)
     def worker_handle(mut self) -> WorkerHandle:
@@ -855,8 +896,17 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
 
     def run_one_tick(mut self) -> Int:
         """Executes Steps A-F of the `CoreShard` 9-step reactor loop."""
-        var tick_start = self.cal_clock.now_ns()
-        self.now_ns = tick_start
+        var tick_start: UInt64
+        comptime if Self.P == SimProactor:
+            self.now_ns = (
+                self._proactor.unsafe_ptr()
+                .unsafe_bitcast[SimProactor]()[]
+                .virtual_now_ns
+            )
+            tick_start = 0
+        else:
+            tick_start = self.cal_clock.now_ns()
+            self.now_ns = tick_start
         self._refresh_wh()
         var wh_ptr = Pointer(to=self._wh).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -914,8 +964,8 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
         if self.tick_poll_hook.is_active():
             dispatched += self.tick_poll_hook.poll(wh_ptr[])
 
-        # Step D: Refresh calibrated clock, advance TimingWheel, reap CancelQuarantine
-        self.now_ns = self.cal_clock.now_ns()
+        # Step D: Refresh clock (virtual clock on SimProactor), advance TimingWheel, reap CancelQuarantine
+        self.now_ns = self._now_ns()
         dispatched += self.wheel.advance(self.now_ns, wh_ptr[])
         _ = self.quarantine.reap()
 
@@ -925,12 +975,13 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
         # Step F: Flush SQEs + stall watchdog
         if self.proactor_ref().should_flush_sq():
             _ = self.proactor_ref().flush_sq()
-        var tick_end = self.cal_clock.now_ns()
-        if (
-            tick_end > tick_start
-            and (tick_end - tick_start) > self.stall_watchdog_ns
-        ):
-            self.stall_warnings += 1
+        comptime if Self.P != SimProactor:
+            var tick_end = self.cal_clock.now_ns()
+            if (
+                tick_end > tick_start
+                and (tick_end - tick_start) > self.stall_watchdog_ns
+            ):
+                self.stall_warnings += 1
 
         return dispatched
 
@@ -1131,6 +1182,7 @@ struct CoreShard[P: Proactor](Deinitable, not Movable):
         )
 
         try:
+            self.now_ns = self._now_ns()
             self._refresh_wh()
             var wh_ptr = Pointer(to=self._wh).unsafe_origin_cast[
                 MutUntrackedOrigin

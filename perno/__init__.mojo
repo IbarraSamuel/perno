@@ -10,10 +10,18 @@ from perno.core.combinators import (
     SleepSender,
     Then,
     WhenAll,
+    WithStopToken,
     WithTimeout,
 )
+from perno.core.duration import Duration
 from perno.core.error import IoError
-from perno.core.header import IntrusiveOpHeader, TimerNode, WorkerHandle
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    TimerNode,
+    WorkerHandle,
+)
 from perno.core.linear import (
     BufLease,
     BufLeaseScope,
@@ -22,7 +30,14 @@ from perno.core.linear import (
     OwnedInFlightOp,
     ScopedInFlightOp,
 )
-from perno.core.stop import StopAwareSender, StopSource, StopToken
+from perno.core.stop import (
+    OptionalStopSlot,
+    StopAwareSender,
+    StopCallbackNode,
+    StopSource,
+    StopToken,
+    StopTokenProvider,
+)
 from perno.core.traits import (
     AsyncCancelSink,
     BufferRecycler,
@@ -30,7 +45,11 @@ from perno.core.traits import (
     OperationState,
     Receiver,
     Send,
+    SendBytes,
     Sender,
+    SendInt,
+    SendScalar,
+    SendString,
     Sync,
 )
 from perno.core.waker import DoorbellHandle, ShardWaker, TickPollHook, WaitNode
@@ -45,11 +64,16 @@ from perno.fiber import (
 from perno.io import (
     AcceptSender,
     CloseSender,
+    ClosingFile,
     ClosingListener,
     ClosingStream,
+    ClosingUdpSocket,
     ConnectSender,
     EagerIo,
     File,
+    FileReadAtSender,
+    FileSyncSender,
+    FileWriteAtSender,
     Io,
     IoGroup,
     OpenOptions,
@@ -92,6 +116,7 @@ from perno.proactor import (
 from perno.sched import (
     ComputeCtx,
     CoreShard,
+    DisjointSpan,
     HeartbeatMonitor,
     ParkState,
     Runtime,
@@ -101,6 +126,7 @@ from perno.sched import (
     join,
     join_pure,
     join_recurse,
+    join_recurse_raises,
     parallel_for_chunks,
     parallel_for_pure,
     parallel_reduce,

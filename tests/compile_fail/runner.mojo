@@ -165,5 +165,14 @@ def test_fail_let_value_error_mismatch() raises:
     )
 
 
+def test_fail_immut_span_recv() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_immut_span_recv.mojo",
+        "/tmp/perno_cf_immut_span_recv",
+        "no matching method in call to 'recv'",
+        "cannot be converted from 'Span[UInt8, ImmStaticOrigin]'",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

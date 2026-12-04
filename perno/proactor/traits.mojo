@@ -97,8 +97,56 @@ struct KernelCaps(Copyable, Defaultable, Movable, Writable):
         )
 
 
-@fieldwise_init
-struct ProactorConfig(Copyable, Defaultable, Movable):
+struct SimFaultConfig(Copyable, Movable):
+    """Configurable fault-injection probabilities (`0..100`) and virtual latencies.
+    """
+
+    var short_io_pct: UInt8
+    var reorder_pct: UInt8
+    var enobufs_pct: UInt8
+    var delayed_notif_pct: UInt8
+    var cancel_race_pct: UInt8
+    var buf_inc_pct: UInt8
+    var min_delay_ns: UInt64
+    var max_delay_ns: UInt64
+
+    def __init__(
+        out self,
+        short_io_pct: UInt8 = 0,
+        reorder_pct: UInt8 = 0,
+        enobufs_pct: UInt8 = 0,
+        delayed_notif_pct: UInt8 = 0,
+        cancel_race_pct: UInt8 = 0,
+        buf_inc_pct: UInt8 = 0,
+        min_delay_ns: UInt64 = 1_000,
+        max_delay_ns: UInt64 = 50_000,
+    ):
+        self.short_io_pct = short_io_pct
+        self.reorder_pct = reorder_pct
+        self.enobufs_pct = enobufs_pct
+        self.delayed_notif_pct = delayed_notif_pct
+        self.cancel_race_pct = cancel_race_pct
+        self.buf_inc_pct = buf_inc_pct
+        self.min_delay_ns = min_delay_ns
+        self.max_delay_ns = max_delay_ns
+
+    @staticmethod
+    def chaos() -> Self:
+        """Preset exercising short I/O, reordering, -ENOBUFS, delayed NOTIF, and cancel races.
+        """
+        return Self(
+            short_io_pct=35,
+            reorder_pct=40,
+            enobufs_pct=15,
+            delayed_notif_pct=75,
+            cancel_race_pct=30,
+            buf_inc_pct=25,
+            min_delay_ns=500,
+            max_delay_ns=100_000,
+        )
+
+
+struct ProactorConfig(Copyable, Movable):
     """Configuration for `Proactor` construction across Linux/macOS/Windows/Sim.
     """
 
@@ -112,18 +160,33 @@ struct ProactorConfig(Copyable, Defaultable, Movable):
     var pbuf_ring_entries: UInt32
     var pbuf_size: UInt32
     var seed: UInt64
+    var sim_faults: SimFaultConfig
 
-    def __init__(out self):
-        self.sq_entries = 256
-        self.cq_entries = 1024
-        self.profile = RingProfile.LOW_LATENCY
-        self.allow_epoll_fallback = False
-        self.enable_sqpoll = False
-        self.enable_napi = False
-        self.send_zc_threshold = 3072
-        self.pbuf_ring_entries = 256
-        self.pbuf_size = 4096
-        self.seed = 0x9E3779B97F4A7C15
+    def __init__(
+        out self,
+        sq_entries: UInt32 = 256,
+        cq_entries: UInt32 = 1024,
+        profile: RingProfile = RingProfile.LOW_LATENCY,
+        allow_epoll_fallback: Bool = False,
+        enable_sqpoll: Bool = False,
+        enable_napi: Bool = False,
+        send_zc_threshold: Int = 3072,
+        pbuf_ring_entries: UInt32 = 256,
+        pbuf_size: UInt32 = 4096,
+        seed: UInt64 = 0x9E3779B97F4A7C15,
+        sim_faults: SimFaultConfig = SimFaultConfig(),
+    ):
+        self.sq_entries = sq_entries
+        self.cq_entries = cq_entries
+        self.profile = profile
+        self.allow_epoll_fallback = allow_epoll_fallback
+        self.enable_sqpoll = enable_sqpoll
+        self.enable_napi = enable_napi
+        self.send_zc_threshold = send_zc_threshold
+        self.pbuf_ring_entries = pbuf_ring_entries
+        self.pbuf_size = pbuf_size
+        self.seed = seed
+        self.sim_faults = sim_faults.copy()
 
 
 @fieldwise_init
