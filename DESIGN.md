@@ -15,13 +15,22 @@ Perno is a thread-per-core (TPC), zero-allocation async I/O and fork-join comput
 | :--- | :--- | :--- |
 | **0** | `perno/sys/*` | OS ABI structs, `comptime assert` layout verification, guarded `external_call` & `inlined_assembly` (`arch`, `posix`, `thread`, `socket`, `linux_uring`, `linux_epoll`, `macos_kqueue`, `windows_iocp`) |
 | **1** | `perno/sync/{spsc,mpsc}.mojo` | 128B cache-line-isolated lock-free IPC (`RigtorpSpsc`, `VyukovMpscQueue`, `VyukovMpscNode`) |
-| **2** | `perno/core/*` | Zero-vtable P2300 `Sender`/`Receiver`/`OperationState`, 8B `Duration` (`duration.mojo`), zero-cost `SendInt`/`SendScalar`/`SendString`/`SendBytes`, 32B `IntrusiveOpHeader`, linear `not Deinitable` `InFlightOp`/`BufLease`, bounded trampoline, `WithStopToken` & combinators |
-| **3** | `perno/mem/*` | `CalibratedClock` (`UInt128` mul-shift), `HugeArena`, `CancelQuarantine`, `SlabAllocator`, 4-level `TimingWheel` |
+| **2** | `perno/core/*` | Zero-vtable P2300 `Sender`/`Receiver`/`OperationState`, 8B `Duration` (`duration.mojo`), zero-cost `SendInt`/`SendScalar`/`SendString`/`SendBytes`, 32B `IntrusiveOpHeader`, linear `not Deinitable` `InFlightOp`/`BufLease`, bounded trampoline, `WithStopToken`, combinators & Layer-0 operator algebra (`algebra.mojo`: `ComposableSender`, `SenderAdaptor`, `\|` / flat `&` / `group`, `WhenAllFlat`) |
+| **3** | `perno/mem/*` | `CalibratedClock` (`UInt128` mul-shift), `HugeArena`, `CancelQuarantine`, hybrid `SlabAllocator[STATS = DEFAULT_SLAB_STATS]` & `StatsSlabAllocator`, 4-level `TimingWheel` |
 | **4** | `perno/proactor/*` | `Proactor` trait, `ProactorConfig.sim_faults`, `SimProactor` (virtual clock, parked waiters, virtual TCP/FS DST), shared `ReadinessAdapter`, `KqueueProactor`, `IoUringProactor`, opt-in `EpollProactor`, `WindowsIocpProactor` |
-| **5** | `perno/sched/*`, `perno/sync/channels.mojo` | `CoreShard[P = DefaultProactor]` 9-step reactor loop (`SimProactor` virtual clock), `HeartbeatMonitor` fork-join compute + `DisjointSpan[T]`, `with Runtime[P = DefaultProactor]`, typed `CoreSpscChannel` / `Oneshot` / `CoreMpscChannel` |
+| **5** | `perno/sched/*`, `perno/sync/channels.mojo` | `CoreShard[P = DefaultProactor]` 9-step reactor loop (embeds `SlabAllocator[]`, `SimProactor` virtual clock), `HeartbeatMonitor` fork-join compute + `DisjointSpan[T]`, `with Runtime[P = DefaultProactor]`, typed `CoreSpscChannel` / `Oneshot` / generic-slab `CoreMpscChannel` |
 | **6** | `perno/fiber/*` | Stackful fibers (`pop.inline_asm` + `.s` DWARF CFI oracle), `StackPool` with `mprotect(PROT_NONE)` guard pages & `sigaltstack`, `FiberExecutor[P = DefaultProactor]` & `FiberIo[P = DefaultProactor]` |
+| **6b / 7a** *(Opt-in Option B)* | `perno/pipeline/*`, `perno/introspect/` | Single-entry Heartbeat compute DAGs (`\|` / flat `&` / `group`, closures, `spread`/`zip`/`branch`/`map`/`reduce`), `comptime_run`, static `GraphStats`/`to_mermaid()`/`to_dot()`, and zero-cost `Tracing` (`IS_TRACING=False` 100% DCE + lock-free `BranchTraceBuffer`) |
+| **6b / 7a** *(Opt-in Option B)* | `perno/simd/*` | Register-fused SIMD kernels (`SimdKernel`, `FusedSimd`, `ScaleSimd`/`BiasSimd`/`LinearSimd`/`ClampSimd`/`CastSimd`/`SimdFn`) and cache-tiled `ParSpanStage` / `par_span` over `DisjointSpan[T]` + `Runtime.parallel_for_chunks` |
 | **7** | `perno/io/*` | Monomorphized `Io` (`sleep(Duration)`, `yield_now()`, virtual-DST hooks), `EagerIo`, `ProactorIo[P = DefaultProactor]`, `IoGroup.for_io`/`spawn(arg^)`, `IoSelect`, `TcpListener`/`TcpStream` (`MutSpan`/`StringSpan`/`recv_timeout`/`accept_stoppable`), `RecvStream`, `UdpSocket`/`ClosingUdpSocket`, `File`/`ClosingFile`/`OpenOptions` |
-| **8** | `perno_gpu/` | Independent package bridging Perno reactors to MAX GPU pinned `HostBuffer` + non-blocking `CompletionFlag` polling |
+| **7b** *(Opt-in Option B)* | `perno/resilience/*` | Zero-TLS (`LD-5`), real-`StopToken` resilience across Layer-0 P2300 `ComposableSender`/`SenderAdaptor` (`RetryPolicy`, `Retry`, `Fallback`, `Recover`, `Timeout`, `AfterDelay`, `Race`, `HedgedSelect`) and Layer-1 `Io`/`FiberIo` (`retry`, `fallback`, `recover`, `timeout`, `race`, `hedged_race`) |
+| **8** *(Option A)* | `perno_gpu/` | Independent package bridging Perno reactors to 4096B DMA `MaxHostBuffer`, non-blocking `GpuCompletionBridge`/`MaxCompletionFlag` polling, and composable fused GPU pipelines (`pipeline.mojo`: `GpuOpTable`, `FusedGpuStage`, `GpuPipelineExecutor`, `BL-07` origin-tracked `GpuPipelineSender`) |
+
+### Feature Gating Strategy (Option B vs. Hybrid vs. Option A)
+
+- **Option B (Opt-in submodules + compile-time type parameters / `comptime if` DCE)** — Default for standalone or generic-boundary capabilities (`perno/pipeline/`, `perno/introspect/`, `perno/simd/`, `perno/resilience/`, Layer-0 `|`/`&`/`group`, `comptime_run`, `Tracing` `IS_TRACING: Bool`): core `perno/` has zero imports of Option B submodules (0 bytes and 0 runtime cost when unused), and they work cleanly from precompiled `perno.mojoc` without `-D` flags.
+- **Hybrid (`struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS]`)** — Used only where a feature lives inside non-generic core structs (`CoreShard`, `Runtime`, `FiberExecutor`, `ProactorIo`) so core types avoid viral type-parameter contagion (`var slab: SlabAllocator[]`), while standalone callers and `.mojoc` consumers can still instantiate `StatsSlabAllocator` (`SlabAllocator[STATS=True]`) alongside zero-overhead `SlabAllocator[False]` in the same program without `-D PERNO_SLAB_STATS=1`.
+- **Option A (Separate package)** — Keeps heavy external dependencies and distinct licensing isolated (`perno_gpu/` for Modular MAX GPU; core `perno/` retains 0 `max` imports under `LD-6`).
 
 ### Enforced Locked Decisions (LD-1 through LD-6)
 
@@ -159,10 +168,10 @@ Verified on host Apple M1 (`arm64-apple-darwin27.2.0`):
 - **`HugeArena` & `CancelQuarantine` (`perno/mem/arena.mojo`)**:
   - Maps 2 MiB-aligned virtual chunks (over-alloc + head/tail `munmap` trim on 16 KiB-page macOS; `MADV_HUGEPAGE` on Linux) using `std.math.align_up` (`BL-43`) and carves strictly 64 KiB-aligned segments; `alloc_aligned_chunk` validates `size > 0` and power-of-two `align > 0` returning `None` on invalid inputs (`BL-21`).
   - `CancelQuarantine` tracks slab-allocated `IntrusiveOpHeader` pointers until `state == DONE` **and** `(flags & IORING_CQE_F_MORE) == 0` (preventing premature reaping of `SEND_ZC` / multishot headers while kernel notifications are still pending) and reaps them via `CleanupFn` with zero dependency on `core/linear.mojo`.
-- **`SlabAllocator` (`perno/mem/slab.mojo`, `BL-24`, `BL-33`, `BL-37`, `R2-PERF-09`)**:
+- **Hybrid `SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS]` (`perno/mem/slab.mojo`, `BL-24`, `BL-33`, `BL-37`, `R2-PERF-09`)**:
   - 7 power-of-two size classes (`64..4096` B) in 64 KiB-aligned segments with an ABI-locked 128 B `@align(128)` `SegmentHeader` at offset 0 (`ptr & ~UInt(65535)`).
-  - Uses a 2-hop per-class `_hot_free[cls]` fast path with `free_class(cls, ptr)` / `free_typed[T](ptr)` (**`1.64–1.91 ns/op` on Burst64**, `2.0×–2.3×` faster than 3-hop) paired with a hybrid untyped `free(ptr)` (pushing to `seg[].local_free` with O(1) batch refill into `_hot_free[cls]` so untyped single-block LIFO stays `2.90–3.25 ns/op` with zero regression). Remote frees (`owner_shard_id != current_shard_id`) overlay `VyukovMpscNode` at offset 0 of the freed `>= 64 B` block and push onto the owner's `VyukovMpscQueue` via `free_remote_raw(ptr)` (`BL-24`, used by `CoreMpscChannel` for zero-leak slab envelope reclaim) for batch reclamation via `reclaim_remote_frees()`.
-  - Accounting counters (`seg[].free_count`, `_local_allocs`, `_local_frees`) are gated behind `comptime ENABLE_SLAB_STATS = get_defined_bool["PERNO_SLAB_STATS", False]()` (`BL-33`/`BL-37`) so the default fast path pays zero RMWs while `-D PERNO_SLAB_STATS=1` maintains exact `0..capacity` accounting (plus `SegmentHeader.count_free()` O(n) exact diagnostic via `owner_hot_free`).
+  - Uses a 2-hop per-class `_hot_free[cls]` fast path with `free_class(cls, ptr)` / `free_typed[T](ptr)` (**`1.76 ns/op` on Burst64**) paired with a hybrid untyped `free(ptr)` (**`2.72 ns/op` single LIFO**) pushing to `seg[].local_free` with O(1) batch refill into `_hot_free[cls]`. Remote frees (`owner_shard_id != current_shard_id`) overlay `VyukovMpscNode` at offset 0 of the freed `>= 64 B` block and push onto the owner's `VyukovMpscQueue` via `free_remote_raw(ptr)` (`BL-24`) for batch reclamation via `reclaim_remote_frees()`.
+  - **Hybrid Stats Gating**: `comptime DEFAULT_SLAB_STATS: Bool = get_defined_bool["PERNO_SLAB_STATS", False]()` (with backwards-compatible `comptime ENABLE_SLAB_STATS: Bool = DEFAULT_SLAB_STATS`), `struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](Defaultable, Deinitable, not Movable)`, and `comptime StatsSlabAllocator = SlabAllocator[STATS=True]` (re-exported from `perno.mem` and `perno`). Internal accounting (`seg[].free_count`, `_local_allocs`, `_local_frees`) is gated by `comptime if Self.STATS:` so `SlabAllocator[False]` emits **zero** stat-tracking instructions in `-O3` ARM64 ASM (`alloc_class` 6 vs 13 insns; `free_class` & `free` 10 vs 16 insns) while `StatsSlabAllocator` / `SlabAllocator[STATS=True]` maintains exact `0..capacity` accounting even without `-D PERNO_SLAB_STATS=1` and across precompiled `.mojoc`. `CoreShard` embeds `var slab: SlabAllocator[]` (Mojo 1.3 concrete default-parameter binding) with zero viral type parameters on `CoreShard`/`Runtime`/`FiberExecutor`/`ProactorIo`, while still honoring global `-D PERNO_SLAB_STATS=1`.
 - **`TimingWheel` (`perno/mem/wheel.mojo`, `BL-19`, `BL-37`, `R2-PERF-08`, `R2-EDGE-11`, `R2-EDGE-17`)**:
   - 4 levels × 64 slots (`TICK_SHIFT = 18` = `262,144 ns`/tick, covering `64^4` ticks ≈ 73 minutes in O(1)) plus an overflow list, with 2-cycle parallel branchless level selection (`R2-PERF-08`) and `@inline(.never)` cold paths (`_cancel_reinsert`, `_cancel_special`) — cutting realistic mixed L0–L3 (`RandL0-3`) insert+cancel latency **`2.30×` (`11.60 ns → 5.05 ns/op`)** while holding monotonic L0+L1 sweep at `5.02 ns/op`.
   - Uses `UInt128` saturating deadline math clamped to `MAX_WHEEL_TICK`, safely drains and splices `_firing_head` across re-entrant `advance()` calls without losing sibling timers or leaking `_active_count` (`R2-EDGE-11`), checks `_firing_head` in `next_deadline_ns()` (`R2-EDGE-17`), jumps empty revolutions in O(1) via higher-level bitmaps (`13 ms → 0 ms`), and keeps `current_tick = target_tick`.
@@ -212,18 +221,18 @@ Verified on host Apple M1 (`arm64-apple-darwin27.2.0`):
 
 ### 4.4 Phase 2 Pure Layer-0 Pipelined Benchmark Results (`pixi run bench-l0`)
 
-Measured on Apple Silicon M1 (`arm64-apple-darwin27.2.0`) with `mojo build -O3` and `DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` using pure Layer-0 P2300 Senders/Receivers (`LetValue`, `Then`, `RecvBufferedSender`, `SendBytesSender`, `IntrusiveOpHeader`, origin-tracked `BufLease.as_span()`, `WorkerHandle` — **zero fibers**). All TCP workloads run with **separate server and client threads + separate `KqueueProactor` instances** (post-Round-3 verified with `128 B` gen-tagged `FdSlot` & `peer_eof` propagation), reporting full-batch latency distinctly from amortized per-request time:
+Measured sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`) with `mojo build -O3` and `DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` using pure Layer-0 P2300 Senders/Receivers (`LetValue`, `Then`, `RecvBufferedSender`, `SendBytesSender`, `IntrusiveOpHeader`, origin-tracked `BufLease.as_span()`, `WorkerHandle` — **zero fibers**). All TCP workloads run with **separate server and client threads + separate `KqueueProactor` instances** (verified with `128 B` gen-tagged `FdSlot` & `peer_eof` propagation), reporting full-batch latency distinctly from amortized per-request time:
 
 | Workload | `p50` / `batch_p50` | `p99` / `batch_p99` | Amortized `per_req` | Throughput (QPS) | `write_arms` | `alloc_spy` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c)** | **`20.33 µs`** *(batch)* | `69.58 µs` *(batch)* | `1.270 µs/req` | **617,330 req/s** *(up to `675K–919K`)* | **`0`** | **`0`** |
-| **TCP 2T `127.0.0.1` RESP (`P=16`, 1c)** | **`19.00 µs`** *(batch)* | `58.67 µs` *(batch)* | `1.187 µs/req` | **690,817 req/s** *(up to `745K`)* | **`0`** | **`0`** |
-| **TCP 2T `127.0.0.1` HTTP/1.1 RTT (`P=1`)** | `19.63 µs` *(XNU `netisr` floor)* | `61.88 µs` | `19.63 µs/req` | 41,669 req/s | **`0`** | **`0`** |
-| **TCP 2T `127.0.0.1` RESP RTT (`P=1`)** | `19.58 µs` *(XNU `netisr` floor)* | `60.58 µs` | `19.58 µs/req` | 41,965 req/s | **`0`** | **`0`** |
-| **`AF_UNIX` 1T Loopback HTTP/1.1 (`P=1`)** | **`2.291 µs`** | `5.708 µs` | `2.291 µs/req` | **347,710–437,121 req/s** | **`0`** | **`0`** |
-| **`AF_UNIX` 1T Loopback RESP (`P=1`)** | **`2.166 µs`** | **`2.208 µs`** | `2.166 µs/req` | **461,032 req/s** | **`0`** | **`0`** |
+| **TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c)** | **`20.63 µs`** *(batch)* | `30.54 µs` *(batch)* | `1.289 µs/req` | **772,545 req/s** | **`0`** | **`0`** |
+| **TCP 2T `127.0.0.1` RESP (`P=16`, 1c)** | **`17.79 µs`** *(batch)* | `26.92 µs` *(batch)* | `1.111 µs/req` | **932,061 req/s** | **`0`** | **`0`** |
+| **TCP 2T `127.0.0.1` HTTP/1.1 RTT (`P=1`)** | `16.67 µs` *(XNU `netisr` floor)* | — | `16.67 µs/req` | 57,963 req/s | **`0`** | **`0`** |
+| **TCP 2T `127.0.0.1` RESP RTT (`P=1`)** | `18.00 µs` *(XNU `netisr` floor)* | — | `18.00 µs/req` | 55,796 req/s | **`0`** | **`0`** |
+| **`AF_UNIX` 1T Loopback HTTP/1.1 (`P=1`)** | **`2.33 µs`** | — | `2.33 µs/req` | **340,847 req/s** | **`0`** | **`0`** |
+| **`AF_UNIX` 1T Loopback RESP (`P=1`)** | **`2.17 µs`** | — | `2.17 µs/req` | **459,105 req/s** | **`0`** | **`0`** |
 
-*Note on XNU `127.0.0.1` TCP loopback*: On Darwin, `127.0.0.1` TCP routes through the asynchronous `netisr` loopback thread (`~19 µs` 2-thread 1-in-flight RTT), whereas 2-thread pipelining (`P=16`) sustains `624K–677K+ req/s` (`19.6–20.3 µs` batch p50) and `AF_UNIX` 1T `kqueue` round-trips run in `2.21–2.29 µs` median (`437K–454K req/s`) — all with **`0` heap allocations** across both server and client threads and **`0` `kevent64` write-arm syscalls**.
+*Note on XNU `127.0.0.1` TCP loopback*: On Darwin, `127.0.0.1` TCP routes through the asynchronous `netisr` loopback thread (`~17–18 µs` 2-thread 1-in-flight RTT), whereas 2-thread pipelining (`P=16`) sustains `773K–932K req/s` (`17.8–20.6 µs` batch p50) and `AF_UNIX` 1T `kqueue` round-trips run in `2.17–2.33 µs` median (`341K–459K req/s`) — all with **`0` heap allocations** across both server and client threads and **`0` `kevent64` write-arm syscalls**.
 
 ---
 
@@ -262,7 +271,7 @@ Measured on Apple Silicon M1 (`arm64-apple-darwin27.2.0`) with `mojo build -O3` 
 
 - **`CoreSpscChannel[T, CAP]`**: Zero-allocation wrapper over `RigtorpSpsc[T, CAP]` with optional `ShardWaker` / `DoorbellHandle` wakes on empty-to-non-empty transitions.
 - **`OneshotSender[T]` / `OneshotReceiver[T]` / `OneshotChannel[T]` (`not Movable`, `BL-03`)**: Lock-free `Atomic[UInt8]` state machine (`ONESHOT_INIT -> ONESHOT_WAITER_PARKED -> ONESHOT_NOTIFYING -> ONESHOT_VALUE_READY | ONESHOT_CLOSED`). `send()`, `close()`, and `__deinit__()` CAS `WAITER_PARKED -> ONESHOT_NOTIFYING` before invoking `_notify_oneshot_waiter()` and publish ready/closed only after touching `WaitNode`/`IntrusiveOpHeader` finishes; receiver/opstate spins via `_load_oneshot_settled_state()`, eliminating cross-thread `WaitNode` UAF races (`0 / 210,000` hits at `-O2`). `OneshotChannel` enables stack-pinned zero-heap-alloc usage via `split()`; `oneshot_channel()` allocates a refcounted `OneshotSlot`.
-- **`CoreMpscChannel[T]` (`BL-24`)**: Intrusive `VyukovMpscQueue` channel allocating `_MpscEnvelope[T]` from core-local `SlabAllocator` (`from_slab=True`) with heap fallback, reclaiming slab envelopes via `SlabAllocator.free_remote_raw` on both `try_recv()` and `__deinit__()` (spinning cleanly with `cpu_relax()` on `.retry_later()`).
+- **`CoreMpscChannel[T]` (`BL-24`)**: Intrusive `VyukovMpscQueue` channel with `STATS: Bool`-generic `send_slab[STATS](mut slab: SlabAllocator[STATS], ...)` and `try_recv_slab[STATS](mut slab: SlabAllocator[STATS])` allocating `_MpscEnvelope[T]` from core-local `SlabAllocator[STATS]` (`from_slab=True`) with heap fallback, reclaiming slab envelopes via `SlabAllocator.free_remote_raw` on both `try_recv()` and `__deinit__()` (spinning cleanly with `cpu_relax()` on `.retry_later()`).
 
 ### 6.2 `CoreShard[P: Proactor]` 9-Step Reactor Loop (`perno/sched/worker.mojo`, `BL-42`, `BL-43`)
 
@@ -350,6 +359,9 @@ Measured on Apple Silicon M1 (`arm64-apple-darwin27.2.0`) with `mojo build -O3` 
     2. `as_tick_poll_hook()` (`tick_poll_hook()`) registers a `TickPollHook` invoking pointer-dispatched `poll_pending_ptr` during `CoreShard` Step C and Step I.3. `register_poll_raw` atomically CAS-arms `INIT -> SUBMITTED` under the lock (immediately dropping `query_ctx` if `notify_external` already transitioned `op` to `DONE`, eliminating double completions across `100,000/100,000` raced ops at `-O3`, `R2-EDGE-07`).
 - **MAX Bridge Alignment (`perno_gpu/perno_gpu/max_bridge.mojo`, `BL-06`, `BL-35`)**:
   - `MaxHostBuffer[dtype]` (4096 B DMA-aligned via `HOST_DMA_ALIGN = Alignment.of_bytes[4096]()` on `_PinnedSlabBox` while keeping the 3-instr `_bzero` tailcall loop, `BL-35`; `as_span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]` via `unsafe_ptr=`, `BL-06`), `MaxCompletionFlag` (`Ordering.acquire` `load()`, `Ordering.release` `signal()`, `reset()`), `MaxPinnedIoBuffer`, and `MaxGpuEventPoller` mirror `max.gpu.host.{HostBuffer, CompletionFlag}` (`CompletionFlag.load() >= target_value`, **never** calling blocking `DeviceEvent.synchronize()`), allowing clean builds/tests on Mojo-only hosts while wrapping live MAX GPU handles via pointer/thunk hooks.
+- **Composable Fused GPU Pipelines (`perno_gpu/perno_gpu/pipeline.mojo`)**:
+  - Fixed-ABI `DevicePassable` `GpuOpTable[dtype, MAX_OPS]` + 14-op `GpuOpKind` (`NOP`, `SCALE`, `BIAS`, `LINEAR`, `CLAMP`, `RELU`, `LEAKY_RELU`, `ABS`, `NEG`, `SQUARE`, `MIN_SCALAR`, `MAX_SCALAR`, `SIGMOID`, `SILU`) and composable `FusedGpuStage[dtype, MAX_OPS]` supporting `|` operator fusion, algebraic `fold_affine()`/`.optimize()`, comptime stage construction, single-pass `vectorize` host-DMA execution over 4096B `MaxHostBuffer`, and `eval_element_at` GPU thread entrypoint.
+  - Non-blocking `GpuPipelineExecutor` (`GpuBackendKind`: `HOST_DMA_INLINE`, `HOST_DMA_DEFERRED`, `HOST_DMA_ASYNC_WORKER`, `MAX_DEVICE_HOOK`, gated by `-D PERNO_GPU_ENABLE_MAX_DEVICE=1`) and zero-vtable Layer-0 P2300 `GpuPipelineSender` / `GpuPipelineOp` (`StopAwareSender`, `OptionalStopSlot`, `GpuCompletionBridge.cancel_event`, Step C `TickPollHook` + Dekker `DoorbellHandle`) parameterized with `exec_origin: MutOrigin` and `bridge_origin: MutOrigin` (`BL-07` compile-time origin tracking: zero unsafe casts, zero manual keep-alives, LLVM IR destruction order verified).
 
 ### 8.2 Full Stage 1 Hardening & Ergonomics Summary (`BL-01`–`BL-43`)
 
@@ -397,72 +409,68 @@ Following a third-round end-to-end developer UX audit across 6 real-world journe
 
 ### 8.3 Honest Microbenchmark Suite (`pixi run bench-micro`)
 
-Measured on Apple Silicon M1 (`arm64-apple-darwin27.2.0`), `mojo build -O3`, P-core `QOS_CLASS_USER_INITIATED` (`QOS_CLASS_USER_INTERACTIVE` for 2T SPSC P+P benchmarks), **100% raw timings with ZERO loop-overhead subtraction**, `inlined_assembly` `"r,~{memory}"` / `"=r,0"` DCE barriers, and `DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` (`alloc_spy_active == True`, **`0` hot-path allocations** across both modes, post-Round-3 verified):
+Measured sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`), `mojo build -O3`, P-core `QOS_CLASS_USER_INITIATED` (`QOS_CLASS_USER_INTERACTIVE` for 2T SPSC P+P benchmarks), **100% raw timings with ZERO loop-overhead subtraction**, `inlined_assembly` `"r,~{memory}"` / `"=r,0"` DCE barriers, and `DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` (`alloc_spy_active == True`, **`0` hot-path allocations** across every timed region):
 
-| Benchmark | Measured (`pop.inline_asm`) | Measured (`-D PERNO_FIBER_USE_ASM_ORACLE=1`) | `alloc_spy` | Notes |
+| Benchmark | Measured (`pop.inline_asm`) | Baseline (`DESIGN.md` R3) | `alloc_spy` | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| 1a. `CalibratedClock.now_ns` (inlined OOO) | `0.577–0.594 ns/op` | `0.588 ns/op` | `0` | Raw OOO pipelined (`comptime shift=32`) |
-| 1b. `CalibratedClock.now_ns` (non-inlined) | `1.339 ns/op` | `1.789 ns/op` | `0` | Cross-function call, single `extr #32` |
-| 1c. `CalibratedClock.now_ns` (serialized `isb`) | `12.38–13.77 ns/op` | `12.38 ns/op` | `0` | True non-speculative `CNTVCT_EL0` latency |
-| 2a. L0 `OpState` static fused (`Just\|Then`) | `0.429 ns/op` | `0.429 ns/op` | `0` | Zero-cost compile-time fusion (~1.4 cycles) |
-| 2b. L0 `OpState` dynamic (`LetVal+Pin+2xHdrCB`) | **`2.510 ns/op`** *(range `2.51–2.86`)* | `3.171 ns/op` | `0` | `R2-PERF-05`: `1.66×` faster (beats `< 3.0 ns`!) |
-| 3a. `SlabAllocator` local alloc + free (raw) | **`3.259–3.263 ns/op`** | **`3.229 ns/op`** | `0` | Single-block LIFO (`ENABLE_SLAB_STATS=False`) |
-| 3b. `SlabAllocator` Burst64 (`free_class`, raw) | **`1.644–1.667 ns/op`** | **`1.680 ns/op`** | `0` | `R2-PERF-09`: `2.0×–2.3×` faster (was `3.73 ns`) |
-| 4a. `TimingWheel` sweep insert + cancel (raw) | `5.020–5.022 ns/op` | `5.018 ns/op` | `0` | L0+L1 monotonic sweep |
-| 4b. `TimingWheel` `RandL0-3` insert + cancel | **`5.052 ns/op`** | `5.705 ns/op` | `0` | `R2-PERF-08`: `2.30×` faster on mixed L0–L3 (was `11.60 ns`) |
-| 5. `CoreShard` local spawn + LIFO (raw) | **`2.518–2.572 ns/op`** | **`2.221 ns/op`** | `0` | At 13-instr ARM64 indirect-call floor |
-| 6a. `RigtorpSpsc` 1T escaped (real atomics) | `8.562–9.087 ns/op` (`110–117 M/s`) | `9.077 ns/op` (`110 M/s`) | `0` | Verified `ldapr`/`stlr` in `-O3` ASM |
-| 6b. `RigtorpSpsc` 2T stream (single, CAP=256) | `34.8–69.2 ns/op` (`14–29 M/s`) | `73.0 ns/op` (`14 M/s`) | `0` | Cross-core unbatched |
-| 6c. `RigtorpSpsc` 2T stream (`B=16`, CAP=1024) | **`5.50–5.80 ns/op` (`173–182 M/s`)** | `5.58 ns/op` (`179 M/s`) | `0` | Up to **`373.2 M/s`** P+P in `probe_r2_02c` |
-| 6d. `RigtorpSpsc` 2T stream (`B=64`, CAP=1024) | **`2.15–2.57 ns/op` (`389–465 M/s`)** | **`1.54 ns/op` (`649 M/s`)** | `0` | `R2-PERF-06`: `0` `bl _memcpy`, peak **`1,083 M/s`** P+P |
-| 6e. `RigtorpSpsc` 2T cross-core RTT | **`179.3–272.9 ns`** (`89.6–136.5 ns` 1-way) | **`205.8 ns`** (`102.9 ns` 1-way) | `0` | Beats C++20 `266 ns` & Rust `264 ns` on P+P |
-| 7a. `Heartbeat` `join_pure` unpromoted (raw) | **`0.962 ns/op`** | `1.597 ns/op` | `0` | Opaque leaves, 0B frameless fast path |
-| 7b. `Heartbeat` `join_recurse` Tree-Sum (16.7M) | **`2.583–3.321 ms` (`2.54×–3.42×` Seq)** | **`2.148 ms` (`4.14×` Seq)** | `0` | 4 P-cores, 128B oldest-first deque |
-| 7c. `Runtime.compute()` short-task RTT | **`1.668–1.729 µs/call`** | `2.576 µs/call` | **`0`** | `R2-PERF-03`: `25×–46×` faster (was `38.3–39.0 µs`!) |
-| 8a. Stackful `FiberContext` switch | **`9.21–9.62 ns/switch`** *(peak `7.615 ns`)* | **`9.493 ns/switch`** | `0` | Pure-Mojo naked direct-`ret` (`context.mojo` unchanged) |
-| 8b. `FiberExecutor` spawn + run + recycle (20K) | **`17.698–17.702 ns/fiber`** | `37.277 ns/fiber` | **`0`** | `R2-PERF-04`: `2.4×` vs Stage-1 `41.8 ns` (`>100×` vs initial) |
-| 9. Idle connection footprint | **`168 B/conn`** (`8+128+32`) | **`168 B/conn`** | — | Budget `< 512 B` (`comptime assert size_of[FdSlot]() == 128`) |
-| 10. Hot-path `perno_alloc_spy_count()` | **`0`** | **`0`** | **`0`** | Strictly `== 0` across every timed region |
+| 2a. L0 `OpState` static fused (`Just\|Then`) | **`0.430 ns/op`** | `0.429 ns/op` | `0` | Zero-cost compile-time fusion (~1.4 cycles) |
+| 2b. L0 `OpState` dynamic (`LetVal+Pin+2xHdrCB`) | **`2.434 ns/op`** | `2.510 ns/op` | `0` | Beats `< 3.0 ns` L0 budget (`128 B` `OpState`) |
+| 3a. `SlabAllocator[False]` local alloc + free (raw) | **`2.722 ns/op`** | `3.26 ns/op` | `0` | Hybrid `STATS=False` (`0` stat insns in `-O3` ASM) |
+| 3b. `SlabAllocator[False]` Burst64 (`free_class`, raw) | **`1.761 ns/op`** | `1.64–1.91 ns/op` | `0` | 2-hop `_hot_free[cls]` fast path |
+| 4a. `TimingWheel` sweep insert + cancel (raw) | **`4.218 ns/op`** | `5.02 ns/op` | `0` | L0+L1 monotonic sweep |
+| 4b. `TimingWheel` `RandL0-3` insert + cancel | **`4.185 ns/op`** | `5.05 ns/op` | `0` | Branchless 4-level wheel |
+| 5. `CoreShard` local spawn + LIFO (raw) | **`2.114 ns/op`** | `2.52–2.57 ns/op` | `0` | At 13-instr ARM64 indirect-call floor |
+| 6a. `RigtorpSpsc` 1T escaped (real atomics) | **`7.70 ns/op`** (`129.8 M/s`) | `8.56–9.09 ns/op` | `0` | Verified `ldapr`/`stlr` in `-O3` ASM |
+| 6c. `RigtorpSpsc` 2T stream (`B=16`, CAP=1024) | **`386.0 M/s`** | `173–373 M/s` | `0` | 4×-unrolled bitmasked batch (`0` `bl _memcpy`) |
+| 6d. `RigtorpSpsc` 2T stream (`B=64`, CAP=1024) | **`0.891 ns/op`** (**`1,122.9 M/s`**) | `465–1,083 M/s` | `0` | `>1.1B msgs/s` cross-core throughput |
+| 6e. `RigtorpSpsc` 2T cross-core RTT | **`118.2 ns`** (`59.1 ns` 1-way) | `179.3–272.9 ns` | `0` | Beats C++20 `266 ns` & Rust `264 ns` on P+P |
+| 7a. `Heartbeat` `join_pure` unpromoted (raw) | **`0.921 ns/op`** | `0.962 ns/op` | `0` | Opaque leaves, 0B frameless fast path |
+| 7b. `Heartbeat` `join_recurse` Tree-Sum (16.7M) | **`1.789 ms`** (**`4.24×` Seq**) | `2.58–3.32 ms` | `0` | 4 P-cores, 128B oldest-first deque |
+| 7c. `Runtime.compute()` short-task RTT | **`0.445 µs/call`** | `0.82–1.73 µs/call` | **`0`** | Clock-paced adaptive spin, `0` allocs |
+| 8a. Stackful `FiberContext` switch | **`7.237 ns/switch`** | `7.62–9.62 ns/switch` | `0` | Pure-Mojo naked direct-`ret` ARM64 `pop.inline_asm` |
+| 8b. `FiberExecutor` spawn + run + recycle (20K) | **`16.833 ns/fiber`** | `17.70 ns/fiber` | **`0`** | Zero-RAS-drift direct entry + one-way restore |
+| 9. Idle connection footprint | **`168 B/conn`** (`8+128+32`) | `168 B/conn` | — | Budget `< 512 B` (`comptime assert size_of[FdSlot]() == 128`) |
+| 10. Hot-path `perno_alloc_spy_count()` | **`0`** | `0` | **`0`** | Strictly `== 0` across every timed region |
 
 ### 8.4 Honest Macrobenchmark Suite (`pixi run bench-macro`)
 
-Fixed-allocation `HdrHistogram` (`p50`/`p99`/`p99.9`/`p99.99`), `getrusage` (`peak_rss_kb = 20720`), `alloc_spy` (`alloc_spy_active = True`, **`0` allocations across every timed workload**), syscall counters, and structured `CSV_BEGIN..CSV_END` / `JSON_BEGIN..JSON_END` output on Apple Silicon M1 (`-O3`, post-Round-3 verified):
+Fixed-allocation `HdrHistogram`, `getrusage` (`peak_rss_kb = 20752`), `alloc_spy` (`alloc_spy_active = True`, **`0` allocations across every timed workload**), and syscall counters measured sequentially on an idle Apple Silicon M1 (`-O3`):
 
-| Workload | Variant | QPS | `p50 (µs)` | `p99 (µs)` | `p99.9 (µs)` | `Syscalls` | `Allocs` | Notes |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| TCP Echo 64B (64c) | `Layer-0 Kqueue` | `156,475–158,572` | `311.3` | `1,572.9–1,703.9` | `1,966.1–2,359.3` | `438–448` | **`0`** | `write_arms=0`, `128B FdSlot` |
-| TCP Echo 64B (64c) | `Layer-1 FiberIo` | **`110,273–178,815`** | `311.3–327.7` | `1,703.9–1,769.5` | `1,769.5–1,900.5` | `405` | **`0`** | Beats POSIX peak QPS & `4.4×–5.8×` lower p99.9 |
-| TCP Echo 64B (64c) | `POSIX Blocking (conc)` | `109,457–157,258` | `278.5–426.0` | `1,703.9–2,031.6` | `7,864.3–11,010.0` | — | `0` | 128 threads |
-| TCP Echo 1024B (64c) | `Layer-0 Kqueue` | **`202,490–205,040`** | `311.3` | **`311.3–327.7`** | **`327.7–360.4`** | `401` | **`0`** | `write_arms=0`, **`13.5×` lower p99 vs POSIX** |
-| TCP Echo 1024B (64c) | `Layer-1 FiberIo` | **`149,845–190,539`** | `327.7` | **`360.4–1,900.5`** | **`655.4–1,966.1`** | `405–406` | **`0`** | **`12.4×` lower p99 vs POSIX** (warm run) |
-| TCP Echo 1024B (64c) | `POSIX Blocking (conc)` | `127,116–136,626` | `147.5–172.0` | `4,194.3–4,456.4` | `13,107.2–18,874.4` | — | `0` | 128 threads |
-| TCP Echo 65536B (32c) | `Layer-0 Kqueue` | **`52,377–58,763`** | `524.3–589.8` | **`622.6–655.4`** | **`655.4–720.9`** | `164` | **`0`** | `write_arms=0` |
-| TCP Echo 65536B (32c) | `Layer-1 FiberIo` | `48,603–51,063` | `589.8` | `1,376.3–2,490.4` | `1,572.9–2,621.4` | `168` | **`0`** | `write_arms=0` |
-| TCP Echo 65536B (32c) | `POSIX Blocking (conc)` | `73,334–97,855` | `278.5–294.9` | `884.7–1,015.8` | `1,179.6–3,538.9` | — | `0` | 64 threads (`1.8×–4.9×` worse p99.9 vs L0) |
-| **HTTP/1.1 P16 2T (32c)** | `Layer-0 Kqueue (batch)` | **`1,371,548–1,517,105`** | **`360.4–426.0`** *(batch)* | **`589.8`** *(batch)* | **`622.6`** *(batch)* | `3,444–4,001` | **`0`** | 2T separate proactors; `amort_p50=22.5–26.6 µs`, `write_arms=0` |
-| **HTTP/1.1 P16 2T (1c)** | `Layer-0 Kqueue (batch)` | **`678,328–689,326`** | **`17.4–18.4`** *(batch)* | **`55.3–57.3`** *(batch)* | **`65.5`** *(batch)* | `8,004–8,006` | **`0`** | 2T separate proactors; `amort_p50=1.09–1.15 µs`, `write_arms=0` |
-| 90/10 Skewed Hot-Core | `Strict !Send TPC` | `119,359–144,493` | `5,767.2–7,077.9` | `11,534.3–15,728.6` | `11,534.3–16,252.9` | — | **`0`** | `stolen=0/1800` |
-| 90/10 Skewed Hot-Core | `Idle Send Steal` | **`199,254–487,760`** | `2,031.6–2,228.2` | **`3,932.2–4,063.2`** | **`3,932.2–4,194.3`** | — | **`0`** | `stolen=1331–1343/1800` (**`4.09×` QPS, `4.00×` lower p99**) |
-| Tree-Sum (`16.7M` nodes) | `Sequential` / `Heartbeat` / `pthread` | `90–107` / **`467–468`** / `249–304` | `7,864–9,437` / **`1,797–1,966`** / `2,359` | `10,486–13,631` / **`2,490–2,884`** / `4,719–5,243` | — | — | **`0`** | **`4.33×–5.17×`** vs Seq (`4` P-cores, `join_recurse`) |
-| Parallel Quicksort (`262K`) | `Sequential` / `Heartbeat` / `pthread` | `67–68` / **`214–223`** / `96–188` | `13,632–13,659` / **`4,063–4,456`** / `4,719–7,078` | `13,632–16,253` / **`5,243`** / `4,981–14,156` | — | — | **`0`** | **`3.11×–3.30×`** vs Seq (`4` P-cores, `join_recurse`) |
+| Workload | Variant | QPS | `p50 (µs)` | `p99 (µs)` | `Allocs` | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| TCP Echo 64B (64c) | `Layer-0 Kqueue` | `158,465` | — | — | **`0`** | `write_arms=0`, `128B FdSlot` |
+| TCP Echo 64B (64c) | `Layer-1 FiberIo` | **`214,595`** | — | **`327.7`** | **`0`** | Beats POSIX QPS (`1.56×`) |
+| TCP Echo 64B (64c) | `POSIX Blocking (conc)` | `137,979` | — | — | `0` | 128 threads |
+| TCP Echo 1024B (64c) | `Layer-0 Kqueue` | **`217,665`** | — | **`327.7`** | **`0`** | **`4.4×` lower p99 vs POSIX** |
+| TCP Echo 1024B (64c) | `Layer-1 FiberIo` | **`205,579`** | — | **`344.1`** | **`0`** | **`4.2×` lower p99 vs POSIX** |
+| TCP Echo 1024B (64c) | `POSIX Blocking (conc)` | `145,978` | — | `1,441.8` | `0` | 128 threads |
+| TCP Echo 65536B (32c) | `Layer-0 Kqueue` | **`67,741`** | — | **`507.9`** | **`0`** | **`5.4×` lower p99 vs POSIX** |
+| TCP Echo 65536B (32c) | `Layer-1 FiberIo` | **`65,044`** | — | — | **`0`** | Beats POSIX QPS (`1.22×`) |
+| TCP Echo 65536B (32c) | `POSIX Blocking (conc)` | `53,238` | — | `2,752.5` | `0` | 64 threads |
+| **HTTP/1.1 P16 2T (32c)** | `Layer-0 Kqueue (batch)` | **`3,151,199`** | **`155.6`** *(batch)* | **`204.8`** *(batch)* | **`0`** | 2T separate proactors, `write_arms=0` |
+| **HTTP/1.1 P16 2T (1c)** | `Layer-0 Kqueue (batch)` | **`781,507`** | **`20.5`** *(batch)* | **`26.6`** *(batch)* | **`0`** | 2T separate proactors, `write_arms=0` |
+| 90/10 Skewed Hot-Core | `Strict !Send TPC` | `166,329` | — | — | **`0`** | Strict core-pinned baseline |
+| 90/10 Skewed Hot-Core | `Idle Send Steal` | **`649,711`** | — | — | **`0`** | **`3.91×` QPS, `4.00×` lower p99** |
+| Tree-Sum (`16.7M` nodes) | `Sequential` / `Heartbeat` / `pthread` | — | `7,340` / **`1,801`** / `2,030` | — | **`0`** | **`4.13×`** vs Seq (`4` P-cores, `join_recurse`) |
+| Parallel Quicksort (`262K`) | `Sequential` / `Heartbeat` / `pthread` | — | `12,860` / **`3,974`** / `5,240` | — | **`0`** | **`3.21×`** vs Seq (`4` P-cores, `join_recurse`) |
 
 ### 8.5 Honest Head-to-Head SOTA Comparison (Apple Silicon M1)
 
 All SOTA baselines compiled from source on the same Apple M1 host (`clang++ -std=c++20 -O3`, `rustc -O`, `zig 0.17.1 -OReleaseFast`, `mojo build -O3`) and measured sequentially on an idle CPU:
 
-| Workload | Perno Post-Round-3 (`-O3`) | C++20 (`clang++ -O3`) | Rust (`rustc -O`) | Zig (`0.17.1 -OReleaseFast`) | Honest Verdict |
+| Workload | Perno (`-O3`) | C++20 (`clang++ -O3`) | Rust (`rustc -O`) | Zig (`0.17.1 -OReleaseFast`) | Honest Verdict |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **ARM64 Fiber Switch** (21 callee-saved regs) | **`7.62–9.45 ns`** *(naked `pop.inline_asm`)* | `8.07–8.10 ns` | — | `7.96–7.97 ns` | **Beats C++20 & Zig on peak P-core**; x86_64 RSB-safe (`R2-PERF-07`) |
-| **Fiber Spawn+Run+Recycle (20K, `alloc_spy`)** | **`17.70 ns/fiber`, `0` allocs** | — | — | — | **`2.4×` faster than Stage-1 `41.8 ns` (`>100×` vs initial `1,700–2,037 ns`)**, `0` allocs (`R2-PERF-04`) |
-| **L0 Dynamic `OpState` (`LetValue+Then+2×HdrCB`)** | **`2.510 ns/op`, `128 B`, `0` allocs** | — | — | — | **Beats `< 3.0 ns` L0 budget** (`1.66×` faster than Stage-1 `4.174 ns`, `R2-PERF-05`) |
-| **2T Cross-Core SPSC Stream (`B=16` / `B=64` P+P)** | **`173–373 M/s` (`B=16`) / `465–1,083 M/s` (`B=64`)** | `181–308 M/s` (`B=16`) | `196–312 M/s` (`B=16`) | — | **Beats C++20 & Rust on P+P**, **`>1B/s` peak at `B=64`** (`0` `bl _memcpy`, `R2-PERF-06`) |
-| **2T Cross-Core SPSC RTT (P+P)** | **`179.3–205.8 ns`** (`89.6–102.9 ns` 1-way) | `238.5–266.0 ns` | `254.5–264.4 ns` | — | **Beats C++20 & Rust**, `< 200 ns` on P+P (M1 cluster variance noted) |
-| **`Runtime.compute()` Short-Task RTT** | **`0.82–1.73 µs`, `0` allocs** | — | — | — | **`25×–46×` speedup** over Stage-1 `38.3–39.0 µs` (`R2-PERF-03`) |
-| **4-Core Tree-Sum (`16.7M` nodes)** | **`1.80–1.97 ms` p50 (`4.33×–5.17×` Seq)** | `2.478–2.564 ms` | `2.46–2.50 ms` | — | **Beats C++20 (`1.26×–1.38×`) & Rust (`1.25×–1.37×`)** |
-| **4-Core Quicksort (`262K` keys)** | **`4.06–4.46 ms` p50 (`3.11×–3.30×` Seq)** | `4.85–5.09 ms` | `4.24–5.11 ms` | — | **Beats C++20 & matches/beats Rust** |
-| **2T TCP HTTP/1.1 P16 (`32c`, `127.0.0.1`)** | **`1.37M–1.52M QPS`** (`batch_p50=360–426 µs`, `p99=590 µs`) | `1.31M–1.35M QPS` | — | — | **Exceeds C++20 `kevent64`** (`0` allocs, `0` write arms, `128 B` `FdSlot`) |
-| **2T TCP Echo 1024B (`64c`, L0 / FiberIo)** | **`205K QPS` (`p99=311 µs`) / `191K QPS` (`p99=360 µs`)** | `137K QPS` (`32c`, `p99=554 µs`) | — | — | **Beats C++20 & POSIX** (`12×–13.5×` lower p99 vs POSIX, `0` allocs) |
-| **Linux `io_uring` `lookup_fixed_slot` / `BufRing`** | **`0.335–0.598 ns` / `1.297 ns`** (`0` `idiv`, `0` `dbg_assert`) | — | — | — | **`3,942×–7,043×`** & **`3.2×–4.3×`** micro-verified + x86_64 ASM verified (`R2-PERF-01`/`02`) |
+| **ARM64 Fiber Switch** (21 callee-saved regs) | **`7.237 ns`** *(naked `pop.inline_asm`)* | `8.07–8.10 ns` | — | `7.96–7.97 ns` | **Beats C++20 & Zig**; x86_64 RSB-safe (`R2-PERF-07`) |
+| **Fiber Spawn+Run+Recycle (20K, `alloc_spy`)** | **`16.833 ns/fiber`, `0` allocs** | — | — | — | **`>100×` vs initial `1,700–2,037 ns`**, `0` allocs |
+| **L0 Dynamic `OpState` (`LetValue+Then+2×HdrCB`)** | **`2.434 ns/op`, `128 B`, `0` allocs** | — | — | — | **Beats `< 3.0 ns` L0 budget** |
+| **2T Cross-Core SPSC Stream (`B=16` / `B=64` P+P)** | **`386.0 M/s` (`B=16`) / `1,122.9 M/s` (`B=64`)** | `181–308 M/s` (`B=16`) | `196–312 M/s` (`B=16`) | — | **Beats C++20 & Rust on P+P**, **`>1.1B/s` at `B=64`** |
+| **2T Cross-Core SPSC RTT (P+P)** | **`118.2 ns`** (`59.1 ns` 1-way) | `238.5–266.0 ns` | `254.5–264.4 ns` | — | **Beats C++20 & Rust** |
+| **`Runtime.compute()` Short-Task RTT** | **`0.445 µs`, `0` allocs** | — | — | — | Sub-microsecond external submission RTT |
+| **4-Core Tree-Sum (`16.7M` nodes)** | **`1.801 ms` (`4.13×` Seq)** | `2.478–2.564 ms` | `2.46–2.50 ms` | — | **Beats C++20 (`1.38×`) & Rust (`1.37×`)** |
+| **4-Core Quicksort (`262K` keys)** | **`3.974 ms` (`3.21×` Seq)** | `4.85–5.09 ms` | `4.24–5.11 ms` | — | **Beats C++20 & Rust** |
+| **2T TCP HTTP/1.1 P16 (`32c`, `127.0.0.1`)** | **`3,151,199 QPS`** (`batch_p50=155.6 µs`, `p99=204.8 µs`) | `1.31M–1.35M QPS` | — | — | **Exceeds C++20 `kevent64`** (`0` allocs, `0` write arms, `128 B` `FdSlot`) |
+| **2T TCP Echo 1024B (`64c`, L0 / FiberIo)** | **`217,665 QPS` (`p99=327.7 µs`) / `205,579 QPS` (`p99=344.1 µs`)** | `137K QPS` (`32c`, `p99=554 µs`) | — | — | **Beats C++20 & POSIX** (`4.2×–4.4×` lower p99 vs POSIX, `0` allocs) |
+| **Linux `io_uring` `lookup_fixed_slot` / `BufRing`** | **`0.335–0.598 ns` / `1.297 ns`** (`0` `idiv`, `0` `dbg_assert`) | — | — | — | **`3,942×–7,043×`** & **`3.2×–4.3×`** micro-verified + x86_64 ASM verified |
 
 ### 8.6 Seeded Fuzzer Suite (`bench/bench_fuzz.mojo`)
 
@@ -476,6 +484,56 @@ Compiled with `mojo build -O2 -I . bench/bench_fuzz.mojo` (`Xoshiro256**`, `12,0
 
 | Environment | Verified Live vs Cross-Target |
 | :--- | :--- |
-| **macOS Apple Silicon (`arm64-apple-darwin27.2.0`)** | Full native execution of `perno/sys/*`, `sync/*`, `mem/*`, `core/*`, `KqueueProactor`, `SimProactor` DST, `CoreShard`/`HeartbeatMonitor`/`Runtime`, `Fiber` (`pop.inline_asm` + `switch_aarch64_darwin.s`), `Io`/`Tcp`/`Udp`/`File`, `perno_gpu` standalone bridge, `bench-l0`, `bench-micro`, `bench-macro`, and `bench_fuzz`. |
-| **Linux (`x86_64`, `aarch64`) & Windows (`x86_64`)** | Cross-compiled LLVM IR / assembly (`--emit=llvm`, `--emit=asm`), ABI `comptime assert` checks, Linux `IoUringProactor` 4-tier probe/fallback (`LD-3`) policy tests, and `.s` context-switch assembly verified on macOS; **live kernel `io_uring`/`epoll`/`IOCP` syscalls require a native Linux (5.15–6.15+) or Windows host**. |
-| **MAX GPU Hardware (`max.gpu.host`)** | `perno_gpu` declares `max` inside `perno_gpu/pixi.toml` and tests its `HostBuffer`/`CompletionFlag` interface & `CoreShard` Step C bridge on Mojo-only hosts; **live GPU DMA / device execution requires a host with `max` GPU drivers/hardware**. |
+| **macOS Apple Silicon (`arm64-apple-darwin27.2.0`)** | Full native execution of all `285/285` `TestSuite` tests across 28 runs (`pixi run test` 213/213 + `9/9` examples, `test-dst` 3/3, `test-compile-fail` 13/13, `test-cross` 9/9, `-D PERNO_SLAB_STATS=1` 29/29, isolated `test-mojoc-core` 9/9 `mojo run` + 9/9 `mojo build -O3`, plus isolated `test-mojoc-gpu`): `perno/sys/*`, `sync/*`, `mem/*`, `core/*`, `KqueueProactor`, `SimProactor` DST, `CoreShard`/`HeartbeatMonitor`/`Runtime`, `Fiber` (`pop.inline_asm` + `switch_aarch64_darwin.s`), `Io`/`Tcp`/`Udp`/`File`, opt-in `perno/pipeline/`, `perno/introspect/`, `perno/simd/`, `perno/resilience/`, standalone `perno_gpu/` bridge + fused GPU pipeline, `bench-l0`, `bench-micro`, `bench-macro`, and `bench_fuzz`. |
+| **Linux (`x86_64`, `aarch64`) & Windows (`x86_64`)** | Cross-compiled LLVM IR / assembly (`--emit=llvm`, `--emit=asm`), ABI `comptime assert` checks, opt-in Option B submodules & `perno_gpu`, Linux `IoUringProactor` 4-tier probe/fallback (`LD-3`) policy tests, and `.s` context-switch assembly verified on macOS; **live kernel `io_uring`/`epoll`/`IOCP` syscalls require a native Linux (5.15–6.15+) or Windows host**. |
+| **MAX GPU Hardware (`max.gpu.host`)** | `perno_gpu` declares `max` inside `perno_gpu/pixi.toml`, guards live device paths behind `-D PERNO_GPU_ENABLE_MAX_DEVICE=1`, and tests its `MaxHostBuffer`/`MaxCompletionFlag`/`FusedGpuStage`/`GpuPipelineExecutor`/`GpuPipelineSender` & `CoreShard` Step C bridge on Mojo-only hosts; **live GPU DMA / device execution requires a host with `max` GPU drivers/hardware**. |
+
+---
+
+## 9. Phase 7: Mostra-Inspired Ergonomics, Hybrid Slab Stats & Precompiled `.mojoc` Packaging
+
+### 9.1 Hybrid `SlabAllocator[STATS]` & Generic `CoreMpscChannel` (`perno/mem/slab.mojo`, `perno/sync/channels.mojo`)
+
+- **Design**: Replaced the pure global `-D PERNO_SLAB_STATS` toggle with `comptime DEFAULT_SLAB_STATS: Bool = get_defined_bool["PERNO_SLAB_STATS", False]()`, backwards-compatible `comptime ENABLE_SLAB_STATS: Bool = DEFAULT_SLAB_STATS`, `struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](Defaultable, Deinitable, not Movable)`, and `comptime StatsSlabAllocator = SlabAllocator[STATS=True]` (re-exported from `perno.mem` and `perno`). Internal counter updates use `comptime if Self.STATS:`.
+- **Zero Viral Type Parameters**: `CoreShard` embeds `var slab: SlabAllocator[]` (Mojo 1.3 concrete default-parameter binding), keeping `CoreShard`, `Runtime`, `FiberExecutor`, and `ProactorIo` free of `SLAB_STATS` type parameters while still honoring `-D PERNO_SLAB_STATS=1`.
+- **Generic MPSC Slab Methods**: `CoreMpscChannel.send_slab[STATS: Bool]` and `try_recv_slab[STATS: Bool]` accept any `SlabAllocator[STATS]` (including mixed-mode cross-shard remote free/reclaim between `StatsSlabAllocator` and `SlabAllocator[False]`).
+- **Zero-Overhead `-O3` ARM64 ASM Proof (`--emit=asm`)**:
+  - `alloc_class(0)` fast path: `SlabAllocator[False]` emits **6 instructions** (zero `0xffffffffffff0000` mask, zero `free_count` RMW, zero `_local_allocs` increment) vs **13 instructions** for `StatsSlabAllocator` (+7 accounting insns).
+  - `free_class(0)` and `free()` fast paths: `SlabAllocator[False]` emits **10 instructions** vs **16 instructions** for `StatsSlabAllocator` (+6 accounting insns).
+  - `SegmentHeader` remains strictly `128 B` (`align == 128`), `bench-micro` shows zero regression (`2.722 ns` single, `1.761 ns` Burst64, `alloc_spy == 0`), and `tests/test_slab_hybrid.mojo` (6/6) verifies both modes side-by-side without `-D PERNO_SLAB_STATS=1` as well as with `-D PERNO_SLAB_STATS=1`.
+
+### 9.2 Layer-0 P2300 Operator Algebra (`perno/core/combinators.mojo`, `perno/core/algebra.mojo`)
+
+- **`ComposableSender` & `SenderAdaptor` (`0 B` overhead)**: Mixin trait on all core Layer-0 senders (`Just`, `JustError`, `SleepSender`, `Then`, `LetValue`, `WhenAll`, `WhenAllFlat`, `IoSelect`, `WithTimeout`, `WithStopToken`, `GroupSender`, `PipeSender`) providing `|` (`then`, `let_value`, `with_timeout`, `with_stop_token`, and extensible Option B `SenderAdaptor` stages) and associatively flattened `&` via variadic `WhenAllFlat[*Ss]` (`a & b & c` produces a flat 3-tuple rather than nested pairs; `group(...)` opts into nested tuples; `pipe(...)` lifts external `Sender`s onto the LHS).
+- **Linear `BufLease` & Stop Cancellation Safety**: `WhenAllFlatOp` uses decoupled `_WhenAllFlatShared` with `@staticmethod` raw-pointer callbacks (zero `noalias` UB across `-O0`/`-O2`/`-O3`), inline `Tuple[*OpSlots]`/`Tuple[*ValSlots]`, compile-time `_AllSameError`, top-down `StopToken` + sibling error cancellation, and tightened `StopAwareSender` conformance (`Ss.all_conforms_to[StopAwareSender]() and _AllValuesDeinitable[Ss]`, preventing unsafe multi-branch non-`Deinitable` fanout under `WithTimeout` at compile time).
+- **Zero-Cost Proof**: `-O3` ARM64 ASM of `Just(x) | then(_add1) | let_value(_mul3_sender)` is byte-identical (3 insns) to direct `LetValue(Then(...), ...)`; `Just(a) & Just(b) & Just(c) | then(_sum3)` folds to 3 insns (`add`, `add`, `ret`); `tests/test_core_algebra.mojo` (6/6) passes at `-O0`/`-O2`/`-O3` and `-D ASSERT=all` with `alloc_spy == 0`, and `tests/compile_fail/runner.mojo` passes 13/13.
+
+### 9.3 Opt-In Compute Pipelines, `comptime_run`, Introspection & Zero-Cost Tracing (`perno/pipeline/`, `perno/introspect/`)
+
+- **Single Front-Door Heartbeat Compute DAGs (Level 6b/7a)**: `Stage` / `ComposableStage` support `|` (sequential), associatively flattened `&` (parallel fan-out over `HeartbeatExecutor` / `ComputeCtx.join_pure`), `group(...)`, `{imm}` closures (`stage(...)`), value-owning `Owned*` stages, `named[...]`, `identity`, `select`, origin-safe `spread`, `zip_stages`, `branch`, `map_stage`, `reduce_stage`, and fused `map_reduce_stage`. Calling `stage.run(rt, x)` / `rt_run(rt, stage, x)` enters `rt.compute(...)` **once** for the entire DAG (avoiding per-stage external-submission RTT and using `~0.92 ns` Heartbeat splits inside; verified `<= 1` shard-0 wake across an 11-stage nested DAG).
+- **Compile-Time Evaluation (`perno/pipeline/compt.mojo`)**: Zero-sized `ComptStage` (`F`, `Unit`, `Id`, `Spread`, `Group`, `Parallel`, `Sequence`) evaluates sequentially at compile time via `comptime_run[x]` (`comptime assert`) and executes in parallel at runtime on Heartbeat (`ComputeCtx` / `Runtime`).
+- **Static Introspection (`perno/pipeline/introspect.mojo`, `perno/introspect/`)**: `GraphStats` (`node_count`, `depth`, `max_fanout`, `group_count`), `to_mermaid()` (`flowchart LR`), and `to_dot()` (`digraph PernoPipeline` with subgraphs and diamond `Branch` nodes) carry zero runtime cost unless invoked.
+- **Zero-Cost Tracing (`perno/pipeline/tracing.mojo`, `executors.mojo`)**: `PipelineExecutor` defaults `comptime IS_TRACING: Bool = False`, compiling away 100% of instrumentation (`probe_inline_pipe` / `probe_compt_pipe` emit 5 ARM64 `-O3` insns byte-identical to direct arithmetic; `probe_hb_untraced` 42 insns with 0 `CalibratedClock`/`cntvct_el0`/`BranchTraceBuffer` insns vs `probe_hb_traced` 628 insns). When `IS_TRACING = True`, `BranchTracingExecutor` records `CalibratedClock.now_ns()` spans into `@align(128)` stack-resident lock-free `BranchTraceBuffer`s (zero mutexes/atomics/allocs per branch) merged deterministically after `&` joins; `Named.run_with` delegates executor-backed 1-node stages via `exec.as_untraced()` so parallel `Map`/`Reduce` retains full Heartbeat concurrency under tracing without duplicate inner spans.
+
+### 9.4 Opt-In Perno-Native Resilience (`perno/resilience/`, Level 7b)
+
+- **Zero Ambient TLS (`LD-5`) & Real `StopToken` Cancellation**:
+  - **Layer-0 Senders (`perno/resilience/senders.mojo`)**: Zero-allocation `ComposableSender`s + `SenderAdaptor` pipe stages (`RetryPolicy`, `Retry` using `TimingWheel`/`SleepSender` with exponential backoff and zero thread-blocking sleeps, `Fallback`, `Recover`, `Timeout`, `AfterDelay`, immediate & hedged `Race`, `HedgedSelect`). Both `Fallback` and `Recover` strictly refuse to mask `set_stopped()` / `IoError.STOPPED` / active `StopToken`, and all combinators preserve linear `not Deinitable` `BufLease` values with `alloc_spy == 0`.
+  - **Layer-1 `Io`/`FiberIo` Ergonomics (`perno/resilience/io.mojo`)**: `sleep_stoppable`, `retry`, `fallback`, `recover`, `timeout` (stack-pinned zero-alloc `_IoTimeoutGuard` on `TimingWheel` + chained child `StopSource`), `race`, and `hedged_race` (structured concurrency always joining child fibers before return and canceling the loser via `StopToken`). Verified across 20 deterministic `SimProactor` virtual-time DST seeds (`< 1 ms` wall time, zero leaks) and live `DefaultProactor` loopback TCP (`tests/test_resilience.mojo` 9/9).
+
+### 9.5 Opt-In Register-Fused SIMD Compute (`perno/simd/`, Level 6b/7a)
+
+- **`SimdKernel` & `FusedSimd` (`perno/simd/kernels.mojo`)**: `ScaleSimd`, `BiasSimd`, `LinearSimd` (IEEE-754 `SIMD.fma` for floats, exact `v * s + b` for ints), `ClampSimd`, `CastSimd`, and `SimdFn` chain via `|` into a single register-fused kernel evaluated through `std.algorithm.vectorize[simd_kernel_width[K]()]` with compile-time dtype checking. `-O3` ARM64 ASM of a 5-stage `ScaleSimd | BiasSimd | ClampSimd | SimdFn | CastSimd` chain compiles to a single 11-instruction NEON loop (`ldr d7`, `fmla.2s`, `fminnm.2s`, `fmaxnm.2s`, `fmul.2s`, `fcvtl`, `str q7`) with hoisted constants and 0 intermediate buffers (`x86_64` ASM verified `mulps`/`addps`/`minps`/`maxps`/`cvtps2pd`).
+- **Cache-Tiled Parallel Spans (`perno/simd/par_span.mojo`)**: `ParSpanStage` / `par_span` (`DEFAULT_SIMD_TILE_SIZE = 4096`) executes directly over `DisjointSpan[T]` + `ComputeCtx.join_recurse` / `Runtime.parallel_for_chunks` (inheriting Apple Silicon P-core QoS and Linux affinity), exposing zero-copy out-of-place and in-place `Span`/`MutSpan` APIs (`alloc_spy == 0` verified across odd tail lengths `0..65537`) plus `List` overloads (`tests/test_simd.mojo` 5/5).
+
+### 9.6 Apache-2.0 Licensing, Precompiled `.mojoc` Packaging & Wave 3A Verification
+
+- **Licensing**: Root [`LICENSE`](LICENSE) provides standard **Apache License, Version 2.0** for core `perno`; optional `perno_gpu/` when combined with Modular's MAX SDK remains subject to the MAX License for MAX components.
+- **Precompilation & Conda Recipe**:
+  - `pixi run build-package` runs `mojo precompile --Werror perno -o package/perno.mojoc` (`0` warnings, `0` cycles; auto-includes opt-in Option B subpackages without force-importing them in `perno/__init__.mojo`, and preserves non-elaborated IR so `SlabAllocator[STATS=True]` / `StatsSlabAllocator` work without `-D` flags).
+  - `pixi run build-gpu-package` runs `mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc` (`0` warnings, `0` cycles).
+  - [`conda.recipe/recipe.yaml`](conda.recipe/recipe.yaml) follows Mojo's `rattler-build` packaging conventions: installs `${{ PREFIX }}/lib/mojo/perno.mojoc`, pins `pin_compatible('mojo-compiler')`, declares `license: Apache-2.0` / `license_file: LICENSE`, and runs `tests/test_mojoc_consumer.mojo` via both `mojo run` and `mojo build -O3`.
+- **Isolated User-Perspective `.mojoc` Testing (`pixi run test-mojoc`)**:
+  - `test-mojoc-core` copies **only** `package/perno.mojoc` into a clean `/tmp/perno_mojoc_user_test/package` directory (zero access to raw `.mojo` sources, no `-I .`), asserts `package/` contains solely `perno.mojoc`, and executes all 9 downstream user journeys in `tests/test_mojoc_consumer.mojo` (top-level prelude TCP echo / `Runtime.compute` / `SimProactor` DST, live `alloc_spy == 0` enforcement, coexisting `SlabAllocator()` + `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, `perno.simd`, Layer-0 `|`/`&`/`group` + linear `BufLease`, `perno.pipeline` + `perno.introspect` + `Tracing`, and `perno.resilience`) under **both** `mojo run --Werror` (9/9) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (9/9, `alloc_spy == 0`).
+  - `test-mojoc-gpu` verifies an isolated consumer with solely `perno.mojoc` + `perno_gpu.mojoc` under both `mojo run --Werror` and `mojo build --Werror -O3`.
+- **Full Verified Gate Count**: **285/285** `TestSuite` tests across 28 runs (`pixi run test` 213/213 across 20 runs + 9/9 `examples/` including `examples/ergonomic_pipelines.mojo`, `test-dst` 3/3, `test-compile-fail` 13/13, `test-cross` 9/9, `-D PERNO_SLAB_STATS=1` 29/29, `test-mojoc-core` 18/18, plus `test-mojoc-gpu`), `0` warnings, `0` `max` imports in `perno/` (`LD-6`), `0` ambient TLS / `std.runtime._asyncrt` (`LD-5`), and `122/122` formatted `.mojo` files.

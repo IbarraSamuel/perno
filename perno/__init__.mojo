@@ -1,17 +1,34 @@
 """Perno — Thread-per-core, zero-allocation async I/O and compute runtime."""
 
 from perno.core.combinators import (
+    ComposableSender,
+    GroupSender,
     IoSelect,
     Just,
     JustError,
     LetValue,
+    LetValueStage,
     PinnedSlot,
+    PipeSender,
     SelectValue,
+    SenderAdaptor,
     SleepSender,
     Then,
+    ThenStage,
     WhenAll,
+    WhenAllFlat,
+    WhenAllFlatOp,
     WithStopToken,
+    WithStopTokenStage,
     WithTimeout,
+    WithTimeoutStage,
+    group,
+    let_value,
+    pipe,
+    then,
+    when_all,
+    with_stop_token,
+    with_timeout,
 )
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -95,8 +112,11 @@ from perno.io import (
 from perno.mem import (
     CalibratedClock,
     CancelQuarantine,
+    DEFAULT_SLAB_STATS,
+    ENABLE_SLAB_STATS,
     HugeArena,
     SlabAllocator,
+    StatsSlabAllocator,
     TimingWheel,
 )
 from perno.proactor import (

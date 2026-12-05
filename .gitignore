@@ -2,7 +2,7 @@
 .pixi/
 perno_gpu/.pixi/
 
-# Compiled binaries, libraries, and intermediate outputs
+# Compiled binaries, libraries, packages, and intermediate outputs
 *.o
 *.a
 *.so
@@ -10,7 +10,11 @@ perno_gpu/.pixi/
 *.dll
 *.ll
 *.bc
+*.mojoc
+*.mojopkg
 *.dSYM/
+package/
+output/
 
 # Python / OS / editor artifacts
 __pycache__/

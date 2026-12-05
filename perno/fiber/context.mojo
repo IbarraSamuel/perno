@@ -102,7 +102,7 @@ def _inline_asm_naked[
 
 
 struct FiberContextX86_64(Defaultable, not Movable):
-    """x86_64 SysV ABI callee-saved context (64 bytes, align 8)."""
+    """SysV x86_64 ABI callee-saved context (64 bytes, align 8)."""
 
     var rbx: UInt64  # 0x00
     var rbp: UInt64  # 0x08
