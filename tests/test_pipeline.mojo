@@ -4,11 +4,13 @@ from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import OwnedDLHandle
 from std.memory import Pointer
-from std.sys import CompilationTarget
+from std.sys import CompilationTarget, inlined_assembly
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
+from perno.mem.clock import CalibratedClock
 from perno.proactor.macos_kqueue import KqueueProactor
+from perno.sys.arch import cpu_relax
 
 from perno.introspect import (
     GraphStats,
@@ -480,21 +482,40 @@ def test_single_front_door_runtime_entry_and_parallelism() raises:
 
         # Part C: Prove real multi-core Heartbeat stealing across parallel `&` branches
         # inside a SINGLE `rt.compute(...)` call!
+        var clock = CalibratedClock()
         var arrived = Atomic[Int](0)
+        var in_flight = Atomic[Int](0)
         var saw_parallel = Atomic[Int](0)
         var arr_ptr = Pointer(to=arrived).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var if_ptr = Pointer(to=in_flight).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         var par_ptr = Pointer(to=saw_parallel).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
 
-        def _rendezvous(x: Int) {imm arr_ptr, imm par_ptr} -> Int:
+        def _rendezvous(
+            x: Int,
+        ) {imm arr_ptr, imm if_ptr, imm par_ptr, imm clock} -> Int:
             _ = arr_ptr[].fetch_add[ordering=Ordering.acquire_release](1)
-            for _ in range(500_000):
-                if arr_ptr[].load[ordering=Ordering.acquire]() >= 2:
+            _ = if_ptr[].fetch_add[ordering=Ordering.acquire_release](1)
+            var t0 = clock.now_raw()
+            while True:
+                if if_ptr[].load[ordering=Ordering.acquire]() >= 2:
                     par_ptr[].store[ordering=Ordering.release](1)
                     break
+                if par_ptr[].load[ordering=Ordering.acquire]() != 0:
+                    break
+                var dt = clock.elapsed_ns(t0, clock.now_raw())
+                if dt >= UInt64(200_000_000):
+                    break
+                if dt >= UInt64(500_000):
+                    sleep(0.0001)
+                else:
+                    cpu_relax()
+            _ = if_ptr[].fetch_sub[ordering=Ordering.acquire_release](1)
             return x + 1
 
         var r0 = stage[Int, Int](_rendezvous)
@@ -505,6 +526,7 @@ def test_single_front_door_runtime_entry_and_parallelism() raises:
         var pr = par4.run(rt[], 10)
         assert_equal(pr, 44)
         assert_equal(arrived.load[ordering=Ordering.acquire](), 4)
+        assert_equal(in_flight.load[ordering=Ordering.acquire](), 0)
         assert_equal(saw_parallel.load[ordering=Ordering.acquire](), 1)
 
 
@@ -750,6 +772,7 @@ def test_zero_cost_tracing_and_lock_free_parallel_merge() raises:
         # Regression: `named["..."](map_stage(...)).run_traced(rt[], xs)` MUST stay
         # parallel on Heartbeat (simultaneous in_flight >= 2) and emit 1 span named
         # `"my_map"`, and `named["my_red"](reduce_stage(...))` emits 1 span `"my_red"`.
+        var clock = CalibratedClock()
         var in_flight = Atomic[Int](0)
         var max_inflight = Atomic[Int](0)
         var if_ptr = Pointer(to=in_flight).unsafe_origin_cast[
@@ -759,15 +782,27 @@ def test_zero_cost_tracing_and_lock_free_parallel_merge() raises:
             MutUntrackedOrigin
         ]()
 
-        def _par_probe(x: Int) {imm if_ptr, imm max_ptr} -> Int:
+        def _par_probe(
+            x: Int,
+        ) {imm if_ptr, imm max_ptr, imm clock} -> Int:
             var cur = (
                 if_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
             )
-            for _ in range(500_000):
+            var t0 = clock.now_raw()
+            while True:
                 var seen = if_ptr[].load[ordering=Ordering.acquire]()
                 if seen >= 2:
                     max_ptr[].store[ordering=Ordering.release](seen)
                     break
+                if max_ptr[].load[ordering=Ordering.acquire]() >= 2:
+                    break
+                var dt = clock.elapsed_ns(t0, clock.now_raw())
+                if dt >= UInt64(200_000_000):
+                    break
+                if dt >= UInt64(500_000):
+                    sleep(0.0001)
+                else:
+                    cpu_relax()
             _ = if_ptr[].fetch_sub[ordering=Ordering.acquire_release](1)
             return x * 10 + (cur * 0)
 
@@ -822,6 +857,9 @@ def test_zero_cost_tracing_and_lock_free_parallel_merge() raises:
 
 def test_zero_heap_allocations_via_alloc_spy() raises:
     var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
     ) and dl.check_symbol("perno_alloc_spy_reset")
@@ -868,23 +906,33 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
 
     # Start Runtime BEFORE resetting alloc_spy
     with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
-        # Warm up once
+        # Warm up once (including parallel reduce so all shards finish lazy init)
         var w = rt_pipe.run(rt[], 5)
         assert_equal(w, 12 + 36 + 18)
+        assert_equal(red.run(rt[], nums), 255 * 256 // 2)
 
         if spy_active:
             var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
             var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            var t_reset_fn = dl.get_function[NoneType](
+                "perno_alloc_spy_thread_reset"
+            ) if thread_spy else reset_fn
+            var t_count_fn = dl.get_function[UInt64](
+                "perno_alloc_spy_thread_count"
+            ) if thread_spy else count_fn
 
             # Live spy-interception probe: verify alloc_spy actually counts heap allocs
-            reset_fn()
+            t_reset_fn()
             var probe = List[Int](capacity=16)
             probe.append(1)
-            assert_true(count_fn() > UInt64(0))
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](probe.unsafe_ptr())
+            assert_true(t_count_fn() > UInt64(0))
             _ = probe^
 
-            # 1. InlineExecutor hot loop: 0 allocs
-            reset_fn()
+            # 1. InlineExecutor hot loop (single-thread): 0 allocs
+            t_reset_fn()
             var acc = 0
             for i in range(200):
                 acc += rt_pipe.run_inline(i)
@@ -893,10 +941,10 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
                 acc += br_pipe.run_inline(i)
                 acc += c_pipe.run_sequential(i)
             assert_true(acc > 0)
-            assert_equal(count_fn(), UInt64(0))
+            assert_equal(t_count_fn(), UInt64(0))
 
-            # 2. HeartbeatExecutor (`ComputeCtx`) hot loop (incl. Reduce & MapReduce): 0 allocs
-            reset_fn()
+            # 2. HeartbeatExecutor (`ComputeCtx`) hot loop (single-thread): 0 allocs
+            t_reset_fn()
             var acc2 = 0
             for i in range(100):
                 acc2 += rt_pipe.run(ctx, i)
@@ -905,9 +953,9 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             acc2 += red.run(ctx, nums)
             acc2 += mred.run(ctx, nums)
             assert_true(acc2 > 0)
-            assert_equal(count_fn(), UInt64(0))
+            assert_equal(t_count_fn(), UInt64(0))
 
-            # 3. Started multi-shard Runtime hot loop (`rt_run`): 0 allocs
+            # 3. Started multi-shard Runtime hot loop (`rt_run`, process-global): 0 allocs
             reset_fn()
             var acc3 = 0
             for i in range(20):
@@ -918,13 +966,13 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             assert_true(acc3 > 0)
             assert_equal(count_fn(), UInt64(0))
 
-            # 4. Pre-reserved TracingExecutor with stack-resident BranchTraceBuffer: 0 allocs
-            reset_fn()
+            # 4. Pre-reserved TracingExecutor (single-thread): 0 allocs
+            t_reset_fn()
             pre_tracer.clear()
             var tr_out = rt_pipe.run_with(pre_tracer, 5)
             assert_equal(tr_out, 12 + 36 + 18)
             assert_equal(pre_tracer.span_count(), 5)
-            assert_equal(count_fn(), UInt64(0))
+            assert_equal(t_count_fn(), UInt64(0))
         else:
             # Still validate outputs even when run without alloc_spy preload
             assert_equal(rt_pipe.run(ctx, 5), 66)

@@ -1060,6 +1060,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         return chunk if chunk > 0 else 1
 
     @inline(.always)
+    def _any_compute_stealable(mut self) -> Bool:
+        for i in range(self._num_p):
+            if self._shards[i][].steal_slot_ptr()[].load[
+                ordering=.acquire
+            ]() != UInt(0):
+                return True
+        return False
+
+    @inline(.always)
     def _wake_siblings_for_compute(mut self, active_idx: Int):
         for i in range(self._num_p):
             if i != active_idx:
@@ -1067,34 +1076,48 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def _wait_compute_done(mut self, active_idx: Int, ref done: Atomic[UInt8]):
-        """Waits for a `compute()` task, deferring sibling doorbell wakes until
-        `~4 us` so sub-microsecond tasks pay zero sibling syscall overhead while
-        parallel work still wakes parked siblings right after initial forks publish.
+        """Waits for a `compute()` task, waking parked siblings only once
+        stealable `ForkFrame`s are actually published (avoiding both spurious
+        wakes on sequential tasks and lost wakeups if siblings re-park before
+        `active_idx` wakes and pushes forks).
         """
         if done.load[ordering=.acquire]() == UInt8(1):
             return
-        var woke_siblings = self._num_p <= 1
+        var has_siblings = self._num_p > 1
+        var woke_siblings = not has_siblings
         if not self._clock._use_os_fallback and self._wait_spin_raw > 0:
             var t0 = CalibratedClock.now_raw()
             while done.load[ordering=.acquire]() != UInt8(1):
                 var dt = CalibratedClock.now_raw() - t0
-                if not woke_siblings and dt >= self._wait_wake_raw:
+                if (
+                    not woke_siblings
+                    and dt >= self._wait_wake_raw
+                    and self._any_compute_stealable()
+                ):
                     woke_siblings = True
                     self._wake_siblings_for_compute(active_idx)
                 if dt < self._wait_spin_raw:
                     cpu_relax()
                 else:
+                    if has_siblings and self._any_compute_stealable():
+                        self._wake_siblings_for_compute(active_idx)
                     sleep(0.00002)
         else:
             var t0_ns = self._clock.now_ns()
             while done.load[ordering=.acquire]() != UInt8(1):
                 var dt_ns = self._clock.now_ns() - t0_ns
-                if not woke_siblings and dt_ns >= _RT_WAIT_WAKE_SIBLINGS_NS:
+                if (
+                    not woke_siblings
+                    and dt_ns >= _RT_WAIT_WAKE_SIBLINGS_NS
+                    and self._any_compute_stealable()
+                ):
                     woke_siblings = True
                     self._wake_siblings_for_compute(active_idx)
                 if dt_ns < _RT_WAIT_SPIN_NS:
                     cpu_relax()
                 else:
+                    if has_siblings and self._any_compute_stealable():
+                        self._wake_siblings_for_compute(active_idx)
                     sleep(0.00002)
 
     def compute[

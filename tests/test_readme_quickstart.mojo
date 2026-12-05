@@ -2,7 +2,7 @@
 
 from std.collections import MutSpan
 from std.math import abs
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import (
     BufLease,
@@ -514,6 +514,7 @@ def test_public_subpackage_exports() raises:
     shard.block_on(
         CoreWithStopToken(CoreSleepSender(CoreDuration.us(1)), stop_src.token())
     )
+    assert_false(stop_src.stop_requested())
 
     def _noop(mut io: FiberIo[ProactorDefault]) -> Int:
         return 11

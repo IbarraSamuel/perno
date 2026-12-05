@@ -17,7 +17,7 @@ from std.memory import (
     dealloc,
 )
 from std.os import getenv
-from std.sys import CompilationTarget, align_of, size_of
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
 from perno.core.error import IoError
 from perno.core.header import (
@@ -122,6 +122,7 @@ from perno.sys.linux_uring import (
     io_uring_sqe,
     io_uring_sqe128,
     io_uring_zcrx_ifq_reg,
+    io_uring_zcrx_offsets,
     io_uring_enter,
     io_uring_register,
     io_uring_setup,
@@ -183,6 +184,15 @@ def uring_fsync_op_flags(full_sync: Bool) -> UInt32:
 def _ignore_sigpipe_uring_once():
     comptime if CompilationTarget.is_linux():
         _ = external_call["signal", UInt](_SIGPIPE_LINUX_URING, UInt(1))
+
+
+@inline(.always)
+def _uring_pin_ptr[T: AnyType](p: MutPointer[T, MutUntrackedOrigin]):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / LLVM DSE across syscalls.
+    """
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p.unsafe_bitcast[NoneType]())
 
 
 @fieldwise_init
@@ -367,7 +377,10 @@ struct LinuxKernelVersion(Equatable, TrivialRegisterPassable, Writable):
         """
         comptime if CompilationTarget.is_linux():
             var u = utsname_linux()
-            var rc = external_call["uname", c_int](Pointer(to=u))
+            var u_ptr = Pointer(to=u).unsafe_origin_cast[MutUntrackedOrigin]()
+            _uring_pin_ptr(u_ptr)
+            var rc = external_call["uname", c_int](u_ptr)
+            _uring_pin_ptr(u_ptr)
             if rc == 0:
                 return Self.parse_release_bytes(u.release)
         return Self(0, 0, 0)
@@ -1063,27 +1076,31 @@ struct UringBufRingState(Deinitable, not Movable):
             reg.ring_entries = UInt32(self.ring_entries)
             reg.bgid = self.bgid
             reg.flags = IOU_PBUF_RING_INC if incremental else UInt16(0)
+            var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(reg_ptr)
 
             var rc = io_uring_register(
                 ring_fd,
                 IORING_REGISTER_PBUF_RING,
-                Pointer(to=reg)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-                .unsafe_bitcast[NoneType](),
+                reg_ptr.unsafe_bitcast[NoneType](),
                 1,
             )
+            _uring_pin_ptr(reg_ptr)
             if rc < 0 and incremental:
                 # Retry without IOU_PBUF_RING_INC if kernel lacks 6.12 support
                 reg.flags = 0
                 self.incremental = False
+                _uring_pin_ptr(reg_ptr)
                 rc = io_uring_register(
                     ring_fd,
                     IORING_REGISTER_PBUF_RING,
-                    Pointer(to=reg)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
+                    reg_ptr.unsafe_bitcast[NoneType](),
                     1,
                 )
+                _uring_pin_ptr(reg_ptr)
+            _ = reg
             if rc < 0:
                 var err = IoError.from_errno(errno_val())
                 _ = munmap(ring_raw, ring_bytes)
@@ -1119,14 +1136,18 @@ struct UringBufRingState(Deinitable, not Movable):
             if self.registered_on_kernel and ring_fd >= 0:
                 var reg = io_uring_buf_reg()
                 reg.bgid = self.bgid
+                var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(reg_ptr)
                 _ = io_uring_register(
                     ring_fd,
                     IORING_UNREGISTER_PBUF_RING,
-                    Pointer(to=reg)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
+                    reg_ptr.unsafe_bitcast[NoneType](),
                     1,
                 )
+                _uring_pin_ptr(reg_ptr)
+                _ = reg
                 self.registered_on_kernel = False
 
     @inline(.always)
@@ -1387,11 +1408,16 @@ def _uring_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
         var dctx = ctx.unsafe_bitcast[_UringDoorbellCtx]()
         if dctx[].wakeup_efd >= 0:
             var one: UInt64 = 1
+            var one_ptr = Pointer(to=one).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(one_ptr)
             _ = external_call["write", c_ssize_t](
                 dctx[].wakeup_efd,
-                Pointer(to=one).unsafe_bitcast[NoneType](),
+                one_ptr.unsafe_bitcast[NoneType](),
                 c_size_t(8),
             )
+            _uring_pin_ptr(one_ptr)
             _ = one
 
 
@@ -1399,11 +1425,16 @@ def _drain_uring_eventfd(efd: c_int):
     comptime if CompilationTarget.is_linux():
         if efd >= 0:
             var buf: UInt64 = 0
+            var buf_ptr = Pointer(to=buf).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(buf_ptr)
             _ = external_call["read", c_ssize_t](
                 efd,
-                Pointer(to=buf).unsafe_bitcast[NoneType](),
+                buf_ptr.unsafe_bitcast[NoneType](),
                 c_size_t(8),
             )
+            _uring_pin_ptr(buf_ptr)
             _ = buf
 
 
@@ -1568,27 +1599,35 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 if self._napi_registered:
                     var napi = io_uring_napi()
                     napi.opcode = IORING_NAPI_REGISTER_OP_REMOVE
+                    var napi_ptr = Pointer(to=napi).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    _uring_pin_ptr(napi_ptr)
                     _ = io_uring_register(
                         self.ring_fd,
                         IORING_UNREGISTER_NAPI,
-                        Pointer(to=napi)
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
-                        .unsafe_bitcast[NoneType](),
+                        napi_ptr.unsafe_bitcast[NoneType](),
                         1,
                     )
+                    _uring_pin_ptr(napi_ptr)
+                    _ = napi
                     self._napi_registered = False
                 if self.registered_ring_idx >= 0:
                     var upd = io_uring_rsrc_update(
-                        UInt32(self.registered_ring_idx), 0, 0
+                        UInt32(self.registered_ring_idx), UInt32(0), UInt64(0)
                     )
+                    var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    _uring_pin_ptr(upd_ptr)
                     _ = io_uring_register(
                         self.ring_fd,
                         IORING_UNREGISTER_RING_FDS,
-                        Pointer(to=upd)
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
-                        .unsafe_bitcast[NoneType](),
+                        upd_ptr.unsafe_bitcast[NoneType](),
                         1,
                     )
+                    _uring_pin_ptr(upd_ptr)
+                    _ = upd
                     self.registered_ring_idx = -1
                 if case .some(sqes) = self._sqes_ptr:
                     _ = munmap(sqes, self._sqes_size)
@@ -1673,16 +1712,19 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         comptime if CompilationTarget.is_linux():
             if self.registered_ring_idx >= 0 and self.ring_fd >= 0:
                 var upd = io_uring_rsrc_update(
-                    UInt32(self.registered_ring_idx), 0, 0
+                    UInt32(self.registered_ring_idx), UInt32(0), UInt64(0)
                 )
+                var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(upd_ptr)
                 _ = io_uring_register(
                     self.ring_fd,
                     IORING_UNREGISTER_RING_FDS,
-                    Pointer(to=upd)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
+                    upd_ptr.unsafe_bitcast[NoneType](),
                     1,
                 )
+                _uring_pin_ptr(upd_ptr)
                 _ = upd
                 self.registered_ring_idx = -1
 
@@ -1721,10 +1763,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     params.sq_thread_cpu = UInt32(cpu_id)
                     params.sq_thread_idle = 1000
 
-                fd = io_uring_setup(
-                    self.config.sq_entries,
-                    Pointer(to=params).unsafe_origin_cast[MutUntrackedOrigin](),
-                )
+                var params_ptr = Pointer(to=params).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(params_ptr)
+                fd = io_uring_setup(self.config.sq_entries, params_ptr)
+                _uring_pin_ptr(params_ptr)
                 if fd >= 0:
                     break
                 var err = IoError.from_errno(errno_val())
@@ -1746,14 +1790,17 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
             # Dynamic IORING_REGISTER_PROBE
             var probe = io_uring_probe_64()
+            var probe_ptr = Pointer(to=probe).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(probe_ptr)
             var probe_rc = io_uring_register(
                 self.ring_fd,
                 IORING_REGISTER_PROBE,
-                Pointer(to=probe)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-                .unsafe_bitcast[NoneType](),
+                probe_ptr.unsafe_bitcast[NoneType](),
                 64,
             )
+            _uring_pin_ptr(probe_ptr)
             if probe_rc == 0:
                 refine_plan_with_probe(plan, probe, params)
 
@@ -1769,16 +1816,19 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             # Register ring fd for faster io_uring_enter (IORING_REGISTER_RING_FDS)
             if self.plan.use_registered_ring_fd:
                 var upd = io_uring_rsrc_update(
-                    ~UInt32(0), 0, UInt64(self.ring_fd)
+                    ~UInt32(0), UInt32(0), UInt64(self.ring_fd)
                 )
+                var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(upd_ptr)
                 var reg_rc = io_uring_register(
                     self.ring_fd,
                     IORING_REGISTER_RING_FDS,
-                    Pointer(to=upd)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
+                    upd_ptr.unsafe_bitcast[NoneType](),
                     1,
                 )
+                _uring_pin_ptr(upd_ptr)
                 if reg_rc == 1:
                     self.registered_ring_idx = Int32(upd.offset)
                 _ = upd
@@ -1799,18 +1849,21 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 napi.busy_poll_to = 50
                 napi.prefer_busy_poll = 1
                 napi.opcode = IORING_NAPI_REGISTER_OP_ADD
+                var napi_ptr = Pointer(to=napi).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(napi_ptr)
                 if (
                     io_uring_register(
                         self.ring_fd,
                         IORING_REGISTER_NAPI,
-                        Pointer(to=napi)
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
-                        .unsafe_bitcast[NoneType](),
+                        napi_ptr.unsafe_bitcast[NoneType](),
                         1,
                     )
                     == 0
                 ):
                     self._napi_registered = True
+                _uring_pin_ptr(napi_ptr)
                 _ = napi
 
             # Wakeup eventfd for inbound cross-thread DoorbellHandle via IORING_OP_POLL_ADD
@@ -1976,19 +2029,24 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     self.ring_fd, IORING_UNREGISTER_FILES, None, 0
                 )
                 self._fixed_files_registered = False
-            var reg = io_uring_rsrc_register()
-            reg.nr = UInt32(cap)
-            reg.flags = IORING_RSRC_REGISTER_SPARSE
-            reg.data = 0
-            reg.tags = 0
+            var reg = io_uring_rsrc_register(
+                UInt32(cap),
+                IORING_RSRC_REGISTER_SPARSE,
+                UInt64(0),
+                UInt64(0),
+                UInt64(0),
+            )
+            var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(reg_ptr)
             var rc = io_uring_register(
                 self.ring_fd,
                 IORING_REGISTER_FILES2,
-                Pointer(to=reg)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-                .unsafe_bitcast[NoneType](),
+                reg_ptr.unsafe_bitcast[NoneType](),
                 UInt32(size_of[io_uring_rsrc_register]()),
             )
+            _uring_pin_ptr(reg_ptr)
             _ = reg
             if rc < 0:
                 return IoError.from_errno(errno_val())
@@ -2016,18 +2074,30 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 comptime if CompilationTarget.is_linux():
                     if self.ring_fd >= 0:
                         var fd_val = raw_fd
-                        var upd = io_uring_rsrc_update2()
-                        upd.offset = UInt32(idx)
-                        upd.data = UInt64(Int(Pointer(to=fd_val)))
-                        upd.nr = 1
+                        var fd_ptr = Pointer(to=fd_val).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                        var upd = io_uring_rsrc_update2(
+                            UInt32(idx),
+                            UInt32(0),
+                            UInt64(Int(fd_ptr)),
+                            UInt64(0),
+                            UInt32(1),
+                            UInt32(0),
+                        )
+                        var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                        _uring_pin_ptr(fd_ptr)
+                        _uring_pin_ptr(upd_ptr)
                         var rc = io_uring_register(
                             self.ring_fd,
                             IORING_REGISTER_FILES_UPDATE2,
-                            Pointer(to=upd)
-                            .unsafe_origin_cast[MutUntrackedOrigin]()
-                            .unsafe_bitcast[NoneType](),
+                            upd_ptr.unsafe_bitcast[NoneType](),
                             UInt32(size_of[io_uring_rsrc_update2]()),
                         )
+                        _uring_pin_ptr(upd_ptr)
+                        _uring_pin_ptr(fd_ptr)
                         _ = upd
                         _ = fd_val
                         if rc < 0:
@@ -2056,18 +2126,30 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 comptime if CompilationTarget.is_linux():
                     if self._fixed_files_registered and self.ring_fd >= 0:
                         var empty_fd: Int32 = -1
-                        var upd = io_uring_rsrc_update2()
-                        upd.offset = UInt32(idx)
-                        upd.data = UInt64(Int(Pointer(to=empty_fd)))
-                        upd.nr = 1
+                        var empty_ptr = Pointer(to=empty_fd).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                        var upd = io_uring_rsrc_update2(
+                            UInt32(idx),
+                            UInt32(0),
+                            UInt64(Int(empty_ptr)),
+                            UInt64(0),
+                            UInt32(1),
+                            UInt32(0),
+                        )
+                        var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                        _uring_pin_ptr(empty_ptr)
+                        _uring_pin_ptr(upd_ptr)
                         _ = io_uring_register(
                             self.ring_fd,
                             IORING_REGISTER_FILES_UPDATE2,
-                            Pointer(to=upd)
-                            .unsafe_origin_cast[MutUntrackedOrigin]()
-                            .unsafe_bitcast[NoneType](),
+                            upd_ptr.unsafe_bitcast[NoneType](),
                             UInt32(size_of[io_uring_rsrc_update2]()),
                         )
+                        _uring_pin_ptr(upd_ptr)
+                        _uring_pin_ptr(empty_ptr)
                         _ = upd
                         _ = empty_fd
             self._fixed_file_slots[idx] = -1
@@ -2812,18 +2894,29 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         comptime if CompilationTarget.is_linux():
             if self.ring_fd < 0:
                 return IoError.BADF
-            var reg = io_uring_zcrx_ifq_reg()
-            reg.if_idx = if_idx
-            reg.if_rxq = if_rxq
-            reg.rq_entries = rq_entries
+            var reg = io_uring_zcrx_ifq_reg(
+                if_idx,
+                if_rxq,
+                rq_entries,
+                UInt32(0),
+                UInt64(0),
+                UInt64(0),
+                io_uring_zcrx_offsets(0, 0, 0, 0),
+                UInt32(0),
+                UInt32(0),
+            )
+            var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _uring_pin_ptr(reg_ptr)
             var rc = io_uring_register(
                 self.ring_fd,
                 IORING_REGISTER_ZCRX_IFQ,
-                Pointer(to=reg)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-                .unsafe_bitcast[NoneType](),
+                reg_ptr.unsafe_bitcast[NoneType](),
                 1,
             )
+            _uring_pin_ptr(reg_ptr)
+            _ = reg
             if rc < 0:
                 return IoError.from_errno(errno_val())
             self._zcrx_registered = True
@@ -3029,6 +3122,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 total += n
                 if n < chunk_cap:
                     break
+            _uring_pin_ptr(
+                Pointer(to=batch).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
             return total
         else:
             return 0
@@ -3097,19 +3193,31 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     Int64(tmo_ns // 1_000_000_000),
                     Int64(tmo_ns % 1_000_000_000),
                 )
-                var arg = io_uring_getevents_arg()
-                arg.ts = UInt64(Int(Pointer(to=ts)))
+                var ts_ptr = Pointer(to=ts).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var arg = io_uring_getevents_arg(
+                    UInt64(0),
+                    UInt32(0),
+                    UInt32(0),
+                    UInt64(Int(ts_ptr)),
+                )
+                var arg_ptr = Pointer(to=arg).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
                 enter_flags |= IORING_ENTER_EXT_ARG
+                _uring_pin_ptr(ts_ptr)
+                _uring_pin_ptr(arg_ptr)
                 _ = io_uring_enter(
                     enter_fd,
                     to_submit,
                     1,
                     enter_flags,
-                    Pointer(to=arg)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
+                    arg_ptr.unsafe_bitcast[NoneType](),
                     size_of[io_uring_getevents_arg](),
                 )
+                _uring_pin_ptr(arg_ptr)
+                _uring_pin_ptr(ts_ptr)
                 _ = arg
                 _ = ts
             else:
@@ -3125,7 +3233,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         return self._poll_and_wait_impl(timeout_ns, worker, arm_doorbell=True)
 
     def _submit_cancel_any_and_drain(mut self) -> Int:
-        """Submits `IORING_ASYNC_CANCEL_ANY` and drains remaining CQEs on shutdown.
+        """Submits `IORING_ASYNC_CANCEL_ANY` and drains remaining CQEs on teardown.
+
+        During `shutdown_cleanup` / `__deinit__` (including unwind after an
+        exception), stack-pinned user `IntrusiveOpHeader`s declared after the
+        proactor may already be destroyed by LIFO teardown. Draining raw CQEs
+        directly without dereferencing `user_data` avoids any teardown UAF.
         """
         comptime if CompilationTarget.is_linux():
             if self.ring_fd < 0:
@@ -3136,25 +3249,93 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 sqe[].user_data = URING_CANCEL_ANY_USER_DATA
                 _ = self.flush_sq()
 
-            var now_val: UInt64 = 0
-            var dummy_worker = WorkerHandle.standalone(
-                Pointer(to=now_val).unsafe_origin_cast[MutUntrackedOrigin]()
+            guard case .some(cq_ref) = self._cq_ring_ptr else:
+                return 0
+            var cq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                unsafe_from_address=Int(cq_ref)
             )
+            var cqe_stride = self._cqe_stride
+            var cq_mask = self._cq_mask
+            var cqes_base = UInt(Int(cq_ptr)) + UInt(self._cq_cqes_off)
+
             var drained = 0
             var rounds = 0
             while self._inflight_ops > 0 and rounds < 64:
-                var n = self._poll_and_wait_impl(
-                    Optional(UInt64(1_000_000)),
-                    dummy_worker,
-                    arm_doorbell=False,
-                )
-                drained += n
+                var head = self._atomic_u32(cq_ptr, self._cq_head_off)[].load[
+                    ordering=Ordering.relaxed
+                ]()
+                var tail = self._atomic_u32(cq_ptr, self._cq_tail_off)[].load[
+                    ordering=Ordering.acquire
+                ]()
+                var got = 0
+                while head != tail:
+                    var idx = head & cq_mask
+                    var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
+                    var cqe = MutPointer[io_uring_cqe, MutUntrackedOrigin](
+                        unsafe_from_address=cqe_addr
+                    )[]
+                    head += 1
+                    got += 1
+                    var ud = cqe.user_data
+                    if (
+                        (ud & CANCEL_TAG_BIT) == 0
+                        and ud != 0
+                        and ud < URING_CANCEL_ANY_USER_DATA
+                    ):
+                        if (
+                            cqe.flags & IORING_CQE_F_MORE
+                        ) == 0 and self._inflight_ops > 0:
+                            self._inflight_ops -= 1
+                if got > 0:
+                    self._atomic_u32(cq_ptr, self._cq_head_off)[].store[
+                        ordering=Ordering.release
+                    ](head)
+                    drained += got
+                    if self._inflight_ops <= 0:
+                        break
+                    continue
+
                 rounds += 1
-                if n == 0:
+                var enter_fd = (
+                    self.registered_ring_idx if self.registered_ring_idx
+                    >= 0 else self.ring_fd
+                )
+                var enter_flags: UInt32 = (
+                    IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG
+                )
+                if self.registered_ring_idx >= 0:
+                    enter_flags |= IORING_ENTER_REGISTERED_RING
+                var ts = timespec_t(Int64(0), Int64(1_000_000))
+                var ts_ptr = Pointer(to=ts).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var arg = io_uring_getevents_arg(
+                    UInt64(0),
+                    UInt32(0),
+                    UInt32(0),
+                    UInt64(Int(ts_ptr)),
+                )
+                var arg_ptr = Pointer(to=arg).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                _uring_pin_ptr(ts_ptr)
+                _uring_pin_ptr(arg_ptr)
+                var rc = io_uring_enter(
+                    enter_fd,
+                    0,
+                    1,
+                    enter_flags,
+                    arg_ptr.unsafe_bitcast[NoneType](),
+                    size_of[io_uring_getevents_arg](),
+                )
+                _uring_pin_ptr(arg_ptr)
+                _uring_pin_ptr(ts_ptr)
+                _ = arg
+                _ = ts
+                if rc < 0:
                     var err = IoError.from_errno(errno_val())
                     if err == IoError.EXIST or err == IoError.BADF:
                         break
-            _ = now_val
             return drained
         else:
             return 0

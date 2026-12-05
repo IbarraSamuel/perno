@@ -13,7 +13,7 @@ from std.memory import (
 )
 from std.os import remove
 from std.os.path import exists
-from std.sys import CompilationTarget, align_of, size_of
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import sleep
 
@@ -1501,6 +1501,15 @@ def test_io_uring_p0_fixes_synthetic() raises:
     _ = now_ns
 
 
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` before async/thread completion.
+    """
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
 def _linux_uring_available() raises -> Bool:
     """Probes whether live `io_uring_setup` is allowed on this Linux kernel (False under seccomp EPERM).
     """
@@ -1526,7 +1535,14 @@ def _uring_doorbell_waker_thread(
     arg: MutOpaquePointer[MutUntrackedOrigin],
 ) -> MutOpaquePointer[MutUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_UringDoorbellThreadArg]()
-    sleep(0.01)
+    var waited = 0
+    while (
+        a[].doorbell.park_state[].load[ordering=.acquire]() != PARK_PARKED
+        and waited < 500
+    ):
+        sleep(0.001)
+        waited += 1
+    sleep(0.005)
     a[].doorbell.ring_if_parked()
     return arg
 
@@ -1601,6 +1617,8 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
             cli_grp^.wait_all_raising(io)
             _ = stop_src.request_stop(io.worker())
             srv_grp^.wait_all_raising(io)
+            _pin_stack(stop_src)
+            assert_true(stop_src.stop_requested())
 
         var path = String("/tmp/perno_uring_policy_fs_test.dat")
         var file_bytes: Int
@@ -1649,6 +1667,8 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
         Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
     )
     var arg = _UringDoorbellThreadArg(db.copy())
+    _pin_stack(park_state)
+    _pin_stack(arg)
     var clock = CalibratedClock()
     var t0 = clock.now_ns()
     var th = Thread.spawn(
@@ -1662,11 +1682,18 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
     var wh = WorkerHandle.standalone(
         Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
     )
-    park_state.store[ordering=.release](PARK_PARKED)
-    fence[ordering=.sequential]()
-    var n = proactor.poll_and_wait(Optional(UInt64(2_000_000_000)), wh)
-    park_state.store[ordering=.relaxed](PARK_RUNNING)
-    _ = th.join()
+    var n: Int
+    try:
+        park_state.store[ordering=.release](PARK_PARKED)
+        fence[ordering=.sequential]()
+        n = proactor.poll_and_wait(Optional(UInt64(2_000_000_000)), wh)
+        park_state.store[ordering=.relaxed](PARK_RUNNING)
+    finally:
+        _ = th.join()
+        _pin_stack(park_state)
+        _pin_stack(arg)
+        _pin_stack(now_ns)
+        _pin_stack(proactor)
     var elapsed_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
     assert_true(n >= 1, "doorbell poll_and_wait must wake on eventfd write")
     assert_true(proactor.doorbell_wake_events >= 1)
@@ -1674,8 +1701,6 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
         elapsed_ms < 500.0,
         String(t"doorbell wake took too long: {elapsed_ms} ms"),
     )
-    _ = arg
-    _ = now_ns
 
     # 2. Multi-shard Runtime[IoUringProactor] compute + run_fiber TCP echo
     var computed: Int
@@ -1755,6 +1780,8 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
     )
     var cl_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_epoll_record_cb)
     var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_stack(cl_hdr)
+    _pin_stack(now_ns)
     proactor.submit_close(cl_ptr, Int32(raw_fd), wh)
     assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), Int32(-1))
     _ = proactor.flush_sq()
@@ -1762,13 +1789,16 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
     while cl_hdr.state != OpStateCode.DONE and rounds < 32:
         _ = proactor.poll_and_wait(Optional(UInt64(10_000_000)), wh)
         rounds += 1
+    _pin_stack(cl_hdr)
+    _pin_stack(now_ns)
     assert_equal(cl_hdr.state, OpStateCode.DONE)
     assert_equal(cl_hdr.res, Int32(0))
     # OS FD must actually be closed (no OS-FD leak)
     assert_equal(close(raw_fd), c_int(-1))
     assert_true(proactor.verify_zero_leaks())
-    _ = cl_hdr.state
-    _ = now_ns
+    proactor.shutdown_cleanup()
+    _pin_stack(cl_hdr)
+    _pin_stack(now_ns)
 
 
 def main() raises:
