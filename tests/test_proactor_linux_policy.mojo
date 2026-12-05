@@ -136,6 +136,15 @@ from perno.sys.linux_uring import (
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / `__deinit__` before raw-pointer or async uses complete.
+    """
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
 struct _TestBuf[T: AnyType](Deinitable):
     var _alloc: Allocation[Self.T]
 
@@ -148,6 +157,12 @@ struct _TestBuf[T: AnyType](Deinitable):
             .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
+
+    @inline(.always)
+    def keep_alive(mut self):
+        """Prevents Mojo ASAP destruction from freeing `_alloc` while untracked `ptr()` is still in use.
+        """
+        _pin_stack(self._alloc)
 
     def __deinit__(deinit self):
         dealloc(self._alloc^)
@@ -528,8 +543,9 @@ def test_io_uring_pbuf_ring_inc_uaf_refcount_guard() raises:
     wrap_pool.mark_kernel_done(UInt16(0))
     assert_false(wrap_pool.in_kernel_ring[0])
     assert_equal(wrap_pool.recycled_count(), 0)
-    _ = hdr.state
-    _ = now_ns
+    _pin_stack(hdr)
+    _pin_stack(hits)
+    _pin_stack(now_ns)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -710,9 +726,10 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     proactor.submit_cancel(raw_hp)
     assert_equal(raw_hp[].state, OpStateCode.DONE)
 
-    _ = cb_hits
-    _ = raw_hdr.state
-    _ = now_ns
+    buf.keep_alive()
+    _pin_stack(cb_hits)
+    _pin_stack(raw_hdr)
+    _pin_stack(now_ns)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -831,7 +848,7 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     init_hdr.state = OpStateCode.DONE
     uring.submit_cancel(init_ptr)
     assert_equal(init_hdr.state, OpStateCode.DONE)
-    _ = init_hdr
+    _pin_stack(init_hdr)
 
     # 2. BL-36: EpollProactor._apply_arm_mask must not double-count unchanged arms
     var ep = EpollProactor(ProactorConfig())
@@ -1065,8 +1082,14 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
         ls2_len, 16, "slice must clamp to buf_size - offset (64 - 48 = 16)"
     )
     assert_true(p_small.verify_zero_leaks())
-    _ = hits
-    _ = now_ns
+    _pin_stack(h1)
+    _pin_stack(h2)
+    _pin_stack(h3)
+    _pin_stack(h4)
+    _pin_stack(hs1)
+    _pin_stack(hs2)
+    _pin_stack(hits)
+    _pin_stack(now_ns)
 
 
 def test_r2_edge_16_empty_cqe_buf_more_no_premature_recycle() raises:
@@ -1120,9 +1143,9 @@ def test_r2_edge_16_empty_cqe_buf_more_no_premature_recycle() raises:
     _ = proactor.process_cqe(UInt64(Int(p_empty)), Int32(0), f_empty_final, wh)
     assert_true(proactor.pbuf_pool.in_kernel_ring[0])
     assert_true(proactor.verify_zero_leaks())
-    _ = h_empty.state
-    _ = hits
-    _ = now_ns
+    _pin_stack(h_empty)
+    _pin_stack(hits)
+    _pin_stack(now_ns)
 
 
 def _r2_make_epoll_ev(events: UInt32, data: UInt64) -> epoll_event:
@@ -1391,6 +1414,15 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
         "second recv after EPOLLRDHUP drain must immediately return 0 EOF",
     )
 
+    # Keep heap buffers & stack headers pinned past all raw-pointer / kernel uses
+    buf.keep_alive()
+    rx.keep_alive()
+    _pin_stack(ep)
+    _pin_stack(ctx)
+    _pin_stack(r1)
+    _pin_stack(r2)
+    _pin_stack(now_ns)
+
     # Clean up all open sockets
     _ = close(c_int(ctx.reused_fd))
     _ = close(c_int(pair_a[0]))
@@ -1400,10 +1432,6 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     _ = close(c_int(pair_b[2]))
     _ = close(c_int(pair_c[0]))
     _ = close(c_int(sfd_c))
-    _ = ctx
-    _ = r1
-    _ = r2
-    _ = now_ns
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1493,21 +1521,13 @@ def test_io_uring_p0_fixes_synthetic() raises:
     var shard = CoreShard[IoUringProactor](shard_id=UInt16(0))
     assert_true(shard.proactor_ref()._auto_init_shard)
     assert_true(proactor.verify_zero_leaks())
-    _ = h_recv.state
-    _ = h_send.state
-    _ = h_fr.state
-    _ = h_fw.state
-    _ = hits
-    _ = now_ns
-
-
-@inline(.always)
-def _pin_stack[T: AnyType](mut val: T):
-    """Compiler barrier preventing Mojo ASAP `lifetime.end` before async/thread completion.
-    """
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+    buf.keep_alive()
+    _pin_stack(h_recv)
+    _pin_stack(h_send)
+    _pin_stack(h_fr)
+    _pin_stack(h_fw)
+    _pin_stack(hits)
+    _pin_stack(now_ns)
 
 
 def _linux_uring_available() raises -> Bool:

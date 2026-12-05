@@ -230,12 +230,20 @@ jobs:
                 timeout -k 10 60 pixi run mojo build -debug-level=line-tables "${dbg_cmd[@]}" -o /tmp/perno_crash_dbg >"$dbg_log" 2>&1
                 build_rc=$?
                 if [ "$build_rc" -eq 0 ]; then
+                  sym="$(pixi run sh -c 'command -v llvm-symbolizer || true' 2>/dev/null | tail -n 1 || true)"
+                  if [ -z "$sym" ] || [ ! -x "$sym" ]; then
+                    sym="$(command -v llvm-symbolizer || command -v llvm-symbolizer-18 || command -v llvm-symbolizer-19 || command -v llvm-symbolizer-20 || true)"
+                  fi
+                  if [ -n "$sym" ] && [ -x "$sym" ]; then
+                    export LLVM_SYMBOLIZER_PATH="$sym"
+                  fi
                   if command -v stdbuf >/dev/null 2>&1; then
                     timeout -k 10 60 stdbuf -oL -eL /tmp/perno_crash_dbg >>"$dbg_log" 2>&1
                   else
                     timeout -k 10 60 /tmp/perno_crash_dbg >>"$dbg_log" 2>&1
                   fi
                   dbg_rc=$?
+                  unset LLVM_SYMBOLIZER_PATH
                   if [ "$dbg_rc" -ge 128 ] && ! grep -q '\.mojo:' "$dbg_log" && command -v gdb >/dev/null 2>&1; then
                     printf '\n--- gdb backtrace (exit %s) ---\n' "$dbg_rc" >>"$dbg_log"
                     timeout -k 10 30 gdb -batch \
