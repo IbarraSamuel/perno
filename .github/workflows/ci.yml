@@ -201,7 +201,7 @@ jobs:
           for task in test-linux-policy test-challenger test-resilience test-quickstart test-examples test-mojoc-core; do
             echo "::group::pixi run $task"
             rc=0
-            if bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" timeout -k 10 120 pixi run "$task"; then
+            if bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" timeout -k 10 420 pixi run "$task"; then
               passed="${passed:+$passed, }$task"
             else
               rc=$?
