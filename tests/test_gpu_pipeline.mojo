@@ -1,0 +1,1144 @@
+"""Comprehensive Test Suite for Fused GPU Pipelines (`perno_gpu.pipeline`) & LD-6 Isolation."""
+
+from std.atomic import Atomic, Ordering
+from std.builtin.device_passable import DevicePassable
+from std.collections import List
+from std.ffi import OwnedDLHandle
+from std.math import abs, exp
+from std.memory import (
+    ImmPointer,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+)
+from std.os.path import exists
+from std.subprocess import run
+from std.sys import CompilationTarget, inlined_assembly
+from std.testing import (
+    TestSuite,
+    assert_almost_equal,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
+
+from perno.core.combinators import Then, WithStopToken, WithTimeout
+from perno.core.duration import Duration
+from perno.core.error import IoError
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    WorkerHandle,
+)
+from perno.core.stop import StopSource
+from perno.io.tcp import RecvSender, SendSender
+from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor.sim import SimProactor
+from perno.sched.worker import CoreShard
+from perno.sys.arch import cpu_relax
+
+from perno_gpu import (
+    DEFAULT_GPU_BLOCK_DIM,
+    DEFAULT_GPU_MAX_OPS,
+    MAX_KERNEL_ABI_VERSION,
+    PERNO_GPU_ENABLE_MAX_DEVICE,
+    FusedGpuStage,
+    GpuBackendKind,
+    GpuCompletionBridge,
+    GpuDispatchDesc,
+    GpuDispatchReceipt,
+    GpuOpEntry,
+    GpuOpKind,
+    GpuOpTable,
+    GpuPipelineExecutor,
+    MaxCompletionFlag,
+    MaxGpuDispatchHooks,
+    MaxGpuEventPoller,
+    MaxHostBuffer,
+    MaxPinnedIoBuffer,
+    gpu_abs,
+    gpu_accelerator_available,
+    gpu_bias,
+    gpu_clamp,
+    gpu_identity,
+    gpu_leaky_relu,
+    gpu_linear,
+    gpu_max_scalar,
+    gpu_min_scalar,
+    gpu_neg,
+    gpu_relu,
+    gpu_scale,
+    gpu_sigmoid,
+    gpu_silu,
+    gpu_square,
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# Helpers & Optional Alloc Spy Binding
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
+
+
+# ===-----------------------------------------------------------------------===#
+# 1. `GpuOpEntry` / `GpuOpTable` `DevicePassable` & All Elementwise Ops
+# ===-----------------------------------------------------------------------===#
+
+
+def test_op_table_device_passable_and_all_ops() raises:
+    comptime assert conforms_to(GpuOpEntry[DType.float32], DevicePassable)
+    comptime assert conforms_to(GpuOpTable[DType.float32, 16], DevicePassable)
+    comptime assert conforms_to(
+        FusedGpuStage[DType.float32, 16], DevicePassable
+    )
+    comptime assert conforms_to(GpuOpTable[DType.float64, 8], DevicePassable)
+    comptime assert conforms_to(GpuOpTable[DType.int32, 8], DevicePassable)
+
+    # Scalar & SIMD evaluation of every opcode on Float32
+    var e_nop = GpuOpEntry[DType.float32].nop()
+    var e_scale = GpuOpEntry[DType.float32].scale(2.5)
+    var e_bias = GpuOpEntry[DType.float32].bias(-1.5)
+    var e_lin = GpuOpEntry[DType.float32].linear(3.0, 2.0)
+    var e_clamp = GpuOpEntry[DType.float32].clamp(-1.0, 4.0)
+    var e_relu = GpuOpEntry[DType.float32].relu()
+    var e_lrelu = GpuOpEntry[DType.float32].leaky_relu(0.1)
+    var e_abs = GpuOpEntry[DType.float32].abs()
+    var e_neg = GpuOpEntry[DType.float32].neg()
+    var e_sq = GpuOpEntry[DType.float32].square()
+    var e_min = GpuOpEntry[DType.float32].min_scalar(5.0)
+    var e_max = GpuOpEntry[DType.float32].max_scalar(-2.0)
+    var e_sig = GpuOpEntry[DType.float32].sigmoid()
+    var e_silu = GpuOpEntry[DType.float32].silu()
+
+    var v = SIMD[DType.float32, 4](-4.0, -0.5, 0.0, 3.0)
+    assert_equal(e_nop.eval_simd(v), v)
+    assert_equal(e_scale.eval_simd(v), v * 2.5)
+    assert_equal(e_bias.eval_simd(v), v - 1.5)
+    assert_equal(e_lin.eval_simd(v), v * 3.0 + 2.0)
+    assert_equal(
+        e_clamp.eval_simd(v), SIMD[DType.float32, 4](-1.0, -0.5, 0.0, 3.0)
+    )
+    assert_equal(
+        e_relu.eval_simd(v), SIMD[DType.float32, 4](0.0, 0.0, 0.0, 3.0)
+    )
+    assert_almost_equal(Float64(e_lrelu.eval_simd(v)[0]), -0.4, atol=1e-5)
+    assert_almost_equal(Float64(e_lrelu.eval_simd(v)[3]), 3.0, atol=1e-5)
+    assert_equal(e_abs.eval_simd(v), SIMD[DType.float32, 4](4.0, 0.5, 0.0, 3.0))
+    assert_equal(
+        e_neg.eval_simd(v), SIMD[DType.float32, 4](4.0, 0.5, 0.0, -3.0)
+    )
+    assert_equal(
+        e_sq.eval_simd(v), SIMD[DType.float32, 4](16.0, 0.25, 0.0, 9.0)
+    )
+    assert_equal(
+        e_min.eval_simd(SIMD[DType.float32, 4](-1.0, 5.0, 7.0, 2.0)),
+        SIMD[DType.float32, 4](-1.0, 5.0, 5.0, 2.0),
+    )
+    assert_equal(
+        e_max.eval_simd(SIMD[DType.float32, 4](-5.0, -2.0, 0.0, 3.0)),
+        SIMD[DType.float32, 4](-2.0, -2.0, 0.0, 3.0),
+    )
+
+    var sig_out = e_sig.eval_simd(SIMD[DType.float32, 4](0.0, 1.0, -1.0, 2.0))
+    assert_almost_equal(Float64(sig_out[0]), 0.5, atol=1e-6)
+    assert_almost_equal(
+        Float64(sig_out[1]), 1.0 / (1.0 + exp(Float64(-1.0))), atol=1e-5
+    )
+    var silu_out = e_silu.eval_simd(SIMD[DType.float32, 4](0.0, 2.0, -2.0, 1.0))
+    assert_almost_equal(Float64(silu_out[0]), 0.0, atol=1e-6)
+    assert_almost_equal(
+        Float64(silu_out[1]), 2.0 / (1.0 + exp(Float64(-2.0))), atol=1e-5
+    )
+
+    # Verify Int32 & Float64 dtypes and device-kernel `eval_element_at`
+    var i_stage = (
+        gpu_scale[DType.int32](3)
+        | gpu_bias[DType.int32](-5)
+        | gpu_abs[DType.int32]()
+        | gpu_clamp[DType.int32](0, 10)
+    )
+    assert_equal(i_stage.op_count(), 4)
+    var i_src = MaxHostBuffer[DType.int32](5)
+    var i_dst = MaxHostBuffer[DType.int32](5)
+    i_src[0] = -2  # -6 - 5 = -11 -> abs 11 -> clamp 10
+    i_src[1] = 0  # 0 - 5 = -5 -> abs 5 -> clamp 5
+    i_src[2] = 2  # 6 - 5 = 1 -> abs 1 -> clamp 1
+    i_src[3] = 5  # 15 - 5 = 10 -> abs 10 -> clamp 10
+    i_src[4] = 8  # 24 - 5 = 19 -> abs 19 -> clamp 10
+
+    var i_src_p = (
+        i_src.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    for tid in range(8):
+        # Deliberately test tid >= n bounds guard
+        i_stage.table().eval_element_at(i_src_p, i_dst.unsafe_ptr(), tid, 5)
+    assert_equal(i_dst[0], Int32(10))
+    assert_equal(i_dst[1], Int32(5))
+    assert_equal(i_dst[2], Int32(1))
+    assert_equal(i_dst[3], Int32(10))
+    assert_equal(i_dst[4], Int32(10))
+
+    var d_stage = (
+        gpu_linear[DType.float64](0.5, 1.25) | gpu_square[DType.float64]()
+    )
+    assert_almost_equal(d_stage.eval_scalar(3.5), 9.0, atol=1e-12)
+
+    # Writable formatting sanity
+    var s = String(i_stage)
+    assert_true("SCALE(3)" in s)
+    assert_true("CLAMP(0, 10)" in s)
+    _ = i_src^
+    _ = i_dst^
+
+
+# ===-----------------------------------------------------------------------===#
+# 2. `FusedGpuStage` `|` Composition, Comptime Build, Overflow & `.optimize()`
+# ===-----------------------------------------------------------------------===#
+
+
+def test_fused_gpu_stage_pipe_composition_comptime_and_optimize() raises:
+    # Comptime fused stage construction (0 runtime init overhead)
+    comptime CT_STAGE = (
+        gpu_scale[DType.float32](2.0)
+        | gpu_bias[DType.float32](1.0)
+        | gpu_relu[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 10.0)
+    )
+    comptime assert CT_STAGE.op_count() == 4
+    comptime assert CT_STAGE.eval_scalar(-2.0) == Float32(0.0)
+    comptime assert CT_STAGE.eval_scalar(2.0) == Float32(5.0)
+    comptime assert CT_STAGE.eval_scalar(8.0) == Float32(10.0)
+    var ct_stage = materialize[CT_STAGE]()
+    assert_almost_equal(Float64(ct_stage.eval_scalar(-2.0)), 0.0, atol=1e-6)
+    assert_almost_equal(Float64(ct_stage.eval_scalar(2.0)), 5.0, atol=1e-6)
+    assert_almost_equal(Float64(ct_stage.eval_scalar(8.0)), 10.0, atol=1e-6)
+
+    # Fluent builder + raw GpuOpEntry `|` composition
+    var fluent = gpu_identity[DType.float32]().then_scale(2.0).then_bias(
+        1.0
+    ).then_relu() | GpuOpEntry[DType.float32].clamp(0.0, 10.0)
+    assert_equal(fluent, ct_stage)
+
+    # Overflow protection via `try_fuse` on small MAX_OPS=3
+    var s3 = (
+        gpu_scale[DType.float32, 3](2.0)
+        | gpu_bias[DType.float32, 3](1.0)
+        | gpu_relu[DType.float32, 3]()
+    )
+    assert_equal(s3.op_count(), 3)
+    with assert_raises():
+        _ = s3.try_fuse(gpu_neg[DType.float32, 3]())
+
+    # Algebraic affine folding via `.optimize()`
+    var unopt = (
+        FusedGpuStage[DType.float32](GpuOpEntry[DType.float32].nop())
+        | gpu_scale[DType.float32](2.0)
+        | gpu_scale[DType.float32](3.0)
+        | gpu_bias[DType.float32](1.0)
+        | gpu_bias[DType.float32](4.0)
+        | gpu_relu[DType.float32]()
+        | gpu_linear[DType.float32](0.5, 2.0)
+        | gpu_scale[DType.float32](4.0)
+    )
+    assert_equal(unopt.op_count(), 8)
+    var opt = unopt.optimize()
+    # Folded: LINEAR(6.0, 5.0) | RELU | LINEAR(2.0, 8.0) -> 3 ops
+    assert_equal(opt.op_count(), 3)
+    assert_equal(opt.table()[0].kind, GpuOpKind.LINEAR)
+    assert_equal(opt.table()[1].kind, GpuOpKind.RELU)
+    assert_equal(opt.table()[2].kind, GpuOpKind.LINEAR)
+
+    var samples: List[Float32] = [-5.0, -1.0, -0.5, 0.0, 1.5, 4.25]
+    for i in range(len(samples)):
+        var x = samples[i]
+        assert_almost_equal(
+            Float64(opt.eval_scalar(x)),
+            Float64(unopt.eval_scalar(x)),
+            atol=1e-5,
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# 3. Single-Dispatch Fusion Over 4096B DMA `MaxHostBuffer`s & Odd Lengths
+# ===-----------------------------------------------------------------------===#
+
+
+def test_single_dispatch_4096b_dma_buffers_odd_lengths_and_zero_alloc() raises:
+    var stage = (
+        gpu_scale[DType.float32](1.5)
+        | gpu_bias[DType.float32](-2.0)
+        | gpu_leaky_relu[DType.float32](0.25)
+        | gpu_square[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 50.0)
+    )
+    assert_equal(stage.op_count(), 5)
+
+    var lengths: List[Int] = [0, 1, 3, 7, 15, 16, 17, 63, 64, 65, 1023, 4097]
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_INLINE
+    )
+    var expected_dispatches = 0
+    var expected_elems = 0
+
+    var dl = OwnedDLHandle()
+    var spy = dl.check_symbol("perno_alloc_spy_count") and dl.check_symbol(
+        "perno_alloc_spy_reset"
+    )
+
+    for li in range(len(lengths)):
+        var n = lengths[li]
+        var src = MaxHostBuffer[DType.float32](n)
+        var dst = MaxHostBuffer[DType.float32](n)
+        var inplace = MaxHostBuffer[DType.float32](n)
+
+        # Verify 4096B DMA alignment on every host buffer
+        assert_equal(UInt(Int(src.unsafe_ptr())) & UInt(4095), UInt(0))
+        assert_equal(UInt(Int(dst.unsafe_ptr())) & UInt(4095), UInt(0))
+
+        for i in range(n):
+            var v = Float32(i % 29) - 10.0
+            src[i] = v
+            inplace[i] = v
+
+        if spy:
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            reset_fn()
+
+        var receipt = exec.execute_host_buffers(stage, src, dst)
+        stage.apply_host_buffer_in_place(inplace)
+
+        if spy:
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            assert_equal(
+                count_fn(),
+                UInt64(0),
+                "fused host-DMA dispatch must perform 0 heap allocations",
+            )
+
+        expected_dispatches += 1
+        expected_elems += n
+        assert_equal(receipt.elem_count, n)
+        assert_equal(receipt.ops_fused, 5)
+        assert_equal(receipt.dispatch_count, 1)
+        assert_equal(receipt.backend, GpuBackendKind.HOST_DMA_INLINE)
+
+        for i in range(n):
+            var ref_val = stage.eval_scalar(src[i])
+            assert_almost_equal(Float64(dst[i]), Float64(ref_val), atol=1e-5)
+            assert_almost_equal(
+                Float64(inplace[i]), Float64(ref_val), atol=1e-5
+            )
+
+        _ = src^
+        _ = dst^
+        _ = inplace^
+
+    var st = exec.stats()
+    assert_equal(st.total_dispatches, expected_dispatches)
+    assert_equal(st.total_ops_fused, expected_dispatches * 5)
+    assert_equal(st.total_elements, expected_elems)
+    assert_equal(st.max_chain_len, 5)
+    assert_equal(st.blocking_sync_calls, 0)
+
+    # Length mismatch raises cleanly
+    var b4 = MaxHostBuffer[DType.float32](4)
+    var b8 = MaxHostBuffer[DType.float32](8)
+    with assert_raises():
+        _ = exec.execute_host_buffers(stage, b4, b8)
+    _ = b4^
+    _ = b8^
+    _ = exec
+
+
+# ===-----------------------------------------------------------------------===#
+# 4. Deterministic `SimProactor` + `GpuCompletionBridge` Non-Blocking Poll
+# ===-----------------------------------------------------------------------===#
+
+
+struct _PipeDoneLog(Defaultable, not Movable):
+    var done_count: Atomic[Int]
+    var last_tag: Atomic[UInt32]
+
+    def __init__(out self):
+        self.done_count = Atomic[Int](0)
+        self.last_tag = Atomic[UInt32](0)
+
+
+struct _PipeTrackedOp(not Movable):
+    var header: IntrusiveOpHeader
+    var log: MutPointer[_PipeDoneLog, MutUntrackedOrigin]
+    var tag: UInt32
+
+    def __init__(
+        out self,
+        log: MutPointer[_PipeDoneLog, MutUntrackedOrigin],
+        tag: UInt32,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.POLL, _pipe_tracked_cb, tag)
+        self.log = log
+        self.tag = tag
+
+
+def _pipe_tracked_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var self_ptr = op.unsafe_bitcast[_PipeTrackedOp]()
+    op[].res = res
+    op[].flags = flags
+    op[].state = OpStateCode.DONE
+    self_ptr[].log[].last_tag.store[ordering=Ordering.release](self_ptr[].tag)
+    _ = self_ptr[].log[].done_count.fetch_add[ordering=Ordering.release](1)
+
+
+def test_sim_proactor_deferred_nonblocking_poll_via_bridge() raises:
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_DEFERRED
+    )
+
+    var stage1 = gpu_scale[DType.float32](2.0) | gpu_bias[DType.float32](1.0)
+    var stage2 = (
+        gpu_linear[DType.float32](-1.0, 5.0)
+        | gpu_relu[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 4.0)
+    )
+
+    var src1 = MaxHostBuffer[DType.float32](64)
+    var dst1 = MaxHostBuffer[DType.float32](64)
+    var src2 = MaxHostBuffer[DType.float32](64)
+    var dst2 = MaxHostBuffer[DType.float32](64)
+    for i in range(64):
+        src1[i] = Float32(i)
+        src2[i] = Float32(i % 10)
+
+    var log = _PipeDoneLog()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    var op1 = _PipeTrackedOp(log_ptr, UInt32(11))
+    var op2 = _PipeTrackedOp(log_ptr, UInt32(22))
+    var op1_ptr = Pointer(to=op1.header).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var op2_ptr = Pointer(to=op2.header).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    var pending1 = exec.submit_deferred(stage1, src1, dst1, bridge, op1_ptr)
+    var pending2 = exec.submit_deferred(stage2, src2, dst2, bridge, op2_ptr)
+    assert_equal(bridge.pending_count(), 2)
+    assert_false(pending1.is_ready())
+    assert_false(pending2.is_ready())
+
+    # Non-blocking reactor ticks while GPU work is in flight
+    _ = shard.run_one_tick()
+    _ = shard.run_one_tick()
+    assert_equal(log.done_count.load[ordering=Ordering.acquire](), 0)
+    assert_equal(bridge.pending_count(), 2)
+
+    # Complete job 2 out of order; only op2 completes on next Step C poll
+    pending2.complete()
+    assert_true(pending2.is_ready())
+    assert_false(pending1.is_ready())
+    _ = shard.run_one_tick()
+    assert_equal(log.done_count.load[ordering=Ordering.acquire](), 1)
+    assert_equal(log.last_tag.load[ordering=Ordering.acquire](), UInt32(22))
+    assert_equal(bridge.pending_count(), 1)
+    for i in range(64):
+        assert_almost_equal(
+            Float64(dst2[i]), Float64(stage2.eval_scalar(src2[i])), atol=1e-5
+        )
+
+    # Complete job 1; next tick drains bridge cleanly
+    pending1.complete()
+    _ = shard.run_one_tick()
+    assert_equal(log.done_count.load[ordering=Ordering.acquire](), 2)
+    assert_equal(log.last_tag.load[ordering=Ordering.acquire](), UInt32(11))
+    assert_equal(bridge.pending_count(), 0)
+    for i in range(64):
+        assert_almost_equal(
+            Float64(dst1[i]), Float64(stage1.eval_scalar(src1[i])), atol=1e-5
+        )
+
+    var st = exec.stats()
+    assert_equal(st.total_dispatches, 2)
+    assert_equal(st.total_ops_fused, 5)
+    assert_equal(st.blocking_sync_calls, 0)
+
+    _pin_keep_alive(
+        Pointer(to=op1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(
+        Pointer(to=op2)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = pending1^
+    _ = pending2^
+    _ = src1^
+    _ = dst1^
+    _ = src2^
+    _ = dst2^
+    _ = exec
+    _ = bridge^
+    _ = shard
+
+
+# ===-----------------------------------------------------------------------===#
+# 5. Off-Reactor Async Worker + Parked `KqueueProactor` + Layer-0 P2300 Sender
+# ===-----------------------------------------------------------------------===#
+
+
+def _receipt_summary(var r: GpuDispatchReceipt) -> Int:
+    return r.elem_count * 10 + r.ops_fused
+
+
+def test_async_worker_parked_kqueue_shard_and_p2300_sender() raises:
+    comptime N = 4096
+    var stage = (
+        gpu_scale[DType.float32](2.0)
+        | gpu_bias[DType.float32](-3.0)
+        | gpu_relu[DType.float32]()
+        | gpu_linear[DType.float32](0.5, 1.0)
+        | gpu_clamp[DType.float32](0.0, 12.0)
+    )
+
+    var src = MaxHostBuffer[DType.float32](N)
+    var dst = MaxHostBuffer[DType.float32](N)
+    for i in range(N):
+        src[i] = Float32(i % 41) - 10.0
+
+    comptime if CompilationTarget.is_macos():
+        var shard = CoreShard[KqueueProactor](
+            shard_id=UInt16(0), minimal_spin=True
+        )
+        var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+        var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+        var exec = GpuPipelineExecutor[DType.float32](
+            GpuBackendKind.HOST_DMA_ASYNC_WORKER
+        )
+
+        # Direct P2300 Sender execution through CoreShard.block_on (woken via Doorbell + TickPollHook)
+        var receipt = shard.block_on(
+            exec.submit_sender(stage, src, dst, bridge_ptr, ring_doorbell=True)
+        )
+        assert_equal(receipt.elem_count, N)
+        assert_equal(receipt.ops_fused, 5)
+        assert_equal(receipt.dispatch_count, 1)
+        assert_equal(receipt.backend, GpuBackendKind.HOST_DMA_ASYNC_WORKER)
+        assert_equal(bridge.pending_count(), 0)
+        for i in range(N):
+            assert_almost_equal(
+                Float64(dst[i]),
+                Float64(stage.eval_scalar(src[i])),
+                atol=1e-5,
+            )
+
+        # Compose GpuPipelineSender directly into Layer-0 `Then` combinator!
+        var dst2 = MaxHostBuffer[DType.float32](N)
+        var combined_score = shard.block_on(
+            Then(
+                exec.submit_sender(
+                    stage, dst, dst2, bridge_ptr, ring_doorbell=True
+                ),
+                _receipt_summary,
+            )
+        )
+        assert_equal(combined_score, N * 10 + 5)
+        for i in range(N):
+            assert_almost_equal(
+                Float64(dst2[i]),
+                Float64(stage.eval_scalar(dst[i])),
+                atol=1e-5,
+            )
+
+        var st = exec.stats()
+        assert_equal(st.total_dispatches, 2)
+        assert_equal(st.total_ops_fused, 10)
+        assert_equal(st.async_submissions, 2)
+        assert_equal(st.blocking_sync_calls, 0)
+
+        exec.shutdown()
+        _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+        _ = dst2^
+        _ = bridge^
+        _ = shard
+    else:
+        var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+        var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+        var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+        var exec = GpuPipelineExecutor[DType.float32](
+            GpuBackendKind.HOST_DMA_ASYNC_WORKER
+        )
+        var receipt = shard.block_on(
+            exec.submit_sender(stage, src, dst, bridge_ptr, ring_doorbell=True)
+        )
+        assert_equal(receipt.elem_count, N)
+        assert_equal(receipt.ops_fused, 5)
+        for i in range(N):
+            assert_almost_equal(
+                Float64(dst[i]),
+                Float64(stage.eval_scalar(src[i])),
+                atol=1e-5,
+            )
+        exec.shutdown()
+        _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+        _ = bridge^
+        _ = shard
+
+    _ = src^
+    _ = dst^
+
+
+# ===-----------------------------------------------------------------------===#
+# 6. `WithTimeout` & `WithStopToken` Cooperative Cancellation on Pending GPU Op
+# ===-----------------------------------------------------------------------===#
+
+
+def test_p2300_with_timeout_and_stop_token_cancel_gpu_pipeline() raises:
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_DEFERRED
+    )
+    var stage = gpu_scale[DType.float32](3.0) | gpu_relu[DType.float32]()
+    var src = MaxHostBuffer[DType.float32](32)
+    var dst = MaxHostBuffer[DType.float32](32)
+    var deferred_flag = MaxCompletionFlag()
+
+    # Case 1: Deferred GPU submission never signals -> WithTimeout fires over SimProactor virtual clock!
+    var timed_out = False
+    try:
+        _ = shard.block_on(
+            WithTimeout(
+                exec.submit_sender(
+                    stage,
+                    src,
+                    dst,
+                    bridge_ptr,
+                    ring_doorbell=False,
+                    completion_flag=Optional(deferred_flag.copy()),
+                ),
+                Duration.ms(5),
+            )
+        )
+    except:
+        timed_out = True
+
+    assert_true(timed_out, "WithTimeout must cancel stalled deferred GPU op")
+    assert_equal(bridge.pending_count(), 0)
+
+    # Late GPU completion signal after cancellation must be harmless (0 UAF, 0 crash)
+    deferred_flag.signal(UInt64(999))
+    _ = shard.run_one_tick()
+    assert_equal(bridge.pending_count(), 0)
+
+    # Case 2: Pre-stopped StopToken skips dispatch entirely (0 extra dispatches)
+    var dispatches_before = exec.stats().total_dispatches
+    var stop_src = StopSource()
+    var dummy_now: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=dummy_now))
+    _ = stop_src.request_stop(wh)
+
+    var was_stopped = False
+    try:
+        _ = shard.block_on(
+            WithStopToken(
+                exec.submit_sender(stage, src, dst, bridge_ptr),
+                stop_src.token(),
+            )
+        )
+    except:
+        was_stopped = True
+
+    assert_true(was_stopped, "pre-stopped token must cancel before dispatch")
+    assert_equal(exec.stats().total_dispatches, dispatches_before)
+    assert_equal(bridge.pending_count(), 0)
+
+    _pin_keep_alive(
+        Pointer(to=stop_src)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = stop_src
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = deferred_flag^
+    _ = src^
+    _ = dst^
+    _ = exec
+    _ = bridge^
+    _ = shard
+
+
+# ===-----------------------------------------------------------------------===#
+# 7. Guarded `MAX_DEVICE_HOOK` Dispatch Path & Unconfigured Error Handling
+# ===-----------------------------------------------------------------------===#
+
+
+struct _MockMaxStreamDevice(Defaultable, not Movable):
+    """Test double modeling a MAX `DeviceContext`/`DeviceStream` non-blocking enqueue.
+    """
+
+    var launches: Int
+    var last_grid_dim: Int
+    var last_block_dim: Int
+    var last_elem_count: Int
+    var last_ops_fused: Int
+    var last_dma_aligned: Bool
+    var last_abi_version: UInt32
+    var blocking_syncs: Int
+
+    def __init__(out self):
+        self.launches = 0
+        self.last_grid_dim = 0
+        self.last_block_dim = 0
+        self.last_elem_count = 0
+        self.last_ops_fused = 0
+        self.last_dma_aligned = False
+        self.last_abi_version = 0
+        self.blocking_syncs = 0
+
+
+def _mock_max_stream_dispatch_f32(
+    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    desc: ImmPointer[
+        GpuDispatchDesc[DType.float32, DEFAULT_GPU_MAX_OPS], ImmUntrackedOrigin
+    ],
+) -> Int32:
+    """Simulates a MAX GPU 1D kernel grid launch using `GpuOpTable.eval_element_at`.
+
+    Strictly non-blocking: records launch metadata, evaluates the fused kernel
+    body for each `(block_idx * block_dim + thread_idx)`, and signals
+    `desc[].completion_flag.signal(desc[].target_signal)` without ever calling
+    `DeviceEvent.synchronize()`.
+    """
+    var dev = raw_ctx.unsafe_bitcast[_MockMaxStreamDevice]()
+    dev[].launches += 1
+    dev[].last_grid_dim = desc[].grid_dim
+    dev[].last_block_dim = desc[].block_dim
+    dev[].last_elem_count = desc[].elem_count
+    dev[].last_ops_fused = desc[].table.op_count()
+    dev[].last_dma_aligned = desc[].is_dma_aligned()
+    dev[].last_abi_version = desc[].abi_version
+
+    # Simulate 1D GPU grid execution (`tid = block_idx.x * block_dim.x + thread_idx.x`)
+    var total_threads = desc[].grid_dim * desc[].block_dim
+    for tid in range(total_threads):
+        desc[].table.eval_element_at(
+            desc[].src_ptr, desc[].dst_ptr, tid, desc[].elem_count
+        )
+
+    # Stream completion signals `CompletionFlag` (never blocks reactor)
+    desc[].completion_flag.signal(desc[].target_signal)
+    return Int32(0)
+
+
+def test_guarded_max_device_hook_dispatch_and_unconfigured_error() raises:
+    # Default Mojo-only build keeps PERNO_GPU_ENABLE_MAX_DEVICE == False
+    assert_false(PERNO_GPU_ENABLE_MAX_DEVICE)
+    _ = gpu_accelerator_available()
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var stage = (
+        gpu_scale[DType.float32](0.5)
+        | gpu_bias[DType.float32](2.0)
+        | gpu_relu[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 5.0)
+    )
+    var src = MaxHostBuffer[DType.float32](300)
+    var dst = MaxHostBuffer[DType.float32](300)
+    for i in range(300):
+        src[i] = Float32(i % 20) - 8.0
+
+    # 1. Unconfigured MAX_DEVICE_HOOK fails cleanly with NOT_SUPPORTED
+    var uncfg_exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.MAX_DEVICE_HOOK
+    )
+    with assert_raises():
+        _ = shard.block_on(
+            uncfg_exec.submit_sender(stage, src, dst, bridge_ptr)
+        )
+    assert_equal(bridge.pending_count(), 0)
+    _ = uncfg_exec
+
+    # 2. Configured MAX_DEVICE_HOOK dispatches single fused op-table kernel
+    var mock_dev = _MockMaxStreamDevice()
+    var dev_ptr = Pointer(to=mock_dev).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(dev_ptr.unsafe_bitcast[NoneType]())
+
+    var hooks = MaxGpuDispatchHooks[DType.float32, DEFAULT_GPU_MAX_OPS](
+        dispatch_fn=_mock_max_stream_dispatch_f32,
+        device_ctx=dev_ptr.unsafe_bitcast[NoneType](),
+        block_dim=128,
+    )
+    var max_exec = GpuPipelineExecutor[DType.float32](hooks)
+    assert_equal(max_exec.backend_kind(), GpuBackendKind.MAX_DEVICE_HOOK)
+    assert_equal(max_exec.block_dim(), 128)
+
+    var receipt = shard.block_on(
+        max_exec.submit_sender(stage, src, dst, bridge_ptr)
+    )
+    assert_equal(receipt.elem_count, 300)
+    assert_equal(receipt.ops_fused, 4)
+    assert_equal(receipt.dispatch_count, 1)
+    assert_equal(receipt.backend, GpuBackendKind.MAX_DEVICE_HOOK)
+
+    assert_equal(mock_dev.launches, 1)
+    assert_equal(mock_dev.last_block_dim, 128)
+    assert_equal(mock_dev.last_grid_dim, 3)  # ceildiv(300, 128) == 3
+    assert_equal(mock_dev.last_elem_count, 300)
+    assert_equal(mock_dev.last_ops_fused, 4)
+    assert_true(mock_dev.last_dma_aligned)
+    assert_equal(mock_dev.last_abi_version, MAX_KERNEL_ABI_VERSION)
+    assert_equal(mock_dev.blocking_syncs, 0)
+
+    for i in range(300):
+        assert_almost_equal(
+            Float64(dst[i]), Float64(stage.eval_scalar(src[i])), atol=1e-5
+        )
+
+    var st = max_exec.stats()
+    assert_equal(st.total_dispatches, 1)
+    assert_equal(st.external_hook_dispatches, 1)
+    assert_equal(st.blocking_sync_calls, 0)
+    assert_equal(bridge.pending_count(), 0)
+
+    _pin_keep_alive(dev_ptr.unsafe_bitcast[NoneType]())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = src^
+    _ = dst^
+    _ = max_exec
+    _ = bridge^
+    _ = shard
+
+
+# ===-----------------------------------------------------------------------===#
+# 8. End-to-End NIC DMA (`MaxPinnedIoBuffer`) -> Fused GPU -> NIC DMA Flow
+# ===-----------------------------------------------------------------------===#
+
+
+def test_nic_dma_to_fused_gpu_pipeline_to_nic_sim_proactor() raises:
+    comptime ELEMS = 64
+    comptime BYTES = ELEMS * 4  # Float32
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var proactor_ptr = shard.proactor_ptr()
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var pair = proactor_ptr[].create_socket_pair()
+    var client_fd = pair[0]
+    var server_fd = pair[1]
+
+    var tx_host = MaxHostBuffer[DType.float32](ELEMS)
+    var gpu_in = MaxHostBuffer[DType.float32](ELEMS)
+    var gpu_out = MaxHostBuffer[DType.float32](ELEMS)
+    var rx_host = MaxHostBuffer[DType.float32](ELEMS)
+    for i in range(ELEMS):
+        tx_host[i] = Float32(i) - 20.0
+
+    var tx_io = MaxPinnedIoBuffer.from_host_buffer(tx_host)
+    var gpu_in_io = MaxPinnedIoBuffer.from_host_buffer(gpu_in)
+    var gpu_out_io = MaxPinnedIoBuffer.from_host_buffer(gpu_out)
+    var rx_io = MaxPinnedIoBuffer.from_host_buffer(rx_host)
+
+    # 1. Client sends raw Float32 payload -> Server receives directly into 4096B GPU-pinned buffer
+    var n1 = shard.block_on(
+        SendSender[SimProactor](
+            proactor_ptr,
+            client_fd,
+            tx_io.io_ptr().unsafe_mut_cast[False](),
+            BYTES,
+        )
+    )
+    assert_equal(n1, BYTES)
+    var n2 = shard.block_on(
+        RecvSender[SimProactor](
+            proactor_ptr,
+            server_fd,
+            gpu_in_io.io_ptr(),
+            BYTES,
+        )
+    )
+    assert_equal(n2, BYTES)
+
+    # 2. Server runs single-dispatch fused GPU pipeline asynchronously via CoreShard reactor
+    var stage = (
+        gpu_scale[DType.float32](2.0)
+        | gpu_bias[DType.float32](5.0)
+        | gpu_relu[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 40.0)
+    )
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_ASYNC_WORKER
+    )
+    var receipt = shard.block_on(
+        exec.submit_sender(stage, gpu_in, gpu_out, bridge_ptr)
+    )
+    assert_equal(receipt.elem_count, ELEMS)
+    assert_equal(receipt.ops_fused, 4)
+
+    # 3. Server sends transformed 4096B GPU-pinned output back over NIC -> Client verifies
+    var n3 = shard.block_on(
+        SendSender[SimProactor](
+            proactor_ptr,
+            server_fd,
+            gpu_out_io.io_ptr().unsafe_mut_cast[False](),
+            BYTES,
+        )
+    )
+    assert_equal(n3, BYTES)
+    var n4 = shard.block_on(
+        RecvSender[SimProactor](
+            proactor_ptr,
+            client_fd,
+            rx_io.io_ptr(),
+            BYTES,
+        )
+    )
+    assert_equal(n4, BYTES)
+
+    for i in range(ELEMS):
+        assert_almost_equal(
+            Float64(rx_host[i]),
+            Float64(stage.eval_scalar(tx_host[i])),
+            atol=1e-5,
+        )
+
+    assert_true(proactor_ptr[].verify_zero_leaks())
+    assert_equal(exec.stats().blocking_sync_calls, 0)
+    exec.shutdown()
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = tx_io^
+    _ = gpu_in_io^
+    _ = gpu_out_io^
+    _ = rx_io^
+    _ = tx_host^
+    _ = gpu_in^
+    _ = gpu_out^
+    _ = rx_host^
+    _ = bridge^
+    _ = shard
+
+
+# ===-----------------------------------------------------------------------===#
+# 9. Automated `LD-6` & Non-Blocking Reactor Invariant Check
+# ===-----------------------------------------------------------------------===#
+
+
+def _has_forbidden_max_import(src: String) -> Bool:
+    if "max" not in src:
+        return False
+    var lines = src.split("\n")
+    for raw_line in lines:
+        var line = String(raw_line).strip()
+        if line.byte_length() == 0 or line.startswith("#"):
+            continue
+        if (
+            line.startswith("import max.")
+            or line == "import max"
+            or line.startswith("import max ")
+            or line.startswith("from max.")
+            or line.startswith("from max ")
+        ):
+            return True
+    return False
+
+
+def _has_blocking_device_sync_call(src: String) -> Bool:
+    if ".synchronize(" not in src:
+        return False
+    var lines = src.split("\n")
+    var in_docstring = False
+    for raw_line in lines:
+        var line = String(raw_line).strip()
+        if line.startswith('"""'):
+            if line.byte_length() == 3 or not line.endswith('"""'):
+                in_docstring = not in_docstring
+            continue
+        if in_docstring or line.startswith("#"):
+            continue
+        if ".synchronize(" in line:
+            return True
+    return False
+
+
+def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
+    var perno_root = String("perno") if exists("perno") else String(
+        "/Users/samuel/coding/mojo/perno/perno"
+    )
+    var perno_files = run(String(t"find {perno_root} -name '*.mojo' | sort"))
+    var checked_core = 0
+    for raw_path in perno_files.split("\n"):
+        var p = String(raw_path).strip()
+        if p.byte_length() == 0:
+            continue
+        var src: String
+        with open(p, "r") as f:
+            src = f.read()
+        assert_false(
+            _has_forbidden_max_import(src),
+            String(t"LD-6 violation: forbidden `max` import in {p}"),
+        )
+        checked_core += 1
+    assert_true(checked_core >= 25, "expected >= 25 core perno/*.mojo files")
+
+    var gpu_root = String("perno_gpu/perno_gpu") if exists(
+        "perno_gpu/perno_gpu"
+    ) else String("/Users/samuel/coding/mojo/perno/perno_gpu/perno_gpu")
+    var gpu_files = run(String(t"find {gpu_root} -name '*.mojo' | sort"))
+    var checked_gpu = 0
+    for raw_path in gpu_files.split("\n"):
+        var p = String(raw_path).strip()
+        if p.byte_length() == 0:
+            continue
+        var src: String
+        with open(p, "r") as f:
+            src = f.read()
+        assert_false(
+            _has_blocking_device_sync_call(src),
+            String(
+                t"Reactor invariant violation: blocking `.synchronize()` call"
+                t" in {p}"
+            ),
+        )
+        checked_gpu += 1
+    assert_true(checked_gpu >= 4, "expected >= 4 perno_gpu/*.mojo files")
+
+    # Verify detectors themselves
+    assert_true(
+        _has_forbidden_max_import("from max.gpu.host import DeviceContext\n")
+    )
+    assert_true(_has_blocking_device_sync_call("    event.synchronize()\n"))
+    assert_false(_has_blocking_device_sync_call("# event.synchronize()\n"))
+
+
+def _run_asap_no_keepalive_sim(
+    src: MaxHostBuffer[DType.float32], dst: MaxHostBuffer[DType.float32]
+) raises -> GpuDispatchReceipt:
+    """Deliberately omits all manual `_ = exec` / `_ = bridge^` / `_pin_keep_alive`.
+
+    Compile-time `exec_origin` and `bridge_origin` on `GpuPipelineSender` and
+    `GpuPipelineOp` (`BL-07`) MUST keep both `exec` and `bridge` alive across
+    `shard.block_on(sender^)` even under aggressive `-O3` ASAP destruction.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_ASYNC_WORKER
+    )
+    var stage = gpu_scale[DType.float32](3.0) | gpu_bias[DType.float32](1.0)
+    var sender = exec.submit_sender(stage, src, dst, bridge)
+    return shard.block_on(sender^)
+
+
+def _run_asap_no_keepalive_then_kqueue(
+    src: MaxHostBuffer[DType.float32], dst: MaxHostBuffer[DType.float32]
+) raises -> Int:
+    """Same zero-keep-alive ASAP test through `Then(...)` on parked `KqueueProactor`.
+    """
+    comptime if CompilationTarget.is_macos():
+        var shard = CoreShard[KqueueProactor](
+            shard_id=UInt16(0), minimal_spin=True
+        )
+        var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+        shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+        var exec = GpuPipelineExecutor[DType.float32](
+            GpuBackendKind.HOST_DMA_ASYNC_WORKER
+        )
+        var stage = (
+            gpu_scale[DType.float32](2.0)
+            | gpu_bias[DType.float32](-1.0)
+            | gpu_relu[DType.float32]()
+        )
+        var sender = exec.submit_sender(stage, src, dst, bridge)
+        return shard.block_on(Then(sender^, _receipt_summary))
+    else:
+        var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+        var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+        shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+        var exec = GpuPipelineExecutor[DType.float32](
+            GpuBackendKind.HOST_DMA_ASYNC_WORKER
+        )
+        var stage = (
+            gpu_scale[DType.float32](2.0)
+            | gpu_bias[DType.float32](-1.0)
+            | gpu_relu[DType.float32]()
+        )
+        var sender = exec.submit_sender(stage, src, dst, bridge)
+        return shard.block_on(Then(sender^, _receipt_summary))
+
+
+def test_asap_origin_tracking_no_manual_keep_alive_bl07() raises:
+    """BL-07 regression: `GpuPipelineSender` tracks `exec_origin` & `bridge_origin` with 0 UAF at -O3.
+    """
+    comptime N = 128
+    var src = MaxHostBuffer[DType.float32](N)
+    var dst = MaxHostBuffer[DType.float32](N)
+    for i in range(N):
+        src[i] = Float32(i) - 10.0
+
+    # Repeat 8 times to catch any heap UAF / unjoined thread / stack slot reuse at -O2/-O3
+    for _ in range(8):
+        var receipt = _run_asap_no_keepalive_sim(src, dst)
+        assert_equal(receipt.elem_count, N)
+        assert_equal(receipt.ops_fused, 2)
+        assert_equal(receipt.dispatch_count, 1)
+        assert_equal(receipt.backend, GpuBackendKind.HOST_DMA_ASYNC_WORKER)
+        for i in range(N):
+            assert_almost_equal(
+                Float64(dst[i]),
+                Float64(src[i] * 3.0 + 1.0),
+                atol=1e-5,
+            )
+
+    var score = _run_asap_no_keepalive_then_kqueue(src, dst)
+    assert_equal(score, N * 10 + 3)
+    for i in range(N):
+        var raw = src[i] * 2.0 - 1.0
+        var expected = raw if raw > Float32(0.0) else Float32(0.0)
+        assert_almost_equal(Float64(dst[i]), Float64(expected), atol=1e-5)
+
+    _ = src^
+    _ = dst^
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

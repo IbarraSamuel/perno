@@ -1,4 +1,4 @@
-"""Standalone `perno_gpu` package bridging Perno reactors to GPU pinned memory & events."""
+"""Standalone `perno_gpu` package bridging Perno reactors to GPU pinned memory, events, and fused pipelines."""
 
 from perno_gpu.domain import (
     EventQueryProvider,
@@ -16,4 +16,40 @@ from perno_gpu.max_bridge import (
     MaxHostBuffer,
     MaxPinnedIoBuffer,
     MaxReleaseHookFn,
+)
+from perno_gpu.pipeline import (
+    DEFAULT_GPU_BLOCK_DIM,
+    DEFAULT_GPU_MAX_OPS,
+    MAX_KERNEL_ABI_VERSION,
+    PERNO_GPU_ENABLE_MAX_DEVICE,
+    FusedGpuStage,
+    GpuBackendKind,
+    GpuDispatchDesc,
+    GpuDispatchFn,
+    GpuDispatchReceipt,
+    GpuDispatchStats,
+    GpuOpEntry,
+    GpuOpKind,
+    GpuOpTable,
+    GpuPendingDispatch,
+    GpuPipelineExecutor,
+    GpuPipelineOp,
+    GpuPipelineSender,
+    MaxGpuDispatchHooks,
+    gpu_abs,
+    gpu_accelerator_available,
+    gpu_bias,
+    gpu_clamp,
+    gpu_identity,
+    gpu_leaky_relu,
+    gpu_linear,
+    gpu_max_scalar,
+    gpu_min_scalar,
+    gpu_neg,
+    gpu_relu,
+    gpu_scale,
+    gpu_sigmoid,
+    gpu_silu,
+    gpu_square,
+    max_device_backend_enabled,
 )

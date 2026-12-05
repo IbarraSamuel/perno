@@ -87,6 +87,14 @@ from perno_gpu.max_bridge import (
     MaxHostBuffer,
     MaxPinnedIoBuffer,
 )
+from perno_gpu.pipeline import (
+    GpuBackendKind,
+    GpuPipelineExecutor,
+    gpu_bias,
+    gpu_clamp,
+    gpu_relu,
+    gpu_scale,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1656,6 +1664,45 @@ def test_r2_edge07_concurrent_register_poll_vs_notify_external() raises:
     _ = items^
     _ = bridge^
     _ = shard
+
+
+def test_fused_gpu_pipeline_bridge_integration() raises:
+    """Verifies fused GPU op-table composition integrated with `MaxHostBuffer` & `GpuCompletionBridge`.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var stage = (
+        gpu_scale[DType.float32](2.0)
+        | gpu_bias[DType.float32](1.0)
+        | gpu_relu[DType.float32]()
+        | gpu_clamp[DType.float32](0.0, 10.0)
+    )
+    assert_equal(stage.op_count(), 4)
+
+    var src = MaxHostBuffer[DType.float32](32)
+    var dst = MaxHostBuffer[DType.float32](32)
+    for i in range(32):
+        src[i] = Float32(i) - 5.0
+
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_ASYNC_WORKER
+    )
+    var receipt = shard.block_on(exec.submit_sender(stage, src, dst, bridge))
+    assert_equal(receipt.elem_count, 32)
+    assert_equal(receipt.ops_fused, 4)
+    assert_equal(receipt.dispatch_count, 1)
+    assert_equal(bridge.pending_count(), 0)
+    assert_equal(exec.stats().blocking_sync_calls, 0)
+
+    for i in range(32):
+        var expected = stage.eval_scalar(src[i])
+        var diff = dst[i] - expected
+        assert_true(diff >= Float32(-1e-5) and diff <= Float32(1e-5))
+
+    _ = src^
+    _ = dst^
 
 
 def main() raises:
