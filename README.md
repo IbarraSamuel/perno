@@ -4,6 +4,10 @@
 
 **Priority Hierarchy**: `1. Speed → 2. Safety → 3. Robustness → 4. Ease of use`
 
+- **Zero-allocation execution core**: Layer-0 P2300 senders (`|` sequential, flat `&` parallel, `group(...)` nested) and linear `not Deinitable` `BufLease` / `InFlightOp` handles that prevent buffer UAF and in-flight leaks at compile time.
+- **Ergonomic Layer-1 fibers & deterministic testing**: Stackful fibers (`7.237 ns` switch, `16.833 ns` spawn+run+recycle) with `Closing*` handles, structured `IoGroup`, zero-TLS resilience (`retry` / `fallback` / `timeout` / `hedged_race`), and `SimProactor` virtual-time DST.
+- **Single-runtime parallel compute & register-fused SIMD**: Heartbeat fork-join (`0.921 ns` unpromoted split, `0.445 µs` `Runtime.compute()` RTT), single-entry `perno.pipeline` DAGs (`comptime_run`, `to_mermaid()`, zero-cost `Tracing`), and register-fused `perno.simd`.
+
 ---
 
 ## Choosing Your Layer
@@ -20,11 +24,11 @@ Core runtime types and functions are re-exported from the top-level `perno` pack
 
 ---
 
-## Quickstart
+## Quickstart & Feature Examples
 
-Both examples below are CI-tested verbatim in [`tests/test_readme_quickstart.mojo`](tests/test_readme_quickstart.mojo) (`pixi run test-quickstart`).
+All 6 inline Mojo 1.3 examples below are CI-verified verbatim in [`tests/test_readme_quickstart.mojo`](tests/test_readme_quickstart.mojo) (`pixi run test-quickstart`, `--Werror` at both `-O0` and `-O2`).
 
-### Parallel Compute (`with Runtime`, `parallel_reduce`, & `Runtime.compute`)
+### 1. Parallel Compute (`with Runtime`, `parallel_reduce`, & `Runtime.compute`)
 
 ```mojo
 from perno import ComputeCtx, Runtime, RuntimeConfig
@@ -61,7 +65,11 @@ def main() raises:
     print("sum =", total, "checked =", checked)
 ```
 
-### Async TCP Echo (`FiberExecutor.run_fiber` + `ClosingListener`/`ClosingStream`)
+**Why it matters:** Unpromoted `join_pure` splits cost `0.921 ns`, `Runtime.compute()` short-task RTT is `0.445 µs`, and 4-core Heartbeat scaling reaches `4.13×` on Tree-Sum (`1.801 ms`) and `3.21×` on Quicksort (`3.974 ms`) with `0` hot-path allocations.
+
+---
+
+### 2. Async TCP Echo (`FiberExecutor.run_fiber` + `ClosingListener`/`ClosingStream`)
 
 ```mojo
 from perno import (
@@ -107,6 +115,297 @@ def main() raises:
     var echoed = exec.run_fiber(_echo_demo)
     print("echoed bytes =", echoed)
 ```
+
+**Why it matters:** Stackful fibers switch in `7.237 ns` (`16.833 ns` spawn+run+recycle), `Closing*` handles close automatically on scope exit, and `RecvStream.next_scoped` recycles linear `BufLease` buffers with `0` steady-state heap allocations.
+
+---
+
+### 3. Compute DAG Pipelines, `comptime_run`, Mermaid & Zero-Cost Tracing (`perno.pipeline` + `perno.introspect`)
+
+```mojo
+from perno import Runtime, RuntimeConfig
+from perno.introspect import rt_run_traced, to_mermaid
+from perno.pipeline import (
+    ComptSpread,
+    F,
+    fn_stage,
+    group,
+    named,
+    spread,
+    stage,
+)
+
+
+def _inc(x: Int) -> Int:
+    return x + 1
+
+
+def _dbl(x: Int) -> Int:
+    return x * 2
+
+
+def _sq(x: Int) -> Int:
+    return x * x
+
+
+def _add10(x: Int) -> Int:
+    return x + 10
+
+
+def _sum3(a: Int, b: Int, c: Int) -> Int:
+    return a + b + c
+
+
+def _pack(v: Tuple[Tuple[Int, Int], Int]) -> Int:
+    return v[0][0] * 100 + v[0][1] * 10 + v[1]
+
+
+def main() raises:
+    # Compile-time DAG evaluation: 4 -> 5 -> (10, 25, 15) -> 50
+    comptime ct_dag = (
+        F[_inc] | (F[_dbl] & F[_sq] & F[_add10]) | ComptSpread[_sum3]
+    )
+    comptime CT_VAL = ct_dag.comptime_run[4]
+    comptime assert CT_VAL == 50
+
+    var scale = 3
+
+    def _mul_scale(x: Int) {imm scale} -> Int:
+        return x * scale
+
+    var s_a = named["double"](fn_stage(_dbl))
+    var s_b = named["square"](fn_stage(_sq))
+    var s_c = named["scale"](stage[Int, Int](_mul_scale))
+    var dag = (
+        named["ingest"](fn_stage(_inc))
+        | (s_a & s_b & s_c)
+        | named["merge"](spread(_sum3))
+    )
+    var g_inner = s_a & s_b
+    var grouped = (group(g_inner) & s_c) | fn_stage(_pack)
+
+    var mermaid = to_mermaid(dag)
+
+    var res: Int
+    var grp_res: Int
+    var trace_text: String
+    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
+        # Single `rt[].compute(...)` entry for the entire parallel Heartbeat DAG
+        res = dag.run(rt[], 4)          # 5 -> (10, 25, 15) -> 50
+        grp_res = grouped.run(rt[], 4)  # ((8, 16), 12) -> 972
+        var traced = rt_run_traced(rt[], dag, 4)
+        trace_text = traced[1].format_trace()
+
+    print("comptime =", CT_VAL, "res =", res, "grouped =", grp_res)
+    print(mermaid)
+    print(trace_text)
+```
+
+**Why it matters:** `&` flattens tuples associatively while `group(...)` opts into nesting, `dag.run(rt[], x)` crosses `rt[].compute(...)` only once for the whole graph, and untraced runs compile away `100%` of tracing/clock code (`IS_TRACING=False`).
+
+---
+
+### 4. Register-Fused SIMD Compute (`perno.simd` + `par_span`)
+
+```mojo
+from std.collections import MutSpan
+
+from perno import Runtime, RuntimeConfig
+from perno.simd import BiasSimd, CastSimd, ClampSimd, ScaleSimd, par_span
+
+
+def main() raises:
+    comptime N = 16_385  # exercises vectorized tiles + scalar tail
+    var inp = List[Float32](capacity=N)
+    var out = List[Float64](length=N, fill=0.0)
+    for i in range(N):
+        inp.append(Float32(i % 20) - 5.0)
+
+    # All 4 stages fuse in SIMD registers (single vector pass, 0 temp buffers)
+    var simd_stage = par_span(
+        ScaleSimd[DType.float32](2.5)
+        | BiasSimd[DType.float32](-3.0)
+        | ClampSimd[DType.float32](-5.0, 20.0)
+        | CastSimd[DType.float32, DType.float64]()
+    )
+
+    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+        simd_stage.run_spans(rt[], Span(inp), MutSpan(out))
+
+    print("out[0] =", out[0], "out[10] =", out[10], "out[19] =", out[19])
+```
+
+**Why it matters:** Consecutive `SimdKernel` stages fuse directly in SIMD registers (compiling a 5-stage chain to an 11-instruction NEON loop with `0` intermediate buffers), tiled across P-cores via `DisjointSpan` with `alloc_spy == 0`.
+
+---
+
+### 5. Zero-TLS Resilience & Deterministic Simulation Testing (`perno.resilience` + `SimProactor`)
+
+```mojo
+from perno import (
+    CoreShard,
+    Duration,
+    FiberExecutor,
+    FiberIo,
+    IoError,
+    ProactorConfig,
+    SimProactor,
+    StopToken,
+)
+from perno.resilience import (
+    RetryPolicy,
+    fallback,
+    hedged_race,
+    retry,
+    sleep_stoppable,
+    timeout,
+)
+
+
+def main() raises:
+    var shard = CoreShard[SimProactor](config=ProactorConfig(seed=UInt64(42)))
+    var exec = FiberExecutor(shard)
+
+    def _scenario(mut io: FiberIo[SimProactor]) raises -> Tuple[Int, Int, Int]:
+        # Exponential backoff retry over virtual TimingWheel time
+        def _flaky(
+            mut sio: FiberIo[SimProactor], attempt: Int, tok: StopToken
+        ) raises IoError -> Int:
+            if attempt < 2:
+                raise IoError.CONNREFUSED
+            return 100 + attempt
+
+        var r_val = retry(
+            io,
+            RetryPolicy.exponential(
+                max_attempts=4,
+                initial_backoff=Duration.ms(10),
+                max_backoff=Duration.ms(50),
+            ),
+            _flaky,
+        )
+
+        # Timeout cancels a 30s hang in 20ms virtual time, then falls back
+        def _slow_call(
+            mut sio: FiberIo[SimProactor], tok: StopToken
+        ) raises IoError -> Int:
+            def _hang(
+                mut iio: FiberIo[SimProactor], itok: StopToken
+            ) raises IoError -> Int:
+                sleep_stoppable(iio, Duration.secs(30), itok)
+                return 1
+
+            return timeout(sio, Duration.ms(20), _hang, tok)
+
+        def _cached(
+            mut sio: FiberIo[SimProactor], tok: StopToken
+        ) raises IoError -> Int:
+            return 777
+
+        var fb_val = fallback(io, _slow_call, _cached)
+
+        # Hedged race: backup fires at 15ms, wins in 5ms, cancels 30s primary
+        def _primary(
+            mut sio: FiberIo[SimProactor], tok: StopToken
+        ) raises IoError -> Int:
+            sleep_stoppable(sio, Duration.secs(30), tok)
+            return 1
+
+        def _backup(
+            mut sio: FiberIo[SimProactor], tok: StopToken
+        ) raises IoError -> Int:
+            sleep_stoppable(sio, Duration.ms(5), tok)
+            return 888
+
+        var hr_val = hedged_race(io, _primary, _backup, Duration.ms(15))
+        return (r_val, fb_val, hr_val)
+
+    var out = exec.run_fiber(_scenario)
+    var virtual_ms = shard.proactor_ref().virtual_now_ns // UInt64(1_000_000)
+    print(
+        "retry =",
+        out[0],
+        "fallback =",
+        out[1],
+        "hedged =",
+        out[2],
+        "virtual_ms =",
+        virtual_ms,
+    )
+```
+
+**Why it matters:** Every combinator propagates real `StopToken` cancellation with zero ambient TLS (`LD-5`), uses `TimingWheel` timers instead of OS thread sleeps, and simulates 30-second timeouts and retries deterministically in `< 1 ms` wall time on `SimProactor`.
+
+---
+
+### 6. Layer-0 Zero-Allocation P2300 Algebra & Hybrid `StatsSlabAllocator`
+
+```mojo
+from perno import (
+    CoreShard,
+    Just,
+    SlabAllocator,
+    StatsSlabAllocator,
+    group,
+    then,
+)
+
+
+def _add1(var x: Int) -> Int:
+    return x + 1
+
+
+def _combine(var v: Tuple[Int, Int, Tuple[Int, Int]]) -> Int:
+    return v[0] + v[1] + v[2][0] * v[2][1]
+
+
+def main() raises:
+    # Layer-0 P2300 zero-alloc sender algebra: `|` pipe, flat `&`, and `group(...)`
+    var shard = CoreShard()
+    var sender = (Just(10) | then(_add1)) & Just(20) & group(
+        Just(3) & Just(4)
+    ) | then(_combine)
+    var result = shard.block_on(sender^)  # 11 + 20 + (3 * 4) = 43
+
+    # Coexisting zero-overhead SlabAllocator() and opt-in StatsSlabAllocator()
+    # in the same binary (and across .mojoc) without `-D PERNO_SLAB_STATS=1`
+    var fast = SlabAllocator()
+    var tracked = StatsSlabAllocator()
+
+    guard case .some(fp) = fast.alloc[UInt64]() else:
+        raise Error("fast alloc failed")
+    guard case .some(tp) = tracked.alloc[UInt64]() else:
+        raise Error("tracked alloc failed")
+    fast.free_typed(fp)
+    tracked.free_typed(tp)
+
+    print(
+        "l0 =",
+        result,
+        "fast_allocs =",
+        fast.local_allocs(),
+        "tracked_allocs =",
+        tracked.local_allocs(),
+        "tracked_frees =",
+        tracked.local_frees(),
+    )
+```
+
+**Why it matters:** Layer-0 P2300 pipelines run at `0.430 ns` static / `2.434 ns` dynamic `OpState` with zero heap allocations, while hybrid `SlabAllocator[STATS]` lets production `SlabAllocator()` (`0` stat insns in `-O3` ASM) coexist with per-instance `StatsSlabAllocator()` telemetry.
+
+---
+
+## Deep-Dive Guides
+
+All technical specifications, API details, ASM proofs, and architectural trade-offs live in the focused guides:
+
+| Guide | What's Inside |
+| :--- | :--- |
+| **[Layer-0 P2300 & Linear Safety](docs/layer0-p2300-and-linear-safety.md)** | Layer-0 P2300 senders, `\|` / `&` / `group` algebra, linear `not Deinitable` `BufLease` / `InFlightOp`, `StopToken`, and zero-alloc `OpState` mechanics. |
+| **[Compute Pipelines & SIMD](docs/compute-pipelines-and-simd.md)** | Heartbeat fork-join, single-entry `perno.pipeline` DAGs, `comptime_run`, Mermaid/DOT introspection, zero-cost `Tracing`, and register-fused `perno.simd`. |
+| **[Fibers, Resilience & DST](docs/fibers-resilience-and-dst.md)** | Layer-1 stackful fibers (`FiberExecutor` / `IoGroup` / `Closing*`), zero-TLS `perno.resilience`, and `SimProactor` deterministic simulation testing. |
+| **[Memory, Packaging & GPU](docs/memory-packaging-and-gpu.md)** | Hybrid `SlabAllocator[STATS]`, `TimingWheel` / `CalibratedClock`, cross-platform proactors, Apache-2.0 `.mojoc` packaging, and standalone `perno_gpu`. |
+| **[Architecture & ABI Specification (`DESIGN.md`)](DESIGN.md)** | Full living architecture specification and ABI tables. |
 
 ---
 
@@ -251,7 +550,7 @@ All timings below are 100% raw wall-clock measurements (`0` loop-overhead subtra
 
 ### Platform & Hardware Verification Boundary
 
-- **Executed Live on macOS Apple Silicon (`arm64-apple-darwin27.2.0`)**: All **`285/285`** `TestSuite` tests across 28 suite runs (`pixi run test` 213/213 across 20 runs + `9/9` CI-checked `examples/` at `-O0`/`-O2`, `test-dst` 3/3, `test-compile-fail` 13/13, `test-cross` 9/9, `-D PERNO_SLAB_STATS=1` `-O2 --Werror` 29/29, isolated `test-mojoc-core` 9/9 `mojo run --Werror` + 9/9 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`, plus isolated `test-mojoc-gpu`, `0` warnings, `122/122` formatted `.mojo` files): `perno/sys/*`, `perno/sync/*`, `perno/mem/*`, `perno/core/*`, `KqueueProactor` (`kevent64`), `SimProactor` DST, `CoreShard`/`HeartbeatMonitor`/`Runtime`, stackful `Fiber` (`pop.inline_asm` + `switch_aarch64_darwin.s`), `Io`/`Tcp`/`Udp`/`File`, opt-in `perno/pipeline/`, `perno/introspect/`, `perno/simd/`, `perno/resilience/`, standalone `perno_gpu/` bridge + fused GPU pipeline, `bench-l0` (2T TCP P16 HTTP `772,545 QPS` / RESP `932,061 QPS`, `AF_UNIX` RESP `459,105 QPS` / `p50=2.17 µs`, `0` allocs, `0` write arms), `bench-micro` (`0` hot-path allocs, `2.434 ns` dynamic L0, `2.722 ns` single / `1.761 ns` Burst64 slab, `4.185 ns` mixed L0–L3 wheel, `168 B/conn` idle footprint), and `bench-macro` (`2T` HTTP P16 32c `3,151,199 QPS`, `1KB` Echo 64c `217,665 QPS` / `p99=327.7 µs` L0 & `205,579 QPS` / `p99=344.1 µs` FiberIo, `1.801 ms` 4-core Tree-Sum & `3.974 ms` Quicksort, `0` allocs).
+- **Executed Live on macOS Apple Silicon (`arm64-apple-darwin27.2.0`)**: All **`289/289`** `TestSuite` tests across 28 suite runs (`pixi run test` 217/217 across 20 runs — including `8/8` verbatim README example & export tests in `tests/test_readme_quickstart.mojo` — plus `9/9` CI-checked `examples/` at `-O0`/`-O2`, `test-dst` 3/3, `test-compile-fail` 13/13, `test-cross` 9/9, `-D PERNO_SLAB_STATS=1` `-O2 --Werror` 29/29, isolated `test-mojoc-core` 9/9 `mojo run --Werror` + 9/9 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`, plus isolated `test-mojoc-gpu`, `0` warnings, `122/122` formatted `.mojo` files): `perno/sys/*`, `perno/sync/*`, `perno/mem/*`, `perno/core/*`, `KqueueProactor` (`kevent64`), `SimProactor` DST, `CoreShard`/`HeartbeatMonitor`/`Runtime`, stackful `Fiber` (`pop.inline_asm` + `switch_aarch64_darwin.s`), `Io`/`Tcp`/`Udp`/`File`, opt-in `perno/pipeline/`, `perno/introspect/`, `perno/simd/`, `perno/resilience/`, standalone `perno_gpu/` bridge + fused GPU pipeline, `bench-l0` (2T TCP P16 HTTP `772,545 QPS` / RESP `932,061 QPS`, `AF_UNIX` RESP `459,105 QPS` / `p50=2.17 µs`, `0` allocs, `0` write arms), `bench-micro` (`0` hot-path allocs, `2.434 ns` dynamic L0, `2.722 ns` single / `1.761 ns` Burst64 slab, `4.185 ns` mixed L0–L3 wheel, `168 B/conn` idle footprint), and `bench-macro` (`2T` HTTP P16 32c `3,151,199 QPS`, `1KB` Echo 64c `217,665 QPS` / `p99=327.7 µs` L0 & `205,579 QPS` / `p99=344.1 µs` FiberIo, `1.801 ms` 4-core Tree-Sum & `3.974 ms` Quicksort, `0` allocs).
 - **Cross-Compiled & Policy-Verified on macOS**: Linux `x86_64-unknown-linux-gnu`, Linux `aarch64-unknown-linux-gnu`, and Windows `x86_64-pc-windows-msvc` LLVM IR / assembly generation (`--emit=llvm`, `--emit=asm`), including the acyclic top-level `perno` prelude, opt-in Option B submodules, `perno_gpu`, and `DefaultProactor` across all 3 targets, ABI `comptime assert` checks, `.s` context-switch assembly, and Linux `IoUringProactor` 4-tier probe & explicit `LD-3` `epoll` fallback policy state machines.
 - **Requires Native Target OS / GPU Hardware for Live Execution**: Live Linux kernel `io_uring_setup` / `io_uring_enter` / `epoll_wait` syscalls (Linux 5.15–6.15+), live Windows `CreateIoCompletionPort` / `GetQueuedCompletionStatusEx` syscalls, and live `max.gpu.host` DMA / device execution require native Linux, Windows, or MAX GPU hosts (core `perno/` itself retains zero `max` imports under `LD-6`).
 
@@ -261,9 +560,3 @@ All timings below are 100% raw wall-clock measurements (`0` loop-overhead subtra
 
 - **Core `perno`**: Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
 - **Optional `perno_gpu/`**: The Perno integration code under `perno_gpu/` is Apache-2.0, while optional use combined with Modular's **MAX SDK** (`max` package / GPU runtime) remains subject to the **MAX License** for Modular MAX components. Core `perno/` has zero `max` imports (`LD-6`).
-
----
-
-## Design Documentation
-
-See [`DESIGN.md`](DESIGN.md) for the living architectural and ABI specification.
