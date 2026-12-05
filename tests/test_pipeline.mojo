@@ -8,8 +8,13 @@ from std.sys import CompilationTarget, inlined_assembly
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
+from perno.core.algebra import then, with_stop_token
+from perno.core.combinators import Just
+from perno.core.error import IoError
+from perno.core.stop import StopSource, StopToken
 from perno.mem.clock import CalibratedClock
 from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor.sim import SimProactor
 from perno.sys.arch import cpu_relax
 
 from perno.introspect import (
@@ -25,29 +30,40 @@ from perno.introspect import (
     tracing,
 )
 from perno.pipeline import (
+    CancellableExecutor,
     ClosureStage,
     Fn,
     HeartbeatExecutor,
     InlineExecutor,
     UnitFn,
+    as_try,
     branch,
+    cancellable,
     fn_stage,
     group,
     identity,
     map_reduce_stage,
     map_stage,
     named,
+    on_compute,
     owned,
     owned_group,
     owned_stage,
+    pipeline_sender,
     reduce_stage,
     rt_run,
+    rt_try_run,
     run,
+    run_cancellable,
     run_inline,
     run_with,
     select,
     spread,
     stage,
+    try_map_cancellable,
+    try_map_stage,
+    try_pipeline_sender,
+    try_stage,
     zip_stages,
 )
 from perno.pipeline.compt import (
@@ -59,6 +75,7 @@ from perno.pipeline.compt import (
 )
 from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot
 from perno.sched.runtime import Runtime, RuntimeConfig
+from perno.sched.worker import CoreShard
 
 
 # ===-----------------------------------------------------------------------===#
@@ -981,6 +998,204 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             assert_equal(red.run(rt[], nums), 255 * 256 // 2)
 
     _ = pre_tracer
+    _ = slot
+    _ = idle
+
+
+def _try_check_pos(x: Int) raises IoError -> Int:
+    if x < 0:
+        raise IoError.INVAL
+    return x * 2
+
+
+def _try_add7(x: Int) raises IoError -> Int:
+    if x == 13:
+        raise IoError.AGAIN
+    return x + 7
+
+
+def _try_item_fn(x: Int) raises IoError -> Int:
+    if x == 42:
+        raise IoError.INVAL
+    return x * 3
+
+
+def _post_add1(var x: Int) -> Int:
+    return x + 1
+
+
+def test_wave3_fallible_cancellable_grouped_inferred_and_async_bridge_4_1_4_2_11_7() raises:
+    """Wave 3 tests: `.grouped()`, inferred `stage(f)` (`11.7`), `TryStage` /
+    `TryMapStage` / `CancellableExecutor` (`4.1`), and unified Layer-0
+    `pipeline_sender` / `io_sender | on_compute(stage^, shard)` (`4.2`) with `alloc_spy == 0`.
+    """
+    # 1. 11.7: Fully-inferred `stage(f)` (thin def, capturing closure, lambda) & `.grouped()`
+    var factor = 4
+
+    def _cap_mul(x: Int) {imm factor} -> Int:
+        return x * factor
+
+    var s_fn = stage(_inc)  # inferred Int -> Int (no [Int, Int]!)
+    var s_cap = stage(_cap_mul)  # inferred Int -> Int capturing closure!
+    var s_lam = stage(lambda (x: Int) -> Int: x + 2)  # inferred lambda!
+    var chain = s_fn | s_cap | s_lam
+    assert_equal(chain.run_inline(5), (5 + 1) * 4 + 2)
+
+    var s_a = fn_stage(_inc)
+    var s_b = fn_stage(_dbl)
+    var s_c = fn_stage(_add10)
+    var inner_par = s_a & s_b
+    var grouped_dag = (inner_par.grouped() & s_c) | fn_stage(_sum_grouped_left)
+    assert_equal(grouped_dag.run_inline(3), 4 * 100 + 6 * 10 + 13)
+    var owned_grouped = (
+        owned(fn_stage(_inc) & fn_stage(_dbl)).grouped() & fn_stage(_add10)
+    ) | fn_stage(_sum_grouped_left)
+    assert_equal(owned_grouped.run_inline(3), 4 * 100 + 6 * 10 + 13)
+
+    # 2. 4.1: TryStage (`|`, `&`, `as_try`, `TryMapStage`) & CancellableExecutor
+    var try_dag = try_stage(_try_check_pos) | (
+        as_try(fn_stage(_inc)) & try_stage(_try_add7)
+    )
+    var ok_pair = try_dag.try_run_inline(5)
+    assert_equal(ok_pair[0], 11)
+    assert_equal(ok_pair[1], 17)
+
+    var saw_inval = False
+    try:
+        _ = try_dag.try_run_inline(-3)
+    except e:
+        saw_inval = e == IoError.INVAL
+    assert_true(saw_inval)
+
+    # Parallel TryParallel + TryMapStage on ComputeCtx & Runtime
+    var slot = ComputeWorkerSlot()
+    var idle = Atomic[Int](0)
+    var ctx = ComputeCtx(
+        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        1,
+        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(0),
+    )
+    var par_pair = try_dag.try_run(ctx, 4)
+    assert_equal(par_pair[0], 9)
+    assert_equal(par_pair[1], 15)
+
+    var items_ok = List[Int](capacity=64)
+    for i in range(64):
+        items_ok.append(i if i != 42 else 41)
+    var tmap = try_map_stage(_try_item_fn, min_chunk=8)
+    var mapped_ok = tmap.try_run(ctx, items_ok)
+    assert_equal(len(mapped_ok), 64)
+    assert_equal(mapped_ok[10], 30)
+
+    var items_bad = items_ok.copy()
+    items_bad[42] = 42
+    var map_saw_inval = False
+    try:
+        _ = tmap.try_run(ctx, items_bad)
+    except e:
+        map_saw_inval = e == IoError.INVAL
+    assert_true(map_saw_inval)
+
+    # Cooperative StopToken cancellation via CancellableExecutor / try_map_cancellable / run_cancellable
+    var stop_src = StopSource()
+    var shard = CoreShard[SimProactor]()
+    var wh = shard.worker_handle()
+    _ = stop_src.request_stop(wh)
+
+    var map_stopped = False
+    try:
+        _ = try_map_cancellable(ctx, tmap, items_ok, stop_src.token())
+    except e:
+        map_stopped = e == IoError.STOPPED
+    assert_true(map_stopped)
+
+    var stage_stopped = False
+    try:
+        _ = run_cancellable(ctx, chain, 5, stop_src.token())
+    except e:
+        stage_stopped = e == IoError.STOPPED
+    assert_true(stage_stopped)
+
+    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
+        var rt_pair = rt_try_run(rt[], try_dag, 6)
+        assert_equal(rt_pair[0], 13)
+        assert_equal(rt_pair[1], 19)
+        var rt_stopped = False
+        try:
+            _ = rt_try_run(rt[], try_dag, 6, stop_token=stop_src.token())
+        except e:
+            rt_stopped = e == IoError.STOPPED
+        assert_true(rt_stopped)
+
+    # 3. 4.2: Unified Layer-0 async I/O + parallel compute bridge (`pipeline_sender`, `on_compute`, `try_pipeline_sender`)
+    var comp_s = owned(fn_stage(_inc)) | fn_stage(_dbl)
+    var r1 = shard.block_on(pipeline_sender(comp_s^, 10, shard))
+    assert_equal(r1, 22)
+
+    var comp_s2 = owned(fn_stage(_inc)) | fn_stage(_dbl)
+    var r2 = shard.block_on(
+        Just(Int(10)) | on_compute(comp_s2^, shard) | then(_post_add1)
+    )
+    assert_equal(r2, 23)
+
+    var r3 = shard.block_on(
+        try_pipeline_sender(try_stage(_try_check_pos), 7, shard)
+    )
+    assert_equal(r3, 14)
+
+    var try_err = False
+    try:
+        _ = shard.block_on(
+            try_pipeline_sender(try_stage(_try_check_pos), -2, shard)
+        )
+    except e:
+        try_err = String(IoError.INVAL) in String(e)
+    assert_true(try_err)
+
+    var stop_pipe = False
+    try:
+        _ = shard.block_on(
+            (
+                Just(Int(10))
+                | on_compute(owned(fn_stage(_inc)) | fn_stage(_dbl), shard)
+                | with_stop_token(stop_src.token())
+            )
+        )
+    except e:
+        stop_pipe = String(IoError.STOPPED) in String(e)
+    assert_true(stop_pipe)
+
+    # 4. Zero heap allocations (`alloc_spy == 0`) across `Just | on_compute | then`!
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    if spy_active:
+        var rst = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var cnt = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
+        rst()
+        var acc = 0
+        for i in range(100):
+            acc += shard.block_on(
+                Just(i)
+                | on_compute(owned(fn_stage(_inc)) | fn_stage(_dbl), shard)
+                | then(_post_add1)
+            )
+        assert_true(acc > 0)
+        assert_equal(cnt(), UInt64(0))
+
+    _ = stop_src
+    _ = shard
     _ = slot
     _ = idle
 

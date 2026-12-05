@@ -1,8 +1,6 @@
 """Linux 5.15–6.15+ `IoUringProactor` with 4-tier probe ladder, `PBUF_RING_INC`, and `SEND_ZC`."""
 
 from std.atomic import Atomic, Ordering
-from std.builtin.enum_like import EnumLike
-from std.builtin.variadics import ParameterList, TypeList
 from std.collections import Array
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
@@ -73,8 +71,10 @@ from perno.sys.linux_uring import (
     IORING_OP_PROVIDE_BUFFERS,
     IORING_OP_READ,
     IORING_OP_RECV,
+    IORING_OP_RECVMSG,
     IORING_OP_SEND,
     IORING_OP_SEND_ZC,
+    IORING_OP_SENDMSG,
     IORING_OP_SENDMSG_ZC,
     IORING_OP_WRITE,
     IORING_POLLIN,
@@ -138,7 +138,7 @@ from perno.sys.posix import (
     munmap,
     timespec_t,
 )
-from perno.sys.socket import MSG_NOSIGNAL, close
+from perno.sys.socket import MSG_NOSIGNAL, close, msghdr
 from perno.sys.thread import set_current_thread_affinity
 
 
@@ -389,37 +389,28 @@ struct LinuxKernelVersion(Equatable, TrivialRegisterPassable, Writable):
         writer.write(self.major, ".", self.minor, ".", self.patch)
 
 
-@fieldwise_init
-struct UringTier(EnumLike, Equatable, TrivialRegisterPassable, Writable):
+__enum UringTier(Equatable, TrivialRegisterPassable, Writable):
     """4-tier `io_uring` capability ladder (5.15 floor -> 6.12+ optimal)."""
 
-    var value: UInt8
-
-    comptime TIER0_6_12 = Self(0)
-    comptime TIER1_6_6 = Self(1)
-    comptime TIER2_6_1 = Self(2)
-    comptime TIER3_5_15 = Self(3)
-    comptime UNSUPPORTED = Self(255)
-
-    comptime _enum_case_names = ParameterList.of[
-        "TIER0_6_12".value,
-        "TIER1_6_6".value,
-        "TIER2_6_1".value,
-        "TIER3_5_15".value,
-        "UNSUPPORTED".value,
-    ].values
-    comptime _enum_case_types = TypeList.splat[5, Tuple[]].values
+    case TIER0_6_12
+    case TIER1_6_6
+    case TIER2_6_1
+    case TIER3_5_15
+    case UNSUPPORTED
 
     @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 3 else 4
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "UringTier has no payload"
+    def to_u8(self) -> UInt8:
+        match self:
+            case .TIER0_6_12:
+                return UInt8(0)
+            case .TIER1_6_6:
+                return UInt8(1)
+            case .TIER2_6_1:
+                return UInt8(2)
+            case .TIER3_5_15:
+                return UInt8(3)
+            case .UNSUPPORTED:
+                return UInt8(255)
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -435,39 +426,17 @@ struct UringTier(EnumLike, Equatable, TrivialRegisterPassable, Writable):
                 writer.write("Unsupported")
 
 
-@fieldwise_init
-struct UringRingProfile(EnumLike, Equatable, TrivialRegisterPassable, Writable):
+__enum UringRingProfile(Equatable, TrivialRegisterPassable, Writable):
     """Opt-in `io_uring` ring setup modes (`SqPoll`, `Extended`, `Default`)."""
 
-    var value: UInt8
-
-    comptime DEFAULT = Self(0)
-    comptime SQ_POLL = Self(1)
-    comptime EXTENDED = Self(2)
-    comptime SQ_POLL_EXTENDED = Self(3)
+    case DEFAULT
+    case SQ_POLL
+    case EXTENDED
+    case SQ_POLL_EXTENDED
 
     # Aliases matching SPEC / milestone naming
     comptime SqPoll = Self.SQ_POLL
     comptime Extended = Self.EXTENDED
-
-    comptime _enum_case_names = ParameterList.of[
-        "DEFAULT".value,
-        "SQ_POLL".value,
-        "EXTENDED".value,
-        "SQ_POLL_EXTENDED".value,
-    ].values
-    comptime _enum_case_types = TypeList.splat[4, Tuple[]].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 3 else 3
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "UringRingProfile has no payload"
 
     @inline(.always)
     def is_sqpoll(self) -> Bool:
@@ -737,7 +706,7 @@ def build_uring_probe_plan(
         flags |= IORING_SETUP_SQE128 | IORING_SETUP_CQE32
 
     plan.setup_flags = flags
-    plan.caps.tier = plan.tier.value
+    plan.caps.tier = plan.tier.to_u8()
     plan.caps.has_multishot_accept = plan.use_multishot_accept
     plan.caps.has_multishot_recv = plan.use_multishot_recv
     plan.caps.has_pbuf_ring = plan.use_pbuf_ring
@@ -1282,6 +1251,17 @@ struct UringBufRingState(Deinitable, not Movable):
             self._push_back_to_ring_slot(b, UInt16(b))
 
     @inline(.always)
+    def retain_buf(mut self, bid: UInt16) -> Bool:
+        """Increments `active_leases[bid]` if currently leased (`> 0`)."""
+        var b = Int(bid) & self._ring_mask
+        var m = self._meta_ptr.unsafe_offset(b)
+        var leases = m[].active_leases
+        if leases == 0 or leases == UInt32.max:
+            return False
+        m[].active_leases = leases + 1
+        return True
+
+    @inline(.always)
     def recycle_buf(mut self, bid: UInt16):
         """Decrements `active_leases[bid]`; recycles ONLY when `active == 0 and kernel_done`.
         """
@@ -1517,6 +1497,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     var _send_zc_count: Int
     var _send_copy_count: Int
     var doorbell_wake_events: Int
+    var io_uring_enter_syscalls: Int
     var _napi_registered: Bool
     var _zcrx_registered: Bool
 
@@ -1589,6 +1570,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self._send_zc_count = 0
         self._send_copy_count = 0
         self.doorbell_wake_events = 0
+        self.io_uring_enter_syscalls = 0
         self._napi_registered = False
         self._zcrx_registered = False
 
@@ -2194,7 +2176,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def should_flush_sq(self) -> Bool:
-        return self._sq_unsubmitted > 0
+        """Returns `True` only when pending SQEs hit the batch watermark so
+        `poll_and_wait` fuses submission + wait into a single `io_uring_enter`.
+        """
+        var half = self._sq_entries >> 1
+        var thresh = half if (half > 0 and half < 64) else UInt32(64)
+        return self._sq_unsubmitted >= thresh
 
     def flush_sq(mut self) -> Int:
         self.ensure_shard_initialized()
@@ -2241,10 +2228,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                             None,
                             0,
                         )
+                        self.io_uring_enter_syscalls += 1
                 else:
                     _ = io_uring_enter(
                         enter_fd, UInt32(n), 0, enter_flags, None, 0
                     )
+                    self.io_uring_enter_syscalls += 1
         self._sq_unsubmitted = 0
         return n
 
@@ -2313,6 +2302,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 if self.registered_ring_idx >= 0:
                     enter_flags |= IORING_ENTER_REGISTERED_RING
                 _ = io_uring_enter(enter_fd, 0, 0, enter_flags, None, 0)
+                self.io_uring_enter_syscalls += 1
                 head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
                     ordering=Ordering.acquire
                 ]()
@@ -2411,6 +2401,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     # Proactor Submission Methods
     # ===-------------------------------------------------------------------===#
 
+    @inline(.always)
     def submit_accept_multi(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2489,6 +2480,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_recv(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2526,6 +2518,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_recv_buffered(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2613,6 +2606,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         """Adaptive zero-copy threshold policy (`>= 3072` B by default)."""
         return self.plan.use_send_zc and length >= self.config.send_zc_threshold
 
+    @inline(.always)
     def submit_send(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2667,6 +2661,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 self._send_copy_count += 1
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2700,6 +2695,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_file_read(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2734,6 +2730,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_file_write(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2768,6 +2765,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_fsync(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2794,6 +2792,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2823,10 +2822,152 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             self._inflight_ops += 1
 
+    @inline(.always)
+    def submit_recv_from(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits `IORING_OP_RECVMSG` for event-driven datagram receive."""
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.RECV_FROM
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_RECVMSG
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].addr = UInt64(Int(msg))
+                sqe[].len = UInt32(1)
+                sqe[].op_flags = UInt32(0)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    @inline(.always)
+    def submit_send_to(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits `IORING_OP_SENDMSG` (`MSG_NOSIGNAL`) for event-driven datagram send.
+        """
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.SEND_TO
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_SENDMSG
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].addr = UInt64(Int(msg))
+                sqe[].len = UInt32(1)
+                sqe[].op_flags = UInt32(MSG_NOSIGNAL)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    @inline(.always)
+    def submit_pipe_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits `IORING_OP_READ` with `off = -1` (current pipe position)."""
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.RECV
+        if len < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_READ
+                sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].off = ~UInt64(0)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    @inline(.always)
+    def submit_pipe_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits `IORING_OP_WRITE` with `off = -1` (current pipe position)."""
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.SEND
+        if len < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_WRITE
+                sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].off = ~UInt64(0)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
     # ===-------------------------------------------------------------------===#
     # AsyncCancelSink, BufferRecycler & Completion Harvesting
     # ===-------------------------------------------------------------------===#
 
+    @inline(.always)
     def submit_cancel(
         mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     ):
@@ -2843,6 +2984,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             sqe[].addr = UInt64(Int(target_op))
             sqe[].user_data = UInt64(Int(target_op)) | CANCEL_TAG_BIT
 
+    @inline(.always)
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        return self.pbuf_pool.retain_buf(bid)
+
+    @inline(.always)
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         """Returns a `BufLease` slice to `pbuf_pool`; recycles iff `active==0 and kernel_done`.
         """
@@ -3039,10 +3185,10 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
         return True
 
-    def harvest_completions(
+    def _harvest_cq_only(
         mut self, max_events: Int, mut worker: WorkerHandle
     ) -> Int:
-        self.ensure_shard_initialized()
+        """Zero-syscall userspace CQ ring drain."""
         if max_events <= 0:
             return 0
         comptime if CompilationTarget.is_linux():
@@ -3051,40 +3197,6 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var cq_ptr = MutOpaquePointer[MutUntrackedOrigin](
                 unsafe_from_address=Int(cq_ref)
             )
-
-            # Linux 6.1+ DEFER_TASKRUN / 5.19+ COOP_TASKRUN & CQ overflow:
-            # Flush deferred task_work / CQ overflow into CQ ring before reading cq_tail.
-            if case .some(sq_ref) = self._sq_ring_ptr:
-                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
-                    unsafe_from_address=Int(sq_ref)
-                )
-                var sq_flags = self._atomic_u32(
-                    sq_ptr, self._sq_flags_off
-                )[].load[ordering=Ordering.acquire]()
-                if (
-                    sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)
-                ) != 0 and self.ring_fd >= 0:
-                    var to_submit = self._sq_unsubmitted
-                    if to_submit > 0:
-                        self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
-                            ordering=Ordering.release
-                        ](self._local_sq_tail)
-                        self._sq_unsubmitted = 0
-                    var enter_fd = (
-                        self.registered_ring_idx if self.registered_ring_idx
-                        >= 0 else self.ring_fd
-                    )
-                    var enter_flags: UInt32 = IORING_ENTER_GETEVENTS
-                    if self.registered_ring_idx >= 0:
-                        enter_flags |= IORING_ENTER_REGISTERED_RING
-                    if (
-                        self.plan.use_sqpoll
-                        and (sq_flags & IORING_SQ_NEED_WAKEUP) != 0
-                    ):
-                        enter_flags |= IORING_ENTER_SQ_WAKEUP
-                    _ = io_uring_enter(
-                        enter_fd, to_submit, 0, enter_flags, None, 0
-                    )
 
             var cqe_stride = self._cqe_stride
             var cq_mask = self._cq_mask
@@ -3140,6 +3252,64 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             return 0
 
+    def harvest_completions(
+        mut self, max_events: Int, mut worker: WorkerHandle
+    ) -> Int:
+        self.ensure_shard_initialized()
+        if max_events <= 0:
+            return 0
+        comptime if CompilationTarget.is_linux():
+            # Fast path: drain ready userspace CQEs with zero syscalls.
+            var total = self._harvest_cq_only(max_events, worker)
+            if total > 0:
+                return total
+
+            # If CQ is empty, enter the kernel only when deferred task_work / CQ
+            # overflow needs draining or pending SQEs exist on a busy non-parking tick.
+            if case .some(sq_ref) = self._sq_ring_ptr:
+                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                    unsafe_from_address=Int(sq_ref)
+                )
+                var sq_flags = self._atomic_u32(
+                    sq_ptr, self._sq_flags_off
+                )[].load[ordering=Ordering.acquire]()
+                var needs_taskrun = (
+                    sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)
+                ) != 0
+                var to_submit = self._sq_unsubmitted
+                if (needs_taskrun or to_submit > 0) and self.ring_fd >= 0:
+                    if to_submit > 0:
+                        self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
+                            ordering=Ordering.release
+                        ](self._local_sq_tail)
+                        self._sq_unsubmitted = 0
+                    var need_enter = (
+                        needs_taskrun
+                        or not self.plan.use_sqpoll
+                        or (sq_flags & IORING_SQ_NEED_WAKEUP) != 0
+                    )
+                    if need_enter:
+                        var enter_fd = (
+                            self.registered_ring_idx if self.registered_ring_idx
+                            >= 0 else self.ring_fd
+                        )
+                        var enter_flags: UInt32 = IORING_ENTER_GETEVENTS
+                        if self.registered_ring_idx >= 0:
+                            enter_flags |= IORING_ENTER_REGISTERED_RING
+                        if (
+                            self.plan.use_sqpoll
+                            and (sq_flags & IORING_SQ_NEED_WAKEUP) != 0
+                        ):
+                            enter_flags |= IORING_ENTER_SQ_WAKEUP
+                        _ = io_uring_enter(
+                            enter_fd, to_submit, 0, enter_flags, None, 0
+                        )
+                        self.io_uring_enter_syscalls += 1
+                    return self._harvest_cq_only(max_events, worker)
+            return 0
+        else:
+            return 0
+
     def _poll_and_wait_impl(
         mut self,
         timeout_ns: Optional[UInt64],
@@ -3147,7 +3317,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         arm_doorbell: Bool,
     ) -> Int:
         self.ensure_shard_initialized()
-        var harvested = self.harvest_completions(256, worker)
+        # Check userspace CQ ring first with ZERO syscalls so pending SQEs stay
+        # available for the fused submit+wait `io_uring_enter` below.
+        var harvested = self._harvest_cq_only(256, worker)
         if harvested > 0:
             return harvested
 
@@ -3163,7 +3335,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             if arm_doorbell and not is_nonblocking:
                 self._ensure_doorbell_armed()
 
-            # Flush any pending SQEs together with GETEVENTS wait in one syscall
+            # Fuse pending SQE submission + GETEVENTS wait into a single `io_uring_enter`.
             var to_submit = self._sq_unsubmitted
             var sq_flags: UInt32 = 0
             if case .some(sq_ref) = self._sq_ring_ptr:
@@ -3199,6 +3371,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
             if is_nonblocking:
                 _ = io_uring_enter(enter_fd, to_submit, 0, enter_flags, None, 0)
+                self.io_uring_enter_syscalls += 1
             elif case .some(tmo_ns) = timeout_ns:
                 var ts = timespec_t(
                     Int64(tmo_ns // 1_000_000_000),
@@ -3227,14 +3400,16 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     arg_ptr.unsafe_bitcast[NoneType](),
                     size_of[io_uring_getevents_arg](),
                 )
+                self.io_uring_enter_syscalls += 1
                 _uring_pin_ptr(arg_ptr)
                 _uring_pin_ptr(ts_ptr)
                 _ = arg
                 _ = ts
             else:
                 _ = io_uring_enter(enter_fd, to_submit, 1, enter_flags, None, 0)
+                self.io_uring_enter_syscalls += 1
 
-            return self.harvest_completions(256, worker)
+            return self._harvest_cq_only(256, worker)
         else:
             return 0
 

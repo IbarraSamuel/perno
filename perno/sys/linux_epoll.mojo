@@ -1,9 +1,11 @@
 """Linux `epoll` (x86_64 packed 12B align-1 & ARM64 16B align-8) and `eventfd` ABI bindings."""
 
 from std.collections import Array
-from std.ffi import c_int, c_uint, external_call
-from std.memory import MutPointer
+from std.ffi import c_int, c_size_t, c_uint, external_call
+from std.memory import ImmOpaquePointer, ImmPointer, MutPointer
 from std.sys import CompilationTarget, align_of, size_of
+
+from perno.sys.posix import timespec_t
 
 
 # ===-----------------------------------------------------------------------===#
@@ -28,6 +30,9 @@ comptime EPOLLET: UInt32 = 1 << 31
 comptime EFD_SEMAPHORE: c_int = 0x00001
 comptime EFD_NONBLOCK: c_int = 0x00800
 comptime EFD_CLOEXEC: c_int = 0x80000
+
+# Linux 5.11+ syscall number for `epoll_pwait2` (identical on x86_64 and aarch64)
+comptime __NR_epoll_pwait2: Int64 = 441
 
 
 # ===-----------------------------------------------------------------------===#
@@ -155,6 +160,30 @@ def epoll_wait(
     comptime if CompilationTarget.is_linux():
         return external_call["epoll_wait", c_int](
             epfd, events, maxevents, timeout
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def epoll_pwait2(
+    epfd: c_int,
+    events: MutPointer[epoll_event, _],
+    maxevents: c_int,
+    timeout: Optional[ImmPointer[timespec_t, ImmUntrackedOrigin]],
+) -> c_int:
+    """Linux 5.11+ nanosecond-precision `epoll_pwait2` syscall wrapper (NULL sigmask).
+    """
+    comptime if CompilationTarget.is_linux():
+        var null_sigmask = Optional[ImmOpaquePointer[ImmUntrackedOrigin]]()
+        return external_call["syscall", c_int, num_fixed_args=1](
+            __NR_epoll_pwait2,
+            epfd,
+            events,
+            maxevents,
+            timeout,
+            null_sigmask,
+            c_size_t(8),
         )
     else:
         return -1

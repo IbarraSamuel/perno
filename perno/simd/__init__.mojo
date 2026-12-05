@@ -1,27 +1,56 @@
 """Perno Option B Register-Fused SIMD Compute (`perno.simd`).
 
 Opt-in submodule (zero dependency from core `perno/`) providing:
-  - `SimdKernel` trait and `FusedSimd[K1, K2]` (`k1 | k2`) register-fused chains
-  - Built-in kernels: `ScaleSimd`, `BiasSimd`, `LinearSimd`, `ClampSimd`,
+  - `SimdKernel` trait with `SIMDLength` inference, `FusedSimd[K1, K2]` (`k1 | k2`),
+    hardware FMA fusion (`ScaleSimd | BiasSimd -> LinearSimd`), and fluent
+    dtype-propagating chaining (`.scale/.bias/.linear/.clamp/.cast`)
+  - Built-in unary kernels: `ScaleSimd`, `BiasSimd`, `LinearSimd`, `ClampSimd`,
     `CastSimd`, `SimdFn`
-  - Cache-tiled `ParSpanStage` / `par_span` executing directly over Perno's
-    `DisjointSpan[T]`, `ComputeCtx`, and `Runtime.parallel_for_chunks`
+  - Binary multi-input kernels (`BinarySimdKernel`, `AddSimd`, `SubSimd`,
+    `MulSimd`, `MinSimd`, `MaxSimd`, `AxpySimd`, `BinarySimdFn`) + `ZipSpanStage` / `zip_with` / `axpy`
+  - Cache-tiled, 4x-unrolled `ParSpanStage` / `par_span` over `DisjointSpan`,
+    `ComputeCtx`, and `Runtime`
+  - Register-fused reductions (`simd_sum`, `simd_min`, `simd_max`, `simd_dot`),
+    prefix scan (`simd_prefix_sum`, `simd_prefix_sum_inplace`), and SIMD byte
+    scanners (`memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace`)
 """
 
 from perno.simd.kernels import (
+    AddSimd,
+    AxpySimd,
     BiasSimd,
+    BinarySimdFn,
+    BinarySimdKernel,
     CastSimd,
     ClampSimd,
     FusedSimd,
     LinearSimd,
+    MaxSimd,
+    MinSimd,
+    MulSimd,
     ScaleSimd,
     SimdFn,
     SimdKernel,
+    SubSimd,
     fused_simd,
+    simd_binary_width,
     simd_kernel_width,
 )
 from perno.simd.par_span import (
     DEFAULT_SIMD_TILE_SIZE,
     ParSpanStage,
+    ZipSpanStage,
+    ascii_to_lower_inplace,
+    axpy,
+    find_crlf,
+    find_crlf_crlf,
+    memchr,
     par_span,
+    simd_dot,
+    simd_max,
+    simd_min,
+    simd_prefix_sum,
+    simd_prefix_sum_inplace,
+    simd_sum,
+    zip_with,
 )

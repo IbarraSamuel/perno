@@ -6,6 +6,7 @@ from std.memory import (
     MutPointer,
     Pointer,
 )
+from std.reflection import reflect
 from std.sys import align_of, size_of
 
 from perno.sync.mpsc import VyukovMpscNode
@@ -403,3 +404,25 @@ def verify_header_abi():
         == 8
     )
     comptime assert size_of[CompleteFn]() == 8
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="next"]() == 0
+    ), "IntrusiveOpHeader.next must sit at offset 0 for VyukovMpscNode overlay"
+    comptime assert (
+        reflect[VyukovMpscNode].field_offset[name="next"]() == 0
+    ), "VyukovMpscNode.next must sit at offset 0"
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="complete_fn"]() == 8
+    )
+    comptime assert reflect[IntrusiveOpHeader].field_offset[name="res"]() == 16
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="flags"]() == 20
+    )
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="op_kind"]() == 24
+    )
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="state"]() == 25
+    )
+    comptime assert (
+        reflect[IntrusiveOpHeader].field_offset[name="user_tag"]() == 28
+    )

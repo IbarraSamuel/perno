@@ -16,9 +16,11 @@ from std.builtin.rebind import rebind_var
 from std.collections import List
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 
+from perno.core.stop import StopToken
 from perno.mem.clock import CalibratedClock
 from perno.sched.heartbeat import (
     ComputeCtx,
+    parallel_for_chunks as _hb_parallel_for_chunks,
     parallel_for_pure as _hb_parallel_for_pure,
     parallel_reduce as _hb_parallel_reduce,
 )
@@ -121,8 +123,16 @@ trait PipelineExecutor:
     """Whether parallel `&`, `Zip`, `Map`, and `Reduce` dispatch concurrently."""
     comptime IS_TRACING: Bool = False
     """Whether per-stage `CalibratedClock` spans are captured (100% DCE when `False`)."""
+    comptime IS_CANCELLABLE: Bool = False
+    """Whether cooperative `StopToken` cancellation checks are emitted (100% DCE when `False`)."""
     comptime UntracedExec: PipelineExecutor & Movable & Deinitable
     """Underlying untraced executor type (used by `Named` on executor-backed 1-node stages)."""
+
+    @inline(.always)
+    def is_cancelled(self) -> Bool:
+        """Returns `True` if cancellation has been requested (`False` when `not IS_CANCELLABLE`).
+        """
+        return False
 
     def as_untraced(mut self) -> Self.UntracedExec:
         """Returns an untraced executor sharing this executor's compute backend.
@@ -199,6 +209,28 @@ trait PipelineExecutor:
     def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
         """Flushes a completed parallel branch buffer after join (`IS_TRACING`).
         """
+        ...
+
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        """Executes 2 raising parallel branches `0` and `1` with safe unwind drain.
+        """
+        ...
+
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        """Executes raising chunks over `[0, total)` with safe unwind drain."""
         ...
 
 
@@ -309,6 +341,46 @@ struct InlineExecutor(
     def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
         pass
 
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        var hb = Atomic[UInt8](0)
+        var ss = Atomic[UInt](0)
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
+        _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
+        var ctx = ComputeCtx(hb_p, ss_p)
+        branch_fn(0, raw_ctx, ctx)
+        branch_fn(1, raw_ctx, ctx)
+        _ = hb
+        _ = ss
+
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        if total <= 0:
+            return
+        var hb = Atomic[UInt8](0)
+        var ss = Atomic[UInt](0)
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
+        _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
+        var ctx = ComputeCtx(hb_p, ss_p)
+        range_fn(0, total, raw_ctx, ctx)
+        _ = hb
+        _ = ss
+
 
 # ===-----------------------------------------------------------------------===#
 # HeartbeatExecutor (Parallel on ComputeCtx, Zero-Alloc, Zero-Tracing Overhead)
@@ -405,6 +477,40 @@ struct HeartbeatExecutor[origin: MutOrigin](
     @inline(.always)
     def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
         pass
+
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        def _left(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
+            branch_fn(0, raw_ctx, c)
+            return 0
+
+        def _right(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
+            branch_fn(1, raw_ctx, c)
+            return 0
+
+        _ = self.ctx[].join(_left, _right)
+
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        if total <= 0:
+            return
+        var eff = min_chunk if min_chunk > 0 else 1
+
+        def _chunk(mut c: ComputeCtx, lo: Int, hi: Int) raises {imm raw_ctx}:
+            range_fn(lo, hi, raw_ctx, c)
+
+        _hb_parallel_for_chunks(self.ctx[], 0, total, eff, _chunk)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -518,6 +624,40 @@ struct BranchTracingExecutor[ctx_origin: MutOrigin, buf_origin: MutOrigin](
     @inline(.always)
     def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
         buf.flush_into_buffer(self._buf[])
+
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        def _left(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
+            branch_fn(0, raw_ctx, c)
+            return 0
+
+        def _right(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
+            branch_fn(1, raw_ctx, c)
+            return 0
+
+        _ = self.ctx[].join(_left, _right)
+
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        if total <= 0:
+            return
+        var eff = min_chunk if min_chunk > 0 else 1
+
+        def _chunk(mut c: ComputeCtx, lo: Int, hi: Int) raises {imm raw_ctx}:
+            range_fn(lo, hi, raw_ctx, c)
+
+        _hb_parallel_for_chunks(self.ctx[], 0, total, eff, _chunk)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -640,6 +780,25 @@ struct TracingExecutor[
     def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
         buf.flush_into(self.spans)
 
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        self.inner.fork_join_raises[branch_fn](raw_ctx)
+
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        self.inner.parallel_for_raises[range_fn](total, min_chunk, raw_ctx)
+
     def clear(mut self):
         """Clears all previously recorded spans."""
         self.spans.clear()
@@ -713,3 +872,138 @@ def tracing[
     """Wraps any `PipelineExecutor` in a `TracingExecutor` (`IS_TRACING = True`).
     """
     return TracingExecutor[Inner](inner^, capacity=capacity)
+
+
+# ===-----------------------------------------------------------------------===#
+# CancellableExecutor (Comptime-Gated `IS_CANCELLABLE = True`, 0-Cost Default)
+# ===-----------------------------------------------------------------------===#
+
+
+struct CancellableExecutor[Inner: PipelineExecutor & Movable & Deinitable](
+    Movable, PipelineExecutor
+):
+    """Wraps any `PipelineExecutor` with cooperative `StopToken` cancellation (`4.1`).
+
+    Sets `IS_CANCELLABLE = True` while preserving `Inner.IS_PARALLEL` and
+    `Inner.IS_TRACING`. Non-cancellable executors keep `IS_CANCELLABLE = False`,
+    so cancellation checks are 100% dead-code eliminated on hot paths.
+    """
+
+    comptime IS_PARALLEL: Bool = Self.Inner.IS_PARALLEL
+    comptime IS_TRACING: Bool = Self.Inner.IS_TRACING
+    comptime IS_CANCELLABLE: Bool = True
+    comptime UntracedExec = Self.Inner.UntracedExec
+
+    var inner: Self.Inner
+    var stop_token: StopToken
+
+    @inline(.always)
+    def __init__(out self, var inner: Self.Inner, stop_token: StopToken):
+        self.inner = inner^
+        self.stop_token = stop_token.copy()
+
+    @inline(.always)
+    def is_cancelled(self) -> Bool:
+        return self.stop_token.stop_requested()
+
+    @inline(.always)
+    def as_untraced(mut self) -> Self.UntracedExec:
+        return self.inner.as_untraced()
+
+    @inline(.always)
+    def fork_join[
+        N: Int,
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+        self.inner.fork_join[N, branch_fn](raw_ctx)
+
+    @inline(.always)
+    def parallel_for[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ):
+        self.inner.parallel_for[range_fn](total, min_chunk, raw_ctx)
+
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        mut self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+    ) -> T:
+        return self.inner.parallel_reduce(
+            start, end, min_chunk, identity, map_chunk, combine
+        )
+
+    @inline(.always)
+    def clock(self) -> CalibratedClock:
+        return self.inner.clock()
+
+    @inline(.always)
+    def worker_id(self) -> UInt16:
+        return self.inner.worker_id()
+
+    @inline(.always)
+    def trace_depth(self) -> UInt16:
+        return self.inner.trace_depth()
+
+    @inline(.always)
+    def on_stage_start(mut self, name: StaticString) -> UInt64:
+        return self.inner.on_stage_start(name)
+
+    @inline(.always)
+    def on_stage_end(mut self, name: StaticString, start_ns: UInt64):
+        self.inner.on_stage_end(name, start_ns)
+
+    @inline(.always)
+    def record_span(mut self, span: TraceSpan):
+        self.inner.record_span(span)
+
+    @inline(.always)
+    def merge_branch_spans(mut self, ref buf: BranchTraceBuffer):
+        self.inner.merge_branch_spans(buf)
+
+    @inline(.always)
+    def fork_join_raises[
+        branch_fn: def(
+            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+        self.inner.fork_join_raises[branch_fn](raw_ctx)
+
+    @inline(.always)
+    def parallel_for_raises[
+        range_fn: def(
+            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        ) thin raises -> None,
+    ](
+        mut self,
+        total: Int,
+        min_chunk: Int,
+        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises:
+        self.inner.parallel_for_raises[range_fn](total, min_chunk, raw_ctx)
+
+
+@inline(.always)
+def cancellable[
+    Inner: PipelineExecutor & Movable & Deinitable
+](var inner: Inner, stop_token: StopToken) -> CancellableExecutor[Inner]:
+    """Wraps any `PipelineExecutor` in a `CancellableExecutor` (`IS_CANCELLABLE = True`).
+    """
+    return CancellableExecutor[Inner](inner^, stop_token)

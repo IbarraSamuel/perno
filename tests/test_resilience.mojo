@@ -7,7 +7,7 @@ from std.memory import (
     forget_deinit,
 )
 from std.os import getenv
-from std.sys import CompilationTarget, inlined_assembly
+from std.sys import CompilationTarget, inlined_assembly, size_of
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -46,18 +46,34 @@ from perno.io.traits import Io, IoGroup, ProactorIo
 from perno.mem.clock import CalibratedClock
 from perno.mem.wheel import TimingWheel
 from perno.proactor import DefaultProactor
-from perno.proactor.sim import SimFaultConfig, SimProactor
+from perno.proactor.sim import (
+    SimFaultConfig,
+    SimProactor,
+    Xoshiro256StarStar,
+)
 from perno.proactor.traits import ProactorConfig
 from perno.resilience import (
     AfterDelay,
+    AlwaysRetry,
+    Bulkhead,
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitBreakerSender,
+    CircuitState,
     Fallback,
+    GcraRateLimiter,
     HedgedSelect,
+    JitterMode,
+    JitteredRetryPolicy,
     Race,
     Recover,
     Retry,
     RetryPolicy,
     Timeout,
+    TokenBucket,
     after_delay,
+    circuit_breaker_call,
+    circuit_breaker_sender,
     delay_by,
     fallback,
     fallback_sender,
@@ -77,11 +93,13 @@ from perno.resilience import (
     recover_with,
     retry,
     retry_sender,
+    retryable_io_error,
     sleep_stoppable,
     timeout,
     timeout_after,
     timeout_sender,
     timeout_sender_io,
+    with_circuit_breaker,
 )
 from perno.sched.worker import CoreShard
 
@@ -325,7 +343,7 @@ struct _CondOutcomeOp[R: Receiver](not Movable, OperationState):
         self._recv^.unsafe_forget()
 
 
-struct _CondOutcomeSender(Sender):
+struct _CondOutcomeSender(ComposableSender):
     comptime Value = Int
     comptime Error = IoError
     comptime OpState[R: Receiver] = _CondOutcomeOp[R]
@@ -1341,8 +1359,19 @@ def test_layer0_resilience_zero_alloc_spy() raises:
     def _retry_f(attempt: Int) -> _CondOutcomeSender:
         return _CondOutcomeSender(ok=(attempt >= 2), val=42, err=IoError.AGAIN)
 
-    for _ in range(200):
-        # 1. Retry with exponential backoff on TimingWheel
+    var cb_spy = CircuitBreaker(
+        failure_threshold=2,
+        open_duration=Duration.ms(2),
+        half_open_max_probes=1,
+        success_threshold=1,
+    )
+    var tb_spy = TokenBucket(refill_rate_per_sec=1000.0, capacity=2.0)
+    var gcra_spy = GcraRateLimiter.from_interval(Duration.ms(1), burst=2)
+    var bh_spy = Bulkhead(2)
+    var rl_hits = 0
+
+    for iter_i in range(200):
+        # 1. Retry with exponential backoff on TimingWheel (default no-jitter)
         var op_r = Retry(
             _retry_f,
             RetryPolicy.exponential(4, Duration.ms(1), 2.0, Duration.ms(5)),
@@ -1351,6 +1380,58 @@ def test_layer0_resilience_zero_alloc_spy() raises:
         _advance_ms(env, worker, 2)
         _advance_ms(env, worker, 3)
         _ = op_r
+
+        # 1b. Retry with seeded JitterMode.FULL + should_retry predicate (0 heap allocs!)
+        var op_rj = retry_sender(
+            _retry_f,
+            RetryPolicy.exponential(
+                4, Duration.ms(1), 2.0, Duration.ms(4)
+            ).with_jitter(JitterMode.FULL, UInt64(1000 + iter_i)),
+            retryable_io_error,
+        ).connect(_StatusReceiver(st_ptr))
+        op_rj.start(worker)
+        _advance_ms(env, worker, 5)
+        _advance_ms(env, worker, 5)
+        _ = op_rj
+
+        # 1c. CircuitBreakerSender full CLOSED -> OPEN -> HALF_OPEN -> CLOSED cycle (0 heap allocs!)
+        var op_cb1 = (
+            JustError[IoError, Int](IoError.CONNRESET)
+            | with_circuit_breaker(cb_spy)
+        ).connect(_StatusReceiver(st_ptr))
+        op_cb1.start(worker)
+        _ = op_cb1
+        var op_cb2 = (
+            JustError[IoError, Int](IoError.CONNRESET)
+            | with_circuit_breaker(cb_spy)
+        ).connect(_StatusReceiver(st_ptr))
+        op_cb2.start(worker)
+        _ = op_cb2
+        # Now OPEN -> fast-fail with CircuitBreaker.OPEN_ERROR
+        var op_cb3 = (Just(Int(7)) | with_circuit_breaker(cb_spy)).connect(
+            _StatusReceiver(st_ptr)
+        )
+        op_cb3.start(worker)
+        _ = op_cb3
+        # Advance past open_duration -> HALF_OPEN probe succeeds -> CLOSED
+        _advance_ms(env, worker, 3)
+        var op_cb4 = (Just(Int(8)) | with_circuit_breaker(cb_spy)).connect(
+            _StatusReceiver(st_ptr)
+        )
+        op_cb4.start(worker)
+        _ = op_cb4
+
+        # 1d. Rate limiters (`TokenBucket` + `GcraRateLimiter`) & `Bulkhead` (0 heap allocs!)
+        if tb_spy.try_acquire(env.now_ns):
+            rl_hits += 1
+        if gcra_spy.try_acquire(env.now_ns):
+            rl_hits += 1
+        var op_bh = bh_spy.acquire_raw_sender(1).connect(
+            _StatusReceiver(st_ptr)
+        )
+        op_bh.start(worker)
+        _ = op_bh
+        bh_spy.release(1)
 
         # 2. Fallback (both fallback path and stopped-propagation path)
         var op_f = (
@@ -1453,10 +1534,14 @@ def test_layer0_resilience_zero_alloc_spy() raises:
                 t"Layer-0 resilience senders allocated {allocs} times on heap!"
             ),
         )
-    assert_equal(st.values, 200 * 6)
-    assert_equal(st.errors, 200)
+    assert_equal(st.values, 200 * 9)
+    assert_equal(st.errors, 200 * 4)
     assert_equal(st.stopped, 200 * 2)
+    assert_equal(bh_spy.available(), 2)
+    assert_true(rl_hits > 0)
     assert_true(env.wheel.is_empty())
+    _ = bh_spy
+    _ = cb_spy
     _ = st
     _ = env
 
@@ -1934,6 +2019,868 @@ def test_layer1_live_default_proactor_tcp_and_proactor_io() raises:
         _ = pio^
         _ = exec^
         _ = shard^
+
+
+# ===-----------------------------------------------------------------------===#
+# 9. Wave 2 Gap 3.4: Jitter, `should_retry`, `CircuitBreaker`, Rate Limiters
+# ===-----------------------------------------------------------------------===#
+
+
+def test_jitter_modes_deterministic_and_bounds() raises:
+    # Compact 1-byte enums & zero-overhead default policy / predicate layout.
+    assert_equal(size_of[JitterMode](), 1)
+    assert_equal(size_of[CircuitState](), 1)
+    assert_equal(size_of[RetryPolicy](), 32)
+    assert_equal(size_of[AlwaysRetry[IoError]](), 0)
+    assert_true("JitterMode.FULL" in String(JitterMode.FULL))
+    assert_true("JitterMode.DECORRELATED" in String(JitterMode.DECORRELATED))
+
+    var base = RetryPolicy.exponential(
+        max_attempts=10,
+        initial_backoff=Duration.ms(10),
+        backoff_multiplier=2.0,
+        max_backoff=Duration.ms(80),
+    )
+
+    # 9a. JitterMode.NONE matches unjittered delays bit-identically.
+    var p_none_a = base.with_jitter(JitterMode.NONE, seed=42)
+    var p_none_b = base.with_jitter(JitterMode.NONE, seed=999)
+    var cur = base.initial_delay()
+    for _ in range(10):
+        assert_equal(p_none_a.jitter(cur), cur)
+        assert_equal(p_none_b.jitter(cur), cur)
+        cur = base.next_delay(cur)
+
+    # 9b. JitterMode.FULL: deterministic for fixed seed, within [0, base], non-degenerate.
+    var p_full_a = base.with_jitter(JitterMode.FULL, seed=1337)
+    var p_full_b = base.with_jitter(JitterMode.FULL, seed=1337)
+    var p_full_c = base.with_jitter(JitterMode.FULL, seed=7331)
+    var full_diff = False
+    var full_below_base = False
+    cur = base.initial_delay()
+    for _ in range(60):
+        var da = p_full_a.jitter(cur)
+        var db = p_full_b.jitter(cur)
+        var dc = p_full_c.jitter(cur)
+        assert_equal(da, db, "FULL jitter must be deterministic for fixed seed")
+        assert_true(da <= cur, "FULL jitter must not exceed base delay")
+        if da < cur:
+            full_below_base = True
+        if da != dc:
+            full_diff = True
+        cur = base.next_delay(cur)
+    assert_true(full_below_base)
+    assert_true(full_diff)
+
+    # 9c. JitterMode.EQUAL: deterministic for fixed seed, strictly within [base - base/2, base].
+    var p_eq_a = base.with_jitter(JitterMode.EQUAL, seed=2026)
+    var p_eq_b = base.with_jitter(JitterMode.EQUAL, seed=2026)
+    var p_eq_c = base.with_jitter(JitterMode.EQUAL, seed=2027)
+    var eq_diff = False
+    var eq_below_base = False
+    cur = base.initial_delay()
+    for _ in range(60):
+        var da = p_eq_a.jitter(cur)
+        var db = p_eq_b.jitter(cur)
+        var dc = p_eq_c.jitter(cur)
+        var half = cur.as_ns() >> 1
+        var lo = Duration.ns(cur.as_ns() - half)
+        assert_equal(
+            da, db, "EQUAL jitter must be deterministic for fixed seed"
+        )
+        assert_true(da >= lo, "EQUAL jitter must be >= base/2")
+        assert_true(da <= cur, "EQUAL jitter must be <= base")
+        if da < cur:
+            eq_below_base = True
+        if da != dc:
+            eq_diff = True
+        cur = base.next_delay(cur)
+    assert_true(eq_below_base)
+    assert_true(eq_diff)
+
+    # 9d. JitterMode.DECORRELATED: deterministic, always in [initial, min(cap, 3 * prev)].
+    var p_dec_a = base.with_jitter(JitterMode.DECORRELATED, seed=5555)
+    var p_dec_b = base.with_jitter(JitterMode.DECORRELATED, seed=5555)
+    var p_dec_c = base.with_jitter(JitterMode.DECORRELATED, seed=5556)
+    var dec_diff = False
+    var init_ns = base.initial_delay().as_ns()
+    var cap_ns = base.max_backoff.as_ns()
+    var prev_ns = init_ns
+    cur = base.initial_delay()
+    for _ in range(60):
+        var da = p_dec_a.jitter(cur)
+        var db = p_dec_b.jitter(cur)
+        var dc = p_dec_c.jitter(cur)
+        assert_equal(
+            da, db, "DECORRELATED jitter must be deterministic for fixed seed"
+        )
+        var expected_hi = prev_ns * 3 if prev_ns * 3 <= cap_ns else cap_ns
+        assert_true(da.as_ns() >= init_ns, "DECORRELATED must be >= initial")
+        assert_true(
+            da.as_ns() <= expected_hi,
+            "DECORRELATED must be <= min(cap, 3 * prev)",
+        )
+        prev_ns = da.as_ns()
+        if da != dc:
+            dec_diff = True
+        cur = base.next_delay(cur)
+    assert_true(dec_diff)
+
+    # 9e. Immediate (0 delay) policy stays 0 across all jitter modes.
+    var imm_p = RetryPolicy.immediate(3)
+    var rng = Xoshiro256StarStar(123)
+    assert_equal(
+        imm_p.jitter_delay(Duration.zero(), JitterMode.FULL, rng),
+        Duration.zero(),
+    )
+    assert_equal(
+        imm_p.jitter_delay(Duration.zero(), JitterMode.EQUAL, rng),
+        Duration.zero(),
+    )
+    assert_equal(
+        imm_p.jitter_delay(Duration.zero(), JitterMode.DECORRELATED, rng),
+        Duration.zero(),
+    )
+
+    # 9f. Layer-1 SimProactor DST determinism: same jitter seed -> bit-identical virtual_now_ns!
+    def _run_jitter_dst(mode: JitterMode, seed: UInt64) raises -> UInt64:
+        var cfg = ProactorConfig(seed=UInt64(42))
+        var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+        var exec = FiberExecutor(shard)
+
+        def _fiber(
+            mut io: FiberIo[SimProactor],
+        ) raises {imm mode, imm seed} -> Int:
+            var p = RetryPolicy.exponential(
+                max_attempts=5,
+                initial_backoff=Duration.ms(10),
+                backoff_multiplier=2.0,
+                max_backoff=Duration.ms(100),
+            ).with_jitter(mode, seed)
+
+            def _op(
+                mut sio: FiberIo[SimProactor], attempt: Int, tok: StopToken
+            ) raises IoError -> Int:
+                if attempt < 4:
+                    raise IoError.AGAIN
+                return 99
+
+            return retry(io, p^, _op)
+
+        var res = exec.run_fiber(_fiber)
+        assert_equal(res, 99)
+        var vnow = shard.proactor_ref().virtual_now_ns
+        assert_true(shard.proactor_ref().verify_zero_leaks())
+        _ = exec^
+        _ = shard^
+        return vnow
+
+    var t_full_1 = _run_jitter_dst(JitterMode.FULL, UInt64(8888))
+    var t_full_2 = _run_jitter_dst(JitterMode.FULL, UInt64(8888))
+    assert_equal(t_full_1, t_full_2)
+    var t_eq_1 = _run_jitter_dst(JitterMode.EQUAL, UInt64(8888))
+    var t_eq_2 = _run_jitter_dst(JitterMode.EQUAL, UInt64(8888))
+    assert_equal(t_eq_1, t_eq_2)
+    var t_dec_1 = _run_jitter_dst(JitterMode.DECORRELATED, UInt64(8888))
+    var t_dec_2 = _run_jitter_dst(JitterMode.DECORRELATED, UInt64(8888))
+    assert_equal(t_dec_1, t_dec_2)
+    # EQUAL always sleeps >= 5 + 10 + 20 + 40 = 75ms virtual time.
+    assert_true(t_eq_1 >= Duration.ms(75).as_ns())
+
+
+def test_should_retry_predicate_layer0_and_layer1() raises:
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var worker = _make_worker(env)
+    var st = _StatusBox()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+    var attempts = 0
+    var attempts_ptr = Pointer(to=attempts).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    # 9g. Layer-0: non-retryable IoError.INVAL aborts on attempt 1 (no sleep!).
+    def _inval_factory(attempt: Int) {imm attempts_ptr} -> _CondOutcomeSender:
+        return _CondOutcomeSender(
+            ok=False,
+            val=0,
+            err=IoError.INVAL,
+            counter=Optional(attempts_ptr),
+        )
+
+    var op_inval = retry_sender(
+        _inval_factory,
+        RetryPolicy.fixed(5, Duration.secs(10)),
+        retryable_io_error,
+    ).connect(_StatusReceiver(st_ptr))
+    op_inval.start(worker)
+    assert_equal(attempts, 1)
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.INVAL.code)
+    assert_true(env.wheel.is_empty())
+    _ = op_inval
+
+    # 9h. Layer-0: capturing closure predicate retries CONNREFUSED, stops on PERM.
+    st.reset()
+    attempts = 0
+    var seen_errs = 0
+    var seen_ptr = Pointer(to=seen_errs).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _mixed_factory(attempt: Int) {imm attempts_ptr} -> _CondOutcomeSender:
+        var err = IoError.CONNREFUSED if attempt < 2 else IoError.PERM
+        return _CondOutcomeSender(
+            ok=False, val=0, err=err, counter=Optional(attempts_ptr)
+        )
+
+    def _cap_pred(err: IoError) {imm seen_ptr} -> Bool:
+        seen_ptr[] += 1
+        return err == IoError.CONNREFUSED
+
+    var op_cap = retry_sender(
+        _mixed_factory,
+        RetryPolicy.immediate(6),
+        _cap_pred,
+    ).connect(_StatusReceiver(st_ptr))
+    op_cap.start(worker)
+    assert_equal(
+        attempts, 3
+    )  # attempts 0,1 retry; attempt 2 returns PERM -> stop
+    assert_equal(seen_errs, 3)
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.PERM.code)
+    _ = op_cap
+
+    # 9i. Layer-0: predicate returning True NEVER masks IoError.STOPPED!
+    st.reset()
+    attempts = 0
+    seen_errs = 0
+
+    def _stopped_factory(attempt: Int) {imm attempts_ptr} -> _CondOutcomeSender:
+        return _CondOutcomeSender(
+            ok=False,
+            val=0,
+            err=IoError.STOPPED,
+            counter=Optional(attempts_ptr),
+        )
+
+    def _always_yes(err: IoError) {imm seen_ptr} -> Bool:
+        seen_ptr[] += 1
+        return True
+
+    var op_stp = retry_sender(
+        _stopped_factory,
+        RetryPolicy.immediate(5),
+        _always_yes,
+    ).connect(_StatusReceiver(st_ptr))
+    op_stp.start(worker)
+    assert_equal(attempts, 1)
+    assert_equal(seen_errs, 0)  # STOPPED handled BEFORE predicate!
+    assert_equal(st.stopped, 1)
+    assert_equal(st.errors, 0)
+    _ = op_stp
+    _ = st
+    _ = env
+
+    # 9j. Layer-1 retry with comptime & capturing predicates under SimProactor DST.
+    var cfg = ProactorConfig(seed=UInt64(77))
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+
+    def _l1_pred_fiber(mut io: FiberIo[SimProactor]) raises -> Int:
+        var tries = 0
+        var got_err = IoError.OK
+        try:
+
+            def _bad_req(
+                mut sio: FiberIo[SimProactor], attempt: Int, tok: StopToken
+            ) raises IoError {mut tries} -> Int:
+                tries += 1
+                if attempt == 0:
+                    raise IoError.AGAIN
+                raise IoError.INVAL
+
+            _ = retry[should_retry=retryable_io_error](
+                io,
+                RetryPolicy.fixed(5, Duration.ms(5)),
+                _bad_req,
+            )
+        except err:
+            got_err = err
+        assert_equal(tries, 2)
+        assert_equal(got_err, IoError.INVAL)
+
+        # Runtime capturing closure predicate with 1-arg `op(io)` overload.
+        var pred_calls = 0
+        var target = IoError.CONNRESET
+
+        def _transient_then_ok(
+            mut sio: FiberIo[SimProactor],
+        ) raises IoError {mut tries} -> Int:
+            tries += 1
+            if tries < 4:
+                raise IoError.CONNRESET
+            return 321
+
+        def _only_target(err: IoError) {mut pred_calls, imm target} -> Bool:
+            pred_calls += 1
+            return err == target
+
+        var v = retry(
+            io,
+            RetryPolicy.fixed(5, Duration.ms(2)),
+            _transient_then_ok,
+            _only_target,
+        )
+        assert_equal(v, 321)
+        assert_equal(pred_calls, 1)
+
+        # STOPPED must never invoke predicate or retry.
+        var stop_pred_calls = 0
+        var saw_stopped = False
+        try:
+
+            def _raise_stopped(
+                mut sio: FiberIo[SimProactor], tok: StopToken
+            ) raises IoError -> Int:
+                raise IoError.STOPPED
+
+            def _yes_pred(err: IoError) {mut stop_pred_calls} -> Bool:
+                stop_pred_calls += 1
+                return True
+
+            _ = retry(
+                io,
+                RetryPolicy.immediate(5),
+                _raise_stopped,
+                _yes_pred,
+            )
+        except err:
+            saw_stopped = err == IoError.STOPPED
+        assert_true(saw_stopped)
+        assert_equal(stop_pred_calls, 0)
+        return v
+
+    assert_equal(exec.run_fiber(_l1_pred_fiber), 321)
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+    _ = exec^
+    _ = shard^
+
+
+def test_circuit_breaker_state_transitions_and_dst() raises:
+    # 9k. Pure clock-injected state machine transitions & generation isolation.
+    var cb = CircuitBreaker(
+        failure_threshold=3,
+        open_duration=Duration.ms(50),
+        half_open_max_probes=2,
+        success_threshold=2,
+    )
+    var t0 = UInt64(100_000_000)  # 100ms
+    assert_equal(cb.state(t0), CircuitState.CLOSED)
+
+    # 2 failures + 1 success resets consecutive failure count.
+    assert_true(cb.try_acquire(t0))
+    cb.record_failure(t0)
+    assert_true(cb.try_acquire(t0))
+    cb.record_failure(t0)
+    assert_equal(cb.consecutive_failures(), 2)
+    assert_equal(cb.state(t0), CircuitState.CLOSED)
+    assert_true(cb.try_acquire(t0))
+    cb.record_success()
+    assert_equal(cb.consecutive_failures(), 0)
+
+    # 3 consecutive failures trip OPEN at t0 + 10ms.
+    var t_trip = t0 + Duration.ms(10).as_ns()
+    for _ in range(3):
+        assert_true(cb.try_acquire(t_trip))
+        cb.record_failure(t_trip)
+    assert_equal(cb.state(t_trip), CircuitState.OPEN)
+    assert_equal(cb.remaining_open_ns(t_trip), Duration.ms(50).as_ns())
+    assert_false(cb.try_acquire(t_trip + Duration.ms(49).as_ns()))
+
+    # At cooldown boundary -> transitions OPEN -> HALF_OPEN, admits up to 2 probes.
+    var t_ho = t_trip + Duration.ms(50).as_ns()
+    assert_equal(cb.state(t_ho), CircuitState.HALF_OPEN)
+    var tk1 = cb.try_acquire_ticket(t_ho)
+    var tk2 = cb.try_acquire_ticket(t_ho)
+    var tk3 = cb.try_acquire_ticket(t_ho)
+    assert_true(tk1.allowed and tk1.is_half_open)
+    assert_true(tk2.allowed and tk2.is_half_open)
+    assert_false(tk3.allowed)  # probe budget saturated!
+    assert_equal(cb.half_open_in_flight(), 2)
+
+    # Cancelling probe 2 frees its slot without tripping!
+    cb.record_cancelled_ticket(tk2)
+    assert_equal(cb.raw_state(), CircuitState.HALF_OPEN)
+    assert_equal(cb.half_open_in_flight(), 1)
+    var tk2_retry = cb.try_acquire_ticket(t_ho)
+    assert_true(tk2_retry.allowed)
+    assert_equal(cb.half_open_in_flight(), 2)
+
+    # Probe 1 fails -> immediately trips back to OPEN; stale tk2_retry ignored!
+    var t_retrip = t_ho + Duration.ms(5).as_ns()
+    cb.record_failure_ticket(tk1, t_retrip)
+    assert_equal(cb.raw_state(), CircuitState.OPEN)
+    cb.record_success_ticket(tk2_retry)  # stale generation -> no-op!
+    assert_equal(cb.raw_state(), CircuitState.OPEN)
+
+    # Second cooldown -> 2 successes close the breaker!
+    var t_ho2 = t_retrip + Duration.ms(50).as_ns()
+    var p1 = cb.try_acquire_ticket(t_ho2)
+    var p2 = cb.try_acquire_ticket(t_ho2)
+    assert_true(p1.allowed and p2.allowed)
+    cb.record_success_ticket(p1)
+    assert_equal(cb.raw_state(), CircuitState.HALF_OPEN)  # needs 2 successes
+    cb.record_success_ticket(p2)
+    assert_equal(cb.raw_state(), CircuitState.CLOSED)
+    assert_true(cb.try_acquire(t_ho2))
+    assert_true("CircuitBreaker(" in String(cb))
+
+    # 9l. Layer-0 CircuitBreakerSender + linear BufLease preservation.
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var worker = _make_worker(env)
+    var st = _StatusBox()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+    var l0_cb = CircuitBreaker(
+        failure_threshold=2,
+        open_duration=Duration.ms(20),
+        half_open_max_probes=1,
+        success_threshold=1,
+    )
+    var calls = 0
+    var calls_ptr = Pointer(to=calls).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 2 failures trip OPEN.
+    for _ in range(2):
+        var op_fail = circuit_breaker_sender(
+            l0_cb,
+            _CondOutcomeSender(
+                ok=False,
+                val=0,
+                err=IoError.CONNREFUSED,
+                counter=Optional(calls_ptr),
+            ),
+        ).connect(_StatusReceiver(st_ptr))
+        op_fail.start(worker)
+        _ = op_fail
+    assert_equal(calls, 2)
+    assert_equal(l0_cb.raw_state(), CircuitState.OPEN)
+
+    # While OPEN: inner sender is NOT executed, receiver gets CircuitBreaker.OPEN_ERROR.
+    st.reset()
+    var op_rej = (
+        _CondOutcomeSender(ok=True, val=77, counter=Optional(calls_ptr))
+        | with_circuit_breaker(l0_cb)
+    ).connect(_StatusReceiver(st_ptr))
+    op_rej.start(worker)
+    _ = op_rej
+    assert_equal(calls, 2)  # inner sender skipped!
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, CircuitBreaker.OPEN_ERROR.code)
+
+    # Advance virtual clock past open_duration -> HALF_OPEN probe succeeds -> CLOSED!
+    _advance_ms(env, worker, 25)
+    st.reset()
+    var op_ok = (
+        _CondOutcomeSender(ok=True, val=88, counter=Optional(calls_ptr))
+        | with_circuit_breaker(l0_cb)
+    ).connect(_StatusReceiver(st_ptr))
+    op_ok.start(worker)
+    _ = op_ok
+    assert_equal(calls, 3)
+    assert_equal(st.values, 1)
+    assert_equal(st.last_val, 88)
+    assert_equal(l0_cb.raw_state(), CircuitState.CLOSED)
+
+    # Linear BufLease flows cleanly through CircuitBreakerSender when CLOSED!
+    var recycler = _MockRecycler()
+    var obs_len = 0
+    var lease_stopped = 0
+    var dummy_byte = UInt8(0x5A)
+    var lease = BufLease(
+        UInt16(0),
+        UInt16(0),
+        Pointer(to=dummy_byte).unsafe_origin_cast[MutUntrackedOrigin](),
+        1,
+        UInt32(0),
+    )
+    var op_lease = (Just(lease^) | with_circuit_breaker(l0_cb)).connect(
+        _LeaseReceiver(
+            Pointer(to=recycler).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=obs_len).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=lease_stopped).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+    )
+    op_lease.start(worker)
+    _ = op_lease
+    assert_equal(obs_len, 1)
+    assert_equal(recycler.recycled_count, 1)
+    assert_equal(lease_stopped, 0)
+    _ = dummy_byte
+    _ = st
+    _ = env
+
+    # 9m. Layer-1 circuit_breaker_call under SimProactor virtual time.
+    var cfg = ProactorConfig(seed=UInt64(123))
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+
+    def _cb_dst_fiber(mut io: FiberIo[SimProactor]) raises -> Int:
+        var dst_cb = CircuitBreaker(
+            failure_threshold=2,
+            open_duration=Duration.ms(50),
+            half_open_max_probes=1,
+            success_threshold=1,
+        )
+        var invoked = 0
+
+        def _fail_upstream(
+            mut sio: FiberIo[SimProactor], tok: StopToken
+        ) raises IoError {mut invoked} -> Int:
+            invoked += 1
+            raise IoError.CONNREFUSED
+
+        def _client_4xx(
+            mut sio: FiberIo[SimProactor],
+        ) raises IoError {mut invoked} -> Int:
+            invoked += 1
+            raise IoError.INVAL
+
+        def _is_5xx(err: IoError) -> Bool:
+            return err != IoError.INVAL
+
+        # Non-failure error ignored by `is_failure` does not increment failure count.
+        var got_inval = False
+        try:
+            _ = circuit_breaker_call(io, dst_cb, _client_4xx, _is_5xx)
+        except err:
+            got_inval = err == IoError.INVAL
+        assert_true(got_inval)
+        assert_equal(dst_cb.consecutive_failures(), 0)
+        assert_equal(invoked, 1)
+
+        # Two real failures trip OPEN.
+        for _ in range(2):
+            try:
+                _ = circuit_breaker_call(io, dst_cb, _fail_upstream)
+            except _:
+                pass
+        assert_equal(dst_cb.raw_state(), CircuitState.OPEN)
+        assert_equal(invoked, 3)
+
+        # Immediately rejected with CircuitBreaker.OPEN_ERROR; op NOT invoked.
+        var rejected_open = False
+        try:
+            _ = circuit_breaker_call(io, dst_cb, _fail_upstream)
+        except err:
+            rejected_open = err == CircuitBreaker.OPEN_ERROR
+        assert_true(rejected_open)
+        assert_equal(invoked, 3)
+
+        # Advance virtual time past 50ms cooldown.
+        sleep_stoppable(io, Duration.ms(55))
+        assert_equal(dst_cb.state(io.worker().now_ns()), CircuitState.HALF_OPEN)
+
+        # Cancelled HALF_OPEN probe releases slot and does NOT trip OPEN!
+        var cancel_seen = False
+        try:
+
+            def _cancel_probe(
+                mut sio: FiberIo[SimProactor], tok: StopToken
+            ) raises IoError -> Int:
+                raise IoError.STOPPED
+
+            _ = circuit_breaker_call(io, dst_cb, _cancel_probe)
+        except err:
+            cancel_seen = err == IoError.STOPPED
+        assert_true(cancel_seen)
+        assert_equal(dst_cb.raw_state(), CircuitState.HALF_OPEN)
+        assert_equal(dst_cb.half_open_in_flight(), 0)
+
+        # Successful probe closes the circuit!
+        def _ok_probe(mut sio: FiberIo[SimProactor]) raises IoError -> Int:
+            return 555
+
+        var res = circuit_breaker_call(io, dst_cb, _ok_probe)
+        assert_equal(res, 555)
+        assert_equal(dst_cb.raw_state(), CircuitState.CLOSED)
+        return res
+
+    assert_equal(exec.run_fiber(_cb_dst_fiber), 555)
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+    _ = exec^
+    _ = shard^
+
+
+def test_rate_limiters_refill_math_and_dst() raises:
+    # 9n. TokenBucket clock-injected refill math.
+    var t0 = UInt64(1_000_000_000)
+    var tb = TokenBucket(
+        refill_rate_per_sec=10.0, capacity=3.0, start_ns=Optional(t0)
+    )
+    assert_true(tb.try_acquire(t0))
+    assert_true(tb.try_acquire(t0))
+    assert_true(tb.try_acquire(t0))
+    assert_false(tb.try_acquire(t0))
+    assert_equal(tb.wait_time(t0), Duration.ms(100))
+
+    # After 50ms: 0.5 tokens refilled (cannot take 1.0, CAN take 0.5).
+    var t50 = t0 + Duration.ms(50).as_ns()
+    assert_false(tb.try_acquire(t50, 1.0))
+    assert_true(tb.try_acquire(t50, 0.5))
+    assert_false(tb.try_acquire(t50, 0.1))
+
+    # After 10s idle: capped at capacity (3.0), never overflows!
+    var t_idle = t50 + Duration.secs(10).as_ns()
+    assert_equal(tb.available(t_idle), 3.0)
+    assert_false(tb.try_acquire(t_idle, 4.0))  # cost > capacity -> False
+
+    # 9o. GcraRateLimiter exact integer-ns TAT math.
+    var gcra = GcraRateLimiter.from_interval(Duration.ms(100), burst=3)
+    assert_true(gcra.try_acquire(t0))
+    assert_true(gcra.try_acquire(t0))
+    assert_true(gcra.try_acquire(t0))
+    assert_false(gcra.try_acquire(t0))
+    assert_equal(gcra.try_acquire_or_wait_ns(t0), Duration.ms(100).as_ns())
+    assert_equal(gcra.wait_time(t0), Duration.ms(100))
+
+    # 99ms later: still needs 1ms.
+    var t99 = t0 + Duration.ms(99).as_ns()
+    assert_equal(gcra.try_acquire_or_wait_ns(t99), Duration.ms(1).as_ns())
+
+    # 100ms later: admitted!
+    var t100 = t0 + Duration.ms(100).as_ns()
+    assert_true(gcra.try_acquire(t100))
+    assert_false(gcra.try_acquire(t100))
+
+    # After 5s idle: full burst of 3 available again, multi-cell draw works.
+    var t5s = t100 + Duration.secs(5).as_ns()
+    assert_true(gcra.try_acquire_n(t5s, 2))
+    assert_true(gcra.try_acquire_n(t5s, 1))
+    assert_false(gcra.try_acquire(t5s))
+    assert_equal(gcra.try_acquire_or_wait_ns(t5s, 4), UInt64.max)  # > burst
+
+    # 9p. Async acquire via sleep_stoppable under SimProactor DST virtual time.
+    var cfg = ProactorConfig(seed=UInt64(2026))
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+
+    def _rl_dst_fiber(mut io: FiberIo[SimProactor]) raises -> UInt64:
+        var start_v = io.worker().now_ns()
+
+        # TokenBucket: 2 burst immediate + 2 paced at 50ms each -> >= 100ms virtual.
+        var dst_tb = TokenBucket(refill_rate_per_sec=20.0, capacity=2.0)
+        dst_tb.acquire(io)
+        dst_tb.acquire(io)
+        var after_burst = io.worker().now_ns()
+        assert_equal(after_burst, start_v)
+        dst_tb.acquire(io)
+        dst_tb.acquire(io)
+        var after_tb = io.worker().now_ns()
+        assert_true(after_tb - start_v >= Duration.ms(100).as_ns())
+
+        # GcraRateLimiter: 2 burst immediate + 3 paced at 40ms each -> >= 120ms virtual.
+        var dst_gcra = GcraRateLimiter.from_interval(Duration.ms(40), burst=2)
+        var g0 = io.worker().now_ns()
+        dst_gcra.acquire(io)
+        dst_gcra.acquire(io)
+        assert_equal(io.worker().now_ns(), g0)
+        dst_gcra.acquire(io)
+        dst_gcra.acquire(io)
+        dst_gcra.acquire(io)
+        var g1 = io.worker().now_ns()
+        assert_true(g1 - g0 >= Duration.ms(120).as_ns())
+
+        # StopToken cancels a sleeping rate-limiter acquire immediately!
+        var stop_src = StopSource()
+        var stop_ok = False
+        try:
+            var slow_gcra = GcraRateLimiter.from_interval(
+                Duration.secs(30), burst=1
+            )
+            slow_gcra.acquire(io)
+            _ = stop_src.request_stop(io.worker())
+            slow_gcra.acquire(io, stop_src.token())
+        except err:
+            stop_ok = err == IoError.STOPPED
+        assert_true(stop_ok)
+        _ = stop_src
+        return g1 - start_v
+
+    var elapsed_v = exec.run_fiber(_rl_dst_fiber)
+    assert_true(elapsed_v >= Duration.ms(220).as_ns())
+    assert_true(elapsed_v < Duration.secs(2).as_ns())
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+    _ = exec^
+    _ = shard^
+
+
+def test_bulkhead_concurrency_cap_and_cancellation() raises:
+    # 9q. Basic try_acquire / RAII release / try_call rejection / error release.
+    var bh_unit = Bulkhead(2)
+    assert_equal(bh_unit.max_concurrent(), 2)
+    assert_equal(bh_unit.available(), 2)
+    assert_equal(bh_unit.in_flight(), 0)
+    var p1_opt = bh_unit.try_acquire()
+    var p2_opt = bh_unit.try_acquire()
+    var p3_opt = bh_unit.try_acquire()
+    assert_true(Bool(p1_opt))
+    assert_true(Bool(p2_opt))
+    assert_false(Bool(p3_opt))
+    assert_equal(bh_unit.available(), 0)
+    assert_equal(bh_unit.in_flight(), 2)
+    p1_opt.unsafe_take().release()
+    assert_equal(bh_unit.available(), 1)
+    assert_equal(bh_unit.in_flight(), 1)
+    p2_opt.unsafe_take().release()
+    assert_equal(bh_unit.available(), 2)
+    assert_equal(bh_unit.in_flight(), 0)
+    _ = bh_unit
+
+    # 9r. Concurrent fibers capped strictly to `max_concurrent = 3` under SimProactor DST.
+    var cfg = ProactorConfig(seed=UInt64(31415))
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+
+    def _bh_dst_fiber(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Int, Int, UInt64]:
+        var bh = Bulkhead(3)
+        var bh_ptr = Pointer(to=bh).unsafe_origin_cast[MutUntrackedOrigin]()
+        var active = 0
+        var max_active = 0
+        var completed = 0
+        var active_ptr = Pointer(to=active).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var max_ptr = Pointer(to=max_active).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var done_ptr = Pointer(to=completed).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        # Error inside `call` must still release the permit!
+        var saw_err = False
+        try:
+
+            def _boom(mut sio: FiberIo[SimProactor]) raises IoError -> Int:
+                raise IoError.CONNRESET
+
+            _ = bh.call(io, _boom)
+        except err:
+            saw_err = err == IoError.CONNRESET
+        assert_true(saw_err)
+        assert_equal(bh.available(), 3)
+
+        # Spawn 8 concurrent fibers; bulkhead caps overlap at 3!
+        var t0 = io.worker().now_ns()
+        var grp = IoGroup.for_io(io)
+        for task_id in range(8):
+
+            def _worker(
+                mut fio: FiberIo[SimProactor], var tid: Int
+            ) raises {imm bh_ptr, imm active_ptr, imm max_ptr, imm done_ptr}:
+                def _work(
+                    mut wio: FiberIo[SimProactor], tok: StopToken
+                ) raises IoError {
+                    imm active_ptr, imm max_ptr, imm done_ptr, imm tid
+                } -> Int:
+                    active_ptr[] += 1
+                    if active_ptr[] > max_ptr[]:
+                        max_ptr[] = active_ptr[]
+                    sleep_stoppable(wio, Duration.ms(10), tok)
+                    active_ptr[] -= 1
+                    done_ptr[] += 1
+                    return tid
+
+                var out = bh_ptr[].call(fio, _work)
+                assert_equal(out, tid)
+
+            grp.spawn(io, task_id, _worker)
+
+        grp^.wait_all_raising(io)
+        var elapsed = io.worker().now_ns() - t0
+        assert_equal(active, 0)
+        assert_equal(bh.available(), 3)
+
+        # Fill all 3 slots -> `try_call` rejects with Bulkhead.FULL_ERROR,
+        # and a queued `call` cancels cleanly via `StopToken`!
+        var hold1 = bh.acquire(io)
+        var hold2 = bh.acquire(io)
+        var hold3 = bh.acquire(io)
+        assert_equal(bh.available(), 0)
+
+        var full_rejected = False
+        var ran_when_full = False
+        try:
+
+            def _never(
+                mut sio: FiberIo[SimProactor],
+            ) raises IoError {mut ran_when_full} -> Int:
+                ran_when_full = True
+                return 1
+
+            _ = bh.try_call(io, _never)
+        except err:
+            full_rejected = err == Bulkhead.FULL_ERROR
+        assert_true(full_rejected)
+        assert_false(ran_when_full)
+
+        var stop_src = StopSource()
+        var cancel_ran = False
+        var cancel_stopped = False
+        var cancel_ran_ptr = Pointer(to=cancel_ran).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var cancel_stopped_ptr = Pointer(to=cancel_stopped).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var cgrp = IoGroup.for_io(io)
+
+        def _parked_waiter(
+            mut fio: FiberIo[SimProactor], var tok: StopToken
+        ) raises {imm bh_ptr, imm cancel_ran_ptr, imm cancel_stopped_ptr}:
+            try:
+
+                def _never_work(
+                    mut wio: FiberIo[SimProactor], wtok: StopToken
+                ) raises IoError {imm cancel_ran_ptr} -> Int:
+                    cancel_ran_ptr[] = True
+                    return 7
+
+                _ = bh_ptr[].call(fio, _never_work, tok)
+            except err:
+                if err == IoError.STOPPED:
+                    cancel_stopped_ptr[] = True
+
+        cgrp.spawn(io, stop_src.token(), _parked_waiter)
+        # Let spawned fiber enqueue onto semaphore waiter list.
+        sleep_stoppable(io, Duration.ms(1))
+        assert_equal(bh.waiter_count(), 1)
+        _ = stop_src.request_stop(io.worker())
+        cgrp^.wait_all_raising(io)
+        assert_true(cancel_stopped)
+        assert_false(cancel_ran)
+        assert_equal(bh.waiter_count(), 0)
+
+        hold1^.release()
+        hold2^.release()
+        hold3^.release()
+        assert_equal(bh.available(), 3)
+        _ = stop_src
+        _ = bh
+        return (completed, max_active, elapsed)
+
+    var res = exec.run_fiber(_bh_dst_fiber)
+    assert_equal(res[0], 8)
+    assert_equal(res[1], 3)
+    # 8 tasks / 3 max concurrent * 10ms = 3 waves = >= 30ms virtual time!
+    assert_true(res[2] >= Duration.ms(30).as_ns())
+    assert_true(res[2] < Duration.secs(1).as_ns())
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+    _ = exec^
+    _ = shard^
 
 
 def main() raises:

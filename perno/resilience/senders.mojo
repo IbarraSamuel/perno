@@ -28,6 +28,7 @@ from perno.core.combinators import (
     SenderAdaptor,
     SleepOp,
     SleepSender,
+    _abort_linear_leak,
 )
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -45,7 +46,13 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import (
+    LinearCancelable,
+    OperationState,
+    Receiver,
+    Sender,
+)
+from perno.proactor.sim import Xoshiro256StarStar
 
 
 # ===-----------------------------------------------------------------------===#
@@ -84,6 +91,71 @@ def _is_io_stopped[E: Movable & Deinitable](err: E) -> Bool:
     return False
 
 
+@inline(.always)
+def every_error[E: AnyType](err: E) -> Bool:
+    """Default `should_retry` / `is_failure` predicate: accepts every error.
+
+    Folds to the constant `True` after inlining, so the default `Retry` /
+    `retry` / `circuit_breaker_call` paths compile to exactly the pre-predicate
+    code. `IoError.STOPPED` / an active `StopToken` is always handled before
+    any predicate runs and is never retried.
+    """
+    return True
+
+
+@inline(.always)
+def retryable_io_error(err: IoError) -> Bool:
+    """Built-in `should_retry` predicate delegating to `IoError.is_retryable()`.
+    """
+    return err.is_retryable()
+
+
+trait RetryPredicate(Deinitable, Movable):
+    """Static-dispatch error predicate for Layer-0 `Retry` (`should_retry`)."""
+
+    comptime Error: Movable & Deinitable
+
+    def should_retry(self, err: Self.Error) -> Bool:
+        """Returns `True` if `err` should trigger another retry attempt."""
+        ...
+
+
+struct AlwaysRetry[E: Movable & Deinitable](
+    Defaultable, RetryPredicate, TrivialRegisterPassable
+):
+    """Zero-sized default `RetryPredicate` retrying every non-`STOPPED` error.
+    """
+
+    comptime Error = Self.E
+
+    @inline(.always)
+    def __init__(out self):
+        pass
+
+    @inline(.always)
+    def should_retry(self, err: Self.E) -> Bool:
+        return True
+
+
+struct ClosureRetryPredicate[E: Movable & Deinitable, F: def(E) -> Bool](
+    RetryPredicate
+):
+    """Zero-overhead `RetryPredicate` wrapping any `def(E) -> Bool` function or closure.
+    """
+
+    comptime Error = Self.E
+
+    var _func: Self.F
+
+    @inline(.always)
+    def __init__(out self, var func: Self.F):
+        self._func = func^
+
+    @inline(.always)
+    def should_retry(self, err: Self.E) -> Bool:
+        return self._func(err)
+
+
 # ===-----------------------------------------------------------------------===#
 # RetryPolicy
 # ===-----------------------------------------------------------------------===#
@@ -92,7 +164,66 @@ def _is_io_stopped[E: Movable & Deinitable](err: E) -> Bool:
 comptime _MAX_BACKOFF_NS: UInt64 = UInt64(86_400) * UInt64(1_000_000_000)
 
 
-struct RetryPolicy(Defaultable, Equatable, TrivialRegisterPassable, Writable):
+trait BackoffPolicy(Copyable, Deinitable):
+    """Static-dispatch backoff schedule consumed by `Retry` / `retry`.
+
+    `RetryPolicy` (no jitter, the default) and `JitteredRetryPolicy` conform.
+    `jitter(base)` maps the deterministic base delay of the current attempt to
+    the delay actually slept; it may mutate PRNG state, which lives inside the
+    policy value owned by the retry operation (no TLS, no globals).
+    """
+
+    def attempt_limit(self) -> Int:
+        """Returns the maximum number of attempts (`>= 1`)."""
+        ...
+
+    def initial_delay(self) -> Duration:
+        """Returns the base delay slept after the first failed attempt."""
+        ...
+
+    def next_delay(self, current: Duration) -> Duration:
+        """Returns the base delay following `current`."""
+        ...
+
+    def jitter(mut self, base: Duration) -> Duration:
+        """Returns the delay to actually sleep for base delay `base`."""
+        ...
+
+
+__enum JitterMode(Equatable, TrivialRegisterPassable, Writable):
+    """1-byte retry jitter strategy (AWS "Exponential Backoff and Jitter").
+
+    - `NONE`: sleep exactly the base delay (default deterministic behavior).
+    - `FULL`: sleep `uniform[0, base]`.
+    - `EQUAL`: sleep `base - base/2 + uniform[0, base/2]` (in `[base/2, base]`).
+    - `DECORRELATED`: sleep `min(cap, uniform[initial, 3 * previous_sleep])`.
+
+    (`None` is a Mojo keyword, hence the upper-case member names.)
+    """
+
+    case NONE
+    case FULL
+    case EQUAL
+    case DECORRELATED
+
+    def write_to(self, mut writer: Some[Writer]):
+        if self == Self.NONE:
+            writer.write("JitterMode.NONE")
+        elif self == Self.FULL:
+            writer.write("JitterMode.FULL")
+        elif self == Self.EQUAL:
+            writer.write("JitterMode.EQUAL")
+        else:
+            writer.write("JitterMode.DECORRELATED")
+
+
+struct RetryPolicy(
+    BackoffPolicy,
+    Defaultable,
+    Equatable,
+    TrivialRegisterPassable,
+    Writable,
+):
     """Zero-allocation retry & exponential backoff policy for `Retry` and `Io` retries.
 
     Parameters are sanitized at construction (`max_attempts >= 1`, finite
@@ -199,6 +330,89 @@ struct RetryPolicy(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         return Duration.ns(UInt64(scaled))
 
     @inline(.always)
+    def attempt_limit(self) -> Int:
+        """Returns `max_attempts`."""
+        return self.max_attempts
+
+    @inline(.always)
+    def jitter(mut self, base: Duration) -> Duration:
+        """Identity (`JitterMode.NONE`): folds away entirely after inlining."""
+        return base
+
+    @inline(.always)
+    def with_jitter(
+        self, mode: JitterMode, seed: UInt64 = _DEFAULT_JITTER_SEED
+    ) -> JitteredRetryPolicy:
+        """Returns this schedule with seeded `mode` jitter applied to each sleep.
+
+        Same `seed` => same sleep sequence (DST-reproducible under
+        `SimProactor`). Use distinct seeds per caller (e.g. mixing shard id and
+        request id) to actually de-synchronize clients.
+        """
+        return JitteredRetryPolicy(self, mode, seed)
+
+    @inline(.always)
+    def with_jitter(
+        self, mode: JitterMode, var rng: Xoshiro256StarStar
+    ) -> JitteredRetryPolicy:
+        """Returns this schedule with `mode` jitter driven by an explicit `rng`.
+        """
+        return JitteredRetryPolicy(self, mode, rng^)
+
+    def jitter_delay(
+        self,
+        base: Duration,
+        mode: JitterMode,
+        mut rng: Xoshiro256StarStar,
+        mut prev_sleep: Duration,
+    ) -> Duration:
+        """Applies `mode` jitter to `base` using explicit `rng` (updating `prev_sleep` for `DECORRELATED`).
+        """
+        var b = base.as_ns()
+        if b == 0 or mode == JitterMode.NONE:
+            return base
+        if mode == JitterMode.FULL:
+            var span = b + 1 if b < UInt64.max else UInt64.max
+            return Duration.ns(rng.next_bound(span))
+        if mode == JitterMode.EQUAL:
+            var half = b >> 1
+            var lo = b - half
+            var span = half + 1 if half < UInt64.max else UInt64.max
+            return Duration.ns(lo + rng.next_bound(span))
+        # DECORRELATED: min(cap, uniform[initial, 3 * previous_sleep])
+        var lo = self.initial_delay().as_ns()
+        if lo == 0:
+            lo = b
+        var cap = (
+            self.max_backoff.as_ns() if not self.max_backoff.is_zero() else _MAX_BACKOFF_NS
+        )
+        if lo > cap:
+            lo = cap
+        var prev_ns = prev_sleep.as_ns()
+        var prev = prev_ns if prev_ns >= lo else lo
+        var hi = prev * 3 if prev <= cap // 3 else cap
+        if hi > cap:
+            hi = cap
+        if hi < lo:
+            hi = lo
+        var diff = hi - lo
+        var span = diff + 1 if diff < UInt64.max else UInt64.max
+        var d = lo + rng.next_bound(span)
+        prev_sleep = Duration.ns(d)
+        return Duration.ns(d)
+
+    def jitter_delay(
+        self,
+        base: Duration,
+        mode: JitterMode,
+        mut rng: Xoshiro256StarStar,
+    ) -> Duration:
+        """Applies `mode` jitter to `base` using explicit `rng` (stateless convenience for `NONE`/`FULL`/`EQUAL`).
+        """
+        var prev = Duration.zero()
+        return self.jitter_delay(base, mode, rng, prev)
+
+    @inline(.always)
     def __eq__(self, other: Self) -> Bool:
         return (
             self.max_attempts == other.max_attempts
@@ -221,6 +435,72 @@ struct RetryPolicy(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         )
 
 
+comptime _DEFAULT_JITTER_SEED: UInt64 = 0x5EED_0F_9E77_7177
+
+
+struct JitteredRetryPolicy(BackoffPolicy, Copyable, Movable, Writable):
+    """`RetryPolicy` + explicit seeded `Xoshiro256StarStar` jitter (opt-in).
+
+    A distinct type from `RetryPolicy`, so the default (jitter-free) retry
+    paths keep their exact layout and codegen. The PRNG state lives in this
+    value (owned by the retry operation): no TLS, no global RNG, fully
+    reproducible from `seed` for `SimProactor` DST.
+    """
+
+    var base: RetryPolicy
+    var mode: JitterMode
+    var rng: Xoshiro256StarStar
+    var _prev_sleep: Duration
+
+    @inline(.always)
+    def __init__(
+        out self,
+        base: RetryPolicy,
+        mode: JitterMode = JitterMode.FULL,
+        seed: UInt64 = _DEFAULT_JITTER_SEED,
+    ):
+        self.base = base
+        self.mode = mode
+        self.rng = Xoshiro256StarStar(seed)
+        self._prev_sleep = Duration.zero()
+
+    @inline(.always)
+    def __init__(
+        out self,
+        base: RetryPolicy,
+        mode: JitterMode,
+        var rng: Xoshiro256StarStar,
+    ):
+        self.base = base
+        self.mode = mode
+        self.rng = rng^
+        self._prev_sleep = Duration.zero()
+
+    @inline(.always)
+    def attempt_limit(self) -> Int:
+        return self.base.max_attempts
+
+    @inline(.always)
+    def initial_delay(self) -> Duration:
+        return self.base.initial_delay()
+
+    @inline(.always)
+    def next_delay(self, current: Duration) -> Duration:
+        return self.base.next_delay(current)
+
+    @inline(.always)
+    def jitter(mut self, base: Duration) -> Duration:
+        """Maps base delay `base` to a jittered sleep (zero stays zero)."""
+        return self.base.jitter_delay(
+            base, self.mode, self.rng, self._prev_sleep
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "JitteredRetryPolicy(", self.base, ", mode=", self.mode, ")"
+        )
+
+
 # ===-----------------------------------------------------------------------===#
 # Retry[S, F] (Zero-Allocation TimingWheel Exponential Backoff + StopToken)
 # ===-----------------------------------------------------------------------===#
@@ -233,15 +513,26 @@ comptime _RETRY_EV_STOPPED: UInt8 = 3
 comptime _RETRY_EV_SLEEP_DONE: UInt8 = 4
 
 
-struct _RetryAttemptRecv[S: Sender, F: def(Int) -> S, R: Receiver](
-    Receiver, StopTokenProvider
+struct _RetryAttemptRecv[
+    S: Sender,
+    F: def(Int) -> S,
+    R: Receiver,
+    P: BackoffPolicy = RetryPolicy,
+    Pred: RetryPredicate = AlwaysRetry[S.Error],
+](Receiver, StopTokenProvider) where (
+    Pred.Error == S.Error
 ):
-    var _state: MutPointer[RetryOp[Self.S, Self.F, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred], MutUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[RetryOp[Self.S, Self.F, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
+            MutUntrackedOrigin,
+        ],
     ):
         self._state = state
 
@@ -250,7 +541,7 @@ struct _RetryAttemptRecv[S: Sender, F: def(Int) -> S, R: Receiver](
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
         var typed = _take_typed[Self.S.Value](value^)
-        RetryOp[Self.S, Self.F, Self.R]._on_attempt_value(
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_attempt_value(
             self._state, typed^, worker
         )
 
@@ -259,28 +550,43 @@ struct _RetryAttemptRecv[S: Sender, F: def(Int) -> S, R: Receiver](
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
         var typed = _take_typed[Self.S.Error](err^)
-        RetryOp[Self.S, Self.F, Self.R]._on_attempt_error(
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_attempt_error(
             self._state, typed^, worker
         )
 
     @inline(.always)
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        RetryOp[Self.S, Self.F, Self.R]._on_attempt_stopped(self._state, worker)
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_attempt_stopped(
+            self._state, worker
+        )
 
     @inline(.always)
     def get_stop_token(self) -> StopToken:
-        return RetryOp[Self.S, Self.F, Self.R]._get_stop_token(self._state)
+        return RetryOp[
+            Self.S, Self.F, Self.R, Self.P, Self.Pred
+        ]._get_stop_token(self._state)
 
 
-struct _RetrySleepRecv[S: Sender, F: def(Int) -> S, R: Receiver](
-    Receiver, StopTokenProvider
+struct _RetrySleepRecv[
+    S: Sender,
+    F: def(Int) -> S,
+    R: Receiver,
+    P: BackoffPolicy = RetryPolicy,
+    Pred: RetryPredicate = AlwaysRetry[S.Error],
+](Receiver, StopTokenProvider) where (
+    Pred.Error == S.Error
 ):
-    var _state: MutPointer[RetryOp[Self.S, Self.F, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred], MutUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[RetryOp[Self.S, Self.F, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
+            MutUntrackedOrigin,
+        ],
     ):
         self._state = state
 
@@ -289,42 +595,60 @@ struct _RetrySleepRecv[S: Sender, F: def(Int) -> S, R: Receiver](
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
         _drop_if_deinitable(value^)
-        RetryOp[Self.S, Self.F, Self.R]._on_sleep_done(self._state, worker)
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_sleep_done(
+            self._state, worker
+        )
 
     @inline(.always)
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
         _ = err^
-        RetryOp[Self.S, Self.F, Self.R]._on_sleep_stopped(self._state, worker)
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_sleep_stopped(
+            self._state, worker
+        )
 
     @inline(.always)
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        RetryOp[Self.S, Self.F, Self.R]._on_sleep_stopped(self._state, worker)
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred]._on_sleep_stopped(
+            self._state, worker
+        )
 
     @inline(.always)
     def get_stop_token(self) -> StopToken:
-        return RetryOp[Self.S, Self.F, Self.R]._get_stop_token(self._state)
+        return RetryOp[
+            Self.S, Self.F, Self.R, Self.P, Self.Pred
+        ]._get_stop_token(self._state)
 
 
 def _retry_drive_trampoline[
-    S: Sender, F: def(Int) -> S, R: Receiver
+    S: Sender,
+    F: def(Int) -> S,
+    R: Receiver,
+    P: BackoffPolicy = RetryPolicy,
+    Pred: RetryPredicate = AlwaysRetry[S.Error],
 ](
     state_raw: MutOpaquePointer[MutUntrackedOrigin],
     start_with_sleep: Bool,
     sleep_delay: Duration,
     mut worker: WorkerHandle,
-):
-    RetryOp[S, F, R]._drive(
-        state_raw.unsafe_bitcast[RetryOp[S, F, R]](),
+) where (Pred.Error == S.Error):
+    RetryOp[S, F, R, P, Pred]._drive(
+        state_raw.unsafe_bitcast[RetryOp[S, F, R, P, Pred]](),
         start_with_sleep,
         sleep_delay,
         worker,
     )
 
 
-struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
-    not Movable, OperationState
+struct RetryOp[
+    S: Sender,
+    F: def(Int) -> S,
+    R: Receiver,
+    P: BackoffPolicy = RetryPolicy,
+    Pred: RetryPredicate = AlwaysRetry[S.Error],
+](not Movable, OperationState) where (
+    Pred.Error == S.Error
 ):
     """Pinned zero-allocation retry state machine wired to `TimingWheel` + `StopToken`.
 
@@ -335,14 +659,19 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
     """
 
     var _factory: Self.F
-    var _policy: RetryPolicy
+    var _policy: Self.P
+    var _pred: Self.Pred
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
     var _attempt_op: PinnedSlot[
-        Self.S.OpState[_RetryAttemptRecv[Self.S, Self.F, Self.R]]
+        Self.S.OpState[
+            _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+        ]
     ]
     var _has_attempt_op: Bool
-    var _sleep_op: PinnedSlot[SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R]]]
+    var _sleep_op: PinnedSlot[
+        SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]]
+    ]
     var _has_sleep_op: Bool
     var _attempt: Int
     var _next_backoff: Duration
@@ -361,29 +690,83 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
 
     @inline(.always)
     def __init__(
-        out self, var factory: Self.F, policy: RetryPolicy, var recv: Self.R
-    ):
+        out self,
+        var factory: Self.F,
+        var policy: Self.P,
+        var recv: Self.R,
+    ) where Self.Pred == AlwaysRetry[Self.S.Error]:
         self._factory = factory^
-        self._policy = policy
+        self._policy = policy^
+        self._pred = rebind_var[Self.Pred](AlwaysRetry[Self.S.Error]())
         self._recv = MaybeUninit[Self.R](recv^)
         self._has_recv = True
         self._attempt_op = PinnedSlot[
-            Self.S.OpState[_RetryAttemptRecv[Self.S, Self.F, Self.R]]
+            Self.S.OpState[
+                _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+            ]
         ]()
         self._has_attempt_op = False
         self._sleep_op = PinnedSlot[
-            SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R]]
+            SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]]
         ]()
         self._has_sleep_op = False
         self._attempt = 0
-        self._next_backoff = policy.initial_delay()
+        self._next_backoff = self._policy.initial_delay()
         self._in_drive = False
         self._pending_ev = _RETRY_EV_NONE
         self._val = MaybeUninit[Self.S.Value]()
         self._has_val = False
         self._err = MaybeUninit[Self.S.Error]()
         self._has_err = False
-        self._drive_fn = _retry_drive_trampoline[Self.S, Self.F, Self.R]
+        self._drive_fn = _retry_drive_trampoline[
+            Self.S, Self.F, Self.R, Self.P, Self.Pred
+        ]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var factory: Self.F,
+        var policy: Self.P,
+        var pred: Self.Pred,
+        var recv: Self.R,
+    ):
+        self._factory = factory^
+        self._policy = policy^
+        self._pred = pred^
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._has_recv = True
+        self._attempt_op = PinnedSlot[
+            Self.S.OpState[
+                _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+            ]
+        ]()
+        self._has_attempt_op = False
+        self._sleep_op = PinnedSlot[
+            SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]]
+        ]()
+        self._has_sleep_op = False
+        self._attempt = 0
+        self._next_backoff = self._policy.initial_delay()
+        self._in_drive = False
+        self._pending_ev = _RETRY_EV_NONE
+        self._val = MaybeUninit[Self.S.Value]()
+        self._has_val = False
+        self._err = MaybeUninit[Self.S.Error]()
+        self._has_err = False
+        self._drive_fn = _retry_drive_trampoline[
+            Self.S, Self.F, Self.R, Self.P, Self.Pred
+        ]
+
+    @staticmethod
+    @inline(.always)
+    def _should_retry(
+        sp: MutPointer[Self, MutUntrackedOrigin], err: Self.S.Error
+    ) -> Bool:
+        comptime if Self.Pred == AlwaysRetry[Self.S.Error]:
+            return True
+        return sp[]._pred.should_retry(
+            Pointer(to=err).unsafe_bitcast[Self.Pred.Error]()[]
+        )
 
     @staticmethod
     @inline(.always)
@@ -426,12 +809,15 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
         if not sp[]._has_recv:
             comptime if conforms_to(Self.S.Value, Deinitable):
                 _drop_if_deinitable(val^)
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                rebind_var[downcast[Self.S.Value, LinearCancelable]](
+                    val^
+                ).release_on_cancel()
             else:
-                debug_assert(
-                    False,
-                    "RetryOp received linear value after receiver was consumed",
-                )
                 forget_deinit(val^)
+                _abort_linear_leak(
+                    "RetryOp received linear value after receiver was consumed"
+                )
             return
         sp[]._has_recv = False
         var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
@@ -460,15 +846,17 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
             sp[]._has_attempt_op = False
         var sender = sp[]._factory(sp[]._attempt)
         var staged_s = MaybeUninit[Self.S](sender^)
-        var staged_r = MaybeUninit[_RetryAttemptRecv[Self.S, Self.F, Self.R]](
-            _RetryAttemptRecv[Self.S, Self.F, Self.R](sp)
-        )
+        var staged_r = MaybeUninit[
+            _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+        ](_RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred](sp))
         var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
         def _mk_attempt() {
             imm ssp, imm rp
-        } -> Self.S.OpState[_RetryAttemptRecv[Self.S, Self.F, Self.R]]:
+        } -> Self.S.OpState[
+            _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+        ]:
             return ssp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
 
         sp[]._attempt_op.unsafe_write(init_with=_mk_attempt)
@@ -489,15 +877,17 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
             sp[]._sleep_op.unsafe_deinit_in_place()
             sp[]._has_sleep_op = False
         var staged_s = MaybeUninit[SleepSender](SleepSender(delay))
-        var staged_r = MaybeUninit[_RetrySleepRecv[Self.S, Self.F, Self.R]](
-            _RetrySleepRecv[Self.S, Self.F, Self.R](sp)
-        )
+        var staged_r = MaybeUninit[
+            _RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+        ](_RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred](sp))
         var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
         def _mk_sleep() {
             imm ssp, imm rp
-        } -> SleepOp[_RetrySleepRecv[Self.S, Self.F, Self.R]]:
+        } -> SleepOp[
+            _RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
+        ]:
             return ssp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
 
         sp[]._sleep_op.unsafe_write(init_with=_mk_sleep)
@@ -562,13 +952,18 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
                     sp[]._in_drive = False
                     Self._deliver_stopped(sp, worker)
                     return
-                if sp[]._attempt + 1 >= sp[]._policy.max_attempts:
+                if not Self._should_retry(sp, e):
+                    sp[]._in_drive = False
+                    Self._deliver_error(sp, e^, worker)
+                    return
+                if sp[]._attempt + 1 >= sp[]._policy.attempt_limit():
                     sp[]._in_drive = False
                     Self._deliver_error(sp, e^, worker)
                     return
                 sp[]._attempt += 1
-                var delay = sp[]._next_backoff
-                sp[]._next_backoff = sp[]._policy.next_delay(delay)
+                var base_delay = sp[]._next_backoff
+                sp[]._next_backoff = sp[]._policy.next_delay(base_delay)
+                var delay = sp[]._policy.jitter(base_delay)
                 if not delay.is_zero():
                     want_sleep = True
                     cur_delay = delay
@@ -612,13 +1007,18 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
             sp[]._pending_ev = _RETRY_EV_ERROR
             return
 
-        if sp[]._attempt + 1 >= sp[]._policy.max_attempts:
+        if not Self._should_retry(sp, e):
+            Self._deliver_error(sp, e^, worker)
+            return
+
+        if sp[]._attempt + 1 >= sp[]._policy.attempt_limit():
             Self._deliver_error(sp, e^, worker)
             return
 
         sp[]._attempt += 1
-        var delay = sp[]._next_backoff
-        sp[]._next_backoff = sp[]._policy.next_delay(delay)
+        var base_delay = sp[]._next_backoff
+        sp[]._next_backoff = sp[]._policy.next_delay(base_delay)
+        var delay = sp[]._policy.jitter(base_delay)
         var drive_fn = sp[]._drive_fn
         var self_opaque = sp.unsafe_bitcast[NoneType]()
         if not delay.is_zero():
@@ -668,15 +1068,18 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
             self._attempt_op^.unsafe_deinit()
         else:
             self._attempt_op^.unsafe_forget()
+        var linear_leak = False
         if self._has_val:
             comptime if conforms_to(Self.S.Value, Deinitable):
                 self._val.unsafe_ptr().unsafe_bitcast[
                     downcast[Self.S.Value, Deinitable]
                 ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                self._val.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S.Value, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
             else:
-                debug_assert(
-                    False, "RetryOp dropped with undelivered linear value"
-                )
+                linear_leak = True
         if self._has_err:
             self._err.unsafe_ptr().unsafe_deinit_pointee()
         if self._has_recv:
@@ -684,38 +1087,72 @@ struct RetryOp[S: Sender, F: def(Int) -> S, R: Receiver](
         self._val^.unsafe_forget()
         self._err^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak("RetryOp dropped with undelivered linear value")
 
 
-struct Retry[S: Sender, F: def(Int) -> S](
+struct Retry[
+    S: Sender,
+    F: def(Int) -> S,
+    P: BackoffPolicy = RetryPolicy,
+    Pred: RetryPredicate = AlwaysRetry[S.Error],
+](
     ComposableSender,
     StopAwareSender where conforms_to(S, StopAwareSender),
+) where (
+    Pred.Error == S.Error
 ):
-    """Zero-allocation retry sender invoking `factory(attempt)` up to `policy.max_attempts`.
+    """Zero-allocation retry sender invoking `factory(attempt)` up to `policy.attempt_limit()`.
 
     Backoff delays schedule directly on Perno's `TimingWheel` via `SleepSender`
-    (never blocking OS threads). Immediately stops retrying when `StopToken` is
+    (never blocking OS threads). Accepts both `RetryPolicy` (default, zero
+    jitter, bit-identical codegen) and `JitteredRetryPolicy` (explicit seeded
+    `Xoshiro256StarStar`), plus an optional `RetryPredicate` (`AlwaysRetry` by
+    default, zero overhead). Immediately stops retrying when `StopToken` is
     requested or an attempt completes with `set_stopped()` / `IoError.STOPPED`.
     """
 
     comptime Value = Self.S.Value
     comptime Error = Self.S.Error
-    comptime OpState[R: Receiver] = RetryOp[Self.S, Self.F, R]
+    comptime OpState[R: Receiver] = RetryOp[
+        Self.S, Self.F, R, Self.P, Self.Pred
+    ]
 
     var _factory: Self.F
-    var _policy: RetryPolicy
+    var _policy: Self.P
+    var _pred: Self.Pred
 
     @inline(.always)
     def __init__(
-        out self, var factory: Self.F, policy: RetryPolicy = RetryPolicy()
+        out self, var factory: Self.F
+    ) where Self.P == RetryPolicy and Self.Pred == AlwaysRetry[Self.S.Error]:
+        self._factory = factory^
+        self._policy = rebind_var[Self.P](RetryPolicy())
+        self._pred = rebind_var[Self.Pred](AlwaysRetry[Self.S.Error]())
+
+    @inline(.always)
+    def __init__(
+        out self, var factory: Self.F, var policy: Self.P
+    ) where Self.Pred == AlwaysRetry[Self.S.Error]:
+        self._factory = factory^
+        self._policy = policy^
+        self._pred = rebind_var[Self.Pred](AlwaysRetry[Self.S.Error]())
+
+    @inline(.always)
+    def __init__(
+        out self, var factory: Self.F, var policy: Self.P, var pred: Self.Pred
     ):
         self._factory = factory^
-        self._policy = policy
+        self._policy = policy^
+        self._pred = pred^
 
     @inline(.always)
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
-        op = Self.OpState[R](self._factory^, self._policy, receiver^)
+        op = Self.OpState[R](
+            self._factory^, self._policy^, self._pred^, receiver^
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -877,15 +1314,16 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
         else:
             comptime if conforms_to(Self.S1.Value, Deinitable):
                 _drop_if_deinitable(v^)
+            elif conforms_to(Self.S1.Value, LinearCancelable):
+                rebind_var[downcast[Self.S1.Value, LinearCancelable]](
+                    v^
+                ).release_on_cancel()
             else:
-                debug_assert(
-                    False,
-                    (
-                        "FallbackOp received linear value after receiver was"
-                        " consumed"
-                    ),
-                )
                 forget_deinit(v^)
+                _abort_linear_leak(
+                    "FallbackOp received linear value after receiver was"
+                    " consumed"
+                )
 
     @staticmethod
     @inline(.always)
@@ -937,16 +1375,33 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
             self._op1^.unsafe_deinit()
         else:
             self._op1^.unsafe_forget()
+        var linear_leak = False
         if self._has_s2:
-            self._s2.unsafe_ptr().unsafe_deinit_pointee()
+            comptime if conforms_to(Self.S2, Deinitable):
+                self._s2.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S2, Deinitable]
+                ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S2, LinearCancelable):
+                self._s2.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S2, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
+            else:
+                linear_leak = True
         if self._has_recv:
             self._recv.unsafe_ptr().unsafe_deinit_pointee()
         self._s2^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "FallbackOp dropped unused linear secondary sender"
+            )
 
 
 struct Fallback[S1: Sender, S2: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S1, Deinitable) and conforms_to(
+        S2, Deinitable
+    ),
     StopAwareSender where conforms_to(S1, StopAwareSender) and conforms_to(
         S2, StopAwareSender
     ),
@@ -1101,6 +1556,7 @@ struct Recover[
     F: def(E) -> V,
 ](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Maps a non-cancellation error `S.Error` into a recovery value `S.Value`.
@@ -1422,15 +1878,16 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         else:
             comptime if conforms_to(Self.S.Value, Deinitable):
                 _drop_if_deinitable(v^)
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                rebind_var[downcast[Self.S.Value, LinearCancelable]](
+                    v^
+                ).release_on_cancel()
             else:
-                debug_assert(
-                    False,
-                    (
-                        "StopAwareSender delivered linear value after"
-                        " stop_requested()"
-                    ),
-                )
                 forget_deinit(v^)
+                _abort_linear_leak(
+                    "StopAwareSender delivered linear value after"
+                    " stop_requested()"
+                )
         sp[]._inner_done = True
         Self._try_complete(sp, worker)
 
@@ -1489,16 +1946,18 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
             self._inner_op^.unsafe_deinit()
         else:
             self._inner_op^.unsafe_forget()
+        var linear_leak = False
         if self._outcome == 1:
             comptime if conforms_to(Self.S.Value, Deinitable):
                 self._val.unsafe_ptr().unsafe_bitcast[
                     downcast[Self.S.Value, Deinitable]
                 ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                self._val.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S.Value, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
             else:
-                debug_assert(
-                    False,
-                    "TimeoutOp dropped with undelivered linear value",
-                )
+                linear_leak = True
         elif self._outcome == 2:
             self._err.unsafe_ptr().unsafe_deinit_pointee()
         if self._has_recv:
@@ -1506,10 +1965,15 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         self._val^.unsafe_forget()
         self._err^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "TimeoutOp dropped with undelivered linear value"
+            )
 
 
 struct Timeout[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Ergonomic deadline wrapper building on `WithTimeout` with short-circuit outer `StopToken`.
@@ -1739,16 +2203,29 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
             self._sleep_op^.unsafe_deinit()
         else:
             self._sleep_op^.unsafe_forget()
+        var linear_leak = False
         if self._has_sender:
-            self._sender.unsafe_ptr().unsafe_deinit_pointee()
+            comptime if conforms_to(Self.S, Deinitable):
+                self._sender.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S, Deinitable]
+                ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S, LinearCancelable):
+                self._sender.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
+            else:
+                linear_leak = True
         if self._has_recv:
             self._recv.unsafe_ptr().unsafe_deinit_pointee()
         self._sender^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak("AfterDelayOp dropped unstarted linear sender")
 
 
 struct AfterDelay[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Delays starting `S` by `delay: Duration` using `SleepSender` on `TimingWheel`.
@@ -2296,8 +2773,18 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
             self._op1^.unsafe_deinit()
         else:
             self._op1^.unsafe_forget()
+        var linear_leak = False
         if self._has_s2:
-            self._s2.unsafe_ptr().unsafe_deinit_pointee()
+            comptime if conforms_to(Self.S2, Deinitable):
+                self._s2.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S2, Deinitable]
+                ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S2, LinearCancelable):
+                self._s2.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S2, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
+            else:
+                linear_leak = True
         if self._outcome == 1:
             comptime if conforms_to(Self.S1.Value, Deinitable):
                 self._val.unsafe_ptr().unsafe_bitcast[
@@ -2311,10 +2798,17 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         self._val^.unsafe_forget()
         self._err^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "RaceOp dropped unstarted linear secondary sender"
+            )
 
 
 struct Race[S1: Sender, S2: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S1, Deinitable) and conforms_to(
+        S2, Deinitable
+    ),
     StopAwareSender where conforms_to(S1, StopAwareSender) and conforms_to(
         S2, StopAwareSender
     ),
@@ -2386,6 +2880,9 @@ struct Race[S1: Sender, S2: Sender](
 
 struct HedgedSelect[S1: Sender, S2: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S1, Deinitable) and conforms_to(
+        S2, Deinitable
+    ),
     StopAwareSender where conforms_to(S1, StopAwareSender) and conforms_to(
         S2, StopAwareSender
     ),
@@ -2435,7 +2932,13 @@ struct HedgedSelect[S1: Sender, S2: Sender](
 # ===-----------------------------------------------------------------------===#
 
 
-struct FallbackStage[S2: Sender](SenderAdaptor):
+struct FallbackStage[S2: Sender](
+    Deinitable where conforms_to(S2, Deinitable) else (
+        "FallbackStage holding a linear non-Deinitable secondary sender"
+        " cannot be implicitly dropped; apply via `primary | stage`"
+    ),
+    SenderAdaptor,
+):
     """Pipeable `Fallback` adaptor (`primary | fallback_to(secondary^)`)."""
 
     comptime OutSender[S: Sender] = Fallback[S, Self.S2]
@@ -2542,7 +3045,13 @@ def delay_by(delay: Duration) -> AfterDelayStage:
     return AfterDelayStage(delay)
 
 
-struct RaceStage[S2: Sender](SenderAdaptor):
+struct RaceStage[S2: Sender](
+    Deinitable where conforms_to(S2, Deinitable) else (
+        "RaceStage holding a linear non-Deinitable sender cannot be"
+        " implicitly dropped; apply via `primary | stage`"
+    ),
+    SenderAdaptor,
+):
     """Pipeable `Race` adaptor (`primary | race_with(s2^)` or `hedged_with`)."""
 
     comptime OutSender[S: Sender] = Race[S, Self.S2]
@@ -2579,16 +3088,712 @@ def hedged_with[
 
 
 # ===-----------------------------------------------------------------------===#
+# CircuitBreaker (Option B, Clock-Injected, Zero-Allocation Layer-0 Wrapper)
+# ===-----------------------------------------------------------------------===#
+
+
+__enum CircuitState(Equatable, TrivialRegisterPassable, Writable):
+    """1-byte state of a `CircuitBreaker`."""
+
+    case CLOSED
+    case OPEN
+    case HALF_OPEN
+
+    def write_to(self, mut writer: Some[Writer]):
+        if self == Self.CLOSED:
+            writer.write("CircuitState.CLOSED")
+        elif self == Self.OPEN:
+            writer.write("CircuitState.OPEN")
+        else:
+            writer.write("CircuitState.HALF_OPEN")
+
+
+struct CircuitBreakerConfig(
+    Defaultable, Equatable, TrivialRegisterPassable, Writable
+):
+    """Configuration for `CircuitBreaker` (all thresholds sanitized `>= 1`)."""
+
+    var failure_threshold: Int
+    """Consecutive failures in `CLOSED` required to trip `OPEN`."""
+    var open_duration: Duration
+    """Cooldown window in `OPEN` before allowing `HALF_OPEN` probes."""
+    var half_open_max_probes: Int
+    """Maximum concurrent in-flight probe calls permitted in `HALF_OPEN`."""
+    var success_threshold: Int
+    """Consecutive successes in `HALF_OPEN` required to close the circuit."""
+
+    @inline(.always)
+    def __init__(
+        out self,
+        failure_threshold: Int = 5,
+        open_duration: Duration = Duration.secs(30),
+        half_open_max_probes: Int = 1,
+        success_threshold: Int = 1,
+    ):
+        self.failure_threshold = (
+            failure_threshold if failure_threshold > 0 else 1
+        )
+        self.open_duration = open_duration
+        self.half_open_max_probes = (
+            half_open_max_probes if half_open_max_probes > 0 else 1
+        )
+        self.success_threshold = (
+            success_threshold if success_threshold > 0 else 1
+        )
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.failure_threshold == other.failure_threshold
+            and self.open_duration == other.open_duration
+            and self.half_open_max_probes == other.half_open_max_probes
+            and self.success_threshold == other.success_threshold
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "CircuitBreakerConfig(failure_threshold=",
+            self.failure_threshold,
+            ", open_duration=",
+            self.open_duration,
+            ", half_open_max_probes=",
+            self.half_open_max_probes,
+            ", success_threshold=",
+            self.success_threshold,
+            ")",
+        )
+
+
+struct CircuitBreakerTicket(TrivialRegisterPassable):
+    """Admission token returned by `CircuitBreaker.try_acquire_ticket`.
+
+    Carries the breaker generation at admission time so late completions from
+    an earlier epoch cannot corrupt a subsequent `OPEN` / `HALF_OPEN` cycle.
+    """
+
+    var allowed: Bool
+    var generation: UInt64
+    var is_half_open: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        allowed: Bool = False,
+        generation: UInt64 = 0,
+        is_half_open: Bool = False,
+    ):
+        self.allowed = allowed
+        self.generation = generation
+        self.is_half_open = is_half_open
+
+
+struct CircuitBreaker(Copyable, Defaultable, Movable, Writable):
+    """Zero-allocation, clock-injected shard-local circuit breaker (Option B).
+
+    Transitions:
+    - `CLOSED` -> `OPEN` after `failure_threshold` consecutive failures.
+    - `OPEN` -> `HALF_OPEN` once `now_ns - opened_at_ns >= open_duration`
+      on the next `try_acquire(now_ns)`.
+    - `HALF_OPEN`: admits up to `half_open_max_probes` concurrent probes;
+      `success_threshold` successes transition back to `CLOSED`, while any
+      probe failure trips immediately back to `OPEN`. Cancelled probes
+      (`IoError.STOPPED` / `StopToken`) release their probe slot without
+      tripping the breaker.
+
+    Rejection error: reuses `IoError.AGAIN` (exposed as `CircuitBreaker.OPEN_ERROR`)
+    for transient fast-fail rejection without modifying `perno/core/error.mojo`.
+    All time checks accept an explicit `now_ns: UInt64` (driven by
+    `WorkerHandle.now_ns()` on live shards and `SimProactor` virtual time in DST).
+    """
+
+    comptime OPEN_ERROR: IoError = IoError.AGAIN
+
+    var config: CircuitBreakerConfig
+    var _state: CircuitState
+    var _consecutive_failures: Int
+    var _half_open_in_flight: Int
+    var _half_open_successes: Int
+    var _opened_at_ns: UInt64
+    var _generation: UInt64
+
+    @inline(.always)
+    def __init__(
+        out self, config: CircuitBreakerConfig = CircuitBreakerConfig()
+    ):
+        self.config = config
+        self._state = CircuitState.CLOSED
+        self._consecutive_failures = 0
+        self._half_open_in_flight = 0
+        self._half_open_successes = 0
+        self._opened_at_ns = 0
+        self._generation = 0
+
+    @inline(.always)
+    def __init__(
+        out self,
+        failure_threshold: Int,
+        open_duration: Duration,
+        half_open_max_probes: Int = 1,
+        success_threshold: Int = 1,
+    ):
+        self = Self(
+            CircuitBreakerConfig(
+                failure_threshold=failure_threshold,
+                open_duration=open_duration,
+                half_open_max_probes=half_open_max_probes,
+                success_threshold=success_threshold,
+            )
+        )
+
+    @inline(.always)
+    def raw_state(self) -> CircuitState:
+        """Returns the stored state without consulting a clock."""
+        return self._state
+
+    @inline(.always)
+    def state(self, now_ns: UInt64) -> CircuitState:
+        """Returns the effective state at `now_ns` (`OPEN` past cooldown reports `HALF_OPEN`).
+        """
+        if self._state == CircuitState.OPEN:
+            var elapsed = (
+                now_ns - self._opened_at_ns if now_ns
+                >= self._opened_at_ns else UInt64(0)
+            )
+            if elapsed >= self.config.open_duration.as_ns():
+                return CircuitState.HALF_OPEN
+        return self._state
+
+    @inline(.always)
+    def consecutive_failures(self) -> Int:
+        return self._consecutive_failures
+
+    @inline(.always)
+    def half_open_in_flight(self) -> Int:
+        return self._half_open_in_flight
+
+    @inline(.always)
+    def half_open_successes(self) -> Int:
+        return self._half_open_successes
+
+    @inline(.always)
+    def remaining_open_ns(self, now_ns: UInt64) -> UInt64:
+        """Returns remaining cooldown nanoseconds while `OPEN` (0 otherwise)."""
+        if self._state != CircuitState.OPEN:
+            return 0
+        var open_ns = self.config.open_duration.as_ns()
+        var elapsed = (
+            now_ns - self._opened_at_ns if now_ns
+            >= self._opened_at_ns else UInt64(0)
+        )
+        if elapsed >= open_ns:
+            return 0
+        return open_ns - elapsed
+
+    @inline(.always)
+    def try_acquire_ticket(mut self, now_ns: UInt64) -> CircuitBreakerTicket:
+        """Attempts to admit a call at `now_ns`, returning a generation-tagged ticket.
+        """
+        if self._state == CircuitState.CLOSED:
+            return CircuitBreakerTicket(True, self._generation, False)
+        if self._state == CircuitState.OPEN:
+            var elapsed = (
+                now_ns - self._opened_at_ns if now_ns
+                >= self._opened_at_ns else UInt64(0)
+            )
+            if elapsed >= self.config.open_duration.as_ns():
+                self._state = CircuitState.HALF_OPEN
+                self._half_open_in_flight = 1
+                self._half_open_successes = 0
+                self._generation += 1
+                return CircuitBreakerTicket(True, self._generation, True)
+            return CircuitBreakerTicket(False, self._generation, False)
+        # HALF_OPEN
+        if self._half_open_in_flight < self.config.half_open_max_probes:
+            self._half_open_in_flight += 1
+            return CircuitBreakerTicket(True, self._generation, True)
+        return CircuitBreakerTicket(False, self._generation, True)
+
+    @inline(.always)
+    def try_acquire(mut self, now_ns: UInt64) -> Bool:
+        """Attempts to admit a call at `now_ns` (`True` if admitted, `False` if fast-failed).
+        """
+        return self.try_acquire_ticket(now_ns).allowed
+
+    @inline(.always)
+    def record_success_ticket(mut self, ticket: CircuitBreakerTicket):
+        """Records success for a previously admitted `ticket` (ignores stale generations).
+        """
+        if not ticket.allowed or ticket.generation != self._generation:
+            return
+        self.record_success()
+
+    @inline(.always)
+    def record_failure_ticket(
+        mut self, ticket: CircuitBreakerTicket, now_ns: UInt64
+    ):
+        """Records failure for a previously admitted `ticket` at `now_ns`."""
+        if not ticket.allowed or ticket.generation != self._generation:
+            return
+        self.record_failure(now_ns)
+
+    @inline(.always)
+    def record_cancelled_ticket(mut self, ticket: CircuitBreakerTicket):
+        """Releases a `HALF_OPEN` probe slot without counting as success or failure.
+        """
+        if not ticket.allowed or ticket.generation != self._generation:
+            return
+        if ticket.is_half_open:
+            self.record_cancelled()
+
+    @inline(.always)
+    def record_success(mut self):
+        """Records a successful call outcome against the current breaker state.
+        """
+        if self._state == CircuitState.CLOSED:
+            self._consecutive_failures = 0
+            return
+        if self._state == CircuitState.HALF_OPEN:
+            if self._half_open_in_flight > 0:
+                self._half_open_in_flight -= 1
+            self._half_open_successes += 1
+            if self._half_open_successes >= self.config.success_threshold:
+                self._state = CircuitState.CLOSED
+                self._consecutive_failures = 0
+                self._half_open_in_flight = 0
+                self._half_open_successes = 0
+                self._generation += 1
+
+    @inline(.always)
+    def record_failure(mut self, now_ns: UInt64):
+        """Records a failed call outcome at `now_ns`, tripping `OPEN` when thresholds are met.
+        """
+        if self._state == CircuitState.CLOSED:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.config.failure_threshold:
+                self._state = CircuitState.OPEN
+                self._opened_at_ns = now_ns
+                self._half_open_in_flight = 0
+                self._half_open_successes = 0
+                self._generation += 1
+            return
+        if self._state == CircuitState.HALF_OPEN:
+            if self._half_open_in_flight > 0:
+                self._half_open_in_flight -= 1
+            self._state = CircuitState.OPEN
+            self._opened_at_ns = now_ns
+            self._half_open_in_flight = 0
+            self._half_open_successes = 0
+            self._generation += 1
+
+    @inline(.always)
+    def record_cancelled(mut self):
+        """Releases one `HALF_OPEN` probe slot without tripping or closing."""
+        if (
+            self._state == CircuitState.HALF_OPEN
+            and self._half_open_in_flight > 0
+        ):
+            self._half_open_in_flight -= 1
+
+    @inline(.always)
+    def reset(mut self):
+        """Resets the breaker unconditionally back to `CLOSED`."""
+        self._state = CircuitState.CLOSED
+        self._consecutive_failures = 0
+        self._half_open_in_flight = 0
+        self._half_open_successes = 0
+        self._opened_at_ns = 0
+        self._generation += 1
+
+    @inline(.always)
+    def wrap[S: Sender](mut self, var sender: S) -> CircuitBreakerSender[S]:
+        """Wraps a Layer-0 `Sender` (`S.Error == IoError`) with this breaker.
+
+        This `CircuitBreaker` must outlive the resulting sender/operation state.
+        """
+        return CircuitBreakerSender[S](
+            sender^,
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+    @inline(.always)
+    def stage(mut self) -> CircuitBreakerStage:
+        """Returns a pipeable `SenderAdaptor` (`sender | cb.stage()`).
+
+        This `CircuitBreaker` must outlive the resulting pipeline.
+        """
+        return CircuitBreakerStage(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "CircuitBreaker(state=",
+            self._state,
+            ", failures=",
+            self._consecutive_failures,
+            ", half_open_in_flight=",
+            self._half_open_in_flight,
+            ", config=",
+            self.config,
+            ")",
+        )
+
+
+struct _CircuitBreakerRecv[S: Sender, R: Receiver](Receiver, StopTokenProvider):
+    var _state: MutPointer[CircuitBreakerOp[Self.S, Self.R], MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        state: MutPointer[CircuitBreakerOp[Self.S, Self.R], MutUntrackedOrigin],
+    ):
+        self._state = state
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var typed = _take_typed[Self.S.Value](value^)
+        CircuitBreakerOp[Self.S, Self.R]._on_value(self._state, typed^, worker)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        var typed = _take_typed[IoError](err^)
+        CircuitBreakerOp[Self.S, Self.R]._on_error(self._state, typed, worker)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        CircuitBreakerOp[Self.S, Self.R]._on_stopped(self._state, worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        return CircuitBreakerOp[Self.S, Self.R]._get_stop_token(self._state)
+
+
+struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
+    """Pinned zero-allocation operation state for `CircuitBreakerSender`."""
+
+    var _sender: MaybeUninit[Self.S]
+    var _has_sender: Bool
+    var _inner_op: PinnedSlot[
+        Self.S.OpState[_CircuitBreakerRecv[Self.S, Self.R]]
+    ]
+    var _has_inner: Bool
+    var _recv: MaybeUninit[Self.R]
+    var _has_recv: Bool
+    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+    var _ticket: CircuitBreakerTicket
+    var _in_flight: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var sender: Self.S,
+        breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self._sender = MaybeUninit[Self.S](sender^)
+        self._has_sender = True
+        self._inner_op = PinnedSlot[
+            Self.S.OpState[_CircuitBreakerRecv[Self.S, Self.R]]
+        ]()
+        self._has_inner = False
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._has_recv = True
+        self._breaker = breaker
+        self._ticket = CircuitBreakerTicket()
+        self._in_flight = False
+
+    @staticmethod
+    @inline(.always)
+    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._has_recv:
+                return (
+                    sp[]
+                    ._recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+        return StopToken()
+
+    @staticmethod
+    @inline(.always)
+    def _dispose_unused_sender(sp: MutPointer[Self, MutUntrackedOrigin]):
+        if not sp[]._has_sender:
+            return
+        sp[]._has_sender = False
+        comptime if conforms_to(Self.S, Deinitable):
+            sp[]._sender.unsafe_ptr().unsafe_bitcast[
+                downcast[Self.S, Deinitable]
+            ]().unsafe_deinit_pointee()
+        elif conforms_to(Self.S, LinearCancelable):
+            sp[]._sender.unsafe_ptr().unsafe_bitcast[
+                downcast[Self.S, LinearCancelable]
+            ]().unsafe_take_pointee().release_on_cancel()
+        else:
+            _abort_linear_leak(
+                "CircuitBreakerOp rejected/cancelled a linear non-Deinitable"
+                " sender"
+            )
+
+    def start(mut self, mut worker: WorkerHandle):
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if Self._get_stop_token(sp).stop_requested():
+            Self._dispose_unused_sender(sp)
+            if sp[]._has_recv:
+                sp[]._has_recv = False
+                var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+                r^.set_stopped(worker)
+            return
+
+        var ticket = sp[]._breaker[].try_acquire_ticket(worker.now_ns())
+        if not ticket.allowed:
+            Self._dispose_unused_sender(sp)
+            if sp[]._has_recv:
+                sp[]._has_recv = False
+                var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+                r^.set_error(worker, CircuitBreaker.OPEN_ERROR)
+            return
+
+        sp[]._ticket = ticket
+        sp[]._in_flight = True
+        sp[]._has_sender = False
+        var ssp = (
+            sp[]._sender.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var staged_r = MaybeUninit[_CircuitBreakerRecv[Self.S, Self.R]](
+            _CircuitBreakerRecv[Self.S, Self.R](sp)
+        )
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk() {
+            imm ssp, imm rp
+        } -> Self.S.OpState[_CircuitBreakerRecv[Self.S, Self.R]]:
+            return ssp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        sp[]._inner_op.unsafe_write(init_with=_mk)
+        sp[]._has_inner = True
+        staged_r^.unsafe_forget()
+        sp[]._inner_op.unsafe_assume_init().start(worker)
+
+    @staticmethod
+    @inline(.always)
+    def _on_value(
+        sp: MutPointer[Self, MutUntrackedOrigin],
+        var val: Self.S.Value,
+        mut worker: WorkerHandle,
+    ):
+        if sp[]._in_flight:
+            sp[]._in_flight = False
+            sp[]._breaker[].record_success_ticket(sp[]._ticket)
+        if not sp[]._has_recv:
+            comptime if conforms_to(Self.S.Value, Deinitable):
+                _drop_if_deinitable(val^)
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                rebind_var[downcast[Self.S.Value, LinearCancelable]](
+                    val^
+                ).release_on_cancel()
+            else:
+                forget_deinit(val^)
+                _abort_linear_leak(
+                    "CircuitBreakerOp received linear value after receiver"
+                    " was consumed"
+                )
+            return
+        sp[]._has_recv = False
+        var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_value(worker, val^)
+
+    @staticmethod
+    @inline(.always)
+    def _on_error(
+        sp: MutPointer[Self, MutUntrackedOrigin],
+        err: IoError,
+        mut worker: WorkerHandle,
+    ):
+        var is_cancel = (
+            err == IoError.STOPPED or Self._get_stop_token(sp).stop_requested()
+        )
+        if sp[]._in_flight:
+            sp[]._in_flight = False
+            if is_cancel:
+                sp[]._breaker[].record_cancelled_ticket(sp[]._ticket)
+            else:
+                sp[]._breaker[].record_failure_ticket(
+                    sp[]._ticket, worker.now_ns()
+                )
+        if not sp[]._has_recv:
+            return
+        sp[]._has_recv = False
+        var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+        if is_cancel:
+            r^.set_stopped(worker)
+        else:
+            r^.set_error(worker, err)
+
+    @staticmethod
+    @inline(.always)
+    def _on_stopped(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        if sp[]._in_flight:
+            sp[]._in_flight = False
+            sp[]._breaker[].record_cancelled_ticket(sp[]._ticket)
+        if not sp[]._has_recv:
+            return
+        sp[]._has_recv = False
+        var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_stopped(worker)
+
+    def __deinit__(deinit self):
+        if self._has_inner:
+            self._inner_op^.unsafe_deinit()
+        else:
+            self._inner_op^.unsafe_forget()
+        if self._in_flight:
+            self._breaker[].record_cancelled_ticket(self._ticket)
+        var linear_leak = False
+        if self._has_sender:
+            comptime if conforms_to(Self.S, Deinitable):
+                self._sender.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S, Deinitable]
+                ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S, LinearCancelable):
+                self._sender.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
+            else:
+                linear_leak = True
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._sender^.unsafe_forget()
+        self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "CircuitBreakerOp dropped with unstarted linear sender"
+            )
+
+
+struct CircuitBreakerSender[S: Sender](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender),
+):
+    """Zero-allocation Layer-0 sender guarding `S` with a `CircuitBreaker`.
+
+    Checks `breaker.try_acquire_ticket(worker.now_ns())` on `start()`. When the
+    circuit is `OPEN` (or `HALF_OPEN` probe budget is saturated), completes
+    immediately with `CircuitBreaker.OPEN_ERROR` (`IoError.AGAIN`) without
+    starting `S`. Cancellation (`set_stopped` / `IoError.STOPPED` / active
+    `StopToken`) never trips the breaker and always releases `HALF_OPEN` slots.
+    """
+
+    comptime Value = Self.S.Value
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = CircuitBreakerOp[Self.S, R]
+
+    var _sender: Self.S
+    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var sender: Self.S,
+        breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin],
+    ):
+        comptime assert (
+            Self.S.Error == IoError
+        ), "CircuitBreakerSender requires S.Error == IoError"
+        self._sender = sender^
+        self._breaker = breaker
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._sender^, self._breaker, receiver^)
+
+
+struct CircuitBreakerStage(SenderAdaptor):
+    """Pipeable `CircuitBreaker` adaptor (`sender | with_circuit_breaker(cb)`).
+    """
+
+    comptime OutSender[S: Sender] = CircuitBreakerSender[S]
+
+    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(
+        out self, breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+    ):
+        self._breaker = breaker
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return CircuitBreakerSender[S](sender^, self._breaker)
+
+
+@inline(.always)
+def with_circuit_breaker(mut breaker: CircuitBreaker) -> CircuitBreakerStage:
+    """Creates a pipeable circuit breaker stage (`sender | with_circuit_breaker(cb)`).
+
+    `breaker` must outlive the resulting pipeline operation state.
+    """
+    return CircuitBreakerStage(
+        Pointer(to=breaker).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+
+@inline(.always)
+def circuit_breaker_sender[
+    S: Sender
+](mut breaker: CircuitBreaker, var sender: S) -> CircuitBreakerSender[S]:
+    """Creates a Layer-0 zero-allocation `CircuitBreakerSender`."""
+    return CircuitBreakerSender[S](
+        sender^, Pointer(to=breaker).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+
+# ===-----------------------------------------------------------------------===#
 # Layer-0 Ergonomic Builder Functions
 # ===-----------------------------------------------------------------------===#
 
 
 @inline(.always)
+def retry_sender[S: Sender, F: def(Int) -> S](var factory: F) -> Retry[S, F]:
+    """Creates a Layer-0 zero-allocation `Retry` sender with default `RetryPolicy`.
+    """
+    return Retry[S, F](factory^)
+
+
+@inline(.always)
 def retry_sender[
-    S: Sender, F: def(Int) -> S
-](var factory: F, policy: RetryPolicy = RetryPolicy()) -> Retry[S, F]:
-    """Creates a Layer-0 zero-allocation `Retry` sender."""
-    return Retry[S, F](factory^, policy)
+    S: Sender, F: def(Int) -> S, P: BackoffPolicy
+](var factory: F, var policy: P) -> Retry[S, F, P]:
+    """Creates a Layer-0 zero-allocation `Retry` sender with `RetryPolicy` or `JitteredRetryPolicy`.
+    """
+    return Retry[S, F, P](factory^, policy^)
+
+
+@inline(.always)
+def retry_sender[
+    S: Sender,
+    F: def(Int) -> S,
+    P: BackoffPolicy,
+    PredFn: def(S.Error) -> Bool,
+](var factory: F, var policy: P, var should_retry: PredFn) -> Retry[
+    S, F, P, ClosureRetryPredicate[S.Error, PredFn]
+]:
+    """Creates a Layer-0 zero-allocation `Retry` sender with a custom `should_retry` predicate.
+    """
+    return Retry[S, F, P, ClosureRetryPredicate[S.Error, PredFn]](
+        factory^,
+        policy^,
+        ClosureRetryPredicate[S.Error, PredFn](should_retry^),
+    )
 
 
 @inline(.always)

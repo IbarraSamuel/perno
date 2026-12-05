@@ -1,12 +1,14 @@
-"""Overflow-free `UInt128` widening-multiply calibrated monotonic clock."""
+"""Overflow-free `UInt128` widening-multiply calibrated monotonic clock & zero-TLS `WallClock` / `SystemTime`."""
 
 from std.ffi import external_call
 from std.memory import MutOpaquePointer
-from std.sys import CompilationTarget
+from std.sys import CompilationTarget, size_of
 
+from perno.core.duration import Duration
 from perno.sys.arch import cpu_relax, read_cntfrq_hz, read_raw_counter
 from perno.sys.posix import (
     CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
     CLOCK_UPTIME_RAW,
     MAP_ANON,
     MAP_PRIVATE,
@@ -261,3 +263,193 @@ struct CalibratedClock(TrivialRegisterPassable):
         if end_raw <= start_raw:
             return 0
         return self.raw_to_ns(end_raw - start_raw)
+
+
+# ===-----------------------------------------------------------------------===#
+# Wall-Clock Time (`SystemTime` & `WallClock`, Zero TLS, `CLOCK_REALTIME`)
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct SystemTime(
+    Comparable, Defaultable, Equatable, TrivialRegisterPassable, Writable
+):
+    """Zero-cost 8-byte Unix wall-clock timestamp (nanoseconds since 1970-01-01T00:00:00Z).
+
+    Backed by POSIX `CLOCK_REALTIME` with zero TLS and saturating `Duration`
+    arithmetic (`+`, `-`, `duration_since`, `saturating_duration_since`).
+    """
+
+    var unix_ns: UInt64
+
+    comptime UNIX_EPOCH = Self(UInt64(0))
+
+    @inline(.always)
+    def __init__(out self):
+        self.unix_ns = 0
+
+    @staticmethod
+    @inline(.always)
+    def now() -> Self:
+        """Returns the current wall-clock time via `CLOCK_REALTIME`."""
+        return Self(WallClock.now_unix_ns())
+
+    @staticmethod
+    @inline(.always)
+    def from_unix_ns(ns: UInt64) -> Self:
+        return Self(ns)
+
+    @staticmethod
+    @inline(.always)
+    def from_unix_ms(ms: UInt64) -> Self:
+        var wide = UInt128(ms) * UInt128(1_000_000)
+        comptime MAX_U64 = UInt128(UInt64.max)
+        return Self(UInt64(MAX_U64 if wide > MAX_U64 else wide))
+
+    @staticmethod
+    @inline(.always)
+    def from_unix_secs(secs: UInt64) -> Self:
+        var wide = UInt128(secs) * UInt128(1_000_000_000)
+        comptime MAX_U64 = UInt128(UInt64.max)
+        return Self(UInt64(MAX_U64 if wide > MAX_U64 else wide))
+
+    @inline(.always)
+    def as_unix_ns(self) -> UInt64:
+        return self.unix_ns
+
+    @inline(.always)
+    def as_unix_ms(self) -> UInt64:
+        return self.unix_ns // UInt64(1_000_000)
+
+    @inline(.always)
+    def as_unix_secs(self) -> UInt64:
+        return self.unix_ns // UInt64(1_000_000_000)
+
+    @inline(.always)
+    def subsec_nanos(self) -> UInt32:
+        return UInt32(self.unix_ns % UInt64(1_000_000_000))
+
+    @inline(.always)
+    def __add__(self, d: Duration) -> Self:
+        var wide = UInt128(self.unix_ns) + UInt128(d.nanos)
+        comptime MAX_U64 = UInt128(UInt64.max)
+        return Self(UInt64(MAX_U64 if wide > MAX_U64 else wide))
+
+    @inline(.always)
+    def __sub__(self, d: Duration) -> Self:
+        return Self(
+            self.unix_ns - d.nanos if self.unix_ns >= d.nanos else UInt64(0)
+        )
+
+    @inline(.always)
+    def duration_since(self, earlier: Self) -> Optional[Duration]:
+        """Returns elapsed `Duration` since `earlier`, or `None` if `self < earlier` (e.g. NTP step).
+        """
+        if self.unix_ns < earlier.unix_ns:
+            return None
+        return Duration.ns(self.unix_ns - earlier.unix_ns)
+
+    @inline(.always)
+    def saturating_duration_since(self, earlier: Self) -> Duration:
+        """Returns elapsed `Duration` since `earlier`, saturating to `Duration.ZERO` on backward skew.
+        """
+        if self.unix_ns <= earlier.unix_ns:
+            return Duration.ZERO
+        return Duration.ns(self.unix_ns - earlier.unix_ns)
+
+    @inline(.always)
+    def elapsed(self) -> Optional[Duration]:
+        """Returns elapsed wall-clock `Duration` since `self`, or `None` if clock moved backwards.
+        """
+        return Self.now().duration_since(self)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.unix_ns == other.unix_ns
+
+    @inline(.always)
+    def __lt__(self, other: Self) -> Bool:
+        return self.unix_ns < other.unix_ns
+
+    @inline(.always)
+    def __le__(self, other: Self) -> Bool:
+        return self.unix_ns <= other.unix_ns
+
+    @inline(.always)
+    def __gt__(self, other: Self) -> Bool:
+        return self.unix_ns > other.unix_ns
+
+    @inline(.always)
+    def __ge__(self, other: Self) -> Bool:
+        return self.unix_ns >= other.unix_ns
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "SystemTime(",
+            self.as_unix_secs(),
+            "s+",
+            self.subsec_nanos(),
+            "ns)",
+        )
+
+
+struct WallClock(Defaultable, TrivialRegisterPassable):
+    """Zero-TLS, thread-safe OS wall clock backed by `CLOCK_REALTIME`.
+
+    Unlike `CalibratedClock` (strictly monotonic), `WallClock` tracks real-world
+    Unix epoch time suitable for HTTP `Date`/`Expires` headers, JWT/cookie
+    expirations, structured log timestamps, and persistent TTLs.
+    """
+
+    @inline(.always)
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    @inline(.always)
+    def now_timespec() -> timespec_t:
+        """Reads raw POSIX `timespec_t` from `CLOCK_REALTIME`."""
+        var ts = timespec_t()
+        if clock_gettime(CLOCK_REALTIME, Pointer(to=ts)) == 0:
+            return ts
+        return timespec_t()
+
+    @staticmethod
+    @inline(.always)
+    def now_unix_ns() -> UInt64:
+        """Returns current Unix timestamp in nanoseconds via `CLOCK_REALTIME`.
+        """
+        var ts = timespec_t()
+        if clock_gettime(CLOCK_REALTIME, Pointer(to=ts)) == 0:
+            if ts.tv_sec < 0:
+                return 0
+            return UInt64(ts.tv_sec) * UInt64(1_000_000_000) + UInt64(
+                ts.tv_nsec
+            )
+        return 0
+
+    @staticmethod
+    @inline(.always)
+    def now_unix_ms() -> UInt64:
+        """Returns current Unix timestamp in milliseconds via `CLOCK_REALTIME`.
+        """
+        return Self.now_unix_ns() // UInt64(1_000_000)
+
+    @staticmethod
+    @inline(.always)
+    def now_unix_secs() -> UInt64:
+        """Returns current Unix timestamp in whole seconds via `CLOCK_REALTIME`.
+        """
+        return Self.now_unix_ns() // UInt64(1_000_000_000)
+
+    @staticmethod
+    @inline(.always)
+    def now() -> SystemTime:
+        """Returns current wall-clock time as a `SystemTime`."""
+        return SystemTime(Self.now_unix_ns())
+
+
+def verify_clock_abi():
+    """Compile-time assertions verifying `SystemTime` is 8-byte identical to `UInt64`.
+    """
+    comptime assert size_of[SystemTime]() == size_of[UInt64]()

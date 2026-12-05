@@ -6,6 +6,7 @@ from std.ffi import (
     c_int,
     c_long,
     c_size_t,
+    c_ssize_t,
     c_uint,
     external_call,
 )
@@ -432,9 +433,338 @@ def getrusage(who: c_int, usage: MutPointer[rusage_t, _]) -> c_int:
         return -1
 
 
+# ===-----------------------------------------------------------------------===#
+# Filesystem ABI: `struct stat`, `dirent`, path syscalls & `sendfile`
+# ===-----------------------------------------------------------------------===#
+
+# File type bits of `st_mode` (identical on Darwin and Linux).
+comptime S_IFMT: UInt32 = 0o170000
+comptime S_IFDIR: UInt32 = 0o040000
+comptime S_IFREG: UInt32 = 0o100000
+comptime S_IFLNK: UInt32 = 0o120000
+
+comptime AT_FDCWD: c_int = -2 if CompilationTarget.is_macos() else -100
+comptime AT_SYMLINK_NOFOLLOW: c_int = (
+    0x0020 if CompilationTarget.is_macos() else 0x0100
+)
+
+# Linux generic-ABI (`asm-generic/unistd.h`, aarch64) vs x86_64
+# (`arch/x86/entry/syscalls/syscall_64.tbl`) syscall numbers. Raw syscalls
+# avoid the glibc < 2.33 `__xstat`/`__fxstat` versioned-symbol trap; the
+# kernel `struct stat` is byte-identical to glibc's on both 64-bit ABIs.
+comptime _NR_FSTAT: c_long = 5 if CompilationTarget.is_x86() else 80
+comptime _NR_NEWFSTATAT: c_long = 262 if CompilationTarget.is_x86() else 79
+
+# `struct stat` byte offsets per OS/arch.
+#
+# Darwin arm64 (`<sys/stat.h>` `__DARWIN_STRUCT_STAT64`, 64-bit inodes; the
+# unsuffixed `stat`/`fstat`/`lstat` symbols use it on arm64), 144 bytes:
+#   st_dev i32 @0, st_mode u16 @4, st_nlink u16 @6, st_ino u64 @8,
+#   st_uid u32 @16, st_gid u32 @20, st_rdev i32 @24, (pad) @28,
+#   st_atimespec @32, st_mtimespec @48, st_ctimespec @64,
+#   st_birthtimespec @80, st_size i64 @96, st_blocks i64 @104,
+#   st_blksize i32 @112, st_flags u32 @116, st_gen u32 @120,
+#   st_lspare i32 @124, st_qspare[2] i64 @128.
+#
+# Linux x86_64 (glibc `sysdeps/unix/sysv/linux/x86/bits/struct_stat.h`,
+# `__x86_64__` branch == kernel `arch/x86/include/uapi/asm/stat.h`), 144 B:
+#   st_dev u64 @0, st_ino u64 @8, st_nlink u64 @16, st_mode u32 @24,
+#   st_uid u32 @28, st_gid u32 @32, __pad0 i32 @36, st_rdev u64 @40,
+#   st_size i64 @48, st_blksize i64 @56, st_blocks i64 @64,
+#   st_atim @72, st_mtim @88, st_ctim @104, __glibc_reserved[3] @120.
+#
+# Linux aarch64 (glibc `sysdeps/unix/sysv/linux/generic/bits/struct_stat.h`
+# == kernel `include/uapi/asm-generic/stat.h`), 128 bytes:
+#   st_dev u64 @0, st_ino u64 @8, st_mode u32 @16, st_nlink u32 @20,
+#   st_uid u32 @24, st_gid u32 @28, st_rdev u64 @32, __pad1 u64 @40,
+#   st_size i64 @48, st_blksize i32 @56, __pad2 i32 @60, st_blocks i64 @64,
+#   st_atim @72, st_mtim @88, st_ctim @104, __glibc_reserved[2] i32 @120.
+comptime STAT_ST_MODE_OFFSET: Int = (
+    4 if CompilationTarget.is_macos() else (
+        24 if CompilationTarget.is_x86() else 16
+    )
+)
+comptime STAT_ST_MODE_IS_U16: Bool = CompilationTarget.is_macos()
+comptime STAT_ST_INO_OFFSET: Int = 8
+comptime STAT_ST_SIZE_OFFSET: Int = 96 if CompilationTarget.is_macos() else 48
+comptime STAT_ST_MTIME_OFFSET: Int = (
+    48 if CompilationTarget.is_macos() else 88
+)
+comptime STAT_ST_ATIME_OFFSET: Int = (
+    32 if CompilationTarget.is_macos() else 72
+)
+comptime STAT_SIZE_BYTES: Int = (
+    144 if CompilationTarget.is_macos() or CompilationTarget.is_x86() else 128
+)
+
+# `struct dirent` `d_name` offsets: glibc LP64 (`d_ino` u64, `d_off` i64,
+# `d_reclen` u16, `d_type` u8, `d_name` @19); Darwin 64-bit-inode
+# (`d_ino` u64, `d_seekoff` u64, `d_reclen` u16, `d_namlen` u16, `d_type` u8,
+# `d_name[1024]` @21).
+comptime DIRENT_NAME_OFFSET: Int = 21 if CompilationTarget.is_macos() else 19
+comptime DIRENT_NAME_MAX: Int = 1024 if CompilationTarget.is_macos() else 256
+
+comptime mode_t = UInt16 if CompilationTarget.is_macos() else UInt32
+
+
+struct stat_t(Copyable, Defaultable, Movable):
+    """Opaque, 8-byte-aligned `struct stat` buffer with per-OS field accessors.
+
+    Stored as 18 raw `u64` words (144 bytes, the largest supported layout) and
+    decoded through the audited `STAT_ST_*_OFFSET` constants above, so the
+    Mojo field layout never has to mirror three different C structs.
+    """
+
+    var _words: Array[UInt64, 18]
+
+    def __init__(out self):
+        self._words = Array[UInt64, 18](fill=0)
+
+    @inline(.always)
+    def _read[T: TrivialRegisterPassable](self, byte_offset: Int) -> T:
+        return (
+            Pointer(to=self._words)
+            .unsafe_bitcast[UInt8]()
+            .unsafe_offset(byte_offset)
+            .unsafe_bitcast[T]()[]
+        )
+
+    @inline(.always)
+    def st_mode(self) -> UInt32:
+        comptime if STAT_ST_MODE_IS_U16:
+            return UInt32(self._read[UInt16](STAT_ST_MODE_OFFSET))
+        else:
+            return self._read[UInt32](STAT_ST_MODE_OFFSET)
+
+    @inline(.always)
+    def st_ino(self) -> UInt64:
+        return self._read[UInt64](STAT_ST_INO_OFFSET)
+
+    @inline(.always)
+    def st_size(self) -> Int64:
+        return self._read[Int64](STAT_ST_SIZE_OFFSET)
+
+    @inline(.always)
+    def st_mtime_sec(self) -> Int64:
+        return self._read[Int64](STAT_ST_MTIME_OFFSET)
+
+    @inline(.always)
+    def st_mtime_nsec(self) -> Int64:
+        return self._read[Int64](STAT_ST_MTIME_OFFSET + 8)
+
+    @inline(.always)
+    def st_atime_sec(self) -> Int64:
+        return self._read[Int64](STAT_ST_ATIME_OFFSET)
+
+    @inline(.always)
+    def st_atime_nsec(self) -> Int64:
+        return self._read[Int64](STAT_ST_ATIME_OFFSET + 8)
+
+
+@inline(.always)
+def fstat(fd: c_int, buf: MutPointer[stat_t, _]) -> c_int:
+    """POSIX `fstat`; returns 0 or -1 with `errno` set."""
+    comptime if CompilationTarget.is_macos():
+        return external_call["fstat", c_int](fd, buf)
+    elif CompilationTarget.is_linux():
+        return external_call["syscall", c_int, num_fixed_args=1](
+            _NR_FSTAT, c_long(fd), buf
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def _stat_at(path: String, buf: MutPointer[stat_t, _], flags: c_int) -> c_int:
+    comptime if CompilationTarget.is_macos():
+        var p = path
+        if flags != 0:
+            return external_call["lstat", c_int](p.as_c_string_span(), buf)
+        return external_call["stat", c_int](p.as_c_string_span(), buf)
+    elif CompilationTarget.is_linux():
+        var p = path
+        return external_call["syscall", c_int, num_fixed_args=1](
+            _NR_NEWFSTATAT,
+            c_long(AT_FDCWD),
+            p.as_c_string_span(),
+            buf,
+            c_long(flags),
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def stat(path: String, buf: MutPointer[stat_t, _]) -> c_int:
+    """POSIX `stat` (follows symlinks); returns 0 or -1 with `errno` set."""
+    return _stat_at(path, buf, 0)
+
+
+@inline(.always)
+def lstat(path: String, buf: MutPointer[stat_t, _]) -> c_int:
+    """POSIX `lstat` (does not follow symlinks); returns 0 or -1 with `errno`.
+    """
+    return _stat_at(path, buf, AT_SYMLINK_NOFOLLOW)
+
+
+@inline(.always)
+def mkdir(path: String, mode: Int) -> c_int:
+    """POSIX `mkdir`."""
+    comptime if CompilationTarget.is_macos():
+        var p = path
+        return external_call["mkdir", c_int](p.as_c_string_span(), UInt16(mode))
+    elif CompilationTarget.is_linux():
+        var p = path
+        return external_call["mkdir", c_int](p.as_c_string_span(), UInt32(mode))
+    else:
+        return -1
+
+
+@inline(.always)
+def rmdir(path: String) -> c_int:
+    """POSIX `rmdir`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        return external_call["rmdir", c_int](p.as_c_string_span())
+    else:
+        return -1
+
+
+@inline(.always)
+def unlink(path: String) -> c_int:
+    """POSIX `unlink`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        return external_call["unlink", c_int](p.as_c_string_span())
+    else:
+        return -1
+
+
+@inline(.always)
+def rename(src: String, dst: String) -> c_int:
+    """POSIX `rename`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var s = src
+        var d = dst
+        return external_call["rename", c_int](
+            s.as_c_string_span(), d.as_c_string_span()
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def ftruncate(fd: c_int, length: Int64) -> c_int:
+    """POSIX `ftruncate` (64-bit `off_t` on both LP64 targets)."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["ftruncate", c_int](fd, length)
+    else:
+        return -1
+
+
+@inline(.always)
+def opendir(path: String) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    """POSIX `opendir`; returns `None` on failure (`errno` set)."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        return external_call[
+            "opendir", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+        ](p.as_c_string_span())
+    else:
+        return None
+
+
+@inline(.always)
+def readdir(
+    dir: MutOpaquePointer[MutUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    """POSIX `readdir`; returns `None` at end of stream or on error."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call[
+            "readdir", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+        ](dir)
+    else:
+        return None
+
+
+@inline(.always)
+def closedir(dir: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    """POSIX `closedir`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["closedir", c_int](dir)
+    else:
+        return -1
+
+
+def dirent_name(ent: MutOpaquePointer[MutUntrackedOrigin]) -> String:
+    """Copies the NUL-terminated `d_name` of a `readdir` entry into a `String`.
+    """
+    var name_ptr = ent.unsafe_bitcast[UInt8]().unsafe_offset(DIRENT_NAME_OFFSET)
+    var n = 0
+    while n < DIRENT_NAME_MAX and name_ptr[unsafe_offset=n] != 0:
+        n += 1
+    return String(
+        StringSpan(unsafe_from_utf8=Span(unsafe_ptr=name_ptr, length=n))
+    )
+
+
+@inline(.always)
+def sendfile(out_fd: c_int, in_fd: c_int, offset: Int64, count: Int) -> Int:
+    """Zero-copy file -> socket transfer of up to `count` bytes at `offset`.
+
+    Returns the number of bytes sent (`0` at end of file) or `-errno`.
+    Linux: `ssize_t sendfile(out_fd, in_fd, off_t *offset, size_t count)`.
+    Darwin: `int sendfile(fd, s, off_t offset, off_t *len, hdtr, flags)`; a
+    partial transfer interrupted by `EAGAIN`/`EINTR` reports its byte count
+    in `*len`, which is returned instead of the error.
+    """
+    if count <= 0:
+        return 0
+    comptime if CompilationTarget.is_linux():
+        var off = offset
+        var rc = external_call["sendfile", c_ssize_t](
+            out_fd, in_fd, Pointer(to=off), c_size_t(count)
+        )
+        if rc < 0:
+            return -Int(errno_val())
+        return Int(rc)
+    elif CompilationTarget.is_macos():
+        var length = Int64(count)
+        var no_hdtr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var rc = external_call["sendfile", c_int](
+            in_fd, out_fd, offset, Pointer(to=length), no_hdtr, c_int(0)
+        )
+        if rc == 0:
+            return Int(length)
+        var err = errno_val()
+        if length > 0:
+            return Int(length)
+        return -Int(err)
+    else:
+        return -Int(78)
+
+
 def verify_posix_abi():
     """Compile-time assertions verifying POSIX / Darwin / Linux struct layouts.
     """
+    comptime assert size_of[stat_t]() == 144
+    comptime assert align_of[stat_t]() == 8
+    comptime assert STAT_SIZE_BYTES <= size_of[stat_t]()
+    comptime if CompilationTarget.is_macos():
+        comptime assert STAT_ST_MODE_OFFSET == 4
+        comptime assert STAT_ST_SIZE_OFFSET == 96
+        comptime assert STAT_ST_MTIME_OFFSET == 48
+        comptime assert DIRENT_NAME_OFFSET == 21
+    elif CompilationTarget.is_x86():
+        comptime assert STAT_ST_MODE_OFFSET == 24
+        comptime assert STAT_ST_SIZE_OFFSET == 48
+        comptime assert STAT_ST_MTIME_OFFSET == 88
+        comptime assert DIRENT_NAME_OFFSET == 19
+    else:
+        comptime assert STAT_ST_MODE_OFFSET == 16
+        comptime assert STAT_ST_SIZE_OFFSET == 48
+        comptime assert STAT_ST_MTIME_OFFSET == 88
+        comptime assert DIRENT_NAME_OFFSET == 19
     comptime assert size_of[timespec_t]() == 16
     comptime assert align_of[timespec_t]() == 8
     comptime assert size_of[mach_timebase_info_t]() == 8

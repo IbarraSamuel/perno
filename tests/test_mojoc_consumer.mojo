@@ -45,9 +45,18 @@ from perno import (
     group,
     let_value,
     pipe,
+    run,
     run_fiber,
+    sim_run,
     then,
     with_stop_token,
+)
+from perno._compat import PERNO_VERSION, TESTED_MOJO_MIN_VERSION
+from perno.experimental import UringTier as ExpUringTier
+from perno.spi import (
+    IoBufferDomain as SpiIoBufferDomain,
+    NoopProactor as SpiNoopProactor,
+    TickPollHook as SpiTickPollHook,
 )
 from perno.introspect import (
     GraphStats,
@@ -884,6 +893,34 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
             String(t"perno.resilience Layer-0 via .mojoc allocated {allocs}!"),
         )
     assert_true(l0_sim.proactor_ref().verify_zero_leaks())
+
+
+def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
+    """Verifies Gap 11.8/13.8 `perno.run`, `perno.sim_run`, `perno.spi`, `perno.experimental`, and `perno._compat` via `.mojoc`.
+    """
+    assert_equal(String(PERNO_VERSION), "0.1.0")
+    assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
+    assert_equal(SpiIoBufferDomain.GPU_PINNED, UInt8(3))
+    assert_equal(ExpUringTier.TIER3_5_15, ExpUringTier.TIER3_5_15)
+    var h = SpiTickPollHook()
+    assert_true(not Bool(h.pending_poll_deadline_ns()))
+    var noop_shard = CoreShard[SpiNoopProactor](shard_id=UInt16(5))
+    _ = noop_shard
+
+    def _sim_fn(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.sleep(Duration.ms(10))
+        return 77
+
+    var sres = sim_run(_sim_fn, seed=UInt64(777))
+    assert_equal(sres.value, 77)
+    assert_equal(sres.open_fds, 0)
+    assert_true(sres.zero_leaks)
+
+    def _live_fn(mut io: FiberIo[DefaultProactor]) raises -> Int:
+        io.sleep(Duration.us(50))
+        return 55
+
+    assert_equal(run(_live_fn, config=RuntimeConfig(num_p_shards=1)), 55)
 
 
 def main() raises:

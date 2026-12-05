@@ -5,6 +5,12 @@ from std.memory import MutOpaquePointer, MutPointer, Pointer
 
 from perno.core.header import WorkerHandle
 from perno.sys.arch import cpu_relax
+from perno.sys.thread import pthread_self
+
+
+comptime _CB_UNREGISTERED: UInt8 = 0
+comptime _CB_REGISTERED: UInt8 = 1
+comptime _CB_EXECUTING: UInt8 = 2
 
 
 comptime StopCallbackFn = def(
@@ -26,7 +32,7 @@ struct StopCallbackNode(Defaultable, not Movable):
     var prev: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
     var callback: StopCallbackFn
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
-    var registered: Bool
+    var _state: Atomic[UInt8]
 
     @inline(.always)
     def __init__(out self):
@@ -34,7 +40,7 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.prev = None
         self.callback = _noop_stop_callback
         self.ctx = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
-        self.registered = False
+        self._state = Atomic[UInt8](_CB_UNREGISTERED)
 
     @inline(.always)
     def __init__(
@@ -46,7 +52,15 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.prev = None
         self.callback = callback
         self.ctx = ctx
-        self.registered = False
+        self._state = Atomic[UInt8](_CB_UNREGISTERED)
+
+    @inline(.always)
+    def is_registered(self) -> Bool:
+        return self._state.load[ordering=Ordering.acquire]() == _CB_REGISTERED
+
+    @inline(.always)
+    def _is_active(self) -> Bool:
+        return self._state.load[ordering=Ordering.acquire]() != _CB_UNREGISTERED
 
     @inline(.always)
     def reset(
@@ -60,22 +74,37 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.prev = None
         self.callback = callback
         self.ctx = ctx
-        self.registered = False
+        self._state.store[ordering=Ordering.relaxed](_CB_UNREGISTERED)
 
 
 struct StopState(Defaultable, not Movable):
     """Shared intrusive stop state owned inline by `StopSource` (zero heap allocs).
+
+    Implements the C++20 `std::stop_state` synchronization protocol:
+    - `stop_requested()` is a single lock-free `Acquire` load.
+    - `unregister_callback()` synchronizes with any concurrently executing
+      callback on another thread (spin-waiting until the callback returns so
+      the caller can safely destroy `ctx`/`node` without UAF), while allowing
+      re-entrant same-thread self-unregister/destruction without deadlocking.
     """
 
     var _stopped: Atomic[UInt8]
     var _lock: Atomic[UInt8]
     var _head: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
+    var _executing_node: Optional[
+        MutPointer[StopCallbackNode, MutUntrackedOrigin]
+    ]
+    var _executing_tid: UInt
+    var _exec_seq: Atomic[UInt64]
 
     @inline(.always)
     def __init__(out self):
         self._stopped = Atomic[UInt8](0)
         self._lock = Atomic[UInt8](0)
         self._head = None
+        self._executing_node = None
+        self._executing_tid = 0
+        self._exec_seq = Atomic[UInt64](0)
 
     @inline(.always)
     def _acquire_lock(mut self):
@@ -118,16 +147,21 @@ struct StopState(Defaultable, not Movable):
         if case .some(old_head) = self._head:
             old_head[].prev = node
         self._head = node
-        node[].registered = True
+        node[]._state.store[ordering=Ordering.release](_CB_REGISTERED)
         self._release_lock()
         return True
 
     def unregister_callback(
         mut self, node: MutPointer[StopCallbackNode, MutUntrackedOrigin]
     ):
-        """Unlinks `node` if still registered."""
+        """Unlinks `node` if registered, or waits if its callback is executing on another thread.
+        """
+        if node[]._state.load[ordering=Ordering.acquire]() == _CB_UNREGISTERED:
+            return
+
         self._acquire_lock()
-        if node[].registered:
+        var st = node[]._state.load[ordering=Ordering.relaxed]()
+        if st == _CB_REGISTERED:
             var prev_opt = node[].prev
             var next_opt = node[].next
             if case .some(prev_ptr) = prev_opt:
@@ -138,7 +172,40 @@ struct StopState(Defaultable, not Movable):
                 next_ptr[].prev = prev_opt
             node[].prev = None
             node[].next = None
-            node[].registered = False
+            node[]._state.store[ordering=Ordering.release](_CB_UNREGISTERED)
+            self._release_lock()
+            return
+
+        if st == _CB_EXECUTING:
+            if case .some(exec_ptr) = self._executing_node:
+                if exec_ptr == node:
+                    if self._executing_tid == pthread_self():
+                        # Re-entrant unregister from inside the callback on the same thread.
+                        node[]._state.store[ordering=Ordering.release](
+                            _CB_UNREGISTERED
+                        )
+                        self._release_lock()
+                        return
+                    # Callback is concurrently executing on another thread; unlock
+                    # and spin until `request_stop()` finishes invoking it.
+                    var wait_seq = self._exec_seq.load[
+                        ordering=Ordering.acquire
+                    ]()
+                    self._release_lock()
+                    while (
+                        self._exec_seq.load[ordering=Ordering.acquire]()
+                        == wait_seq
+                    ):
+                        cpu_relax()
+                    node[]._state.store[ordering=Ordering.release](
+                        _CB_UNREGISTERED
+                    )
+                    return
+            # Callback already finished before we acquired `_lock` (happens-before established).
+            node[]._state.store[ordering=Ordering.release](_CB_UNREGISTERED)
+            self._release_lock()
+            return
+
         self._release_lock()
 
     def request_stop(mut self, mut worker: WorkerHandle) -> Bool:
@@ -150,7 +217,9 @@ struct StopState(Defaultable, not Movable):
         self._stopped.store[ordering=Ordering.release](UInt8(1))
 
         # Drain callback list under lock transfer, releasing lock around each call
-        # to allow callbacks to safely unregister if needed without deadlocking.
+        # so callbacks may self-unregister/destroy themselves without deadlocking
+        # while remote threads calling `unregister_callback` wait for completion.
+        var my_tid = pthread_self()
         while True:
             var head_opt = self._head
             if case .some(node) = head_opt:
@@ -160,12 +229,20 @@ struct StopState(Defaultable, not Movable):
                 self._head = next_opt
                 node[].prev = None
                 node[].next = None
-                node[].registered = False
+                node[]._state.store[ordering=Ordering.release](_CB_EXECUTING)
+                self._executing_node = node
+                self._executing_tid = my_tid
                 var cb = node[].callback
                 var ctx = node[].ctx
+                var cur_seq = self._exec_seq.load[ordering=Ordering.relaxed]()
                 self._release_lock()
+                # NEVER dereference `node` after `cb(ctx, worker)`: the callback
+                # is permitted to unregister and destroy its own `StopCallbackNode`.
                 cb(ctx, worker)
                 self._acquire_lock()
+                self._executing_node = None
+                self._executing_tid = 0
+                self._exec_seq.store[ordering=Ordering.release](cur_seq + 1)
             else:
                 break
         self._release_lock()
@@ -287,7 +364,7 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
             return (
                 Pointer(to=self._cb)
                 .unsafe_bitcast[StopCallbackNode]()[]
-                .registered
+                .is_registered()
             )
         return False
 
@@ -335,7 +412,7 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
                 .unsafe_bitcast[StopCallbackNode]()
                 .unsafe_origin_cast[MutUntrackedOrigin]()
             )
-            if cb_ptr[].registered:
+            if cb_ptr[]._is_active():
                 Pointer(to=self._tok).unsafe_bitcast[
                     StopToken
                 ]()[].unregister_callback(cb_ptr)

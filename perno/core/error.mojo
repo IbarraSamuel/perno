@@ -25,6 +25,7 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
     comptime FAULT = Self(-14)
     comptime EXIST = Self(-17)
     comptime INVAL = Self(-22)
+    comptime NFILE = Self(-23)
     comptime MFILE = Self(-24)
     comptime PIPE = Self(-32)
 
@@ -111,6 +112,45 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
     def is_nobufs(self) -> Bool:
         return self == Self.NO_BUFS
 
+    @inline(.always)
+    def is_transient_accept_error(self) -> Bool:
+        """Returns `True` for transient `accept()` errors that must not abort an accept loop.
+        """
+        return (
+            self == Self.AGAIN
+            or self == Self.INTR
+            or self == Self.CONNABORTED
+            or self == Self.CONNRESET
+            or self == Self.MFILE
+            or self == Self.NFILE
+            or self == Self.NO_BUFS
+            or self == Self.NOMEM
+        )
+
+    @inline(.always)
+    def is_transient(self) -> Bool:
+        """Returns `True` for temporary resource, scheduling, or network-blip errors.
+        """
+        return (
+            self == Self.AGAIN
+            or self == Self.INTR
+            or self == Self.NO_BUFS
+            or self == Self.NOMEM
+            or self == Self.TIMED_OUT
+            or self == Self.MFILE
+            or self == Self.NFILE
+            or self == Self.RING_FULL
+            or self == Self.CONNABORTED
+            or self == Self.CONNRESET
+            or self == Self.NETRESET
+        )
+
+    @inline(.always)
+    def is_retryable(self) -> Bool:
+        """Returns `True` for errors generally safe for a retry policy (excludes `STOPPED`/`CANCELED`/`INVAL`/`EOF`).
+        """
+        return self.is_transient() or self == Self.CONNREFUSED
+
     def write_to(self, mut writer: Some[Writer]):
         match self.code:
             case == Self.OK.code:
@@ -137,6 +177,8 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("IoError(EAGAIN)")
             case == Self.INVAL.code:
                 writer.write("IoError(EINVAL)")
+            case == Self.NFILE.code:
+                writer.write("IoError(ENFILE)")
             case == Self.MFILE.code:
                 writer.write("IoError(EMFILE)")
             case == Self.PIPE.code:
@@ -192,5 +234,90 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
             case _:
                 writer.write("IoError(", self.code, ")")
 
+    def to_error(self) -> Error:
+        return Error(String(self))
+
+    @inline(.never)
+    def with_context(
+        self,
+        op: StaticString,
+        fd: Int32 = -1,
+        shard_id: Int32 = -1,
+        var detail: String = String(),
+    ) -> IoErrorContext:
+        """Attaches cold-path structured context (`op`, `fd`, `shard_id`, `detail`).
+
+        Marked `@inline(.never)` so the context construction (and its `String`
+        allocation) never bloats or slows Layer-0 hot paths.
+        """
+        return IoErrorContext(self, op, fd, shard_id, detail^)
+
+
+struct IoErrorContext(Copyable, Movable, Writable):
+    """Option B cold-path structured error context wrapping a 4-byte `IoError`.
+
+    Layer-0 APIs keep raising the compact `IoError`; applications and Option B
+    layers that want rich diagnostics wrap failures at the boundary:
+
+    ```mojo
+    try:
+        fd = io.io_accept(lfd)
+    except e:
+        raise e.with_context("accept", fd=lfd).to_error()
+    ```
+
+    Renders as `accept(fd=5, shard=0): IoError(EMFILE) [detail]`.
+    """
+
+    var err: IoError
+    """The underlying compact error code."""
+    var op: StaticString
+    """The failing operation name (e.g. `"bind"`, `"connect"`, `"accept"`)."""
+    var fd: Int32
+    """The file descriptor involved, or `-1` when not applicable."""
+    var shard_id: Int32
+    """The owning shard id, or `-1` when unknown."""
+    var detail: String
+    """Optional free-form detail (address, path, parse position, ...)."""
+
+    @inline(.never)
+    def __init__(
+        out self,
+        err: IoError,
+        op: StaticString,
+        fd: Int32 = -1,
+        shard_id: Int32 = -1,
+        var detail: String = String(),
+    ):
+        self.err = err
+        self.op = op
+        self.fd = fd
+        self.shard_id = shard_id
+        self.detail = detail^
+
+    @inline(.always)
+    def is_transient(self) -> Bool:
+        return self.err.is_transient()
+
+    @inline(.always)
+    def is_retryable(self) -> Bool:
+        return self.err.is_retryable()
+
+    @inline(.never)
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.op, "(")
+        var need_sep = False
+        if self.fd >= 0:
+            writer.write("fd=", self.fd)
+            need_sep = True
+        if self.shard_id >= 0:
+            if need_sep:
+                writer.write(", ")
+            writer.write("shard=", self.shard_id)
+        writer.write("): ", self.err)
+        if self.detail:
+            writer.write(" [", self.detail, "]")
+
+    @inline(.never)
     def to_error(self) -> Error:
         return Error(String(self))

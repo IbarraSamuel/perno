@@ -13,7 +13,7 @@ from std.memory import (
 )
 from std.os import listdir
 from std.os.path import exists, isdir
-from std.sys import CompilationTarget, inlined_assembly
+from std.sys import CompilationTarget, inlined_assembly, size_of
 from std.testing import (
     TestSuite,
     assert_almost_equal,
@@ -23,7 +23,7 @@ from std.testing import (
     assert_true,
 )
 
-from perno.core.combinators import Then, WithStopToken, WithTimeout
+from perno.core.combinators import Then, WithStopToken, WithTimeout, then
 from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
@@ -32,7 +32,8 @@ from perno.core.header import (
     OpStateCode,
     WorkerHandle,
 )
-from perno.core.stop import StopSource
+from perno.core.stop import StopSource, StopToken
+from perno.fiber import FiberExecutor, FiberIo
 from perno.io.tcp import RecvSender, SendSender
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
@@ -44,6 +45,8 @@ from perno_gpu import (
     DEFAULT_GPU_MAX_OPS,
     MAX_KERNEL_ABI_VERSION,
     PERNO_GPU_ENABLE_MAX_DEVICE,
+    BatchTicket,
+    DynamicBatcher,
     FusedGpuStage,
     GpuBackendKind,
     GpuCompletionBridge,
@@ -58,6 +61,7 @@ from perno_gpu import (
     MaxGpuEventPoller,
     MaxHostBuffer,
     MaxPinnedIoBuffer,
+    await_gpu_pipeline,
     gpu_abs,
     gpu_accelerator_available,
     gpu_bias,
@@ -1026,6 +1030,28 @@ def _collect_mojo_files(root: String) raises -> List[String]:
     return out^
 
 
+def _has_forbidden_python_import(src: String) -> Bool:
+    if "python" not in src:
+        return False
+    var lines = src.split("\n")
+    for raw_line in lines:
+        var line = String(raw_line).strip()
+        if line.byte_length() == 0 or line.startswith("#"):
+            continue
+        if (
+            line.startswith("from std.python")
+            or line.startswith("import std.python")
+            or line.startswith("from python")
+            or line.startswith("import python")
+        ):
+            return True
+    return False
+
+
+def _has_private_subtree_hook(src: String) -> Bool:
+    return "def _subtree(" in src
+
+
 def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
     var perno_root = String("perno") if exists("perno") else String(
         "/Users/samuel/coding/mojo/perno/perno"
@@ -1039,6 +1065,14 @@ def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
         assert_false(
             _has_forbidden_max_import(src),
             String(t"LD-6 violation: forbidden `max` import in {p}"),
+        )
+        assert_false(
+            _has_forbidden_python_import(src),
+            String(t"Gap 13.5 violation: forbidden `python` import in {p}"),
+        )
+        assert_false(
+            _has_private_subtree_hook(src),
+            String(t"Gap 11.1 violation: private `_subtree` hook in {p}"),
         )
         checked_core += 1
     assert_true(checked_core >= 25, "expected >= 25 core perno/*.mojo files")
@@ -1059,13 +1093,18 @@ def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
                 t" in {p}"
             ),
         )
+        assert_false(
+            _has_private_subtree_hook(src),
+            String(t"Gap 11.1 violation: private `_subtree` hook in {p}"),
+        )
         checked_gpu += 1
-    assert_true(checked_gpu >= 4, "expected >= 4 perno_gpu/*.mojo files")
+    assert_true(checked_gpu >= 5, "expected >= 5 perno_gpu/*.mojo files")
 
     # Verify detectors themselves
     assert_true(
         _has_forbidden_max_import("from max.gpu.host import DeviceContext\n")
     )
+    assert_true(_has_forbidden_python_import("from std.python import Python\n"))
     assert_true(_has_blocking_device_sync_call("    event.synchronize()\n"))
     assert_false(_has_blocking_device_sync_call("# event.synchronize()\n"))
 
@@ -1159,6 +1198,200 @@ def test_asap_origin_tracking_no_manual_keep_alive_bl07() raises:
 
     _ = src^
     _ = dst^
+
+
+def test_wave3_native_enum_abi_and_dispatch_desc_waker() raises:
+    """Verifies Gap 11.1 native `__enum` ABI (`size_of == 1`) & Gap 13.1 `GpuDispatchDesc` waker/doorbell.
+    """
+    comptime assert size_of[GpuOpKind]() == 1
+    comptime assert size_of[GpuBackendKind]() == 1
+    assert_equal(GpuOpKind.SILU, GpuOpKind.SILU)
+    assert_false(GpuOpKind.SCALE == GpuOpKind.BIAS)
+    assert_equal(GpuBackendKind.MAX_DEVICE_HOOK, GpuBackendKind.MAX_DEVICE_HOOK)
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var src = MaxHostBuffer[DType.float32](16)
+    var dst = MaxHostBuffer[DType.float32](16)
+    var table = GpuOpTable[DType.float32]()
+    var flag = MaxCompletionFlag()
+    var desc = GpuDispatchDesc[DType.float32](
+        src.unsafe_ptr().unsafe_mut_cast[False](),
+        dst.unsafe_ptr(),
+        16,
+        table,
+        flag.copy(),
+        UInt64(1),
+        1,
+        DEFAULT_GPU_BLOCK_DIM,
+        MAX_KERNEL_ABI_VERSION,
+        waker=Optional(shard.waker()),
+        doorbell=Optional(bridge.doorbell()),
+    )
+    assert_true(Bool(desc.waker))
+    assert_true(Bool(desc.doorbell))
+    assert_true(desc.is_dma_aligned())
+    desc.ring_doorbell()
+    _ = src^
+    _ = dst^
+    _ = bridge^
+    _ = shard
+
+
+def test_wave3_gpu_pipeline_composable_sender_and_await_fiber() raises:
+    """Verifies `GpuPipelineSender` `ComposableSender` (`| then(...)`) and `await_gpu_pipeline` (`Gap 13.1`).
+    """
+    comptime N = 64
+    var src = MaxHostBuffer[DType.float32](N)
+    var dst = MaxHostBuffer[DType.float32](N)
+    for i in range(N):
+        src[i] = Float32(i) * Float32(0.5)
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+    var gpu_exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_ASYNC_WORKER
+    )
+    var stage = (
+        gpu_scale[DType.float32](2.0) | gpu_bias[DType.float32](3.0)
+    ).optimize()
+
+    # 1. Pipe operator `|` via ComposableSender conformance
+    var piped_score = shard.block_on(
+        gpu_exec.submit_sender(stage, src, dst, bridge) | then(_receipt_summary)
+    )
+    assert_equal(piped_score, N * 10 + 1)
+    assert_almost_equal(Float64(dst[4]), Float64(src[4] * 2.0 + 3.0), atol=1e-5)
+
+    # 2. FiberIo `await_gpu_pipeline` helper inside a stackful fiber
+    var exec_ptr = Pointer(to=gpu_exec).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var src_ptr = (
+        Pointer(to=src)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    var dst_ptr = (
+        Pointer(to=dst)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+
+    var fiber_exec = FiberExecutor(shard)
+
+    def _fiber_gpu(
+        mut io: FiberIo[SimProactor],
+    ) raises {
+        imm exec_ptr, imm bridge_ptr, imm src_ptr, imm dst_ptr, imm stage
+    } -> Int:
+        var r = await_gpu_pipeline(
+            io, exec_ptr[], bridge_ptr[], stage, src_ptr[], dst_ptr[]
+        )
+        return r.elem_count
+
+    assert_equal(fiber_exec.run_fiber(_fiber_gpu), N)
+    assert_equal(gpu_exec.stats().blocking_sync_calls, 0)
+    gpu_exec.shutdown()
+    _ = fiber_exec^
+    _ = src^
+    _ = dst^
+    _ = bridge^
+    _ = shard
+
+
+def test_wave3_dynamic_batcher_coalesce_budget_and_stop_eviction() raises:
+    """Verifies `DynamicBatcher` coalescing, `token_budget`, `max_wait_ns`, and pre-dispatch `StopToken` eviction (`Gap 13.2`).
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var fiber_exec = FiberExecutor(shard)
+
+    def _batcher_demo(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Int, Int, Int]:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=3,
+            token_budget=6,
+            max_wait_ns=Duration.ms(1).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var stop_src = StopSource()
+        var evicted_stop_src = StopSource()
+        var results = List[Int](length=4, fill=0)
+        var res_ptr = Pointer(to=results).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var canceled_seen = 0
+        var max_bsz = 0
+        var batches_seen = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var tok: StopToken
+            ) raises {imm bp, mut max_bsz, mut batches_seen}:
+                var served = 0
+                while served < 4 and not tok.stop_requested():
+                    var ticket = bp[].next_batch(dio, tok)
+                    var n = len(ticket)
+                    if n == 0:
+                        continue
+                    batches_seen += 1
+                    if n > max_bsz:
+                        max_bsz = n
+                    for i in range(n):
+                        var v = ticket.requests[i]
+                        ticket.complete(i, v * 10 + n, dio.worker())
+                        served += 1
+
+            grp[].spawn(io, stop_src.token(), _driver)
+
+            # Spawn 4 live clients (2 tokens each -> budget=6 forces batch <= 3!)
+            for cid in range(4):
+
+                def _client(
+                    mut cio: FiberIo[SimProactor], var idx: Int
+                ) raises {imm bp, imm res_ptr}:
+                    var out = bp[].submit(cio, idx + 1, tokens=2)
+                    res_ptr[][idx] = out
+
+                grp[].spawn(io, cid, _client)
+
+            # Spawn 1 pre-stopped client verifying immediate pre-dispatch eviction
+            _ = evicted_stop_src.request_stop(io.worker())
+
+            def _canceled_client(
+                mut cio: FiberIo[SimProactor], var tok: StopToken
+            ) raises {imm bp, mut canceled_seen}:
+                try:
+                    _ = bp[].submit(cio, 99, tokens=2, stop_token=tok)
+                except err:
+                    if err == IoError.STOPPED:
+                        canceled_seen += 1
+
+            grp[].spawn(io, evicted_stop_src.token(), _canceled_client)
+
+        assert_equal(canceled_seen, 1)
+        assert_true(batcher.evicted_count() >= 1)
+        # Every client got (idx + 1) * 10 + batch_size (batch_size in 1..3)
+        for i in range(4):
+            var expected_base = (i + 1) * 10
+            assert_true(
+                results[i] >= expected_base + 1
+                and results[i] <= expected_base + 3
+            )
+        _ = stop_src.request_stop(io.worker())
+        batcher.close(io.worker())
+        return (batches_seen, max_bsz, batcher.total_dispatched())
+
+    var stats = fiber_exec.run_fiber(_batcher_demo)
+    assert_true(
+        stats[0] >= 2
+    )  # 4 clients * 2 tokens = 8 > budget 6 -> >=2 batches
+    assert_true(stats[1] <= 3)
+    assert_equal(stats[2], 4)
+    _ = fiber_exec^
+    shard.proactor_ref().assert_invariants()
 
 
 def main() raises:

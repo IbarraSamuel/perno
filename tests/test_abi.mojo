@@ -8,6 +8,7 @@ from perno.sys.arch import (
     CROSS_CORE_LINE_SIZE,
     DEFAULT_OS_PAGE_SIZE,
     IS_APPLE_ARM64,
+    CpuTopology,
     os_page_size,
     read_raw_counter,
     read_cntfrq_hz,
@@ -46,8 +47,15 @@ from perno.sys.linux_epoll import verify_linux_epoll_abi
 from perno.sys.macos_kqueue import verify_macos_kqueue_abi
 from perno.core.duration import Duration, verify_duration_abi
 from perno.core.traits import SendBytes, SendInt, SendScalar, SendString
-from perno.mem.clock import CalibratedClock
-from perno.sched.heartbeat import DisjointSpan
+from perno.mem.clock import CalibratedClock, SystemTime, verify_clock_abi
+from perno.mem.slab import verify_slab_abi
+from perno.sched.heartbeat import (
+    ComputeWorkerSlot,
+    DisjointSpan,
+    verify_heartbeat_abi,
+)
+from perno.sched.runtime import MAX_RUNTIME_SHARDS, RuntimePhase
+from perno.sched.worker import ParkState, verify_worker_abi
 from perno.sync.mpsc import VyukovMpscNode
 
 
@@ -248,8 +256,22 @@ def test_calibrated_clock_uint128_edge_values() raises:
 
 def test_r3_ux_zero_cost_abi_layouts() raises:
     verify_duration_abi()
+    verify_clock_abi()
+    verify_slab_abi()
+    verify_worker_abi()
+    verify_heartbeat_abi()
     comptime assert size_of[Duration]() == 8
     comptime assert size_of[Duration]() == size_of[UInt64]()
+    comptime assert size_of[SystemTime]() == 8
+    comptime assert size_of[ParkState]() == 1
+    comptime assert size_of[RuntimePhase]() == 1
+    comptime assert align_of[ComputeWorkerSlot]() == 128
+    comptime assert size_of[ComputeWorkerSlot]() % 128 == 0
+    comptime assert MAX_RUNTIME_SHARDS == 256
+    var topo = CpuTopology.detect()
+    assert_true(topo.logical_core_count() >= 1)
+    assert_true(topo.physical_core_count >= 1)
+    assert_true(topo.numa_node_count >= 1)
     comptime assert size_of[SendInt]() == size_of[Int]()
     comptime assert size_of[SendScalar[DType.float64]]() == size_of[Float64]()
     comptime assert size_of[SendScalar[DType.int32]]() == size_of[Int32]()

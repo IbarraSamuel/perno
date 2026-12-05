@@ -1,6 +1,8 @@
 """Standalone `perno_gpu` package bridging Perno reactors to GPU pinned memory, events, and fused pipelines."""
 
+from perno_gpu.batcher import BatchTicket, DynamicBatcher
 from perno_gpu.domain import (
+    DEFAULT_GPU_POLL_INTERVAL_NS,
     EventQueryProvider,
     GpuCompletionBridge,
     GpuPollDropFn,
@@ -10,12 +12,19 @@ from perno_gpu.domain import (
     PinnedMemProvider,
 )
 from perno_gpu.max_bridge import (
+    DeviceGraphGate,
+    HostToGpuGate,
     MaxCompletionFlag,
+    MaxCudaHostCallbackBridge,
     MaxFlagLoadFn,
     MaxGpuEventPoller,
+    MaxHalEventPoller,
+    MaxHalEventReadyFn,
     MaxHostBuffer,
     MaxPinnedIoBuffer,
     MaxReleaseHookFn,
+    PinnedBufLease,
+    PinnedBufPool,
 )
 from perno_gpu.pipeline import (
     DEFAULT_GPU_BLOCK_DIM,
@@ -36,6 +45,7 @@ from perno_gpu.pipeline import (
     GpuPipelineOp,
     GpuPipelineSender,
     MaxGpuDispatchHooks,
+    await_gpu_pipeline,
     gpu_abs,
     gpu_accelerator_available,
     gpu_bias,

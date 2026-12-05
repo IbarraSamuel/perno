@@ -16,6 +16,7 @@ from std.memory import (
 from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
+from perno.core.algebra import then
 from perno.core.combinators import Just, SleepSender, Then, WithStopToken
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -38,13 +39,21 @@ from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.io import (
     EagerIo,
     File,
+    FileReadAtSender,
+    FileSyncSender,
+    FileWriteAtSender,
     Io,
     IoGroup,
     IoSelect,
     OpenOptions,
     ProactorIo,
     RecvStream,
+    ReserveFd,
+    ScopedIoGroup,
+    SendLeaseSender,
+    SendTimeoutSender,
     SockAddr,
+    TaskTracker,
     TcpListener,
     TcpStream,
     UdpSocket,
@@ -64,11 +73,19 @@ from perno.io.udp import ClosingUdpSocket
 from perno.mem.clock import CalibratedClock
 from perno.proactor import DefaultProactor
 from perno.proactor.macos_kqueue import KqueueProactor
-from perno.proactor.sim import SimProactor
+from perno.proactor.sim import SimFaultConfig, SimProactor
 from perno.proactor.traits import ProactorConfig
 from perno.sched.worker import CoreShard
 from perno.sys.posix import getpid
-from perno.sys.socket import F_GETFL, O_CREAT, O_RDWR, O_TRUNC, fcntl
+from perno.sys.socket import (
+    F_GETFL,
+    O_CREAT,
+    O_RDWR,
+    O_TRUNC,
+    SHUT_RD,
+    SHUT_WR,
+    fcntl,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -493,11 +510,7 @@ def test_io_group_and_io_select_race() raises:
 
     exec.run_fiber(_fiber_group_select)
     assert_equal(fiber_sum, 20)
-    assert_true(
-        shard.proactor_ptr()
-        .unsafe_bitcast[KqueueProactor]()[]
-        .verify_zero_leaks()
-    )
+    assert_true(shard.proactor_ref().verify_zero_leaks())
     _ = fiber_sum
 
 
@@ -1508,8 +1521,9 @@ def test_r3_ux_01_06_07_spans_stringspan_sockaddr_closing_file_udp() raises:
             var nr = io.async_op(
                 f_ro[].read_at_sender(io.proactor_ptr()[], 0, Span(rbuf))
             )
-            if nr != 11:
+            if nr != 11 or rbuf[0] != UInt8(ord("h")):
                 raise Error("File.read_at_sender Span mismatch")
+            _ = rbuf
 
         return total
 
@@ -1679,8 +1693,9 @@ def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
                     var got2 = io.async_op(
                         cli[].recv_sender(io.proactor_ptr()[], Span(rx2))
                     )
-                    if got2 != 7:
+                    if got2 != 7 or rx2[0] != UInt8(ord("p")):
                         raise Error("recv_sender(Span) mismatch")
+                    _ = rx2
 
                     # 3. In-flight OptionalStopSlot cancels 10s RecvTimeoutSender in < 200ms!
                     var stop1 = StopSource()
@@ -1716,6 +1731,7 @@ def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
                         )
                     grp1^.wait_all_raising(io)
                     _ = stop1
+                    _ = rx
                     if not stopped1:
                         raise Error(
                             "RecvTimeoutSender OptionalStopSlot did not cancel"
@@ -1771,6 +1787,2155 @@ def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
         .verify_zero_leaks()
     )
     _ = exec^
+    _ = shard^
+
+
+def test_wave1_iogroup_reaping_caps_fail_fast_and_scoped_nursery() raises:
+    """Wave 1 (`3.2`, `11.5`, `1.5`): Zero-leak completed-task reaping over 1024+
+    spawns, `max_concurrency` cap, fail-fast `StopSource`, `usable_stack_bytes`,
+    and linear `with io.scope() as grp:` unwind join safety."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[SimProactor]) raises -> Int:
+        # 1. Zero-leak reaping over 1,024 spawns (TaskTracker / IoGroup)
+        var tracker = TaskTracker.for_io(io)
+        var ran = 0
+        var max_live = 0
+        for i in range(1024):
+
+            def _short(
+                mut cio: FiberIo[SimProactor], var v: Int
+            ) raises IoError {mut ran}:
+                ran += v
+
+            tracker.spawn(io, 1, _short)
+            if (i & 15) == 15:
+                io.yield_now()
+                var cur_live = tracker.live_count()
+                if cur_live > max_live:
+                    max_live = cur_live
+        tracker.join_all(io)
+        if ran != 1024:
+            raise Error(t"expected 1024 ran, got {ran}")
+        if tracker.live_count() != 0:
+            raise Error(t"expected live_count==0, got {tracker.live_count()}")
+        if tracker.completed_count() != 1024:
+            raise Error(
+                t"expected completed_count==1024, got"
+                t" {tracker.completed_count()}"
+            )
+        if max_live > 32:
+            raise Error(t"completed tasks were not reaped! max_live={max_live}")
+
+        # 2. max_concurrency=4 enforcement
+        var capped = IoGroup.with_max_concurrency(io, 4)
+        var active_now = 0
+        var peak_active = 0
+        for _ in range(20):
+
+            def _worker(
+                mut cio: FiberIo[SimProactor],
+            ) raises IoError {mut active_now, mut peak_active}:
+                active_now += 1
+                if active_now > peak_active:
+                    peak_active = active_now
+                cio.yield_now()
+                active_now -= 1
+
+            capped.spawn(io, _worker, usable_stack_bytes=128 * 1024)
+        capped^.close_and_wait(io)
+        if peak_active > 4:
+            raise Error(t"max_concurrency=4 violated: peak={peak_active}")
+
+        # 3. Fail-fast cancellation via with_fail_fast(stop_src)
+        var ff_stop = StopSource()
+        var ff_tok = ff_stop.token()
+        var saw_stop = False
+        var ffg = IoGroup.with_fail_fast(io, ff_stop)
+
+        def _failing_child(mut cio: FiberIo[SimProactor]) raises IoError:
+            cio.yield_now()
+            raise IoError.IO
+
+        def _waiting_child(
+            mut cio: FiberIo[SimProactor],
+            var tok: StopToken,
+        ) raises IoError {mut saw_stop}:
+            for _ in range(100):
+                if tok.stop_requested():
+                    saw_stop = True
+                    return
+                cio.yield_now()
+
+        ffg.spawn(io, ff_tok^, _waiting_child)
+        ffg.spawn(io, _failing_child)
+        var got_ff_err = False
+        try:
+            ffg^.wait_all(io)
+        except err:
+            got_ff_err = err == IoError.IO
+        _ = ff_stop
+        if not got_ff_err or not saw_stop:
+            raise Error("fail-fast did not propagate error or trigger stop_src")
+
+        # 4. Linear `with io.scope() as grp:` normal exit AND error-unwind join safety (11.5)
+        var scoped_done = 0
+        with io.scope() as grp:
+
+            def _ok_task(
+                mut cio: FiberIo[SimProactor],
+            ) raises IoError {mut scoped_done}:
+                cio.yield_now()
+                scoped_done += 1
+
+            grp[].spawn(io, _ok_task)
+            grp[].spawn(io, _ok_task)
+        if scoped_done != 2:
+            raise Error("ScopedIoGroup normal exit did not join children")
+
+        var child_joined_before_unwind = False
+        var caught_parent_err = False
+        try:
+            with io.scope() as grp:
+                var st = grp[].stop_token()
+
+                def _unwind_child(
+                    mut cio: FiberIo[SimProactor],
+                    var tok: StopToken,
+                ) raises IoError {mut child_joined_before_unwind}:
+                    while not tok.stop_requested():
+                        cio.yield_now()
+                    child_joined_before_unwind = True
+
+                grp[].spawn(io, st^, _unwind_child)
+                io.yield_now()
+                raise Error("parent boom")
+        except:
+            caught_parent_err = True
+        if not caught_parent_err or not child_joined_before_unwind:
+            raise Error(
+                "ScopedIoGroup unwind failed to stop & join child before"
+                " returning"
+            )
+
+        return ran
+
+    var res = exec.run_fiber(_body)
+    assert_equal(res, 1024)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave1_send_lease_all_short_write_safety() raises:
+    """Wave 1 (`13.3`): `TcpStream.send_lease` / `send_lease_all` and Layer-0
+    `SendLeaseSender` must never drop unsent tail bytes under 100% short writes.
+    """
+    var faults = SimFaultConfig(short_io_pct=UInt8(100))
+    var shard = CoreShard[SimProactor](
+        shard_id=UInt16(0),
+        config=ProactorConfig(seed=UInt64(777), sim_faults=faults),
+    )
+    var exec = FiberExecutor(shard)
+
+    def _run(mut io: FiberIo[SimProactor]) raises -> Int:
+        var total_ok = 0
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+            io
+        ) as listener:
+            var addr = listener[].local_addr()
+            with io.scope() as grp:
+
+                def _client(
+                    mut cio: FiberIo[SimProactor],
+                    var target: SockAddr,
+                ) raises IoError:
+                    with TcpStream.connect(cio, target).closing(cio) as cli:
+                        var payload = Array[UInt8, 256](fill=UInt8(0))
+                        for i in range(256):
+                            payload[i] = UInt8((i * 7 + 3) & 0xFF)
+                        _ = cli[].send_all(cio, Span(payload))
+                        var echoed = Array[UInt8, 256](fill=UInt8(0))
+                        cli[].recv_exact(cio, Span(echoed))
+                        for i in range(256):
+                            if echoed[i] != payload[i]:
+                                raise IoError.IO
+                        # Second round exercising Layer-0 SendLeaseSender short-write loop
+                        _ = cli[].send_all(cio, Span(payload))
+                        var echoed2 = Array[UInt8, 256](fill=UInt8(0))
+                        cli[].recv_exact(cio, Span(echoed2))
+                        for i in range(256):
+                            if echoed2[i] != payload[i]:
+                                raise IoError.IO
+
+                grp[].spawn(io, addr^, _client)
+                with listener[].accept(io).closing(io) as srv:
+                    var rstream = srv[].recv_stream(io)
+                    # Round 1: echo via TcpStream.send_lease (delegates to send_lease_all)
+                    var n1 = 0
+                    while n1 < 256:
+                        var lease = rstream.next_or_eof(io)
+                        var expect = lease.len
+                        var sent = srv[].send_lease(io, lease^)
+                        if sent != expect:
+                            raise Error(
+                                t"send_lease short-write drop: sent {sent} !="
+                                t" {expect}"
+                            )
+                        n1 += sent
+                    # Round 2: echo via Layer-0 SendLeaseSender under 100% short writes
+                    var n2 = 0
+                    while n2 < 256:
+                        var lease = rstream.next_or_eof(io)
+                        var expect = lease.len
+                        var sent = io.async_op(
+                            srv[].send_lease_sender(io.proactor_ptr()[], lease^)
+                        )
+                        if sent != expect:
+                            raise Error(
+                                t"SendLeaseSender short-write drop: {sent} !="
+                                t" {expect}"
+                            )
+                        n2 += sent
+                    rstream^.cancel_and_drain(io)
+                    total_ok = n1 + n2
+                grp[].join_all(io)
+        return total_ok
+
+    var total = exec.run_fiber(_run)
+    assert_equal(total, 512)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave1_tcp_peer_addr_shutdown_keepalive_timeout_and_writev() raises:
+    """Wave 1 (`2.5`): `local_addr`, `peer_addr`, half-close `shutdown(SHUT_WR)`,
+    `set_keepalive`, `send_timeout`, and vectored `send_vectored_all`."""
+    # 1. Deterministic SimProactor: local_addr, peer_addr, shutdown(SHUT_WR), send_timeout, send_vectored_all
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var sim_exec = FiberExecutor(sim_shard)
+
+    def _sim_body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var received = 0
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+            io
+        ) as listener:
+            var laddr = listener[].local_addr()
+            with io.scope() as grp:
+
+                def _cli(
+                    mut cio: FiberIo[SimProactor],
+                    var target: SockAddr,
+                ) raises:
+                    with TcpStream.connect(cio, target).closing(cio) as cli:
+                        var pa = cli[].peer_addr(cio)
+                        if pa.port() != target.port():
+                            raise Error("SimProactor peer_addr port mismatch")
+                        var la = cli[].local_addr(cio)
+                        if la.port() == 0:
+                            raise Error("SimProactor local_addr port == 0")
+                        var p1 = StaticString("HEAD:")
+                        var p2 = StaticString("BODY:")
+                        var p3 = StaticString("TAIL")
+                        var slices: Array[type_of(p1.as_bytes()), 3] = [
+                            p1.as_bytes(),
+                            p2.as_bytes(),
+                            p3.as_bytes(),
+                        ]
+                        var nw = cli[].send_vectored_all(cio, Span(slices))
+                        if nw != 14:
+                            raise Error(t"expected 14 vectored bytes, got {nw}")
+                        var nw2 = cli[].send_timeout(
+                            cio, StaticString("!"), Duration.secs(1)
+                        )
+                        if nw2 != 1:
+                            raise Error("send_timeout mismatch")
+                        # Half-close write side -> server sees EOF while client still reads reply!
+                        cli[].shutdown_write(cio)
+                        var ack = Array[UInt8, 2](fill=UInt8(0))
+                        cli[].recv_exact(cio, Span(ack))
+                        if ack[0] != UInt8(ord("O")) or ack[1] != UInt8(
+                            ord("K")
+                        ):
+                            raise Error("half-close reverse reply mismatch")
+
+                grp[].spawn(io, laddr^, _cli)
+                with listener[].accept(io).closing(io) as srv:
+                    var buf = Array[UInt8, 32](fill=UInt8(0))
+                    while True:
+                        var n = srv[].recv(
+                            io,
+                            buf.unsafe_ptr().unsafe_offset(received),
+                            32 - received,
+                        )
+                        if n == 0:
+                            break
+                        received += n
+                    _ = srv[].send_all(io, StaticString("OK"))
+                grp[].join_all_raising(io)
+        return received
+
+    assert_equal(sim_exec.run_fiber(_sim_body), 15)
+    sim_shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = sim_exec^
+    _ = sim_shard^
+
+    # 2. Live POSIX loopback: peer_addr, local_addr, set_keepalive, set_nodelay, send_vectored_all, shutdown(SHUT_WR)
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var shard = CoreShard(shard_id=UInt16(0))
+        var exec = FiberExecutor(shard)
+
+        def _live_body(mut io: FiberIo[]) raises -> Int:
+            var got = 0
+            with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+                var laddr = l[].local_addr()
+                with io.scope() as grp:
+
+                    def _c(mut cio: FiberIo[], var target: SockAddr) raises:
+                        with TcpStream.connect(cio, target).closing(cio) as c:
+                            c[].set_keepalive(
+                                True, idle_secs=30, interval_secs=5, count=3
+                            )
+                            c[].set_nodelay(True)
+                            var pa = c[].peer_addr()
+                            var la = c[].local_addr()
+                            if pa.port() != target.port() or la.port() == 0:
+                                raise Error("POSIX addr mismatch")
+                            var a = StaticString("VEC-")
+                            var b = StaticString("WRITEV-OK")
+                            var vecs: Array[type_of(a.as_bytes()), 2] = [
+                                a.as_bytes(),
+                                b.as_bytes(),
+                            ]
+                            var n = c[].send_vectored_all(cio, Span(vecs))
+                            if n != 13:
+                                raise Error("POSIX send_vectored_all mismatch")
+                            c[].shutdown(cio, Int32(SHUT_WR))
+                            var rep = Array[UInt8, 4](fill=UInt8(0))
+                            c[].recv_exact(cio, Span(rep))
+                            if rep[0] != UInt8(ord("D")):
+                                raise Error("POSIX half-close reply mismatch")
+
+                    grp[].spawn(io, laddr^, _c)
+                    with l[].accept(io).closing(io) as s:
+                        var spa = s[].peer_addr()
+                        if spa.port() == 0:
+                            raise Error("server peer_addr port == 0")
+                        var buf = Array[UInt8, 32](fill=UInt8(0))
+                        while True:
+                            var n = s[].recv(
+                                io,
+                                buf.unsafe_ptr().unsafe_offset(got),
+                                32 - got,
+                            )
+                            if n == 0:
+                                break
+                            got += n
+                        _ = s[].send_all(io, StaticString("DONE"))
+                    grp[].join_all_raising(io)
+            return got
+
+        assert_equal(exec.run_fiber(_live_body), 13)
+        _ = exec^
+        _ = shard^
+
+
+def test_wave1_recv_stream_deadlines_stop_token_and_cancel_and_drain() raises:
+    """Wave 1 (`2.8`): `RecvStream` idle timeouts, `StopToken`, `cancel()`, and `cancel_and_drain`.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _run(mut io: FiberIo[SimProactor]) raises -> Int:
+        var checks = 0
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+            var addr = l[].local_addr()
+            with TcpStream.connect(io, addr).closing(io) as cli:
+                with l[].accept(io).closing(io) as srv:
+                    # 1. Idle timeout triggers IoError.TIMED_OUT deterministically
+                    var rs1 = (
+                        srv[].recv_stream(io).with_idle_timeout(Duration.ms(25))
+                    )
+                    var timed_out = False
+                    try:
+                        _ = rs1.next_scoped(io)
+                    except err:
+                        timed_out = err == IoError.TIMED_OUT
+                    if not timed_out:
+                        raise Error("RecvStream idle timeout did not fire")
+                    checks += 1
+
+                    # 2. StopToken cancellation triggers IoError.STOPPED
+                    var ss = StopSource()
+                    var tok = ss.token()
+                    var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    with io.scope() as grp:
+
+                        def _trigger(
+                            mut cio: FiberIo[SimProactor],
+                        ) raises IoError {var ss_ptr}:
+                            cio.sleep(Duration.ms(10))
+                            _ = ss_ptr[].request_stop(cio.worker())
+
+                        grp[].spawn(io, _trigger)
+                        var stopped = False
+                        try:
+                            _ = rs1.next_scoped_stoppable(io, tok)
+                        except err:
+                            stopped = err == IoError.STOPPED
+                        if not stopped or not rs1.is_canceled():
+                            raise Error("RecvStream StopToken did not cancel")
+                        checks += 1
+                    _ = ss
+
+                    # 3. cancel() prevents subsequent reads
+                    var rs2 = srv[].recv_stream(io)
+                    rs2.cancel()
+                    if not rs2.is_canceled():
+                        raise Error("rs2.is_canceled() should be True")
+                    var opt_after_cancel = rs2.next_scoped(io)
+                    if Bool(opt_after_cancel):
+                        raise Error("canceled RecvStream returned chunk")
+                    checks += 1
+
+                    rs1^.cancel_and_drain(io)
+                    rs2^.cancel_and_drain(io)
+                    _ = cli
+        return checks
+
+    assert_equal(exec.run_fiber(_run), 3)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave1_composable_senders_udp_sim_and_accept_resilient() raises:
+    """Wave 1 (`4.2`, `2.2`, `13.6`): Layer-0 TCP/File `ComposableSender` (`|`),
+    File `StopAwareSender`, `UdpSocket` on `SimProactor` zero OS-FD leak, and
+    `TcpListener.accept_resilient` + `ReserveFd`."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    var proactor_ptr = shard.proactor_ptr()
+
+    # 1. File senders conform to ComposableSender (`| then(...)`) and StopAwareSender
+    var vfd = proactor_ptr[].create_file(0)
+    var tx = Array[UInt8, 8](fill=UInt8(0x5A))
+    var rx = Array[UInt8, 8](fill=UInt8(0))
+
+    def _double(n: Int) -> Int:
+        return n * 2
+
+    var w2 = pio.async_op(
+        FileWriteAtSender[SimProactor](
+            proactor_ptr,
+            vfd,
+            tx.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin](),
+            8,
+            Int64(0),
+        )
+        | then(_double)
+    )
+    assert_equal(w2, 16)
+
+    var r2 = pio.async_op(
+        FileReadAtSender[SimProactor](
+            proactor_ptr,
+            vfd,
+            rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            8,
+            Int64(0),
+        )
+        | then(_double)
+    )
+    assert_equal(r2, 16)
+    assert_equal(rx[0], UInt8(0x5A))
+
+    # FileSyncSender + pre-stopped WithStopToken -> IoError.STOPPED (4.2)
+    var ss = StopSource()
+    _ = ss.request_stop(pio.worker())
+    var file_stopped = False
+    try:
+        _ = pio.async_op(
+            WithStopToken(
+                FileSyncSender[SimProactor](proactor_ptr, vfd, True), ss.token()
+            )
+        )
+    except err:
+        file_stopped = err == IoError.STOPPED
+    assert_true(file_stopped)
+    _ = ss
+    proactor_ptr[].close_fd(vfd)
+
+    # 2. TCP SendSender & SendTimeoutSender ComposableSender (`| then(...)`)
+    var pair = proactor_ptr[].create_socket_pair()
+    var ts_res = pio.async_op(
+        SendTimeoutSender[SimProactor](
+            proactor_ptr[], pair[0], Span(tx), Duration.secs(1)
+        )
+        | then(_double)
+    )
+    assert_equal(ts_res, 16)
+    var rs_res = pio.async_op(
+        RecvSender[SimProactor](proactor_ptr[], pair[1], Span(rx))
+        | then(_double)
+    )
+    assert_equal(rs_res, 16)
+    _ = tx
+    _ = rx
+    proactor_ptr[].close_fd(pair[0])
+    proactor_ptr[].close_fd(pair[1])
+
+    # 3. UdpSocket.bind / unbound on SimProactor opens virtual FDs only (0 OS FDs leaked!) (2.2)
+    with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as u1:
+        assert_true(u1[].local_addr().port() >= UInt16(1024))
+        assert_equal(proactor_ptr[].open_fd_count(), 1)
+        with UdpSocket.unbound(pio).closing(pio) as _:
+            assert_equal(proactor_ptr[].open_fd_count(), 2)
+    assert_equal(proactor_ptr[].open_fd_count(), 0)
+
+    # 4. ReserveFd + TcpListener.accept_resilient on SimProactor (13.6)
+    var reserve = ReserveFd()
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        assert_true(reserve.is_held())
+    reserve.release_temporarily()
+    assert_false(reserve.is_held())
+    reserve.reacquire()
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        assert_true(reserve.is_held())
+
+    var exec = FiberExecutor(shard)
+
+    def _resilient_body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var res_fd = ReserveFd()
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+            var addr = l[].local_addr()
+            with io.scope() as grp:
+
+                def _c(
+                    mut cio: FiberIo[SimProactor],
+                    var target: SockAddr,
+                ) raises IoError:
+                    with TcpStream.connect(cio, target).closing(cio) as c:
+                        _ = c[].send_all(cio, StaticString("HI"))
+
+                grp[].spawn(io, addr^, _c)
+                with l[].accept_resilient(io, res_fd).closing(io) as s:
+                    var b = Array[UInt8, 2](fill=UInt8(0))
+                    s[].recv_exact(io, Span(b))
+                    if b[0] != UInt8(ord("H")):
+                        raise Error("accept_resilient payload mismatch")
+                grp[].join_all(io)
+        return 1
+
+    assert_equal(exec.run_fiber(_resilient_body), 1)
+    proactor_ptr[].assert_invariants(strict_fds=True)
+    _ = reserve
+    _ = exec^
+    _ = pio
+    _ = shard^
+
+
+from perno.io.fs import (
+    FileMetadata,
+    create_dir,
+    metadata,
+    read_dir,
+    remove_dir,
+    remove_file,
+    rename,
+    sendfile_to,
+    symlink_metadata,
+)
+from perno.sys.posix import verify_posix_abi
+
+
+def _wave2_fs_cleanup[I: Io](mut io: I, base: String):
+    var known_files: List[String] = [
+        base + "/alpha.txt",
+        base + "/beta.txt",
+        base + "/trunc.bin",
+        base + "/sendfile_128k.bin",
+    ]
+    for i in range(len(known_files)):
+        try:
+            remove_file(io, known_files[i])
+        except:
+            pass
+    try:
+        remove_dir(io, base + "/subdir")
+    except:
+        pass
+    try:
+        remove_dir(io, base)
+    except:
+        pass
+
+
+def test_wave2_fs_metadata_and_dir_ops() raises:
+    """Gap 2.6: `metadata`/`size`/`is_file`/`is_dir`, `create_dir`/`read_dir`/`rename`/`remove_file`/`remove_dir`.
+    """
+    verify_posix_abi()
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[]) raises -> Int:
+        var base = "/tmp/perno_fs_" + String(Int(getpid()))
+        _wave2_fs_cleanup(io, base)
+        try:
+            create_dir(io, base, 0o755)
+            var dmeta = metadata(io, base)
+            assert_true(dmeta.is_dir())
+            assert_false(dmeta.is_file())
+            assert_false(dmeta.is_symlink())
+            assert_true(dmeta.mtime_ns > 0)
+
+            var f1 = base + "/alpha.txt"
+            var f2 = base + "/beta.txt"
+            var sub = base + "/subdir"
+            var payload = StaticString("hello wave2 async filesystem payload!")
+            var expected_len = Int64(payload.byte_length())
+
+            with File.open_async(
+                io, f1, OpenOptions.read_write_create()
+            ).closing(io) as f:
+                var wrote = f[].write_all_at(io, 0, payload)
+                assert_equal(wrote, Int(expected_len))
+                var fmeta = f[].metadata(io)
+                assert_equal(fmeta.size, expected_len)
+                assert_true(fmeta.is_file())
+                assert_false(fmeta.is_dir())
+                assert_false(fmeta.is_symlink())
+                assert_true(fmeta.mtime_ns > 0)
+                assert_equal(f[].size(io), expected_len)
+
+            var pmeta = metadata(io, f1)
+            assert_equal(pmeta.size, expected_len)
+            assert_true(pmeta.is_file())
+            assert_false(pmeta.is_dir())
+
+            var smeta = symlink_metadata(io, f1)
+            assert_equal(smeta.size, expected_len)
+            assert_true(smeta.is_file())
+            assert_false(smeta.is_symlink())
+
+            create_dir(io, sub)
+            var entries = read_dir(io, base)
+            assert_equal(len(entries), 2)
+            var saw_alpha = False
+            var saw_sub = False
+            for i in range(len(entries)):
+                assert_true(entries[i] != "." and entries[i] != "..")
+                if entries[i] == "alpha.txt":
+                    saw_alpha = True
+                elif entries[i] == "subdir":
+                    saw_sub = True
+            assert_true(saw_alpha)
+            assert_true(saw_sub)
+
+            rename(io, f1, f2)
+            var old_missing = False
+            try:
+                _ = metadata(io, f1)
+            except err:
+                old_missing = err == IoError.NOENT
+            assert_true(old_missing)
+
+            var renamed_meta = metadata(io, f2)
+            assert_equal(renamed_meta.size, expected_len)
+            assert_true(renamed_meta.is_file())
+
+            var entries2 = read_dir(io, base)
+            assert_equal(len(entries2), 2)
+            var saw_beta = False
+            for i in range(len(entries2)):
+                assert_true(entries2[i] != "alpha.txt")
+                if entries2[i] == "beta.txt":
+                    saw_beta = True
+            assert_true(saw_beta)
+
+            remove_file(io, f2)
+            var beta_missing = False
+            try:
+                _ = metadata(io, f2)
+            except err:
+                beta_missing = err == IoError.NOENT
+            assert_true(beta_missing)
+
+            remove_dir(io, sub)
+            var entries3 = read_dir(io, base)
+            assert_equal(len(entries3), 0)
+
+            remove_dir(io, base)
+            var base_missing = False
+            try:
+                _ = metadata(io, base)
+            except err:
+                base_missing = err == IoError.NOENT
+            assert_true(base_missing)
+        finally:
+            _wave2_fs_cleanup(io, base)
+        return 1
+
+    assert_equal(exec.run_fiber(_body), 1)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave2_fs_set_len_read_to_end_and_open_async() raises:
+    """Gap 2.6: `File.open_async`, `File.set_len`, and `File.read_to_end`."""
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[]) raises -> Int:
+        var base = "/tmp/perno_fs_" + String(Int(getpid()))
+        _wave2_fs_cleanup(io, base)
+        try:
+            create_dir(io, base, 0o755)
+            var path = base + "/trunc.bin"
+
+            var src = List[UInt8]()
+            src.resize(4096, UInt8(0))
+            for i in range(4096):
+                src[i] = UInt8((i * 31 + 7) & 0xFF)
+
+            with File.open_async(
+                io, path, OpenOptions.read_write_create()
+            ).closing(io) as f:
+                var wrote = f[].write_all_at(io, 0, Span(src))
+                assert_equal(wrote, 4096)
+                assert_equal(f[].size(io), Int64(4096))
+
+                f[].set_len(io, 1000)
+                assert_equal(f[].size(io), Int64(1000))
+
+                var out = List[UInt8]()
+                var n = f[].read_to_end(io, out)
+                assert_equal(n, 1000)
+                assert_equal(len(out), 1000)
+                for i in range(1000):
+                    assert_equal(out[i], src[i])
+
+                f[].set_len(io, Int64(2048))
+                assert_equal(f[].size(io), Int64(2048))
+
+                var out2 = List[UInt8]()
+                var n2 = f[].read_to_end(io, out2)
+                assert_equal(n2, 2048)
+                assert_equal(len(out2), 2048)
+                for i in range(1000):
+                    assert_equal(out2[i], src[i])
+                for i in range(1000, 2048):
+                    assert_equal(out2[i], UInt8(0))
+
+                f[].set_len(io, 0)
+                assert_equal(f[].size(io), Int64(0))
+                var empty_out = List[UInt8]()
+                assert_equal(f[].read_to_end(io, empty_out), 0)
+                assert_equal(len(empty_out), 0)
+
+            with File.open_async(io, path, OpenOptions.read_only()).closing(
+                io
+            ) as ro:
+                assert_equal(ro[].size(io), Int64(0))
+
+            var missing_err = False
+            try:
+                var bad = File.open_async(
+                    io, base + "/does_not_exist.bin", OpenOptions.read_only()
+                )
+                bad^.close(io)
+            except err:
+                missing_err = err == IoError.NOENT
+            assert_true(missing_err)
+        finally:
+            _wave2_fs_cleanup(io, base)
+        return 1
+
+    assert_equal(exec.run_fiber(_body), 1)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave2_fs_sendfile_tcp_loopback() raises:
+    """Gap 2.6: zero-copy `sendfile_to` of a 128 KiB file + offset slice over TCP loopback.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[]) raises -> Int:
+        comptime FILE_BYTES: Int = 131072
+        comptime SLICE_OFF: Int = 4096
+        comptime SLICE_LEN: Int = 8192
+        comptime TOTAL_RX: Int = FILE_BYTES + SLICE_LEN
+
+        var base = "/tmp/perno_fs_" + String(Int(getpid()))
+        _wave2_fs_cleanup(io, base)
+        try:
+            create_dir(io, base, 0o755)
+            var path = base + "/sendfile_128k.bin"
+
+            var expected = List[UInt8]()
+            expected.resize(FILE_BYTES, UInt8(0))
+            for i in range(FILE_BYTES):
+                expected[i] = UInt8((i * 131 + (i >> 8) * 17 + 3) & 0xFF)
+
+            with File.open_async(
+                io, path, OpenOptions.read_write_create()
+            ).closing(io) as wf:
+                var wrote = wf[].write_all_at(io, 0, Span(expected))
+                assert_equal(wrote, FILE_BYTES)
+
+            var received = List[UInt8]()
+            received.resize(TOTAL_RX, UInt8(0))
+            var rx_ptr = Pointer(to=received).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+
+            with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+                var addr = l[].local_addr()
+                with io.scope() as grp:
+
+                    def _client_rx(
+                        mut cio: FiberIo[],
+                        var target: SockAddr,
+                    ) raises IoError {imm rx_ptr}:
+                        with TcpStream.connect(cio, target).closing(cio) as c:
+                            c[].recv_exact(cio, Span(rx_ptr[]))
+
+                    grp[].spawn(io, addr^, _client_rx)
+                    with l[].accept(io).closing(io) as srv:
+                        with File.open_async(
+                            io, path, OpenOptions.read_only()
+                        ).closing(io) as rf:
+                            var sent1 = sendfile_to(
+                                io, rf[], srv[].fd, Int64(0), FILE_BYTES
+                            )
+                            assert_equal(sent1, FILE_BYTES)
+                            var sent2 = sendfile_to(
+                                io,
+                                rf[],
+                                srv[].fd,
+                                Int64(SLICE_OFF),
+                                SLICE_LEN,
+                            )
+                            assert_equal(sent2, SLICE_LEN)
+                    grp[].join_all(io)
+
+            for i in range(FILE_BYTES):
+                assert_equal(received[i], expected[i])
+            for i in range(SLICE_LEN):
+                assert_equal(received[FILE_BYTES + i], expected[SLICE_OFF + i])
+        finally:
+            _wave2_fs_cleanup(io, base)
+        return 1
+
+    assert_equal(exec.run_fiber(_body), 1)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave2_fs_sim_proactor() raises:
+    """Gap 2.6: `SimProactor` virtual file `metadata`/`size`/`read_to_end`/`sendfile_to` bounce + `NOT_SUPPORTED` path ops.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    var proactor_ptr = pio.proactor_ptr()
+
+    # 1. ProactorIo[SimProactor] direct `file_size(fd)` path + `NOT_SUPPORTED` for path ops
+    var sim_payload = List[UInt8]()
+    sim_payload.resize(512, UInt8(0))
+    for i in range(512):
+        sim_payload[i] = UInt8((i * 7 + 11) & 0xFF)
+
+    with File.open_async(
+        pio, "/sim/data.bin", OpenOptions.read_write_create()
+    ).closing(pio) as sf:
+        assert_equal(sf[].write_all_at(pio, 0, Span(sim_payload)), 512)
+        var meta = sf[].metadata(pio)
+        assert_equal(meta.size, Int64(512))
+        assert_true(meta.is_file())
+        assert_false(meta.is_dir())
+        assert_equal(sf[].size(pio), Int64(512))
+
+        var out = List[UInt8]()
+        assert_equal(sf[].read_to_end(pio, out), 512)
+        for i in range(512):
+            assert_equal(out[i], sim_payload[i])
+
+        var set_len_unsup = False
+        try:
+            sf[].set_len(pio, 10)
+        except err:
+            set_len_unsup = err == IoError.NOT_SUPPORTED
+        assert_true(set_len_unsup)
+
+    var meta_unsup = False
+    try:
+        _ = metadata(pio, "/sim/data.bin")
+    except err:
+        meta_unsup = err == IoError.NOT_SUPPORTED
+    assert_true(meta_unsup)
+
+    var dir_unsup = False
+    try:
+        create_dir(pio, "/sim/dir")
+    except err:
+        dir_unsup = err == IoError.NOT_SUPPORTED
+    assert_true(dir_unsup)
+
+    # 2. FiberIo[SimProactor] generic probe + `sendfile_to` bounce over virtual TCP
+    var exec = FiberExecutor(shard)
+
+    def _sim_fiber(mut io: FiberIo[SimProactor]) raises -> Int:
+        var buf = List[UInt8]()
+        buf.resize(1024, UInt8(0))
+        for i in range(1024):
+            buf[i] = UInt8((i * 19 + 5) & 0xFF)
+
+        with File.open_async(
+            io, "/sim/bounce.bin", OpenOptions.read_write_create()
+        ).closing(io) as wf:
+            assert_equal(wf[].write_all_at(io, 0, Span(buf)), 1024)
+            var m = wf[].metadata(io)
+            assert_equal(m.size, Int64(1024))
+            assert_true(m.is_file())
+            assert_equal(wf[].size(io), Int64(1024))
+
+        var rx = List[UInt8]()
+        rx.resize(1024, UInt8(0))
+        var rx_ptr = Pointer(to=rx).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
+            var addr = l[].local_addr()
+            with io.scope() as grp:
+
+                def _rx_task(
+                    mut cio: FiberIo[SimProactor],
+                    var target: SockAddr,
+                ) raises IoError {imm rx_ptr}:
+                    with TcpStream.connect(cio, target).closing(cio) as c:
+                        c[].recv_exact(cio, Span(rx_ptr[]))
+
+                grp[].spawn(io, addr^, _rx_task)
+                with l[].accept(io).closing(io) as srv:
+                    with File.open_async(
+                        io, "/sim/bounce.bin", OpenOptions.read_only()
+                    ).closing(io) as rf:
+                        var sent = sendfile_to(
+                            io, rf[], srv[].fd, Int64(0), 1024
+                        )
+                        assert_equal(sent, 1024)
+                grp[].join_all(io)
+
+        for i in range(1024):
+            assert_equal(rx[i], buf[i])
+        return 1
+
+    assert_equal(exec.run_fiber(_sim_fiber), 1)
+    proactor_ptr[].assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = pio
+    _ = shard^
+
+
+def test_wave2_net_sockaddr_ipv6_unix_roundtrip() raises:
+    from perno.sys.socket import AF_INET, AF_INET6, AF_UNIX, verify_socket_abi
+
+    verify_socket_abi()
+
+    # IPv4 compatibility & predicates
+    var v4 = SockAddr.parse("127.0.0.1:8080")
+    assert_true(v4.is_ipv4())
+    assert_false(v4.is_ipv6())
+    assert_false(v4.is_unix())
+    assert_equal(v4.family(), UInt16(AF_INET))
+    assert_equal(v4.port(), UInt16(8080))
+    assert_equal(v4, SockAddr.loopback(8080))
+    assert_equal(String(v4), "127.0.0.1:8080")
+
+    # IPv6 loopback, wildcard, RFC 5952 compression & round-trip
+    var v6_lo = SockAddr.ipv6_loopback(8080)
+    assert_true(v6_lo.is_ipv6())
+    assert_false(v6_lo.is_ipv4())
+    assert_false(v6_lo.is_unix())
+    assert_equal(v6_lo.family(), UInt16(AF_INET6))
+    assert_equal(v6_lo.port(), UInt16(8080))
+    assert_equal(String(v6_lo), "[::1]:8080")
+    assert_equal(SockAddr.parse("[::1]:8080"), v6_lo)
+
+    var v6_any = SockAddr.any_ipv6(0)
+    assert_equal(String(v6_any), "[::]:0")
+    assert_equal(SockAddr.parse("[::]:0"), v6_any)
+
+    var v6_full = SockAddr.parse(
+        "[2001:0db8:0000:0000:0000:0000:0000:0001]:443"
+    )
+    assert_equal(String(v6_full), "[2001:db8::1]:443")
+    assert_equal(SockAddr.parse(String(v6_full)), v6_full)
+
+    var v6_longest = SockAddr.parse("[2001:db8:0:1:0:0:0:1]:80")
+    assert_equal(String(v6_longest), "[2001:db8:0:1::1]:80")
+    assert_equal(SockAddr.parse(String(v6_longest)), v6_longest)
+
+    var v6_tie = SockAddr.parse("[2001:db8:0:0:1:0:0:1]:80")
+    assert_equal(String(v6_tie), "[2001:db8::1:0:0:1]:80")
+    assert_equal(SockAddr.parse(String(v6_tie)), v6_tie)
+
+    var v6_single_zero = SockAddr.parse("[2001:db8:0:1:1:1:1:1]:80")
+    assert_equal(String(v6_single_zero), "[2001:db8:0:1:1:1:1:1]:80")
+
+    var v6_mapped = SockAddr.parse("[::ffff:192.0.2.128]:8080")
+    assert_equal(String(v6_mapped), "[::ffff:192.0.2.128]:8080")
+    assert_equal(v6_mapped, SockAddr.parse("[::ffff:c000:280]:8080"))
+
+    var v6_scoped = SockAddr.parse("[fe80::1%4]:9000")
+    assert_equal(String(v6_scoped), "[fe80::1%4]:9000")
+    assert_equal(SockAddr.parse(String(v6_scoped)), v6_scoped)
+    assert_true(v6_scoped != SockAddr.parse("[fe80::1%5]:9000"))
+
+    # Invalid IPv6 strings rejected with IoError.INVAL
+    var bad_v6_inputs = [
+        "[:::]:80",
+        "[1::2::3]:80",
+        "[::1]",
+        "[::1]:99999",
+        "[:1]:80",
+        "[1:]:80",
+        "[1:2:3:4:5:6:7:8::]:80",
+    ]
+    for i in range(len(bad_v6_inputs)):
+        var raised_inval = False
+        try:
+            _ = SockAddr.parse(bad_v6_inputs[i])
+        except err:
+            raised_inval = err == IoError.INVAL
+        assert_true(raised_inval)
+
+    # Unix SockAddr
+    var u1 = SockAddr.unix("/tmp/perno_sockaddr_test.sock")
+    assert_true(u1.is_unix())
+    assert_false(u1.is_ipv4())
+    assert_false(u1.is_ipv6())
+    assert_equal(u1.family(), UInt16(AF_UNIX))
+    assert_equal(u1.port(), UInt16(0))
+    assert_equal(String(u1), "/tmp/perno_sockaddr_test.sock")
+    assert_equal(u1, SockAddr.unix("/tmp/perno_sockaddr_test.sock"))
+    assert_true(u1 != SockAddr.unix("/tmp/perno_sockaddr_other.sock"))
+
+    var empty_u_inval = False
+    try:
+        _ = SockAddr.unix("")
+    except err:
+        empty_u_inval = err == IoError.INVAL
+    assert_true(empty_u_inval)
+
+
+def test_wave2_net_ipv6_tcp_loopback() raises:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var shard = CoreShard(shard_id=UInt16(0))
+        var exec = FiberExecutor(shard)
+
+        def _v6_body(mut io: FiberIo[]) raises -> Int:
+            var echoed = 0
+            with TcpListener.bind(io, SockAddr.ipv6_loopback(0)).closing(
+                io
+            ) as l:
+                var laddr = l[].local_addr()
+                if not laddr.is_ipv6() or laddr.port() == 0:
+                    raise Error("IPv6 listener local_addr invalid")
+                with io.scope() as grp:
+
+                    def _client(
+                        mut cio: FiberIo[], var target: SockAddr
+                    ) raises:
+                        with TcpStream.connect(cio, target).closing(cio) as c:
+                            var pa = c[].peer_addr()
+                            if not pa.is_ipv6() or pa.port() != target.port():
+                                raise Error("IPv6 client peer_addr mismatch")
+                            _ = c[].send_all(cio, StaticString("IPV6-ECHO-OK"))
+                            var rep = Array[UInt8, 12](fill=UInt8(0))
+                            c[].recv_exact(cio, Span(rep))
+                            if rep[0] != UInt8(ord("I")) or rep[11] != UInt8(
+                                ord("K")
+                            ):
+                                raise Error("IPv6 client reply mismatch")
+
+                    grp[].spawn(io, laddr^, _client)
+                    with l[].accept(io).closing(io) as s:
+                        var spa = s[].peer_addr()
+                        if not spa.is_ipv6() or spa.port() == 0:
+                            raise Error("IPv6 server peer_addr invalid")
+                        var buf = Array[UInt8, 12](fill=UInt8(0))
+                        s[].recv_exact(io, Span(buf))
+                        echoed = s[].send_all(io, Span(buf))
+                    grp[].join_all_raising(io)
+            return echoed
+
+        assert_equal(exec.run_fiber(_v6_body), 12)
+        _ = exec^
+        _ = shard^
+
+
+def test_wave2_net_unix_listener_and_pair() raises:
+    from perno.io.unix import UnixListener, UnixStream
+
+    # SimProactor must reject AF_UNIX cleanly with NOT_SUPPORTED
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var sim_exec = FiberExecutor(sim_shard)
+
+    def _sim_unix_check(mut io: FiberIo[SimProactor]) raises -> Int:
+        var rejected = 0
+        try:
+            var _l = UnixListener.bind(io, "/tmp/sim_unused.sock")
+        except err:
+            if err == IoError.NOT_SUPPORTED:
+                rejected += 1
+        try:
+            var _p = UnixStream.pair(io)
+        except err:
+            if err == IoError.NOT_SUPPORTED:
+                rejected += 1
+        return rejected
+
+    assert_equal(sim_exec.run_fiber(_sim_unix_check), 2)
+    _ = sim_exec^
+    _ = sim_shard^
+
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var sock_path = (
+            String("/tmp/perno_unix_") + String(Int(getpid())) + String(".sock")
+        )
+        _unlink_file(sock_path)
+        try:
+            var shard = CoreShard(shard_id=UInt16(0))
+            var exec = FiberExecutor(shard)
+
+            def _unix_body(mut io: FiberIo[]) raises {imm sock_path} -> Int:
+                var total = 0
+                # 0. Verify stale socket file is unlinked by UnixListener.bind
+                with UnixListener.bind(io, sock_path).closing(io) as _stale:
+                    _ = _stale[].local_addr()
+
+                # 1. UnixListener.bind + accept + UnixStream.connect echo + SHUT_WR half-close
+                with UnixListener.bind(io, sock_path).closing(io) as l:
+                    var la = l[].local_addr()
+                    if not la.is_unix() or String(la) != sock_path:
+                        raise Error("UnixListener local_addr mismatch")
+                    with io.scope() as grp:
+
+                        def _uclient(
+                            mut cio: FiberIo[], var path: String
+                        ) raises:
+                            with UnixStream.connect(cio, path).closing(
+                                cio
+                            ) as c:
+                                var payload = StaticString("UNIX-ECHO-1234")
+                                _ = c[].send_all(cio, payload)
+                                c[].shutdown(cio, Int32(SHUT_WR))
+                                var rep = Array[UInt8, 14](fill=UInt8(0))
+                                c[].recv_exact(cio, Span(rep))
+                                if rep[0] != UInt8(ord("U")) or rep[
+                                    13
+                                ] != UInt8(ord("4")):
+                                    raise Error("Unix client echo mismatch")
+
+                        grp[].spawn(io, sock_path.copy(), _uclient)
+                        with l[].accept(io).closing(io) as s:
+                            var buf = Array[UInt8, 14](fill=UInt8(0))
+                            s[].recv_exact(io, buf.unsafe_ptr(), 14)
+                            var eof_buf = Array[UInt8, 4](fill=UInt8(0))
+                            var eof_n = s[].recv(io, Span(eof_buf))
+                            if eof_n != 0:
+                                raise Error("Unix half-close EOF expected")
+                            total += s[].send_all(io, buf.unsafe_ptr(), 14)
+                        grp[].join_all_raising(io)
+
+                # 2. UnixStream.pair bidirectional echo
+                var a, b = UnixStream.pair(io)
+                with a^.closing(io) as sa:
+                    with io.scope() as grp:
+
+                        def _peer(
+                            mut cio: FiberIo[], var s: UnixStream[FiberIo[].Fd]
+                        ) raises:
+                            with s^.closing(cio) as sb:
+                                _ = sb[].send_all(
+                                    cio, StaticString("PAIR-PING")
+                                )
+                                var ack = Array[UInt8, 8](fill=UInt8(0))
+                                sb[].recv_exact(cio, Span(ack))
+                                if ack[0] != UInt8(ord("P")) or ack[7] != UInt8(
+                                    ord("G")
+                                ):
+                                    raise Error("UnixStream.pair ack mismatch")
+
+                        grp[].spawn(io, b^, _peer)
+                        var req = Array[UInt8, 9](fill=UInt8(0))
+                        sa[].recv_exact(io, Span(req))
+                        if req[0] != UInt8(ord("P")) or req[8] != UInt8(
+                            ord("G")
+                        ):
+                            raise Error("UnixStream.pair ping mismatch")
+                        total += sa[].send_all(io, StaticString("PAIRPONG"))
+                        grp[].join_all_raising(io)
+                return total
+
+            assert_equal(exec.run_fiber(_unix_body), 22)
+            _ = exec^
+            _ = shard^
+        finally:
+            _unlink_file(sock_path)
+
+
+def test_wave2_net_dns_resolve_and_connect_host() raises:
+    from perno.io.dns import connect_host, resolve_host
+    from perno.sys.socket import AF_INET, AF_INET6
+
+    # 1. SimProactor deterministic resolution (literals + "localhost")
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var sim_exec = FiberExecutor(sim_shard)
+
+    def _sim_dns_body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var r_lo = resolve_host(io, String("localhost"), UInt16(80))
+        if len(r_lo) != 1 or r_lo[0] != SockAddr.loopback(80):
+            raise Error("sim localhost resolve mismatch")
+        var r_lit4 = resolve_host(io, String("10.0.0.1"), UInt16(9000))
+        if len(r_lit4) != 1 or String(r_lit4[0]) != "10.0.0.1:9000":
+            raise Error("sim ipv4 literal mismatch")
+        var r_lit6 = resolve_host(io, String("::1"), UInt16(9001))
+        if len(r_lit6) != 1 or r_lit6[0] != SockAddr.ipv6_loopback(9001):
+            raise Error("sim ipv6 literal mismatch")
+        var noent = False
+        try:
+            _ = resolve_host(io, String("example.invalid"), UInt16(80))
+        except err:
+            noent = err == IoError.NOENT
+        if not noent:
+            raise Error("sim unknown host did not raise NOENT")
+        return 1
+
+    assert_equal(sim_exec.run_fiber(_sim_dns_body), 1)
+    _ = sim_exec^
+    _ = sim_shard^
+
+    # 2. Live POSIX: literal fast path, off-reactor getaddrinfo("localhost"), and connect_host
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var shard = CoreShard(shard_id=UInt16(0))
+        var exec = FiberExecutor(shard)
+
+        def _live_dns_body(mut io: FiberIo[]) raises -> Int:
+            # Literal IPv4 / IPv6 fast paths (zero getaddrinfo calls)
+            var lit4 = resolve_host(io, String("127.0.0.1"), UInt16(443))
+            if len(lit4) != 1 or lit4[0] != SockAddr.loopback(443):
+                raise Error("literal IPv4 fast path mismatch")
+            var lit6 = resolve_host(io, String("::1"), UInt16(443))
+            if len(lit6) != 1 or lit6[0] != SockAddr.ipv6_loopback(443):
+                raise Error("literal IPv6 fast path mismatch")
+            var lit6_b = resolve_host(io, String("[2001:db8::1]"), UInt16(8443))
+            if len(lit6_b) != 1 or String(lit6_b[0]) != "[2001:db8::1]:8443":
+                raise Error("bracketed literal IPv6 fast path mismatch")
+
+            # Family mismatch on literal raises NOENT
+            var fam_mismatch = False
+            try:
+                _ = resolve_host(
+                    io, String("127.0.0.1"), UInt16(80), Int32(AF_INET6)
+                )
+            except err:
+                fam_mismatch = err == IoError.NOENT
+            if not fam_mismatch:
+                raise Error("literal family mismatch did not raise NOENT")
+
+            # Off-reactor getaddrinfo("localhost", 80)
+            var lo_addrs = resolve_host(io, String("localhost"), UInt16(80))
+            if len(lo_addrs) == 0:
+                raise Error("resolve_host(localhost) returned empty list")
+            var saw_loopback = False
+            for i in range(len(lo_addrs)):
+                if lo_addrs[i].port() != UInt16(80):
+                    raise Error("resolve_host(localhost) port mismatch")
+                if lo_addrs[i] == SockAddr.loopback(80) or lo_addrs[
+                    i
+                ] == SockAddr.ipv6_loopback(80):
+                    saw_loopback = True
+            if not saw_loopback:
+                raise Error("resolve_host(localhost) had no loopback address")
+
+            # connect_host("localhost", port) against local TCP listener
+            var got = 0
+            with TcpListener.bind(io, SockAddr.loopback(0)).closing(io) as l:
+                var port = l[].local_addr().port()
+                with io.scope() as grp:
+
+                    def _dns_client(mut cio: FiberIo[], var p: UInt16) raises:
+                        with connect_host(cio, String("localhost"), p).closing(
+                            cio
+                        ) as c:
+                            _ = c[].send_all(cio, StaticString("DNS-OK"))
+                            var rep = Array[UInt8, 6](fill=UInt8(0))
+                            c[].recv_exact(cio, Span(rep))
+                            if rep[0] != UInt8(ord("D")) or rep[5] != UInt8(
+                                ord("K")
+                            ):
+                                raise Error("connect_host reply mismatch")
+
+                    grp[].spawn(io, port, _dns_client)
+                    with l[].accept(io).closing(io) as s:
+                        var buf = Array[UInt8, 6](fill=UInt8(0))
+                        s[].recv_exact(io, Span(buf))
+                        got = s[].send_all(io, Span(buf))
+                    grp[].join_all_raising(io)
+
+            # connect_host("::1", v6_port) against local IPv6 listener
+            with TcpListener.bind(io, SockAddr.ipv6_loopback(0)).closing(
+                io
+            ) as l6:
+                var p6 = l6[].local_addr().port()
+                with io.scope() as grp:
+
+                    def _dns_v6_client(
+                        mut cio: FiberIo[], var p: UInt16
+                    ) raises:
+                        with connect_host(
+                            cio, String("::1"), p, Int32(AF_INET6)
+                        ).closing(cio) as c:
+                            _ = c[].send_all(cio, StaticString("V6"))
+
+                    grp[].spawn(io, p6, _dns_v6_client)
+                    with l6[].accept(io).closing(io) as s6:
+                        var b2 = Array[UInt8, 2](fill=UInt8(0))
+                        s6[].recv_exact(io, Span(b2))
+                        if b2[0] != UInt8(ord("V")) or b2[1] != UInt8(ord("6")):
+                            raise Error("connect_host IPv6 mismatch")
+                        got += 2
+                    grp[].join_all_raising(io)
+
+            return got
+
+        assert_equal(exec.run_fiber(_live_dns_body), 8)
+        _ = exec^
+        _ = shard^
+
+
+def test_wave2_stream_bufreader_read_line_and_until() raises:
+    from perno.io.stream import BufReader, MemStream
+
+    var io = EagerIo()
+    # 1-byte short reads across 4-byte buffer & multi-byte UTF-8 boundaries.
+    var r = BufReader(
+        MemStream("h\u00e9llo \U0001f389\nsecond line\ntrailing", max_read=1),
+        capacity=4,
+    )
+    var line = String()
+    var n1 = r.read_line(io, line)
+    assert_equal(line, "h\u00e9llo \U0001f389\n")
+    assert_equal(n1, line.byte_length())
+
+    line.resize(0)
+    assert_equal(r.read_line(io, line), 12)
+    assert_equal(line, "second line\n")
+
+    line.resize(0)
+    assert_equal(r.read_line(io, line), 8)
+    assert_equal(line, "trailing")
+
+    # EOF returns 0 and leaves `line` untouched.
+    assert_equal(r.read_line(io, line), 0)
+    assert_equal(line, "trailing")
+
+    # Invalid UTF-8 starting with continuation byte 0x80 restores `out`.
+    var bad_bytes: List[UInt8] = [UInt8(0x80), UInt8(0xFF), UInt8(ord("\n"))]
+    var r_bad = BufReader(MemStream(bad_bytes^, max_read=1), capacity=4)
+    var keep = String("prefix:")
+    var got_inval = False
+    try:
+        _ = r_bad.read_line(io, keep)
+    except err:
+        got_inval = err == IoError.INVAL
+    assert_true(got_inval)
+    assert_equal(keep, "prefix:")
+
+    # read_until across chunk boundaries with 1-byte short reads.
+    var r_u = BufReader(MemStream(",ab,cdef,tail", max_read=1), capacity=3)
+    var out = List[UInt8]()
+    assert_equal(r_u.read_until(io, UInt8(ord(",")), out), 1)
+    assert_equal(len(out), 1)
+    assert_equal(out[0], UInt8(ord(",")))
+
+    out.clear()
+    assert_equal(r_u.read_until(io, UInt8(ord(",")), out), 3)
+    assert_equal(StringSpan(unsafe_from_utf8=Span(out)), "ab,")
+
+    out.clear()
+    assert_equal(r_u.read_until(io, UInt8(ord(",")), out), 5)
+    assert_equal(StringSpan(unsafe_from_utf8=Span(out)), "cdef,")
+
+    # Missing delimiter before EOF appends remaining bytes.
+    out.clear()
+    assert_equal(r_u.read_until(io, UInt8(ord(",")), out), 4)
+    assert_equal(StringSpan(unsafe_from_utf8=Span(out)), "tail")
+    assert_equal(r_u.read_until(io, UInt8(ord(",")), out), 0)
+
+    var inner = r_u^.into_inner()
+    assert_equal(inner.remaining(), 0)
+    assert_true(inner.read_calls >= 13)
+
+
+def test_wave2_stream_bufreader_fill_buf_consume_and_compaction() raises:
+    from perno.io.stream import AsyncBufRead, BufReader, MemStream
+
+    def _drain_via_trait[
+        R: AsyncBufRead, I: Io
+    ](mut reader: R, mut io: I, mut dst: List[UInt8]) raises IoError -> Int:
+        var total = 0
+        while True:
+            var view = reader.fill_buf(io)
+            var n = len(view)
+            if n == 0:
+                break
+            var step = 2 if n > 2 else n
+            dst.extend(view.unsafe_subspan(offset=0, length=step))
+            reader.consume(step)
+            total += step
+        return total
+
+    var io = EagerIo()
+    var r = BufReader(MemStream("abcdefghijkl", max_read=5), capacity=6)
+
+    # First fill_buf pulls 5 bytes; repeated fill_buf does not hit inner again.
+    var v1 = r.fill_buf(io)
+    assert_equal(len(v1), 5)
+    assert_equal(StringSpan(unsafe_from_utf8=v1), "abcde")
+    assert_equal(r.get_ref().read_calls, 1)
+
+    r.consume(0)
+    r.consume(-3)
+    var v2 = r.fill_buf(io)
+    assert_equal(len(v2), 5)
+    assert_equal(r.get_ref().read_calls, 1)
+
+    r.consume(3)
+    assert_equal(r.buffered(), 2)
+    var v3 = r.fill_buf(io)
+    assert_equal(StringSpan(unsafe_from_utf8=v3), "de")
+    assert_equal(r.get_ref().read_calls, 1)
+
+    # Drain remainder via generic AsyncBufRead helper.
+    var collected = List[UInt8]()
+    var drained = _drain_via_trait(r, io, collected)
+    assert_equal(drained, 9)
+    assert_equal(StringSpan(unsafe_from_utf8=Span(collected)), "defghijkl")
+
+    # fill_more compacts only when free tail is exhausted, raises NO_BUFS if full.
+    var r2 = BufReader(MemStream("0123456789", max_read=4), capacity=6)
+    assert_equal(r2.fill_more(io), 4)  # [0, 4) = "0123"
+    r2.consume(3)  # [3, 4) = "3"
+    assert_equal(r2.fill_more(io), 2)  # [3, 6) = "345" (fills tail, no compact)
+    assert_equal(StringSpan(unsafe_from_utf8=r2.buffer()), "345")
+    assert_equal(r2.fill_more(io), 3)  # compacts "345" -> [0, 3), reads "678"
+    assert_equal(StringSpan(unsafe_from_utf8=r2.buffer()), "345678")
+    assert_equal(r2.buffered(), 6)
+
+    var got_nobufs = False
+    try:
+        _ = r2.fill_more(io)
+    except err:
+        got_nobufs = err == IoError.NO_BUFS
+    assert_true(got_nobufs)
+
+    # Large read with empty buffer bypasses internal buffer directly.
+    var r3 = BufReader(MemStream("0123456789"), capacity=4)
+    var big = Array[UInt8, 8](fill=UInt8(0))
+    assert_equal(r3.read(io, Span(big)), 8)
+    assert_equal(r3.buffered(), 0)
+    assert_equal(r3.get_ref().read_calls, 1)
+    assert_equal(StringSpan(unsafe_from_utf8=Span(big)), "01234567")
+
+
+def test_wave2_stream_bufwriter_coalescing_and_short_writes() raises:
+    from perno.io.stream import BufWriter, MemStream, write_all
+
+    var io = EagerIo()
+    var w = BufWriter(MemStream("", max_write=3), capacity=16)
+
+    # Small writes coalesce in buffer with 0 inner writes.
+    assert_equal(w.write(io, StaticString("aaa").as_bytes()), 3)
+    assert_equal(w.write(io, StaticString("bbb").as_bytes()), 3)
+    assert_equal(w.write(io, StaticString("ccc").as_bytes()), 3)
+    assert_equal(w.write(io, StaticString("ddd").as_bytes()), 3)
+    assert_equal(w.buffered(), 12)
+    assert_equal(w.get_ref().write_calls, 0)
+
+    # 6 more bytes exceed 16-byte capacity: flushes 12 via 4x3 short writes, buffers 6.
+    assert_equal(w.write(io, StaticString("eeeeee").as_bytes()), 6)
+    assert_equal(w.get_ref().write_calls, 4)
+    assert_equal(w.buffered(), 6)
+    assert_equal(
+        StringSpan(unsafe_from_utf8=w.get_ref().output_span()), "aaabbbcccddd"
+    )
+
+    # Write >= capacity flushes pending 6 (2x3) then bypasses directly (short write 3).
+    var big_s = StaticString("0123456789ABCDEFGHIJ")
+    var n_bypass = w.write(io, big_s.as_bytes())
+    assert_equal(n_bypass, 3)
+    assert_equal(w.buffered(), 0)
+    assert_equal(w.get_ref().write_calls, 7)
+
+    # Finish writing remaining 17 bytes via write_all + explicit flush.
+    write_all(w, io, big_s.as_bytes().unsafe_subspan(offset=3, length=17))
+    w.flush(io)
+    assert_equal(w.buffered(), 0)
+    assert_equal(w.get_ref().flush_calls, 1)
+
+    # Buffer tail, verify into_inner(io) flushes before unwrapping.
+    assert_equal(w.write(io, StaticString("!END").as_bytes()), 4)
+    assert_equal(w.buffered(), 4)
+    var inner = w^.into_inner(io)
+    assert_equal(inner.flush_calls, 2)
+    assert_equal(
+        StringSpan(unsafe_from_utf8=inner.output_span()),
+        "aaabbbcccdddeeeeee0123456789ABCDEFGHIJ!END",
+    )
+
+    # shutdown_write flushes pending bytes and closes inner write half.
+    var w2 = BufWriter(MemStream("", max_write=2), capacity=8)
+    assert_equal(w2.write(io, StaticString("bye").as_bytes()), 3)
+    w2.shutdown_write(io)
+    assert_equal(w2.buffered(), 0)
+    assert_true(w2.get_ref().write_shut)
+    assert_equal(StringSpan(unsafe_from_utf8=w2.get_ref().output_span()), "bye")
+    var got_pipe = False
+    try:
+        _ = w2.write(io, StaticString("01234567").as_bytes())
+    except err:
+        got_pipe = err == IoError.PIPE
+    assert_true(got_pipe)
+
+
+def test_wave2_stream_read_exact_and_write_all() raises:
+    from perno.io.stream import MemStream, read_exact, write_all
+
+    var io = EagerIo()
+    var ms = MemStream("abcdefghij", max_read=2, max_write=2)
+    var buf = Array[UInt8, 10](fill=UInt8(0))
+    read_exact(ms, io, Span(buf))
+    assert_equal(StringSpan(unsafe_from_utf8=Span(buf)), "abcdefghij")
+    assert_equal(ms.read_calls, 5)
+
+    # Short stream before filling buffer raises EOF.
+    var ms_short = MemStream("abc", max_read=2)
+    var got_eof = False
+    try:
+        read_exact(ms_short, io, Span(buf))
+    except err:
+        got_eof = err == IoError.EOF
+    assert_true(got_eof)
+
+    # write_all loops over short writes until complete.
+    write_all(ms, io, StaticString("0123456789").as_bytes())
+    assert_equal(ms.write_calls, 5)
+    assert_equal(StringSpan(unsafe_from_utf8=ms.output_span()), "0123456789")
+
+
+def test_wave2_stream_zero_alloc_steady_state() raises:
+    from std.ffi import OwnedDLHandle
+    from std.os import getenv
+    from std.sys._assembly import inlined_assembly
+    from perno.io.stream import (
+        BufReader,
+        BufWriter,
+        MemStream,
+        read_exact,
+        write_all,
+    )
+
+    var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
+    var preload_set = (
+        getenv("DYLD_INSERT_LIBRARIES", "").byte_length() > 0
+        or getenv("LD_PRELOAD", "").byte_length() > 0
+    )
+
+    var io = EagerIo()
+    var reader = BufReader(
+        MemStream("alpha\nbeta,gamma\ndelta\n", max_read=3), capacity=8
+    )
+    var writer = BufWriter(
+        MemStream("", max_write=3, output_capacity=256), capacity=16
+    )
+    var line = String(capacity_bytes=128)
+    var rec = List[UInt8](capacity=128)
+    var tmp = Array[UInt8, 8](fill=UInt8(0))
+    var payload = StaticString("0123456789abcdef").as_bytes()
+
+    def _run_steady() raises {
+        mut io, mut reader, mut writer, mut line, mut rec, mut tmp, imm payload
+    }:
+        for _ in range(50):
+            line.resize(0)
+            assert_equal(reader.read_line(io, line), 6)
+            assert_equal(line, "alpha\n")
+
+            rec.clear()
+            assert_equal(reader.read_until(io, UInt8(ord(",")), rec), 5)
+
+            var v = reader.fill_buf(io)
+            assert_true(len(v) > 0)
+            reader.consume(len(v))
+            while reader.fill_more(io) > 0:
+                reader.consume(reader.buffered())
+            reader.get_ref().rewind()
+
+            read_exact(reader, io, Span(tmp))
+            while reader.read(io, Span(tmp)) > 0:
+                pass
+            reader.get_ref().rewind()
+
+            _ = writer.write(io, payload.unsafe_subspan(offset=0, length=5))
+            _ = writer.write(io, payload.unsafe_subspan(offset=5, length=5))
+            write_all(writer, io, payload)
+            writer.flush(io)
+            assert_equal(len(writer.get_ref().output), 26)
+            writer.get_ref().rewind()
+
+    if require_spy or preload_set:
+        var dl = OwnedDLHandle()
+        var thread_spy = dl.check_symbol(
+            "perno_alloc_spy_thread_count"
+        ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+        var spy_active = thread_spy or (
+            dl.check_symbol("perno_alloc_spy_count")
+            and dl.check_symbol("perno_alloc_spy_reset")
+        )
+        if require_spy:
+            assert_true(
+                spy_active, "PERNO_REQUIRE_ALLOC_SPY=1 but alloc_spy missing"
+            )
+        if spy_active:
+            var reset_fn = dl.get_function[NoneType](
+                "perno_alloc_spy_thread_reset"
+            ) if thread_spy else dl.get_function[NoneType](
+                "perno_alloc_spy_reset"
+            )
+            var count_fn = dl.get_function[UInt64](
+                "perno_alloc_spy_thread_count"
+            ) if thread_spy else dl.get_function[UInt64](
+                "perno_alloc_spy_count"
+            )
+            reset_fn()
+            var probe = List[Int](capacity=16)
+            probe.append(1)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](probe.unsafe_ptr())
+            assert_true(count_fn() > UInt64(0))
+            _ = probe^
+            reset_fn()
+            _run_steady()
+            assert_equal(count_fn(), UInt64(0))
+            return
+
+    _run_steady()
+
+
+from perno.io.stream import BufReader, BufWriter
+from perno.io.tcp import (
+    ClosingTcpListener,
+    ClosingTcpStream,
+    OwnedReadHalf,
+    OwnedWriteHalf,
+)
+from perno.io.traits import Deadline, IdleEntry, IdleTracker
+
+
+def test_wave2_tcp_into_split_concurrent_fibers_and_reunite() raises:
+    """Wave 2 (`13.4`): `TcpStream.into_split()` enables concurrent reader +
+    writer fibers with refcounted close, `BufReader`/`BufWriter` over halves,
+    and `reunite()` back into `TcpStream` (plus mismatch detection)."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var bytes_ok = 0
+        with ClosingTcpListener.bind(io, SockAddr.localhost(0)) as listener:
+            var laddr = listener.local_addr()
+            with io.scope() as grp:
+
+                def _peer(
+                    mut pio: FiberIo[SimProactor], var target: SockAddr
+                ) raises:
+                    var conn = TcpStream.connect(pio, target)
+                    var rd, wr = conn^.into_split()
+                    if not rd.is_peer_of(wr):
+                        raise Error("split halves should be peers")
+
+                    # Full-duplex concurrent read + write fibers on ONE socket!
+                    var rx_ok = False
+                    with pio.scope() as inner:
+
+                        def _writer_task(
+                            mut wio: FiberIo[SimProactor],
+                            var w: OwnedWriteHalf[Int32],
+                        ) raises:
+                            with w^.closing(wio) as wh:
+                                _ = wh[].send_all(wio, "PING-1\nPING-2\n")
+                                wh[].shutdown_write(wio)
+
+                        def _reader_task(
+                            mut rio: FiberIo[SimProactor],
+                            var r: OwnedReadHalf[Int32],
+                        ) raises {mut rx_ok}:
+                            with r^.closing(rio) as rh:
+                                var buf = Array[UInt8, 12](fill=UInt8(0))
+                                rh[].recv_exact(rio, Span(buf))
+                                if buf[0] == UInt8(ord("P")) and buf[
+                                    11
+                                ] == UInt8(ord("\n")):
+                                    rx_ok = True
+
+                        inner[].spawn(pio, wr^, _writer_task)
+                        inner[].spawn(pio, rd^, _reader_task)
+                    if not rx_ok:
+                        raise Error("concurrent reader half missed reply")
+
+                grp[].spawn(io, laddr^, _peer)
+
+                # Server side: split, read via BufReader[OwnedReadHalf], write via OwnedWriteHalf, then reunite!
+                var srv = listener.accept(io)
+                var s_rd, s_wr = srv^.into_split()
+
+                var br = BufReader(s_rd^, capacity=16)
+                var line1 = String()
+                var line2 = String()
+                var n1 = br.read_line(io, line1)
+                var n2 = br.read_line(io, line2)
+                if line1 != "PING-1\n" or line2 != "PING-2\n":
+                    raise Error(t"split BufReader mismatch: {line1} / {line2}")
+                bytes_ok = n1 + n2
+                _ = s_wr.send_all(io, "PONG-1\nPONG\n")
+
+                var s_rd_back = br^.into_inner()
+                var reunited = s_rd_back^.reunite(s_wr^)
+                reunited^.close(io)
+                grp[].join_all_raising(io)
+
+            # Verify mismatched reunite() raises IoError.INVAL without leaking FDs
+            var laddr2 = listener.local_addr()
+            with io.scope() as grp2:
+
+                def _c2(
+                    mut cio: FiberIo[SimProactor], var target: SockAddr
+                ) raises:
+                    with ClosingTcpStream.connect(cio, target) as c1:
+                        with ClosingTcpStream.connect(cio, target) as c2:
+                            _ = c1.fd()
+                            _ = c2.fd()
+                            cio.yield_now()
+
+                grp2[].spawn(io, laddr2^, _c2)
+                var a = listener.accept(io)
+                var b = listener.accept(io)
+                var a_rd, a_wr = a^.into_split()
+                var b_rd, b_wr = b^.into_split()
+                var saw_inval = False
+                try:
+                    var bad = a_rd^.reunite(b_wr^)
+                    bad^.close(io)
+                except err:
+                    saw_inval = err == IoError.INVAL
+                a_wr^.close(io)
+                b_rd^.close(io)
+                if not saw_inval:
+                    raise Error("mismatched reunite must raise IoError.INVAL")
+                grp2[].join_all_raising(io)
+        return bytes_ok
+
+    assert_equal(exec.run_fiber(_body), 14)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def test_wave2_tcp_stream_bufreader_bufwriter_and_linear_handles() raises:
+    """Wave 2 (`2.1`, `11.4`): `TcpStream` conforms to `AsyncRead`/`AsyncWrite`,
+    composes with `BufReader`/`BufWriter`, and linear `ClosingTcpListener` /
+    `ClosingTcpStream` expose `[]`-free `ListenerHandle`/`StreamHandle` views.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var total = 0
+        # 1. Explicit linear `.close()` consumption on ClosingTcpListener / ClosingTcpStream
+        var lin_l = ClosingTcpListener.bind(io, SockAddr.localhost(0))
+        var lin_port = lin_l.listener.addr.port()
+        lin_l^.close()
+        if lin_port == 0:
+            raise Error("ClosingTcpListener bound port == 0")
+
+        # 2. `[]`-free `ListenerHandle` & `StreamHandle` + `BufReader[TcpStream]` / `BufWriter[TcpStream]`
+        with ClosingTcpListener.bind(io, SockAddr.localhost(0)) as listener:
+            var addr = listener.local_addr()
+            with io.scope() as grp:
+
+                def _cli(
+                    mut cio: FiberIo[SimProactor], var target: SockAddr
+                ) raises:
+                    var s = TcpStream.connect(cio, target)
+                    var bw = BufWriter(s^, capacity=64)
+                    _ = bw.write(cio, StaticString("hello ").as_bytes())
+                    _ = bw.write(cio, StaticString("world\n").as_bytes())
+                    _ = bw.write(cio, StaticString("second-line\n").as_bytes())
+                    var s_back = bw^.into_inner(cio)
+                    s_back.shutdown_write(cio)
+                    var ack = Array[UInt8, 2](fill=UInt8(0))
+                    s_back.recv_exact(cio, Span(ack))
+                    s_back^.close(cio)
+                    if ack[0] != UInt8(ord("O")) or ack[1] != UInt8(ord("K")):
+                        raise Error("BufWriter[TcpStream] ack mismatch")
+
+                grp[].spawn(io, addr^, _cli)
+
+                var srv = listener.accept(io)
+                var br = BufReader(srv^, capacity=16)
+                var l1 = String()
+                var l2 = String()
+                total += br.read_line(io, l1)
+                total += br.read_line(io, l2)
+                if l1 != "hello world\n" or l2 != "second-line\n":
+                    raise Error(t"BufReader[TcpStream] mismatch: {l1} {l2}")
+                var srv_back = br^.into_inner()
+                with srv_back^.closing(io) as sh:
+                    # `[]`-free forwarding method on StreamHandle!
+                    _ = sh.send_all(io, "OK")
+                grp[].join_all_raising(io)
+        return total
+
+    assert_equal(exec.run_fiber(_body), 24)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def _idle_evict_counter_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    var counter = ctx.unsafe_bitcast[Int]()
+    counter[] += 1
+
+
+def test_wave2_deadline_io_and_idle_tracker() raises:
+    """Wave 2 (`13.7`): Absolute `Deadline` (`recv_until`/`recv_exact_until`/
+    `send_all_until`) bounds Slowloris trickle streams, and intrusive O(1)
+    `IdleTracker` evicts stale entries with a single `TimingWheel` timer."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _body(mut io: FiberIo[SimProactor]) raises -> Int:
+        var checks = 0
+
+        # 1. Absolute Deadline bounds Slowloris trickle sender (1 byte every 30ms
+        #    against a 50ms total deadline -> MUST time out before 4 bytes arrive!)
+        with ClosingTcpListener.bind(io, SockAddr.localhost(0)) as listener:
+            var addr = listener.local_addr()
+            with io.scope() as grp:
+
+                def _slowloris(
+                    mut cio: FiberIo[SimProactor], var target: SockAddr
+                ) raises:
+                    with ClosingTcpStream.connect(cio, target) as cli:
+                        var b = Array[UInt8, 1](fill=UInt8(ord("X")))
+                        for _ in range(4):
+                            try:
+                                _ = cli.send_all(cio, Span(b))
+                            except:
+                                return
+                            cio.sleep(Duration.ms(30))
+
+                grp[].spawn(io, addr^, _slowloris)
+                with listener.accept(io).closing(io) as srv:
+                    var dl = Deadline.after(io, Duration.ms(50))
+                    var rx = Array[UInt8, 4](fill=UInt8(0))
+                    var timed_out = False
+                    try:
+                        srv.recv_exact_until(io, Span(rx), dl)
+                    except err:
+                        timed_out = err == IoError.TIMED_OUT
+                    if not timed_out:
+                        raise Error("recv_exact_until failed to stop Slowloris")
+                    checks += 1
+
+                    # Already-expired deadline raises TIMED_OUT immediately (0 I/O)
+                    var expired_send = False
+                    try:
+                        _ = srv.send_all_until(io, "nope", dl)
+                    except err:
+                        expired_send = err == IoError.TIMED_OUT
+                    if not expired_send:
+                        raise Error(
+                            "expired send_all_until did not raise TIMED_OUT"
+                        )
+                    checks += 1
+                grp[].join_all_raising(io)
+
+        # 2. Intrusive O(1) IdleTracker: single shared TimingWheel timer + LRU touch
+        var tracker = IdleTracker(Duration.ms(50))
+        var stop_a = StopSource()
+        var stop_b = StopSource()
+        var cb_hits = 0
+        var e_a = IdleEntry(stop_a)
+        var e_b = IdleEntry(
+            _idle_evict_counter_cb,
+            Pointer(to=cb_hits)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        e_b.stop_source = Optional(
+            Pointer(to=stop_b).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        tracker.register(e_a, io)
+        tracker.register(e_b, io)
+        if tracker.active_count() != 2 or not tracker.is_timer_armed():
+            raise Error("IdleTracker did not register both entries & arm timer")
+
+        # After 30ms, touch e_a (moving it to MRU tail); e_b remains stale at LRU head
+        io.sleep(Duration.ms(30))
+        e_a.touch(io)
+
+        # After another 30ms (60ms total): e_b (idle 60ms >= 50ms) MUST be evicted,
+        # while e_a (idle 30ms < 50ms) MUST remain alive!
+        io.sleep(Duration.ms(30))
+        if not e_b.is_expired() or not stop_b.stop_requested() or cb_hits != 1:
+            raise Error("IdleTracker did not evict stale entry e_b")
+        if e_a.is_expired() or stop_a.stop_requested():
+            raise Error("IdleTracker prematurely evicted touched entry e_a")
+        if tracker.active_count() != 1 or tracker.evicted_count() != 1:
+            raise Error("IdleTracker counts mismatch after first eviction")
+        checks += 1
+
+        # After another 35ms (e_a idle 65ms >= 50ms): single re-armed timer evicts e_a!
+        io.sleep(Duration.ms(35))
+        if not e_a.is_expired() or not stop_a.stop_requested():
+            raise Error("IdleTracker did not re-arm and evict e_a")
+        if tracker.active_count() != 0 or tracker.evicted_count() != 2:
+            raise Error("IdleTracker counts mismatch after second eviction")
+        checks += 1
+
+        _ = e_a
+        _ = e_b
+        _ = stop_a
+        _ = stop_b
+        _ = tracker
+        return checks
+
+    assert_equal(exec.run_fiber(_body), 4)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+from perno.io.process import AsyncPipe, Command, ExitStatus, Stdio
+from perno.io.udp import (
+    RecvFromSender,
+    RecvFromTimeoutSender,
+    SendToSender,
+    UdpSocket,
+)
+
+
+def test_wave3_udp_proactor_timeout_stop_connected_and_options() raises:
+    """Gap 2.2: Event-driven proactor UDP (`recv_from`/`send_to`), `recv_from_timeout`,
+    `recv_from_stoppable`, connected UDP, socket options, and Layer-0 `ComposableSender`s.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    var proactor_ptr = shard.proactor_ptr()
+
+    with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as srv:
+        var srv_addr = srv[].local_addr()
+        # Verify broadcast + multicast socket options succeed cleanly
+        srv[].set_broadcast(True)
+        srv[].set_broadcast(False)
+        srv[].set_multicast_loop_v4(True)
+        srv[].set_multicast_ttl_v4(UInt8(1))
+
+        with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as cli:
+            var cli_addr = cli[].local_addr()
+
+            # 1. Event-driven send_to / recv_from round-trip
+            var sent = cli[].send_to(
+                pio, StaticString("proactor-udp!"), srv_addr
+            )
+            assert_equal(sent, 13)
+            var rx = Array[UInt8, 32](fill=UInt8(0))
+            var got = srv[].recv_from(pio, Span(rx))
+            assert_equal(got[0], 13)
+            assert_equal(got[1].port(), cli_addr.port())
+            assert_equal(rx[0], UInt8(ord("p")))
+            assert_equal(rx[12], UInt8(ord("!")))
+
+            # 2. recv_from_timeout triggers TIMED_OUT when no datagram arrives
+            var timed_out = False
+            try:
+                _ = srv[].recv_from_timeout(pio, Span(rx), Duration.ms(15))
+            except err:
+                timed_out = err == IoError.TIMED_OUT
+            assert_true(timed_out)
+
+            # 3. recv_from_stoppable with pre-stopped StopToken -> STOPPED
+            var ss = StopSource()
+            _ = ss.request_stop(pio.worker())
+            var stopped = False
+            try:
+                _ = srv[].recv_from_stoppable(pio, Span(rx), ss.token())
+            except err:
+                stopped = err == IoError.STOPPED
+            assert_true(stopped)
+            _ = ss
+
+            # 4. Layer-0 ComposableSender (`| then(...)`) for SendToSender & RecvFromTimeoutSender
+            var tx_l0: Array[UInt8, 4] = [
+                UInt8(ord("L")),
+                UInt8(ord("0")),
+                UInt8(ord("U")),
+                UInt8(ord("D")),
+            ]
+            var rx_l0 = Array[UInt8, 16](fill=UInt8(0))
+
+            def _double_n(n: Int) -> Int:
+                return n * 2
+
+            def _extract_len(res: Tuple[Int, SockAddr]) -> Int:
+                return res[0]
+
+            var s_l0 = pio.async_op(
+                cli[].send_to_sender(
+                    proactor_ptr,
+                    tx_l0.unsafe_ptr()
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin](),
+                    4,
+                    srv_addr,
+                )
+                | then(_double_n)
+            )
+            assert_equal(s_l0, 8)
+            var r_l0 = pio.async_op(
+                srv[].recv_from_timeout_sender(
+                    proactor_ptr,
+                    rx_l0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                    16,
+                    Duration.secs(1),
+                )
+                | then(_extract_len)
+            )
+            assert_equal(r_l0, 4)
+            assert_equal(rx_l0[0], UInt8(ord("L")))
+            assert_equal(rx_l0[3], UInt8(ord("D")))
+            _ = tx_l0
+            _ = rx_l0
+
+            # 5. Connected UDP: connect -> send -> recv + peer_addr
+            cli[].connect(pio, srv_addr)
+            assert_equal(cli[].peer_addr(pio).port(), srv_addr.port())
+            assert_equal(cli[].send(pio, StaticString("connected")), 9)
+            var rx_c = Array[UInt8, 16](fill=UInt8(0))
+            var got_c = srv[].recv_from(pio, Span(rx_c))
+            assert_equal(got_c[0], 9)
+            assert_equal(rx_c[0], UInt8(ord("c")))
+            assert_equal(rx_c[8], UInt8(ord("d")))
+
+    _ = pio
+    _ = shard^
+
+
+def test_wave3_async_pipe_and_subprocess_command() raises:
+    """Gap 2.7: Proactor-backed `AsyncPipe` (`AsyncRead`/`AsyncWrite` + `BufReader`),
+    `Command` `/bin/echo`, `/bin/cat` stdin->stdout piping, and `wait_stoppable` kill-on-cancel.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard(shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+
+    # 1. Standalone AsyncPipe.pair + write_all + read_to_end
+    var r_pipe, w_pipe = AsyncPipe.pair(pio)
+    with r_pipe^.closing(pio) as rp:
+        with w_pipe^.closing(pio) as wp:
+            wp[].write_all(pio, StaticString("line-one\nline-two\n"))
+            wp[].close(pio)
+        var collected = List[UInt8]()
+        var n_read = rp[].read_to_end(pio, collected)
+        assert_equal(n_read, 18)
+        assert_equal(collected[0], UInt8(ord("l")))
+        assert_equal(collected[8], UInt8(ord("\n")))
+
+    # 2. Command("/bin/echo") -> output()
+    var out = Command("/bin/echo").with_arg("hello-perno-wave3").output(pio)
+    assert_true(out.status.success())
+    assert_equal(out.status.code().value(), Int32(0))
+    assert_equal(out.stdout_string(), String("hello-perno-wave3\n"))
+
+    # 3. Command("/bin/cat") with piped stdin -> stdout streaming
+    var cat_cmd = Command("/bin/cat")
+    cat_cmd.stdin(Stdio.PIPED)
+    cat_cmd.stdout(Stdio.PIPED)
+    cat_cmd.stderr(Stdio.NULL)
+    var child = cat_cmd.spawn(pio)
+    if case .some(var c_in) = child.take_stdin():
+        c_in.write_all(pio, StaticString("streamed-through-cat\n"))
+        c_in.close(pio)
+    var cat_out = child.wait_with_output(pio)
+    assert_true(cat_out.status.success())
+    assert_equal(cat_out.stdout_string(), String("streamed-through-cat\n"))
+
+    # 4. StopToken kill-on-cancel on long-running `/bin/sleep 30` (zero zombies)
+    var sleep_cmd = Command("/bin/sleep")
+    sleep_cmd.arg("30")
+    sleep_cmd.stdin(Stdio.NULL)
+    sleep_cmd.stdout(Stdio.NULL)
+    sleep_cmd.stderr(Stdio.NULL)
+    var sleeper = sleep_cmd.spawn(pio)
+    var ss = StopSource()
+    _ = ss.request_stop(pio.worker())
+    var was_stopped = False
+    try:
+        _ = sleeper.wait_stoppable(pio, ss.token())
+    except err:
+        was_stopped = err == IoError.STOPPED
+    assert_true(was_stopped)
+    # Child was killed and reaped (try_wait returns cached ExitStatus immediately)
+    assert_true(Bool(sleeper.try_wait()))
+    _ = ss
+    _ = pio
     _ = shard^
 
 

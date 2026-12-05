@@ -15,8 +15,13 @@ Locked Decision 2 (LD-2):
 """
 
 from std.collections.string.string_span import _get_kgen_string
-from std.ffi import external_call
-from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.ffi import c_size_t, external_call
+from std.memory import (
+    ImmOpaquePointer,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+)
 from std.sys import (
     CompilationTarget,
     align_of,
@@ -30,6 +35,13 @@ from std.sys.defines import get_defined_bool
 
 comptime PERNO_FIBER_USE_ASM_ORACLE: Bool = get_defined_bool[
     "PERNO_FIBER_USE_ASM_ORACLE", False
+]()
+
+# Opt-in preservation of floating-point control words (`FPCR` on ARM64,
+# `MXCSR` + x87 `FCW` on x86_64) across fiber context switches. Disabled by
+# default for 0 ns overhead on standard context switches.
+comptime PERNO_FIBER_SAVE_FP_CTRL: Bool = get_defined_bool[
+    "PERNO_FIBER_SAVE_FP_CTRL", False
 ]()
 
 # At -O1/-O2/-O3 without ASan, LLVM emits zero prologue/epilogue for
@@ -52,6 +64,68 @@ comptime FiberEntryFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
 def use_asm_oracle() -> Bool:
     """Returns `True` when `-D PERNO_FIBER_USE_ASM_ORACLE=1` is active."""
     return PERNO_FIBER_USE_ASM_ORACLE
+
+
+@inline(.always)
+def save_fp_ctrl() -> Bool:
+    """Returns `True` when `-D PERNO_FIBER_SAVE_FP_CTRL=1` is active."""
+    return PERNO_FIBER_SAVE_FP_CTRL
+
+
+@inline(.always)
+def asan_fiber_hooks_enabled() -> Bool:
+    """Returns `True` when AddressSanitizer fiber switch hooks are active."""
+    return SanitizeAddress
+
+
+@inline(.always)
+def asan_start_switch_fiber(
+    fake_stack_save: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    bottom: UInt,
+    size: UInt,
+):
+    """Notifies AddressSanitizer before switching away from the current stack.
+
+    Compiled to 0 instructions when `not SanitizeAddress`. Pass `None` (`NULL`)
+    for `fake_stack_save` when the outgoing fiber is terminating permanently so
+    ASan destroys its fake stack without leaking.
+    """
+    comptime if SanitizeAddress:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var bot_opt: Optional[ImmOpaquePointer[ImmUntrackedOrigin]] = (
+                Optional(
+                    ImmOpaquePointer[ImmUntrackedOrigin](
+                        unsafe_from_address=Int(bottom)
+                    )
+                ) if bottom
+                != 0 else None
+            )
+            external_call["__sanitizer_start_switch_fiber", NoneType](
+                fake_stack_save,
+                bot_opt,
+                c_size_t(size),
+            )
+
+
+@inline(.always)
+def asan_finish_switch_fiber(
+    fake_stack_save: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    bottom_old: MutPointer[UInt, MutUntrackedOrigin],
+    size_old: MutPointer[UInt, MutUntrackedOrigin],
+):
+    """Notifies AddressSanitizer immediately after arriving on the target stack.
+
+    Compiled to 0 instructions when `not SanitizeAddress`. Populates
+    `(bottom_old[], size_old[])` with the previous stack's bounds so switching
+    back to the OS thread stack passes exact ASan stack extents.
+    """
+    comptime if SanitizeAddress:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            external_call["__sanitizer_finish_switch_fiber", NoneType](
+                fake_stack_save,
+                bottom_old.unsafe_bitcast[NoneType](),
+                size_old.unsafe_bitcast[c_size_t](),
+            )
 
 
 @inline(.nodebug)
@@ -101,8 +175,53 @@ def _inline_asm_naked[
 # ===-----------------------------------------------------------------------===#
 
 
+struct _EmptyFpCtrl(Defaultable, TrivialRegisterPassable):
+    def __init__(out self):
+        pass
+
+
+struct _X86FpCtrl(Defaultable, TrivialRegisterPassable):
+    var mxcsr: UInt32
+    var fcw: UInt16
+    var _pad: UInt16
+
+    def __init__(out self):
+        self.mxcsr = 0x1F80
+        self.fcw = 0x037F
+        self._pad = 0
+
+
+comptime _X86FpCtrlSlot = (
+    _X86FpCtrl if PERNO_FIBER_SAVE_FP_CTRL else _EmptyFpCtrl
+)
+
+
+struct _EmptyAsanMeta(Defaultable, TrivialRegisterPassable):
+    def __init__(out self):
+        pass
+
+
+struct _AsanFiberMeta(Defaultable, TrivialRegisterPassable):
+    """Per-context AddressSanitizer stack bounds & fake-stack save slot."""
+
+    var stack_bottom: UInt
+    var stack_size: UInt
+    var fake_stack: UInt
+    var prev_ctx: UInt
+
+    def __init__(out self):
+        self.stack_bottom = 0
+        self.stack_size = 0
+        self.fake_stack = 0
+        self.prev_ctx = 0
+
+
+comptime _AsanMetaSlot = (_AsanFiberMeta if SanitizeAddress else _EmptyAsanMeta)
+
+
 struct FiberContextX86_64(Defaultable, not Movable):
-    """SysV x86_64 ABI callee-saved context (64 bytes, align 8)."""
+    """SysV x86_64 ABI callee-saved context (64 bytes default; 72 bytes with `PERNO_FIBER_SAVE_FP_CTRL=1`).
+    """
 
     var rbx: UInt64  # 0x00
     var rbp: UInt64  # 0x08
@@ -112,6 +231,8 @@ struct FiberContextX86_64(Defaultable, not Movable):
     var r15: UInt64  # 0x28
     var rsp: UInt64  # 0x30
     var rip: UInt64  # 0x38
+    var _fp_ctrl: _X86FpCtrlSlot  # 0x40 (0 B unless PERNO_FIBER_SAVE_FP_CTRL)
+    var _asan: _AsanMetaSlot  # 0 B unless SanitizeAddress
 
     def __init__(out self):
         self.rbx = 0
@@ -122,6 +243,8 @@ struct FiberContextX86_64(Defaultable, not Movable):
         self.r15 = 0
         self.rsp = 0
         self.rip = 0
+        self._fp_ctrl = _X86FpCtrlSlot()
+        self._asan = _AsanMetaSlot()
 
 
 struct FiberContextArm64(Defaultable, not Movable):
@@ -154,6 +277,7 @@ struct FiberContextArm64(Defaultable, not Movable):
     var d13: UInt64  # 0x98
     var d14: UInt64  # 0xa0
     var d15: UInt64  # 0xa8
+    var _asan: _AsanMetaSlot  # 0 B unless SanitizeAddress
 
     def __init__(out self):
         self.x19 = 0
@@ -178,6 +302,7 @@ struct FiberContextArm64(Defaultable, not Movable):
         self.d13 = 0
         self.d14 = 0
         self.d15 = 0
+        self._asan = _AsanMetaSlot()
 
 
 comptime FiberContext = (
@@ -190,22 +315,155 @@ comptime FiberContext = (
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.always)
+def _asan_meta_ptr(
+    ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+) -> MutPointer[_AsanFiberMeta, MutUntrackedOrigin]:
+    comptime assert SanitizeAddress
+    comptime if CompilationTarget.is_x86():
+        var c = ctx.unsafe_bitcast[FiberContextX86_64]()
+        return (
+            Pointer(to=c[]._asan)
+            .unsafe_bitcast[_AsanFiberMeta]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    else:
+        var c = ctx.unsafe_bitcast[FiberContextArm64]()
+        return (
+            Pointer(to=c[]._asan)
+            .unsafe_bitcast[_AsanFiberMeta]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+
+def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
+    comptime if SanitizeAddress:
+        var meta = _asan_meta_ptr(ctx)
+        var old_bot: UInt = 0
+        var old_sz: UInt = 0
+        var fake_opt: Optional[MutOpaquePointer[MutUntrackedOrigin]] = (
+            Optional(
+                MutOpaquePointer[MutUntrackedOrigin](
+                    unsafe_from_address=Int(meta[].fake_stack)
+                )
+            ) if meta[].fake_stack
+            != 0 else None
+        )
+        asan_finish_switch_fiber(
+            fake_opt,
+            Pointer(to=old_bot).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=old_sz).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        meta[].fake_stack = 0
+        if meta[].prev_ctx != 0:
+            var prev = MutPointer[FiberContext, MutUntrackedOrigin](
+                unsafe_from_address=Int(meta[].prev_ctx)
+            )
+            var pm = _asan_meta_ptr(prev)
+            if pm[].stack_bottom == 0 and old_bot != 0:
+                pm[].stack_bottom = old_bot
+                pm[].stack_size = old_sz
+            meta[].prev_ctx = 0
+
+
+def _asan_entry_finish_trampoline(
+    ctx_raw: MutOpaquePointer[MutUntrackedOrigin],
+):
+    comptime if SanitizeAddress:
+        _asan_finish_for_ctx(ctx_raw.unsafe_bitcast[FiberContext]())
+
+
+@inline(.always)
+def _asan_start_for_switch(
+    from_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    exiting: Bool,
+):
+    comptime if SanitizeAddress:
+        var from_meta = _asan_meta_ptr(from_ctx)
+        var to_meta = _asan_meta_ptr(to_ctx)
+        to_meta[].prev_ctx = UInt(Int(from_ctx))
+        var save_opt: Optional[
+            MutOpaquePointer[MutUntrackedOrigin]
+        ] = None if exiting else Optional(
+            Pointer(to=from_meta[].fake_stack)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        asan_start_switch_fiber(
+            save_opt, to_meta[].stack_bottom, to_meta[].stack_size
+        )
+
+
+@inline(.always)
+def set_context_stack_bounds(
+    mut ctx: FiberContext, stack_bottom: UInt, stack_size: UInt
+):
+    """Records `(stack_bottom, stack_size)` for ASan fiber switching (no-op without ASan).
+    """
+    comptime if SanitizeAddress:
+        var meta = _asan_meta_ptr(
+            Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        meta[].stack_bottom = stack_bottom
+        meta[].stack_size = stack_size
+
+
 @inline(.never)
 def _mojo_fiber_trampoline():
     """Zero-spill entry trampoline matching `.s` oracle register convention.
 
-    On ARM64: `x19 = entry_fn`, `x20 = arg_ptr`, `sp % 16 == 0`.
-    On x86_64: `r12 = entry_fn`, `r13 = arg_ptr`, `rsp % 16 == 8`.
+    On ARM64: `x19 = entry_fn`, `x20 = arg_ptr`, `sp % 16 == 0`
+    (under ASan: `x21 = ctx_ptr`, `x22 = _asan_entry_finish_trampoline`).
+    On x86_64: `r12 = entry_fn`, `r13 = arg_ptr`, `rsp % 16 == 8`
+    (under ASan: `r14 = ctx_ptr`, `r15 = _asan_entry_finish_trampoline`).
     """
     comptime if CompilationTarget.is_arm():
-        _inline_asm_naked[
-            "mov x0, x20\nbr x19",
-            constraints="~{x0},~{memory}",
-        ]()
+        comptime if _USE_NAKED_SWITCH:
+            _inline_asm_naked[
+                "mov x29, #0\nmov x30, #0\nmov x0, x20\nbr x19",
+                constraints="~{x0},~{memory}",
+            ]()
+        elif SanitizeAddress:
+            _inline_asm_aligned[
+                (
+                    "stp xzr, xzr, [sp, #-16]!\n"
+                    "mov x29, sp\n"
+                    "mov x0, x21\n"
+                    "blr x22\n"
+                    "mov x0, x20\n"
+                    "blr x19\n"
+                    "brk #0x1"
+                ),
+                constraints="~{x0},~{x30},~{memory}",
+            ]()
+        else:
+            _inline_asm_aligned[
+                (
+                    "stp xzr, xzr, [sp, #-16]!\n"
+                    "mov x29, sp\n"
+                    "mov x0, x20\n"
+                    "blr x19\n"
+                    "brk #0x1"
+                ),
+                constraints="~{x0},~{x30},~{memory}",
+            ]()
     elif CompilationTarget.is_x86():
         comptime if _USE_NAKED_SWITCH:
             _inline_asm_naked[
                 "movq %r13, %rdi\njmpq *%r12",
+                constraints="~{rdi},~{memory}",
+            ]()
+        elif SanitizeAddress:
+            _inline_asm_aligned[
+                (
+                    "andq $$-16, %rsp\n"
+                    "movq %r14, %rdi\n"
+                    "callq *%r15\n"
+                    "movq %r13, %rdi\n"
+                    "callq *%r12\n"
+                    "ud2"
+                ),
                 constraints="~{rdi},~{memory}",
             ]()
         else:
@@ -262,10 +520,13 @@ def init_context(
     stack_top: UInt,
     entry_fn: FiberEntryFn,
     arg_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    stack_bottom: UInt = 0,
+    stack_size: UInt = 0,
 ):
     """Initializes `ctx` in-place to start executing `entry_fn(arg_ptr)` on `stack_top`.
 
-    Requires `stack_top % 16 == 0`.
+    Requires `stack_top % 16 == 0`. Optional `(stack_bottom, stack_size)` are
+    recorded only when `SanitizeAddress` is active (0 overhead in normal builds).
     """
     var fn_val = entry_fn
     var fn_u64 = Pointer(to=fn_val).unsafe_bitcast[UInt64]()[]
@@ -273,24 +534,61 @@ def init_context(
     var tramp_u64 = _trampoline_addr()
     var aligned_top = UInt64(stack_top & ~UInt(15))
 
+    comptime if SanitizeAddress:
+        var bot = stack_bottom
+        var sz = stack_size
+        if sz == 0 and aligned_top >= UInt64(65536):
+            bot = UInt(aligned_top) - UInt(65536)
+            sz = UInt(65536)
+        var meta = _asan_meta_ptr(
+            Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        meta[].stack_bottom = bot
+        meta[].stack_size = sz
+        meta[].fake_stack = 0
+        meta[].prev_ctx = 0
+
     comptime if CompilationTarget.is_x86():
         var c_ptr = Pointer(to=ctx).unsafe_bitcast[FiberContextX86_64]()
         c_ptr[].rbx = 0
         c_ptr[].rbp = 0
         c_ptr[].r12 = fn_u64
         c_ptr[].r13 = arg_u64
-        c_ptr[].r14 = 0
-        c_ptr[].r15 = 0
-        c_ptr[].rsp = aligned_top - UInt64(
-            8
-        )  # rsp % 16 == 8 at trampoline entry
+        comptime if SanitizeAddress:
+            var asan_fin: FiberEntryFn = _asan_entry_finish_trampoline
+            c_ptr[].r14 = UInt64(Int(Pointer(to=ctx)))
+            c_ptr[].r15 = Pointer(to=asan_fin).unsafe_bitcast[UInt64]()[]
+        else:
+            c_ptr[].r14 = 0
+            c_ptr[].r15 = 0
+        var root_rsp = aligned_top - UInt64(8)
+        if aligned_top >= UInt64(8):
+            MutPointer[UInt64, MutUntrackedOrigin](
+                unsafe_from_address=Int(root_rsp)
+            )[] = UInt64(0)
+        c_ptr[].rsp = root_rsp  # rsp % 16 == 8 at trampoline entry, (%rsp) == 0
         c_ptr[].rip = tramp_u64
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            var fp_ptr = Pointer(to=c_ptr[]._fp_ctrl).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            inlined_assembly[
+                "stmxcsr 0($0)\nfnstcw 4($0)",
+                NoneType,
+                constraints="r,~{memory}",
+                has_side_effect=True,
+            ](fp_ptr)
     else:
         var c_ptr = Pointer(to=ctx).unsafe_bitcast[FiberContextArm64]()
         c_ptr[].x19 = fn_u64
         c_ptr[].x20 = arg_u64
-        c_ptr[].x21 = 0
-        c_ptr[].x22 = 0
+        comptime if SanitizeAddress:
+            var asan_fin: FiberEntryFn = _asan_entry_finish_trampoline
+            c_ptr[].x21 = UInt64(Int(Pointer(to=ctx)))
+            c_ptr[].x22 = Pointer(to=asan_fin).unsafe_bitcast[UInt64]()[]
+        else:
+            c_ptr[].x21 = 0
+            c_ptr[].x22 = 0
         c_ptr[].x23 = 0
         c_ptr[].x24 = 0
         c_ptr[].x25 = 0
@@ -299,8 +597,25 @@ def init_context(
         c_ptr[].x28 = 0
         c_ptr[].fp = 0
         c_ptr[].lr = tramp_u64
-        c_ptr[].sp = aligned_top  # sp % 16 == 0
-        c_ptr[]._pad = 0
+        if aligned_top >= UInt64(16):
+            var root_sp = aligned_top - UInt64(16)
+            var sentinel = MutPointer[UInt64, MutUntrackedOrigin](
+                unsafe_from_address=Int(root_sp)
+            )
+            sentinel[unsafe_offset=0] = 0
+            sentinel[unsafe_offset=1] = 0
+            c_ptr[].sp = root_sp  # sp % 16 == 0, [sp] == (0, 0) frame sentinel
+        else:
+            c_ptr[].sp = aligned_top
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            c_ptr[]._pad = inlined_assembly[
+                "mrs $0, fpcr",
+                UInt64,
+                constraints="=r",
+                has_side_effect=True,
+            ]()
+        else:
+            c_ptr[]._pad = 0
         c_ptr[].d8 = 0
         c_ptr[].d9 = 0
         c_ptr[].d10 = 0
@@ -326,124 +641,258 @@ def _switch_context_impl(
                 # Zero-prologue AAPCS64 call boundary: x0=from_ctx, x1=to_ctx,
                 # x30=caller return PC. Ending with direct `ret` uses the CPU
                 # Return Address Stack instead of mispredicting `br x9`.
-                _inline_asm_naked[
-                    (
-                        "stp x19, x20, [x0, #0]\n"
-                        "stp x21, x22, [x0, #16]\n"
-                        "stp x23, x24, [x0, #32]\n"
-                        "stp x25, x26, [x0, #48]\n"
-                        "stp x27, x28, [x0, #64]\n"
-                        "stp x29, x30, [x0, #80]\n"
-                        "mov x9, sp\n"
-                        "str x9, [x0, #96]\n"
-                        "stp d8, d9, [x0, #112]\n"
-                        "stp d10, d11, [x0, #128]\n"
-                        "stp d12, d13, [x0, #144]\n"
-                        "stp d14, d15, [x0, #160]\n"
-                        "ldp x19, x20, [x1, #0]\n"
-                        "ldp x21, x22, [x1, #16]\n"
-                        "ldp x23, x24, [x1, #32]\n"
-                        "ldp x25, x26, [x1, #48]\n"
-                        "ldp x27, x28, [x1, #64]\n"
-                        "ldp x29, x30, [x1, #80]\n"
-                        "ldr x9, [x1, #96]\n"
-                        "mov sp, x9\n"
-                        "ldp d8, d9, [x1, #112]\n"
-                        "ldp d10, d11, [x1, #128]\n"
-                        "ldp d12, d13, [x1, #144]\n"
-                        "ldp d14, d15, [x1, #160]\n"
-                        "ret\n"
-                    ),
-                    constraints="{x0},{x1},~{x9},~{memory}",
-                ](from_ctx, to_ctx)
+                comptime if PERNO_FIBER_SAVE_FP_CTRL:
+                    _inline_asm_naked[
+                        (
+                            "stp x19, x20, [x0, #0]\n"
+                            "stp x21, x22, [x0, #16]\n"
+                            "stp x23, x24, [x0, #32]\n"
+                            "stp x25, x26, [x0, #48]\n"
+                            "stp x27, x28, [x0, #64]\n"
+                            "stp x29, x30, [x0, #80]\n"
+                            "mov x9, sp\n"
+                            "str x9, [x0, #96]\n"
+                            "mrs x9, fpcr\n"
+                            "str x9, [x0, #104]\n"
+                            "stp d8, d9, [x0, #112]\n"
+                            "stp d10, d11, [x0, #128]\n"
+                            "stp d12, d13, [x0, #144]\n"
+                            "stp d14, d15, [x0, #160]\n"
+                            "ldp x19, x20, [x1, #0]\n"
+                            "ldp x21, x22, [x1, #16]\n"
+                            "ldp x23, x24, [x1, #32]\n"
+                            "ldp x25, x26, [x1, #48]\n"
+                            "ldp x27, x28, [x1, #64]\n"
+                            "ldp x29, x30, [x1, #80]\n"
+                            "ldr x9, [x1, #96]\n"
+                            "mov sp, x9\n"
+                            "ldr x9, [x1, #104]\n"
+                            "msr fpcr, x9\n"
+                            "ldp d8, d9, [x1, #112]\n"
+                            "ldp d10, d11, [x1, #128]\n"
+                            "ldp d12, d13, [x1, #144]\n"
+                            "ldp d14, d15, [x1, #160]\n"
+                            "ret\n"
+                        ),
+                        constraints="{x0},{x1},~{x9},~{memory}",
+                    ](from_ctx, to_ctx)
+                else:
+                    _inline_asm_naked[
+                        (
+                            "stp x19, x20, [x0, #0]\n"
+                            "stp x21, x22, [x0, #16]\n"
+                            "stp x23, x24, [x0, #32]\n"
+                            "stp x25, x26, [x0, #48]\n"
+                            "stp x27, x28, [x0, #64]\n"
+                            "stp x29, x30, [x0, #80]\n"
+                            "mov x9, sp\n"
+                            "str x9, [x0, #96]\n"
+                            "stp d8, d9, [x0, #112]\n"
+                            "stp d10, d11, [x0, #128]\n"
+                            "stp d12, d13, [x0, #144]\n"
+                            "stp d14, d15, [x0, #160]\n"
+                            "ldp x19, x20, [x1, #0]\n"
+                            "ldp x21, x22, [x1, #16]\n"
+                            "ldp x23, x24, [x1, #32]\n"
+                            "ldp x25, x26, [x1, #48]\n"
+                            "ldp x27, x28, [x1, #64]\n"
+                            "ldp x29, x30, [x1, #80]\n"
+                            "ldr x9, [x1, #96]\n"
+                            "mov sp, x9\n"
+                            "ldp d8, d9, [x1, #112]\n"
+                            "ldp d10, d11, [x1, #128]\n"
+                            "ldp d12, d13, [x1, #144]\n"
+                            "ldp d14, d15, [x1, #160]\n"
+                            "ret\n"
+                        ),
+                        constraints="{x0},{x1},~{x9},~{memory}",
+                    ](from_ctx, to_ctx)
             else:
-                _inline_asm_aligned[
-                    (
-                        "stp x19, x20, [x0, #0]\n"
-                        "stp x21, x22, [x0, #16]\n"
-                        "stp x23, x24, [x0, #32]\n"
-                        "stp x25, x26, [x0, #48]\n"
-                        "stp x27, x28, [x0, #64]\n"
-                        "adr x9, 1f\n"
-                        "stp x29, x9, [x0, #80]\n"
-                        "mov x9, sp\n"
-                        "str x9, [x0, #96]\n"
-                        "stp d8, d9, [x0, #112]\n"
-                        "stp d10, d11, [x0, #128]\n"
-                        "stp d12, d13, [x0, #144]\n"
-                        "stp d14, d15, [x0, #160]\n"
-                        "ldp x19, x20, [x1, #0]\n"
-                        "ldp x21, x22, [x1, #16]\n"
-                        "ldp x23, x24, [x1, #32]\n"
-                        "ldp x25, x26, [x1, #48]\n"
-                        "ldp x27, x28, [x1, #64]\n"
-                        "ldp x29, x9, [x1, #80]\n"
-                        "ldr x10, [x1, #96]\n"
-                        "mov sp, x10\n"
-                        "ldp d8, d9, [x1, #112]\n"
-                        "ldp d10, d11, [x1, #128]\n"
-                        "ldp d12, d13, [x1, #144]\n"
-                        "ldp d14, d15, [x1, #160]\n"
-                        "br x9\n"
-                        "1:\n"
-                    ),
-                    constraints="{x0},{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{nzcv},~{memory}",
-                ](from_ctx, to_ctx)
+                comptime if PERNO_FIBER_SAVE_FP_CTRL:
+                    _inline_asm_aligned[
+                        (
+                            "stp x19, x20, [x0, #0]\n"
+                            "stp x21, x22, [x0, #16]\n"
+                            "stp x23, x24, [x0, #32]\n"
+                            "stp x25, x26, [x0, #48]\n"
+                            "stp x27, x28, [x0, #64]\n"
+                            "adr x9, 1f\n"
+                            "stp x29, x9, [x0, #80]\n"
+                            "mov x9, sp\n"
+                            "str x9, [x0, #96]\n"
+                            "mrs x9, fpcr\n"
+                            "str x9, [x0, #104]\n"
+                            "stp d8, d9, [x0, #112]\n"
+                            "stp d10, d11, [x0, #128]\n"
+                            "stp d12, d13, [x0, #144]\n"
+                            "stp d14, d15, [x0, #160]\n"
+                            "ldp x19, x20, [x1, #0]\n"
+                            "ldp x21, x22, [x1, #16]\n"
+                            "ldp x23, x24, [x1, #32]\n"
+                            "ldp x25, x26, [x1, #48]\n"
+                            "ldp x27, x28, [x1, #64]\n"
+                            "ldp x29, x9, [x1, #80]\n"
+                            "ldr x10, [x1, #96]\n"
+                            "mov sp, x10\n"
+                            "ldr x10, [x1, #104]\n"
+                            "msr fpcr, x10\n"
+                            "ldp d8, d9, [x1, #112]\n"
+                            "ldp d10, d11, [x1, #128]\n"
+                            "ldp d12, d13, [x1, #144]\n"
+                            "ldp d14, d15, [x1, #160]\n"
+                            "br x9\n"
+                            "1:\n"
+                        ),
+                        constraints="{x0},{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{nzcv},~{memory}",
+                    ](from_ctx, to_ctx)
+                else:
+                    _inline_asm_aligned[
+                        (
+                            "stp x19, x20, [x0, #0]\n"
+                            "stp x21, x22, [x0, #16]\n"
+                            "stp x23, x24, [x0, #32]\n"
+                            "stp x25, x26, [x0, #48]\n"
+                            "stp x27, x28, [x0, #64]\n"
+                            "adr x9, 1f\n"
+                            "stp x29, x9, [x0, #80]\n"
+                            "mov x9, sp\n"
+                            "str x9, [x0, #96]\n"
+                            "stp d8, d9, [x0, #112]\n"
+                            "stp d10, d11, [x0, #128]\n"
+                            "stp d12, d13, [x0, #144]\n"
+                            "stp d14, d15, [x0, #160]\n"
+                            "ldp x19, x20, [x1, #0]\n"
+                            "ldp x21, x22, [x1, #16]\n"
+                            "ldp x23, x24, [x1, #32]\n"
+                            "ldp x25, x26, [x1, #48]\n"
+                            "ldp x27, x28, [x1, #64]\n"
+                            "ldp x29, x9, [x1, #80]\n"
+                            "ldr x10, [x1, #96]\n"
+                            "mov sp, x10\n"
+                            "ldp d8, d9, [x1, #112]\n"
+                            "ldp d10, d11, [x1, #128]\n"
+                            "ldp d12, d13, [x1, #144]\n"
+                            "ldp d14, d15, [x1, #160]\n"
+                            "br x9\n"
+                            "1:\n"
+                        ),
+                        constraints="{x0},{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{nzcv},~{memory}",
+                    ](from_ctx, to_ctx)
         elif CompilationTarget.is_x86():
             comptime if _USE_NAKED_SWITCH:
                 # Zero-prologue SysV x86_64 call boundary: rdi=from_ctx,
                 # rsi=to_ctx, (%rsp)=caller return RIP, %rsp+8=caller 16B stack.
                 # Restoring with `pushq 0x38(%rsi); retq` uses the hardware RSB
                 # instead of mispredicting indirect `jmpq *%rax`.
-                _inline_asm_naked[
-                    (
-                        "movq %rbx, 0x00(%rdi)\n"
-                        "movq %rbp, 0x08(%rdi)\n"
-                        "movq %r12, 0x10(%rdi)\n"
-                        "movq %r13, 0x18(%rdi)\n"
-                        "movq %r14, 0x20(%rdi)\n"
-                        "movq %r15, 0x28(%rdi)\n"
-                        "leaq 8(%rsp), %rax\n"
-                        "movq %rax, 0x30(%rdi)\n"
-                        "movq (%rsp), %rax\n"
-                        "movq %rax, 0x38(%rdi)\n"
-                        "movq 0x00(%rsi), %rbx\n"
-                        "movq 0x08(%rsi), %rbp\n"
-                        "movq 0x10(%rsi), %r12\n"
-                        "movq 0x18(%rsi), %r13\n"
-                        "movq 0x20(%rsi), %r14\n"
-                        "movq 0x28(%rsi), %r15\n"
-                        "movq 0x30(%rsi), %rsp\n"
-                        "pushq 0x38(%rsi)\n"
-                        "retq\n"
-                    ),
-                    constraints="{rdi},{rsi},~{rax},~{memory}",
-                ](from_ctx, to_ctx)
+                comptime if PERNO_FIBER_SAVE_FP_CTRL:
+                    _inline_asm_naked[
+                        (
+                            "movq %rbx, 0x00(%rdi)\n"
+                            "movq %rbp, 0x08(%rdi)\n"
+                            "movq %r12, 0x10(%rdi)\n"
+                            "movq %r13, 0x18(%rdi)\n"
+                            "movq %r14, 0x20(%rdi)\n"
+                            "movq %r15, 0x28(%rdi)\n"
+                            "leaq 8(%rsp), %rax\n"
+                            "movq %rax, 0x30(%rdi)\n"
+                            "movq (%rsp), %rax\n"
+                            "movq %rax, 0x38(%rdi)\n"
+                            "stmxcsr 0x40(%rdi)\n"
+                            "fnstcw 0x44(%rdi)\n"
+                            "movq 0x00(%rsi), %rbx\n"
+                            "movq 0x08(%rsi), %rbp\n"
+                            "movq 0x10(%rsi), %r12\n"
+                            "movq 0x18(%rsi), %r13\n"
+                            "movq 0x20(%rsi), %r14\n"
+                            "movq 0x28(%rsi), %r15\n"
+                            "ldmxcsr 0x40(%rsi)\n"
+                            "fldcw 0x44(%rsi)\n"
+                            "movq 0x30(%rsi), %rsp\n"
+                            "pushq 0x38(%rsi)\n"
+                            "retq\n"
+                        ),
+                        constraints="{rdi},{rsi},~{rax},~{memory}",
+                    ](from_ctx, to_ctx)
+                else:
+                    _inline_asm_naked[
+                        (
+                            "movq %rbx, 0x00(%rdi)\n"
+                            "movq %rbp, 0x08(%rdi)\n"
+                            "movq %r12, 0x10(%rdi)\n"
+                            "movq %r13, 0x18(%rdi)\n"
+                            "movq %r14, 0x20(%rdi)\n"
+                            "movq %r15, 0x28(%rdi)\n"
+                            "leaq 8(%rsp), %rax\n"
+                            "movq %rax, 0x30(%rdi)\n"
+                            "movq (%rsp), %rax\n"
+                            "movq %rax, 0x38(%rdi)\n"
+                            "movq 0x00(%rsi), %rbx\n"
+                            "movq 0x08(%rsi), %rbp\n"
+                            "movq 0x10(%rsi), %r12\n"
+                            "movq 0x18(%rsi), %r13\n"
+                            "movq 0x20(%rsi), %r14\n"
+                            "movq 0x28(%rsi), %r15\n"
+                            "movq 0x30(%rsi), %rsp\n"
+                            "pushq 0x38(%rsi)\n"
+                            "retq\n"
+                        ),
+                        constraints="{rdi},{rsi},~{rax},~{memory}",
+                    ](from_ctx, to_ctx)
             else:
-                _inline_asm_aligned[
-                    (
-                        "movq %rbx, 0x00(%rdi)\n"
-                        "movq %rbp, 0x08(%rdi)\n"
-                        "movq %r12, 0x10(%rdi)\n"
-                        "movq %r13, 0x18(%rdi)\n"
-                        "movq %r14, 0x20(%rdi)\n"
-                        "movq %r15, 0x28(%rdi)\n"
-                        "movq %rsp, 0x30(%rdi)\n"
-                        "leaq 1f(%rip), %rax\n"
-                        "movq %rax, 0x38(%rdi)\n"
-                        "movq 0x00(%rsi), %rbx\n"
-                        "movq 0x08(%rsi), %rbp\n"
-                        "movq 0x10(%rsi), %r12\n"
-                        "movq 0x18(%rsi), %r13\n"
-                        "movq 0x20(%rsi), %r14\n"
-                        "movq 0x28(%rsi), %r15\n"
-                        "movq 0x30(%rsi), %rsp\n"
-                        "movq 0x38(%rsi), %rax\n"
-                        "jmpq *%rax\n"
-                        "1:\n"
-                    ),
-                    constraints="{rdi},{rsi},~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",
-                ](from_ctx, to_ctx)
+                comptime if PERNO_FIBER_SAVE_FP_CTRL:
+                    _inline_asm_aligned[
+                        (
+                            "movq %rbx, 0x00(%rdi)\n"
+                            "movq %rbp, 0x08(%rdi)\n"
+                            "movq %r12, 0x10(%rdi)\n"
+                            "movq %r13, 0x18(%rdi)\n"
+                            "movq %r14, 0x20(%rdi)\n"
+                            "movq %r15, 0x28(%rdi)\n"
+                            "movq %rsp, 0x30(%rdi)\n"
+                            "leaq 1f(%rip), %rax\n"
+                            "movq %rax, 0x38(%rdi)\n"
+                            "stmxcsr 0x40(%rdi)\n"
+                            "fnstcw 0x44(%rdi)\n"
+                            "movq 0x00(%rsi), %rbx\n"
+                            "movq 0x08(%rsi), %rbp\n"
+                            "movq 0x10(%rsi), %r12\n"
+                            "movq 0x18(%rsi), %r13\n"
+                            "movq 0x20(%rsi), %r14\n"
+                            "movq 0x28(%rsi), %r15\n"
+                            "ldmxcsr 0x40(%rsi)\n"
+                            "fldcw 0x44(%rsi)\n"
+                            "movq 0x30(%rsi), %rsp\n"
+                            "movq 0x38(%rsi), %rax\n"
+                            "jmpq *%rax\n"
+                            "1:\n"
+                        ),
+                        constraints="{rdi},{rsi},~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",
+                    ](from_ctx, to_ctx)
+                else:
+                    _inline_asm_aligned[
+                        (
+                            "movq %rbx, 0x00(%rdi)\n"
+                            "movq %rbp, 0x08(%rdi)\n"
+                            "movq %r12, 0x10(%rdi)\n"
+                            "movq %r13, 0x18(%rdi)\n"
+                            "movq %r14, 0x20(%rdi)\n"
+                            "movq %r15, 0x28(%rdi)\n"
+                            "movq %rsp, 0x30(%rdi)\n"
+                            "leaq 1f(%rip), %rax\n"
+                            "movq %rax, 0x38(%rdi)\n"
+                            "movq 0x00(%rsi), %rbx\n"
+                            "movq 0x08(%rsi), %rbp\n"
+                            "movq 0x10(%rsi), %r12\n"
+                            "movq 0x18(%rsi), %r13\n"
+                            "movq 0x20(%rsi), %r14\n"
+                            "movq 0x28(%rsi), %r15\n"
+                            "movq 0x30(%rsi), %rsp\n"
+                            "movq 0x38(%rsi), %rax\n"
+                            "jmpq *%rax\n"
+                            "1:\n"
+                        ),
+                        constraints="{rdi},{rsi},~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",
+                    ](from_ctx, to_ctx)
 
 
 @inline(.never)
@@ -453,53 +902,108 @@ def _enter_new_fiber_impl(
     entry_fn: UInt64,
     arg_u64: UInt64,
 ):
-    """Zero-RAS-drift first-entry switch: saves `caller_ctx`, swaps `sp`, and
-    jumps directly to `entry_fn(arg_u64)` via `br`/`jmpq` so the caller return
-    PC remains matched on the hardware RAS/RSB when the fiber exits via
+    """Zero-RAS-drift first-entry switch: saves `caller_ctx`, swaps `sp`, zeroes
+    the root frame/return sentinel for clean debugger unwinding, and jumps
+    directly to `entry_fn(arg_u64)` via `br`/`jmpq` so the caller return PC
+    remains matched on the hardware RAS/RSB when the fiber exits via
     `_restore_context_impl`.
     """
     comptime if CompilationTarget.is_arm():
-        _inline_asm_naked[
-            (
-                "stp x19, x20, [x0, #0]\n"
-                "stp x21, x22, [x0, #16]\n"
-                "stp x23, x24, [x0, #32]\n"
-                "stp x25, x26, [x0, #48]\n"
-                "stp x27, x28, [x0, #64]\n"
-                "stp x29, x30, [x0, #80]\n"
-                "mov x9, sp\n"
-                "str x9, [x0, #96]\n"
-                "stp d8, d9, [x0, #112]\n"
-                "stp d10, d11, [x0, #128]\n"
-                "stp d12, d13, [x0, #144]\n"
-                "stp d14, d15, [x0, #160]\n"
-                "mov sp, x1\n"
-                "mov x29, #0\n"
-                "mov x0, x3\n"
-                "br x2\n"
-            ),
-            constraints="{x0},{x1},{x2},{x3},~{x9},~{memory}",
-        ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            _inline_asm_naked[
+                (
+                    "stp x19, x20, [x0, #0]\n"
+                    "stp x21, x22, [x0, #16]\n"
+                    "stp x23, x24, [x0, #32]\n"
+                    "stp x25, x26, [x0, #48]\n"
+                    "stp x27, x28, [x0, #64]\n"
+                    "stp x29, x30, [x0, #80]\n"
+                    "mov x9, sp\n"
+                    "str x9, [x0, #96]\n"
+                    "mrs x9, fpcr\n"
+                    "str x9, [x0, #104]\n"
+                    "stp d8, d9, [x0, #112]\n"
+                    "stp d10, d11, [x0, #128]\n"
+                    "stp d12, d13, [x0, #144]\n"
+                    "stp d14, d15, [x0, #160]\n"
+                    "stp xzr, xzr, [x1, #-16]!\n"
+                    "mov sp, x1\n"
+                    "mov x29, #0\n"
+                    "mov x30, #0\n"
+                    "mov x0, x3\n"
+                    "br x2\n"
+                ),
+                constraints="{x0},{x1},{x2},{x3},~{x9},~{memory}",
+            ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+        else:
+            _inline_asm_naked[
+                (
+                    "stp x19, x20, [x0, #0]\n"
+                    "stp x21, x22, [x0, #16]\n"
+                    "stp x23, x24, [x0, #32]\n"
+                    "stp x25, x26, [x0, #48]\n"
+                    "stp x27, x28, [x0, #64]\n"
+                    "stp x29, x30, [x0, #80]\n"
+                    "mov x9, sp\n"
+                    "str x9, [x0, #96]\n"
+                    "stp d8, d9, [x0, #112]\n"
+                    "stp d10, d11, [x0, #128]\n"
+                    "stp d12, d13, [x0, #144]\n"
+                    "stp d14, d15, [x0, #160]\n"
+                    "stp xzr, xzr, [x1, #-16]!\n"
+                    "mov sp, x1\n"
+                    "mov x29, #0\n"
+                    "mov x30, #0\n"
+                    "mov x0, x3\n"
+                    "br x2\n"
+                ),
+                constraints="{x0},{x1},{x2},{x3},~{x9},~{memory}",
+            ](caller_ctx, fiber_sp, entry_fn, arg_u64)
     elif CompilationTarget.is_x86():
-        _inline_asm_naked[
-            (
-                "movq %rbx, 0x00(%rdi)\n"
-                "movq %rbp, 0x08(%rdi)\n"
-                "movq %r12, 0x10(%rdi)\n"
-                "movq %r13, 0x18(%rdi)\n"
-                "movq %r14, 0x20(%rdi)\n"
-                "movq %r15, 0x28(%rdi)\n"
-                "leaq 8(%rsp), %rax\n"
-                "movq %rax, 0x30(%rdi)\n"
-                "movq (%rsp), %rax\n"
-                "movq %rax, 0x38(%rdi)\n"
-                "leaq -8(%rsi), %rsp\n"
-                "xorl %ebp, %ebp\n"
-                "movq %rcx, %rdi\n"
-                "jmpq *%rdx\n"
-            ),
-            constraints="{rdi},{rsi},{rdx},{rcx},~{rax},~{memory}",
-        ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            _inline_asm_naked[
+                (
+                    "movq %rbx, 0x00(%rdi)\n"
+                    "movq %rbp, 0x08(%rdi)\n"
+                    "movq %r12, 0x10(%rdi)\n"
+                    "movq %r13, 0x18(%rdi)\n"
+                    "movq %r14, 0x20(%rdi)\n"
+                    "movq %r15, 0x28(%rdi)\n"
+                    "leaq 8(%rsp), %rax\n"
+                    "movq %rax, 0x30(%rdi)\n"
+                    "movq (%rsp), %rax\n"
+                    "movq %rax, 0x38(%rdi)\n"
+                    "stmxcsr 0x40(%rdi)\n"
+                    "fnstcw 0x44(%rdi)\n"
+                    "movq $$0, -8(%rsi)\n"
+                    "leaq -8(%rsi), %rsp\n"
+                    "xorl %ebp, %ebp\n"
+                    "movq %rcx, %rdi\n"
+                    "jmpq *%rdx\n"
+                ),
+                constraints="{rdi},{rsi},{rdx},{rcx},~{rax},~{memory}",
+            ](caller_ctx, fiber_sp, entry_fn, arg_u64)
+        else:
+            _inline_asm_naked[
+                (
+                    "movq %rbx, 0x00(%rdi)\n"
+                    "movq %rbp, 0x08(%rdi)\n"
+                    "movq %r12, 0x10(%rdi)\n"
+                    "movq %r13, 0x18(%rdi)\n"
+                    "movq %r14, 0x20(%rdi)\n"
+                    "movq %r15, 0x28(%rdi)\n"
+                    "leaq 8(%rsp), %rax\n"
+                    "movq %rax, 0x30(%rdi)\n"
+                    "movq (%rsp), %rax\n"
+                    "movq %rax, 0x38(%rdi)\n"
+                    "movq $$0, -8(%rsi)\n"
+                    "leaq -8(%rsi), %rsp\n"
+                    "xorl %ebp, %ebp\n"
+                    "movq %rcx, %rdi\n"
+                    "jmpq *%rdx\n"
+                ),
+                constraints="{rdi},{rsi},{rdx},{rcx},~{rax},~{memory}",
+            ](caller_ctx, fiber_sp, entry_fn, arg_u64)
 
 
 @inline(.never)
@@ -510,39 +1014,79 @@ def _restore_context_impl(
     and returns via RAS/RSB-predicted `ret`/`retq`.
     """
     comptime if CompilationTarget.is_arm():
-        _inline_asm_naked[
-            (
-                "ldp x19, x20, [x0, #0]\n"
-                "ldp x21, x22, [x0, #16]\n"
-                "ldp x23, x24, [x0, #32]\n"
-                "ldp x25, x26, [x0, #48]\n"
-                "ldp x27, x28, [x0, #64]\n"
-                "ldp x29, x30, [x0, #80]\n"
-                "ldr x9, [x0, #96]\n"
-                "mov sp, x9\n"
-                "ldp d8, d9, [x0, #112]\n"
-                "ldp d10, d11, [x0, #128]\n"
-                "ldp d12, d13, [x0, #144]\n"
-                "ldp d14, d15, [x0, #160]\n"
-                "ret\n"
-            ),
-            constraints="{x0},~{x9},~{memory}",
-        ](to_ctx)
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            _inline_asm_naked[
+                (
+                    "ldp x19, x20, [x0, #0]\n"
+                    "ldp x21, x22, [x0, #16]\n"
+                    "ldp x23, x24, [x0, #32]\n"
+                    "ldp x25, x26, [x0, #48]\n"
+                    "ldp x27, x28, [x0, #64]\n"
+                    "ldp x29, x30, [x0, #80]\n"
+                    "ldr x9, [x0, #96]\n"
+                    "mov sp, x9\n"
+                    "ldr x9, [x0, #104]\n"
+                    "msr fpcr, x9\n"
+                    "ldp d8, d9, [x0, #112]\n"
+                    "ldp d10, d11, [x0, #128]\n"
+                    "ldp d12, d13, [x0, #144]\n"
+                    "ldp d14, d15, [x0, #160]\n"
+                    "ret\n"
+                ),
+                constraints="{x0},~{x9},~{memory}",
+            ](to_ctx)
+        else:
+            _inline_asm_naked[
+                (
+                    "ldp x19, x20, [x0, #0]\n"
+                    "ldp x21, x22, [x0, #16]\n"
+                    "ldp x23, x24, [x0, #32]\n"
+                    "ldp x25, x26, [x0, #48]\n"
+                    "ldp x27, x28, [x0, #64]\n"
+                    "ldp x29, x30, [x0, #80]\n"
+                    "ldr x9, [x0, #96]\n"
+                    "mov sp, x9\n"
+                    "ldp d8, d9, [x0, #112]\n"
+                    "ldp d10, d11, [x0, #128]\n"
+                    "ldp d12, d13, [x0, #144]\n"
+                    "ldp d14, d15, [x0, #160]\n"
+                    "ret\n"
+                ),
+                constraints="{x0},~{x9},~{memory}",
+            ](to_ctx)
     elif CompilationTarget.is_x86():
-        _inline_asm_naked[
-            (
-                "movq 0x00(%rdi), %rbx\n"
-                "movq 0x08(%rdi), %rbp\n"
-                "movq 0x10(%rdi), %r12\n"
-                "movq 0x18(%rdi), %r13\n"
-                "movq 0x20(%rdi), %r14\n"
-                "movq 0x28(%rdi), %r15\n"
-                "movq 0x30(%rdi), %rsp\n"
-                "pushq 0x38(%rdi)\n"
-                "retq\n"
-            ),
-            constraints="{rdi},~{memory}",
-        ](to_ctx)
+        comptime if PERNO_FIBER_SAVE_FP_CTRL:
+            _inline_asm_naked[
+                (
+                    "movq 0x00(%rdi), %rbx\n"
+                    "movq 0x08(%rdi), %rbp\n"
+                    "movq 0x10(%rdi), %r12\n"
+                    "movq 0x18(%rdi), %r13\n"
+                    "movq 0x20(%rdi), %r14\n"
+                    "movq 0x28(%rdi), %r15\n"
+                    "ldmxcsr 0x40(%rdi)\n"
+                    "fldcw 0x44(%rdi)\n"
+                    "movq 0x30(%rdi), %rsp\n"
+                    "pushq 0x38(%rdi)\n"
+                    "retq\n"
+                ),
+                constraints="{rdi},~{memory}",
+            ](to_ctx)
+        else:
+            _inline_asm_naked[
+                (
+                    "movq 0x00(%rdi), %rbx\n"
+                    "movq 0x08(%rdi), %rbp\n"
+                    "movq 0x10(%rdi), %r12\n"
+                    "movq 0x18(%rdi), %r13\n"
+                    "movq 0x20(%rdi), %r14\n"
+                    "movq 0x28(%rdi), %r15\n"
+                    "movq 0x30(%rdi), %rsp\n"
+                    "pushq 0x38(%rdi)\n"
+                    "retq\n"
+                ),
+                constraints="{rdi},~{memory}",
+            ](to_ctx)
 
 
 @inline(.always)
@@ -576,7 +1120,32 @@ def switch_context(
     """Switches execution from `from_ctx` to `to_ctx`."""
     var f_raw = from_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
     var t_raw = to_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
-    _switch_context_impl(f_raw, t_raw)
+    comptime if SanitizeAddress:
+        _asan_start_for_switch(f_raw, t_raw, exiting=False)
+        _switch_context_impl(f_raw, t_raw)
+        _asan_finish_for_ctx(f_raw)
+    else:
+        _switch_context_impl(f_raw, t_raw)
+
+
+@inline(.always)
+def exit_fiber_context(
+    from_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+):
+    """Final one-way switch out of a completed fiber back to `to_ctx`.
+
+    Uses zero-save `restore_context` on the default `-O1`+ path, and passes
+    `NULL` to `__sanitizer_start_switch_fiber` under `SanitizeAddress` so ASan
+    destroys the exiting fiber's fake stack cleanly.
+    """
+    comptime if USE_DIRECT_FIBER_ENTRY:
+        restore_context(to_ctx)
+    elif SanitizeAddress:
+        _asan_start_for_switch(from_ctx, to_ctx, exiting=True)
+        _switch_context_impl(from_ctx, to_ctx)
+    else:
+        _switch_context_impl(from_ctx, to_ctx)
 
 
 @inline(.always)
@@ -587,13 +1156,18 @@ def switch_context(mut from_ctx: FiberContext, mut to_ctx: FiberContext):
 
 def verify_fiber_context_abi():
     """Compile-time assertions verifying `FiberContext` ABI layouts."""
-    comptime assert size_of[FiberContextX86_64]() == 64
+    comptime asan_extra = size_of[_AsanMetaSlot]()
+    comptime expected_x86_size = (
+        (72 if PERNO_FIBER_SAVE_FP_CTRL else 64) + asan_extra
+    )
+    comptime expected_arm_size = 176 + asan_extra
+    comptime assert size_of[FiberContextX86_64]() == expected_x86_size
     comptime assert align_of[FiberContextX86_64]() == 8
-    comptime assert size_of[FiberContextArm64]() == 176
+    comptime assert size_of[FiberContextArm64]() == expected_arm_size
     comptime assert align_of[FiberContextArm64]() == 8
     comptime if CompilationTarget.is_x86():
-        comptime assert size_of[FiberContext]() == 64
+        comptime assert size_of[FiberContext]() == expected_x86_size
         comptime assert align_of[FiberContext]() == 8
     else:
-        comptime assert size_of[FiberContext]() == 176
+        comptime assert size_of[FiberContext]() == expected_arm_size
         comptime assert align_of[FiberContext]() == 8

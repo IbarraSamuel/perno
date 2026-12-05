@@ -373,74 +373,91 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
         rx_ptr[unsafe_offset=i] = 0
 
     var lfd_i32 = Int32(lfd)
+    var lfd_closed = False
 
     def _app(
         mut io: FiberIo[KqueueProactor],
-    ) raises IoError {imm lfd_i32, imm port, imm tx_ptr, imm rx_ptr, imm total}:
-        var grp = IoGroup[FiberIo[KqueueProactor]]()
+    ) raises IoError {
+        imm lfd_i32,
+        mut lfd_closed,
+        imm port,
+        imm tx_ptr,
+        imm rx_ptr,
+        imm total,
+    }:
+        try:
+            var grp = IoGroup[FiberIo[KqueueProactor]]()
 
-        def _writer(
-            mut wio: FiberIo[KqueueProactor],
-        ) raises IoError {imm port, imm tx_ptr, imm total}:
-            var cfd = Int32(sys_socket(AF_INET, SOCK_STREAM, 0))
-            _ = set_nonblocking(c_int(cfd))
-            _ = set_nosigpipe(c_int(cfd), True)
-            var sndbuf = c_int(8192)
-            _ = setsockopt(
-                c_int(cfd),
-                SOL_SOCKET,
-                _SO_SNDBUF,
-                Pointer(to=sndbuf).unsafe_bitcast[NoneType](),
-                c_uint(size_of[c_int]()),
-            )
-            var peer = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
-            wio.io_connect(
-                cfd,
-                Pointer(to=peer)
-                .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
-                UInt32(size_of[sockaddr_in]()),
-            )
-            _ = peer
-            var sent = 0
-            while sent < total:
-                var n = wio.io_send(
-                    cfd,
-                    tx_ptr.unsafe_offset(sent).unsafe_mut_cast[False](),
-                    total - sent,
+            def _writer(
+                mut wio: FiberIo[KqueueProactor],
+            ) raises IoError {imm port, imm tx_ptr, imm total}:
+                var cfd = Int32(sys_socket(AF_INET, SOCK_STREAM, 0))
+                _ = set_nonblocking(c_int(cfd))
+                _ = set_nosigpipe(c_int(cfd), True)
+                var sndbuf = c_int(8192)
+                _ = setsockopt(
+                    c_int(cfd),
+                    SOL_SOCKET,
+                    _SO_SNDBUF,
+                    Pointer(to=sndbuf).unsafe_bitcast[NoneType](),
+                    c_uint(size_of[c_int]()),
                 )
-                if n <= 0:
+                var peer = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+                wio.io_connect(
+                    cfd,
+                    Pointer(to=peer)
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                    UInt32(size_of[sockaddr_in]()),
+                )
+                _ = peer
+                var sent = 0
+                while sent < total:
+                    var n = wio.io_send(
+                        cfd,
+                        tx_ptr.unsafe_offset(sent).unsafe_mut_cast[False](),
+                        total - sent,
+                    )
+                    if n <= 0:
+                        raise IoError.IO
+                    sent += n
+                wio.io_close(cfd)
+
+            def _reader(
+                mut rio: FiberIo[KqueueProactor],
+            ) raises IoError {imm lfd_i32, imm rx_ptr, imm total}:
+                var afd = rio.io_accept(lfd_i32)
+                _ = set_nonblocking(c_int(afd))
+                var rcvbuf = c_int(8192)
+                _ = setsockopt(
+                    c_int(afd),
+                    SOL_SOCKET,
+                    _SO_RCVBUF,
+                    Pointer(to=rcvbuf).unsafe_bitcast[NoneType](),
+                    c_uint(size_of[c_int]()),
+                )
+                rio.io_sleep_ns(UInt64(2_000_000))
+                var got = 0
+                while got < total:
+                    var n = rio.io_recv(
+                        afd, rx_ptr.unsafe_offset(got), total - got
+                    )
+                    if n == 0:
+                        break
+                    got += n
+                if got != total:
                     raise IoError.IO
-                sent += n
-            wio.io_close(cfd)
+                rio.io_close(afd)
 
-        def _reader(
-            mut rio: FiberIo[KqueueProactor],
-        ) raises IoError {imm lfd_i32, imm rx_ptr, imm total}:
-            var afd = rio.io_accept(lfd_i32)
-            _ = set_nonblocking(c_int(afd))
-            var rcvbuf = c_int(8192)
-            _ = setsockopt(
-                c_int(afd),
-                SOL_SOCKET,
-                _SO_RCVBUF,
-                Pointer(to=rcvbuf).unsafe_bitcast[NoneType](),
-                c_uint(size_of[c_int]()),
-            )
-            rio.io_sleep_ns(UInt64(2_000_000))
-            var got = 0
-            while got < total:
-                var n = rio.io_recv(afd, rx_ptr.unsafe_offset(got), total - got)
-                if n == 0:
-                    break
-                got += n
-            if got != total:
-                raise IoError.IO
-            rio.io_close(afd)
-
-        grp.spawn(io, _reader)
-        grp.spawn(io, _writer)
-        grp^.wait_all(io)
+            grp.spawn(io, _reader)
+            grp.spawn(io, _writer)
+            grp^.wait_all(io)
+        finally:
+            try:
+                io.io_close(lfd_i32)
+                lfd_closed = True
+            except:
+                pass
 
     try:
         exec.run_fiber(_app)
@@ -448,7 +465,8 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
         for i in range(total):
             assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
     finally:
-        _ = sys_close(lfd)
+        if not lfd_closed:
+            _ = sys_close(lfd)
         dealloc(tx_alloc^)
         dealloc(rx_alloc^)
 
@@ -466,7 +484,7 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
         Pointer(to=ling).unsafe_bitcast[NoneType](),
         c_uint(size_of[_LingerOpt]()),
     )
-    _ = sys_close(c_int(cli.fd))
+    cli^.close(pio)
     pio.io_sleep_ns(UInt64(1_000_000))
 
     var rs = srv.recv_stream(pio, bgid=UInt16(0))

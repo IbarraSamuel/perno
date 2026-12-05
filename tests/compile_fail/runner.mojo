@@ -174,5 +174,68 @@ def test_fail_immut_span_recv() raises:
     )
 
 
+def test_fail_drop_just_buf_lease() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_just_buf_lease.mojo",
+        "/tmp/perno_cf_drop_just_buf_lease",
+        "abandoned without being explicitly destroyed",
+        "Just[T] holding a linear non-Deinitable value",
+    )
+
+
+def test_fail_drop_then_just_buf_lease() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_then_just_buf_lease.mojo",
+        "/tmp/perno_cf_drop_then_just_buf_lease",
+        "abandoned without being explicitly destroyed",
+        "Then",
+    )
+
+
+def test_fail_drop_select_value_buf_lease() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_select_value_buf_lease.mojo",
+        "/tmp/perno_cf_drop_select_value_buf_lease",
+        "abandoned without being explicitly destroyed",
+        "SelectValue holding a linear non-Deinitable value",
+    )
+
+
+def test_fail_drop_owned_inflight() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_owned_inflight.mojo",
+        "/tmp/perno_cf_drop_owned_inflight",
+        "abandoned without being explicitly destroyed",
+        "OwnedInFlightOp must be consumed",
+    )
+
+
+def test_fail_send_local_oneshot() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_send_local_oneshot.mojo",
+        "/tmp/perno_cf_send_local_oneshot",
+        "Send",
+        "does not conform to trait 'Send'",
+    )
+
+
+def test_fail_send_optional_nonsend() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_send_optional_nonsend.mojo",
+        "/tmp/perno_cf_send_optional_nonsend",
+        "SendOptional",
+        "has 'Send' type",
+    )
+
+
+def test_fail_drop_fallback_stage_buf_lease() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_fallback_stage_buf_lease.mojo",
+        "/tmp/perno_cf_drop_fallback_stage_buf_lease",
+        "abandoned without being explicitly destroyed",
+        "FallbackStage holding a linear non-Deinitable secondary sender",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

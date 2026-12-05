@@ -37,6 +37,7 @@ struct TimingWheel(Defaultable, not Movable):
         TOTAL_WHEEL_BUCKETS,
     ]
     var _overflow: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
+    var _overflow_min_tick: UInt64
     var _firing_head: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
     var _deferred_head: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
     var _active_count: Int
@@ -49,6 +50,7 @@ struct TimingWheel(Defaultable, not Movable):
             TOTAL_WHEEL_BUCKETS,
         ](fill=None)
         self._overflow = None
+        self._overflow_min_tick = UInt64.max
         self._firing_head = None
         self._deferred_head = None
         self._active_count = 0
@@ -61,6 +63,7 @@ struct TimingWheel(Defaultable, not Movable):
             TOTAL_WHEEL_BUCKETS,
         ](fill=None)
         self._overflow = None
+        self._overflow_min_tick = UInt64.max
         self._firing_head = None
         self._deferred_head = None
         self._active_count = 0
@@ -95,6 +98,16 @@ struct TimingWheel(Defaultable, not Movable):
         node[].active = True
 
     @inline(.never)
+    def _recompute_overflow_min(mut self):
+        var min_t = UInt64.max
+        var cur = self._overflow
+        while case .some(n) = cur:
+            if n[].deadline_tick < min_t:
+                min_t = n[].deadline_tick
+            cur = n[].next
+        self._overflow_min_tick = min_t
+
+    @inline(.never)
     def _link_overflow(
         mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
     ):
@@ -104,6 +117,8 @@ struct TimingWheel(Defaultable, not Movable):
         if case .some(h) = old_head:
             h[].prev = node
         self._overflow = node
+        if node[].deadline_tick < self._overflow_min_tick:
+            self._overflow_min_tick = node[].deadline_tick
         node[].level = OVERFLOW_LEVEL
         node[].slot = 0
         node[].active = True
@@ -135,6 +150,11 @@ struct TimingWheel(Defaultable, not Movable):
         node[].next = None
         node[].active = False
         self._active_count -= 1
+        if lvl == Int(OVERFLOW_LEVEL):
+            if not Bool(self._overflow):
+                self._overflow_min_tick = UInt64.max
+            elif node[].deadline_tick <= self._overflow_min_tick:
+                self._recompute_overflow_min()
 
     @inline(.always)
     def _place_node(mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
@@ -237,7 +257,16 @@ struct TimingWheel(Defaultable, not Movable):
         return tz
 
     def next_deadline_ns(self, now_ns: UInt64) -> Optional[UInt64]:
-        """Returns remaining nanoseconds until the earliest pending timer via `ctz64`.
+        """Returns remaining nanoseconds until the earliest pending timer in O(1).
+
+        Uses active-slot bitmaps (`ctz64`) and cached `_overflow_min_tick` with
+        zero linked-list traversal:
+          - Level 0 returns the exact earliest tick (`current_tick + rel0`).
+          - Levels 1..3 return the exact deadline when the earliest non-empty
+            bucket holds a single timer, or its O(1) cascade boundary tick
+            `((current_tick >> shift) + 1 + rel) << shift` (`<=` every timer in
+            that bucket) when multiple timers share the bucket.
+          - Overflow uses O(1) cached `_overflow_min_tick`.
         """
         if self._active_count == 0:
             return None
@@ -245,36 +274,55 @@ struct TimingWheel(Defaultable, not Movable):
             return UInt64(0)
 
         var has_best = False
-        var best_tick: UInt64 = 0
+        var best_tick: UInt64 = UInt64.max
 
-        # Check each of the 4 wheel levels using ctz64.
-        for lvl in range(WHEEL_LEVELS):
+        # Level 0: 1 tick per slot -> exact tick directly from bitmap.
+        var bm0 = self._bitmaps.unsafe_ptr()[]
+        if bm0 != 0:
+            var cur_slot0 = Int(self.current_tick & WHEEL_SLOT_MASK)
+            var rel0 = Self._first_set_from(bm0, cur_slot0)
+            if rel0 >= 0:
+                best_tick = self.current_tick + UInt64(rel0)
+                has_best = True
+                if rel0 == 0:
+                    var due0 = best_tick << TICK_SHIFT
+                    return UInt64(0) if due0 <= now_ns else (due0 - now_ns)
+
+        # Levels 1..3: O(1) bitmap scan (exact on singleton bucket, cascade
+        # boundary on multi-timer bucket; never walks the linked list).
+        comptime for lvl in range(1, WHEEL_LEVELS):
             var bm = self._bitmaps.unsafe_ptr().unsafe_offset(lvl)[]
             if bm != 0:
-                var shift = UInt64(lvl * 6)
-                var cur_slot = Int((self.current_tick >> shift) & 63)
-                # For levels >= 1, delta < 64 lives in L0, so cur_slot only
-                # holds wrapped-around far-future entries; scan from cur_slot+1.
-                var start_slot = cur_slot if lvl == 0 else ((cur_slot + 1) & 63)
+                comptime shift = UInt64(lvl * 6)
+                var base = (self.current_tick >> shift) + UInt64(1)
+                var start_slot = Int(base & WHEEL_SLOT_MASK)
                 var rel = Self._first_set_from(bm, start_slot)
                 if rel >= 0:
                     var slot = (start_slot + rel) & 63
                     var bidx = (lvl << 6) | slot
-                    # Walk this earliest non-empty bucket for exact min deadline_tick
-                    var cur = self._buckets.unsafe_ptr().unsafe_offset(bidx)[]
-                    while case .some(n) = cur:
-                        if not has_best or n[].deadline_tick < best_tick:
-                            has_best = True
-                            best_tick = n[].deadline_tick
-                        cur = n[].next
+                    var head_opt = self._buckets.unsafe_ptr().unsafe_offset(
+                        bidx
+                    )[]
+                    var cand: UInt64
+                    if case .some(h) = head_opt:
+                        if h[].next is None:
+                            cand = h[].deadline_tick
+                        else:
+                            cand = (base + UInt64(rel)) << shift
+                    else:
+                        cand = (base + UInt64(rel)) << shift
+                    if cand > MAX_WHEEL_TICK:
+                        cand = MAX_WHEEL_TICK
+                    if not has_best or cand < best_tick:
+                        has_best = True
+                        best_tick = cand
 
-        # Also check overflow list if no lower bucket hit or to refine exact min.
-        var ov = self._overflow
-        while case .some(n) = ov:
-            if not has_best or n[].deadline_tick < best_tick:
+        # Overflow: O(1) cached minimum deadline tick.
+        if Bool(self._overflow):
+            var cand_ov = self._overflow_min_tick
+            if not has_best or cand_ov < best_tick:
                 has_best = True
-                best_tick = n[].deadline_tick
-            ov = n[].next
+                best_tick = cand_ov
 
         if not has_best:
             return None
@@ -302,6 +350,7 @@ struct TimingWheel(Defaultable, not Movable):
     def _cascade_overflow(mut self):
         var head = self._overflow
         self._overflow = None
+        self._overflow_min_tick = UInt64.max
         var cur = head
         while case .some(n) = cur:
             var nxt = n[].next
@@ -469,13 +518,8 @@ struct TimingWheel(Defaultable, not Movable):
                 var bm2 = wheel[]._bitmaps.unsafe_ptr().unsafe_offset(2)[]
                 var bm3 = wheel[]._bitmaps.unsafe_ptr().unsafe_offset(3)[]
                 if bm1 == 0 and bm2 == 0 and bm3 == 0:
-                    if case .some(ov_head) = wheel[]._overflow:
-                        var min_ov = ov_head[].deadline_tick
-                        var cur_ov = ov_head[].next
-                        while case .some(ov_n) = cur_ov:
-                            if ov_n[].deadline_tick < min_ov:
-                                min_ov = ov_n[].deadline_tick
-                            cur_ov = ov_n[].next
+                    if Bool(wheel[]._overflow):
+                        var min_ov = wheel[]._overflow_min_tick
                         if min_ov > target_tick:
                             wheel[].current_tick = target_tick
                             if (

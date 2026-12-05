@@ -2,7 +2,7 @@
 
 from std.collections import Array
 from std.ffi import OwnedDLHandle
-from std.memory import MutOpaquePointer
+from std.memory import MutOpaquePointer, OwnedPointer
 from std.sys import align_of, size_of
 from std.testing import TestSuite, assert_equal, assert_true
 
@@ -454,6 +454,190 @@ def test_hot_alloc_free_zero_heap_allocs_via_alloc_spy() raises:
         assert_equal(seg[].count_free(), seg[].capacity)
         cur = seg[].next_all_seg
     _ = stats_slab.segment_count()
+
+
+struct _BigOverflowStruct(Defaultable):
+    var words: Array[UInt64, 1024]  # 8192 bytes (> SLAB_MAX_BYTES = 4096)
+
+    def __init__(out self):
+        self.words = Array[UInt64, 1024](fill=UInt64(0))
+
+
+def test_slab_same_shard_id_zero_cross_free_safety() raises:
+    """9.6 regression: two SlabAllocator instances both using shard_id == 0
+    must route cross-instance frees via `owner_remote_queue` pointer identity
+    and never corrupt each other's `_hot_free` or `local_free`."""
+    # 1. Fast mode (STATS=False): both slabs have shard_id == 0.
+    var slab_a = SlabAllocator[False](UInt16(0))
+    var slab_b = SlabAllocator[False](UInt16(0))
+
+    comptime N = 32
+    var ptrs0 = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=N)
+    var ptrs2 = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=N)
+    for _ in range(N):
+        guard case .some(p0) = slab_a.alloc_class(0) else:
+            raise Error("slab_a.alloc_class(0) failed")
+        guard case .some(p2) = slab_a.alloc_class(2) else:
+            raise Error("slab_a.alloc_class(2) failed")
+        ptrs0.append(p0)
+        ptrs2.append(p2)
+
+    # Free half via slab_b.free_class and half via slab_b.free.
+    for i in range(N):
+        if (i & 1) == 0:
+            slab_b.free_class(0, ptrs0[i])
+            slab_b.free(ptrs2[i])
+        else:
+            slab_b.free(ptrs0[i])
+            slab_b.free_class(2, ptrs2[i])
+
+    # Every single cross-instance free must go to slab_a's remote queue, NEVER slab_b._hot_free!
+    assert_equal(slab_b.remote_frees(), N * 2)
+    assert_true(slab_b._hot_free[0] is None)
+    assert_true(slab_b._hot_free[2] is None)
+    assert_equal(slab_b.segment_count(), 0)
+    assert_equal(slab_a.reclaim_remote_frees(), N * 2)
+    assert_equal(slab_a.remote_reclaimed(), N * 2)
+
+    # 2. CoreMpscChannel cross-instance slab traffic with shared shard_id == 0,
+    #    followed by producer teardown (would SIGSEGV under old shard_id == check!).
+    def _mk_prod_slab() -> SlabAllocator[False]:
+        return SlabAllocator[False](UInt16(0))
+
+    var prod_box = OwnedPointer[SlabAllocator[False]](init_with=_mk_prod_slab)
+    var cons = SlabAllocator[False](UInt16(0))
+    var ch = CoreMpscChannel[SendInt]()
+    for i in range(16):
+        assert_true(ch.send_slab(prod_box[], SendInt(500 + i)))
+    for i in range(16):
+        guard case .some(v) = ch.try_recv_slab(cons) else:
+            raise Error("ch.try_recv_slab(cons) returned None")
+        assert_equal(v.value, 500 + i)
+    assert_equal(cons.remote_frees(), 16)
+    assert_equal(prod_box[].reclaim_remote_frees(), 16)
+    # Destroy producer slab (unmapping its HugeArena) and allocate from consumer.
+    _ = prod_box^
+    guard case .some(cp) = cons.alloc_class(0) else:
+        raise Error("cons.alloc_class(0) failed after producer destroyed")
+    cp.unsafe_bitcast[UInt64]()[] = UInt64(0x1122334455667788)
+    assert_equal(cp.unsafe_bitcast[UInt64]()[], UInt64(0x1122334455667788))
+    cons.free_class(0, cp)
+
+
+def test_slab_cold_reclaim_empty_segments_and_heap_overflow() raises:
+    """5.3 + 10.3 regression: cold `reclaim_empty_segments()`, lazy bump,
+    bounded `reclaim_remote_frees(budget)`, and `> 4096 B` heap overflow."""
+    # 1. Partial-chunk empty segment advisory reclaim + full-chunk munmap (STATS=False).
+    var slab = SlabAllocator[False](UInt16(0))
+    # Allocate 45 x 4096B blocks -> 3 segments of 15 blocks each in chunk 0.
+    var blks = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=45)
+    for _ in range(45):
+        guard case .some(p) = slab.alloc_class(6) else:
+            raise Error("alloc_class(6) failed")
+        blks.append(p)
+    assert_equal(slab.segment_count(), 3)
+    assert_equal(slab.arena.chunk_count(), 1)
+
+    # Keep block 0 live (in segment 0), free all blocks in segments 1 and 2 via free_class.
+    var keep = blks[0]
+    keep.unsafe_bitcast[UInt64]()[] = UInt64(0xDEAD_BEEF_CAFE_BABE)
+    for i in range(1, 45):
+        slab.free_class(6, blks[i])
+
+    # Cold sweep detaches empty segments' blocks from `_hot_free[6]` and advises tail pages.
+    var rec1 = slab.reclaim_empty_segments()
+    assert_equal(rec1, 2)
+    assert_equal(slab.arena.chunk_count(), 1)
+    assert_equal(keep.unsafe_bitcast[UInt64]()[], UInt64(0xDEAD_BEEF_CAFE_BABE))
+    # Idempotent: calling again with no new empty segments returns 0.
+    assert_equal(slab.reclaim_empty_segments(), 0)
+
+    # Reallocate from advised segments works cleanly.
+    var tmp = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=30)
+    for i in range(30):
+        guard case .some(p) = slab.alloc_class(6) else:
+            raise Error("re-alloc after advise failed")
+        p.unsafe_bitcast[UInt64]()[] = UInt64(i + 1)
+        tmp.append(p)
+    for i in range(30):
+        assert_equal(tmp[i].unsafe_bitcast[UInt64]()[], UInt64(i + 1))
+        slab.free_class(6, tmp[i])
+
+    # Free the last live block -> entire 2 MiB chunk becomes empty and is unmapped!
+    slab.free_class(6, keep)
+    var rec_keep = slab.reclaim_empty_segments(keep_one_chunk=True)
+    assert_true(rec_keep >= 1)
+    assert_equal(slab.arena.chunk_count(), 1)
+
+    var rec_all = slab.reclaim_empty_segments(keep_one_chunk=False)
+    assert_equal(rec_all, 3)
+    assert_equal(slab.segment_count(), 0)
+    assert_equal(slab.arena.chunk_count(), 0)
+    assert_equal(slab.arena.total_mapped_bytes(), 0)
+
+    # Fresh allocation after full unmap cleanly maps a new chunk.
+    guard case .some(fresh) = slab.alloc_class(0) else:
+        raise Error("fresh alloc after full chunk unmap failed")
+    fresh.unsafe_bitcast[UInt64]()[] = UInt64(42)
+    assert_equal(fresh.unsafe_bitcast[UInt64]()[], UInt64(42))
+    slab.free_class(0, fresh)
+
+    # 2. Same reclaim lifecycle verified on StatsSlabAllocator (STATS=True).
+    var s_slab = StatsSlabAllocator(UInt16(1))
+    var s_ptrs = List[MutOpaquePointer[MutUntrackedOrigin]](capacity=20)
+    for _ in range(20):
+        guard case .some(p) = s_slab.alloc_class(6) else:
+            raise Error("s_slab.alloc_class(6) failed")
+        s_ptrs.append(p)
+    for i in range(20):
+        s_slab.free_class(6, s_ptrs[i])
+    assert_equal(s_slab.reclaim_empty_segments(), 2)
+    assert_equal(s_slab.segment_count(), 0)
+    assert_equal(s_slab.arena.chunk_count(), 0)
+
+    # 3. Bounded `reclaim_remote_frees(budget)` drains in exact budget slices.
+    var owner = SlabAllocator[False](UInt16(2))
+    var rem = SlabAllocator[False](UInt16(3))
+    for _ in range(150):
+        guard case .some(p) = owner.alloc_class(0) else:
+            raise Error("owner.alloc_class(0) failed")
+        rem.free(p)
+    assert_equal(owner.reclaim_remote_frees(64), 64)
+    assert_equal(owner.reclaim_remote_frees(64), 64)
+    assert_equal(owner.reclaim_remote_frees(64), 22)
+    assert_equal(owner.reclaim_remote_frees(64), 0)
+    assert_equal(owner.remote_reclaimed(), 150)
+
+    # 4. Cold-path `> 4096 B` overflow: `alloc_bytes_or_heap` / `free_bytes_or_heap`
+    #    and typed `alloc_or_heap[T]` / `free_or_heap[T]`.
+    guard case .some(small_p) = slab.alloc_bytes_or_heap(256) else:
+        raise Error("alloc_bytes_or_heap(256) failed")
+    assert_equal(slab.heap_overflow_allocs(), 0)
+    slab.free_bytes_or_heap(small_p, 256)
+    assert_equal(slab.heap_overflow_frees(), 0)
+
+    var big_sizes: List[Int] = [4097, 8192, 65536]
+    for sz in big_sizes:
+        guard case .some(bp) = slab.alloc_bytes_or_heap(sz) else:
+            raise Error(String(t"alloc_bytes_or_heap({sz}) failed"))
+        assert_equal(UInt(Int(bp)) & UInt(63), UInt(0))
+        var bytes_p = bp.unsafe_bitcast[UInt8]()
+        bytes_p[unsafe_offset=0] = UInt8(0xA5)
+        bytes_p[unsafe_offset=sz - 1] = UInt8(0x5A)
+        assert_equal(bytes_p[unsafe_offset=0], UInt8(0xA5))
+        assert_equal(bytes_p[unsafe_offset=sz - 1], UInt8(0x5A))
+        slab.free_bytes_or_heap(bp, sz)
+    assert_equal(slab.heap_overflow_allocs(), 3)
+    assert_equal(slab.heap_overflow_frees(), 3)
+
+    guard case .some(big_t) = slab.alloc_or_heap[_BigOverflowStruct]() else:
+        raise Error("alloc_or_heap[_BigOverflowStruct]() failed")
+    big_t.unsafe_write(_BigOverflowStruct())
+    big_t[].words[1023] = UInt64(999)
+    assert_equal(big_t[].words[1023], UInt64(999))
+    slab.free_or_heap(big_t)
+    assert_equal(slab.heap_overflow_allocs(), 4)
+    assert_equal(slab.heap_overflow_frees(), 4)
 
 
 def main() raises:

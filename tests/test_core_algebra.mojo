@@ -3,6 +3,7 @@
 from std.benchmark import keep
 from std.builtin.rebind import downcast, rebind_var
 from std.ffi import OwnedDLHandle
+from std.io import IOError, IOErrorKind
 from std.memory import (
     Layout,
     MaybeUninit,
@@ -23,8 +24,11 @@ from perno.core.algebra import (
     SenderAdaptor,
     group,
     let_value,
+    let_value_spread,
     pipe,
+    sender_group,
     then,
+    then_spread,
     when_all,
     with_stop_token,
     with_timeout,
@@ -48,6 +52,7 @@ from perno.core.header import (
     OpStateCode,
     TimerNode,
     WorkerHandle,
+    verify_header_abi,
 )
 from perno.core.linear import BufLease
 from perno.core.stop import (
@@ -57,7 +62,19 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import BufferRecycler, OperationState, Receiver, Sender
+from perno.core.traits import (
+    BufferRecycler,
+    LinearCancelable,
+    OperationState,
+    Receiver,
+    Send,
+    SendInt,
+    SendValue,
+    Sender,
+    io_error_kind,
+    is_structurally_send,
+    to_std_io_error,
+)
 from perno.core.trampoline import dispatch_deferred
 from perno.mem.wheel import TimingWheel
 
@@ -577,7 +594,9 @@ struct _ExternalPlainSender(Sender):
 
 
 # External ComposableSender (simulating perno.resilience senders)
-struct _ExternalComposableSender[T: Movable](ComposableSender):
+struct _ExternalComposableSender[T: Movable](
+    ComposableSender, Deinitable where conforms_to(T, Deinitable)
+):
     comptime Value = Self.T
     comptime Error = IoError
     comptime OpState[R: Receiver] = Just[Self.T].OpState[R]
@@ -626,7 +645,9 @@ struct _AddOffsetRecv[R: Receiver](Receiver, StopTokenProvider):
         return StopToken()
 
 
-struct _AddOffsetSender[S: Sender](ComposableSender):
+struct _AddOffsetSender[S: Sender](
+    ComposableSender, Deinitable where conforms_to(S, Deinitable)
+):
     comptime Value = Int
     comptime Error = Self.S.Error
     comptime OpState[R: Receiver] = Self.S.OpState[_AddOffsetRecv[R]]
@@ -1636,7 +1657,7 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
         _drain(wh)
         _ = op_c
 
-        # 2d. Linear `BufLease` flowing through `&` and `|`
+        # 2d. Linear `BufLease` flowing through `&` and `|` (`then` + `then_spread`)
         var l1 = BufLease(UInt16(0), UInt16(1), raw, 32, UInt32(0))
         var l2 = BufLease(UInt16(0), UInt16(2), raw, 64, UInt32(0))
         var op_d = (
@@ -1645,6 +1666,24 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
         op_d.start(wh)
         _drain(wh)
         _ = op_d
+
+        def _consume_spread_alloc(
+            var a: BufLease, var n: Int, var b: BufLease
+        ) {imm rec_ptr} -> Int:
+            var t = a.len + n + b.len
+            a^.release(rec_ptr[])
+            b^.release(rec_ptr[])
+            return t
+
+        var l3 = BufLease(UInt16(0), UInt16(3), raw, 16, UInt32(0))
+        var l4 = BufLease(UInt16(0), UInt16(4), raw, 24, UInt32(0))
+        var op_d2 = (
+            Just(l3^) & Just(Int(5)) & Just(l4^)
+            | then_spread(_consume_spread_alloc)
+        ).connect(_OutcomeRecv(out_ptr))
+        op_d2.start(wh)
+        _drain(wh)
+        _ = op_d2
 
         # 2e. `WhenAllFlat` + `with_stop_token` cancellation
         var src = StopSource()
@@ -1682,12 +1721,316 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
             ),
         )
 
-    assert_equal(out.values, 2000)
+    assert_equal(out.values, 2500)
     assert_equal(out.stopped, 500)
     assert_equal(out.errors, 500)
-    assert_equal(rec.count, 1000)
+    assert_equal(rec.count, 2000)
     assert_true(env.wheel.is_empty())
     _ = byte_val
+    _ = env
+
+
+struct _CancelableToken(
+    not Deinitable else "must consume or cancel _CancelableToken",
+    LinearCancelable,
+):
+    var released_counter: MutPointer[Int, MutUntrackedOrigin]
+    var val: Int
+
+    def __init__(
+        out self,
+        released_counter: MutPointer[Int, MutUntrackedOrigin],
+        val: Int,
+    ):
+        self.released_counter = released_counter
+        self.val = val
+
+    def __init__(out self, *, deinit move: Self):
+        self.released_counter = move.released_counter
+        self.val = move.val
+
+    def consume(deinit self) -> Int:
+        self.released_counter[] += 1
+        return self.val
+
+    def release_on_cancel(deinit self):
+        self.released_counter[] += 100
+
+
+def _spread_sum2(var a: Int, var b: Int) -> Int:
+    return a + b
+
+
+def _spread_sum4(a: Int, b: Int, c: Int, d: Int) -> Int:
+    return a + b + c + d
+
+
+def _spread_sum5(a: Int, b: Int, c: Int, d: Int, e: Int) -> Int:
+    return a + b + c + d + e
+
+
+def _spread_let2(var a: Int, var b: Int) -> Just[Int]:
+    return Just(a * 10 + b)
+
+
+def test_then_spread_let_value_spread_select_into_value_and_linear_cancelable() raises:
+    """11.6 & 9.9 regressions: `then_spread` / `let_value_spread` with linear `BufLease`,
+    `SelectValue.into_value` / `match_with` (including linear `BufLease`), and
+    `LinearCancelable` cleanup on `WhenAllFlat` sibling error.
+    """
+    var env = _LocalEnv()
+    var wh = _make_worker(env)
+    var backing: Array[UInt8, 4] = [1, 2, 3, 4]
+    var raw = Pointer(to=backing[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rec = _MockRecycler()
+    var rec_ptr = Pointer(to=rec).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. 4-line safe `then_spread` over linear `Tuple[BufLease, Int, BufLease]` (0 unsafe!)
+    def _consume_3(
+        var a: BufLease, var n: Int, var b: BufLease
+    ) {imm rec_ptr} -> Int:
+        var total = a.len + n + b.len
+        a^.release(rec_ptr[])
+        b^.release(rec_ptr[])
+        return total
+
+    var l1 = BufLease(UInt16(1), UInt16(30), raw, 32, UInt32(0))
+    var l2 = BufLease(UInt16(1), UInt16(31), raw, 48, UInt32(0))
+    var out3 = _Outcome()
+    var op3 = (
+        Just(l1^) & Just(Int(8)) & Just(l2^) | then_spread(_consume_3)
+    ).connect(
+        _OutcomeRecv(Pointer(to=out3).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op3.start(wh)
+    _drain(wh)
+    _ = op3
+    assert_equal(out3.values, 1)
+    assert_equal(out3.last_val, 88)
+    assert_equal(rec.count, 2)
+
+    # 2. Arities 2, 4, 5 for `then_spread` + `let_value_spread` (arities 2 & 3 with linear lease)
+    var out2 = _Outcome()
+    var op2 = (
+        Just(Int(19)) & Just(Int(23)) | then_spread(_spread_sum2)
+    ).connect(
+        _OutcomeRecv(Pointer(to=out2).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op2.start(wh)
+    _drain(wh)
+    _ = op2
+    assert_equal(out2.last_val, 42)
+
+    var out4 = _Outcome()
+    var op4 = (
+        Just(Int(1)) & Just(Int(2)) & Just(Int(3)) & Just(Int(4))
+        | then_spread(_spread_sum4)
+    ).connect(
+        _OutcomeRecv(Pointer(to=out4).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op4.start(wh)
+    _drain(wh)
+    _ = op4
+    assert_equal(out4.last_val, 10)
+
+    var out5 = _Outcome()
+    var op5 = (
+        Just(Int(1)) & Just(Int(2)) & Just(Int(3)) & Just(Int(4)) & Just(Int(5))
+        | then_spread(_spread_sum5)
+    ).connect(
+        _OutcomeRecv(Pointer(to=out5).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op5.start(wh)
+    _drain(wh)
+    _ = op5
+    assert_equal(out5.last_val, 15)
+
+    var out_lv2 = _Outcome()
+    var op_lv2 = (
+        Just(Int(4)) & Just(Int(7)) | let_value_spread(_spread_let2)
+    ).connect(
+        _OutcomeRecv(
+            Pointer(to=out_lv2).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    )
+    op_lv2.start(wh)
+    _drain(wh)
+    _ = op_lv2
+    assert_equal(out_lv2.last_val, 47)
+
+    def _let_3_lease(
+        var a: BufLease, var n: Int, var b: BufLease
+    ) {imm rec_ptr} -> Just[Int]:
+        var total = a.len + n + b.len
+        a^.release(rec_ptr[])
+        b^.release(rec_ptr[])
+        return Just(total)
+
+    var l3 = BufLease(UInt16(1), UInt16(32), raw, 16, UInt32(0))
+    var l4 = BufLease(UInt16(1), UInt16(33), raw, 24, UInt32(0))
+    var out_lv3 = _Outcome()
+    var op_lv3 = (
+        Just(l3^) & Just(Int(5)) & Just(l4^) | let_value_spread(_let_3_lease)
+    ).connect(
+        _OutcomeRecv(
+            Pointer(to=out_lv3).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    )
+    op_lv3.start(wh)
+    _drain(wh)
+    _ = op_lv3
+    assert_equal(out_lv3.last_val, 45)
+    assert_equal(rec.count, 4)
+
+    # 3. `SelectValue.into_value()` & `match_with()` for both Deinitable and linear BufLease!
+    var sv_i1 = SelectValue[Int, Int].first(11)
+    var sv_i2 = SelectValue[Int, Int].second(22)
+    assert_equal(sv_i1^.into_value(), 11)
+    assert_equal(sv_i2^.into_value(), 22)
+
+    var l5 = BufLease(UInt16(1), UInt16(34), raw, 64, UInt32(0))
+    var sv_lin = SelectValue[BufLease, BufLease].second(l5^)
+    var got_lin = sv_lin^.into_value()
+    var got_lin_len = got_lin.len
+    got_lin^.release(rec)
+    assert_equal(got_lin_len, 64)
+    assert_equal(rec.count, 5)
+
+    def _on_lease_arm(var ls: BufLease) {imm rec_ptr} -> Int:
+        var n = ls.len
+        ls^.release(rec_ptr[])
+        return n + 100
+
+    def _on_int_arm(var x: Int) -> Int:
+        return x * 2
+
+    var l6 = BufLease(UInt16(1), UInt16(35), raw, 25, UInt32(0))
+    var sv_het1 = SelectValue[BufLease, Int].first(l6^)
+    assert_equal(sv_het1^.match_with(_on_lease_arm, _on_int_arm), 125)
+    assert_equal(rec.count, 6)
+
+    var sv_het2 = SelectValue[BufLease, Int].second(33)
+    assert_equal(sv_het2^.match_with(_on_lease_arm, _on_int_arm), 66)
+
+    # 4. `LinearCancelable` cleans up cleanly on `WhenAllFlat` sibling error (no leak, no abort!)
+    var cancel_hits = 0
+    var tok_lin = _CancelableToken(
+        Pointer(to=cancel_hits).unsafe_origin_cast[MutUntrackedOrigin](), 99
+    )
+    var out_canc = _Outcome()
+    var op_canc = (
+        Just(tok_lin^) & JustError[IoError, Int](IoError.CONNRESET)
+    ).connect(
+        _OutcomeRecv(
+            Pointer(to=out_canc).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    )
+    op_canc.start(wh)
+    _drain(wh)
+    _ = op_canc
+    assert_equal(out_canc.errors, 1)
+    assert_equal(out_canc.last_err, IoError.CONNRESET.code)
+    assert_equal(cancel_hits, 100)
+
+    _ = backing
+    _ = env
+
+
+@fieldwise_init
+struct _SafeNestedPod(Copyable, Defaultable, Equatable, Movable, Writable):
+    var id: Int
+    var score: Float64
+    var label: String
+    var vec: SIMD[DType.float32, 4]
+    var tag: SendInt
+
+    def __init__(out self):
+        self.id = 0
+        self.score = 0.0
+        self.label = String()
+        self.vec = SIMD[DType.float32, 4](0.0)
+        self.tag = SendInt(0)
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.id, ":", self.label)
+
+
+struct _UnsafePtrHolder(Copyable, Movable):
+    var raw: MutPointer[Int, MutUntrackedOrigin]
+
+
+def _require_send[T: Send](var x: T) -> T:
+    return x^
+
+
+def test_wave3_reflect_send_value_field_offset_abi_and_std_io_error_11_2_11_3() raises:
+    """Wave 3 tests: `reflect[T]` structural `SendValue[T]` & `field_offset` ABI
+    assertions (`11.2`), plus `std.io.IOError` interop & `deinit()` (`11.3`).
+    """
+    # 1. `verify_header_abi()` enforces `reflect[IntrusiveOpHeader].field_offset[name=...]()`
+    verify_header_abi()
+
+    # 2. Structural `is_structurally_send[T]()` whitelists safe POD/nested structs
+    #    and strictly rejects raw Pointers, Spans, StringSpan, and structs holding them!
+    comptime assert is_structurally_send[Int]()
+    comptime assert is_structurally_send[String]()
+    comptime assert is_structurally_send[SIMD[DType.float32, 4]]()
+    comptime assert is_structurally_send[_SafeNestedPod]()
+    comptime assert not is_structurally_send[
+        MutPointer[Int, MutUntrackedOrigin]
+    ]()
+    comptime assert not is_structurally_send[_UnsafePtrHolder]()
+    comptime assert not is_structurally_send[Span[UInt8, ImmStaticOrigin]]()
+    comptime assert not is_structurally_send[StringSpan[ImmStaticOrigin]]()
+    comptime assert not is_structurally_send[StringSpan[ImmUntrackedOrigin]]()
+    comptime assert not is_structurally_send[
+        List[MutPointer[Int, MutUntrackedOrigin]]
+    ]()
+
+    var pod = _SafeNestedPod(
+        7,
+        3.5,
+        String("ok"),
+        SIMD[DType.float32, 4](1.0, 2.0, 3.0, 4.0),
+        SendInt(9),
+    )
+    var sv = _require_send(SendValue(pod^))
+    assert_equal(String(sv), "7:ok")
+    var sv_copy = sv.copy()
+    assert_equal(sv, sv_copy)
+    var unwrapped = sv^.into_inner()
+    assert_equal(unwrapped.id, 7)
+    assert_equal(unwrapped.tag.value, 9)
+    deinit(sv_copy^)
+
+    # 3. `std.io.IOError` / `IOErrorKind` cold-path interop (IoError stays strictly 4B!)
+    assert_equal(size_of[IoError](), 4)
+    assert_true(io_error_kind(IoError.NOENT) == IOErrorKind.not_found)
+    assert_true(io_error_kind(IoError.AGAIN) == IOErrorKind.would_block)
+    assert_true(io_error_kind(IoError.TIMED_OUT) == IOErrorKind.timed_out)
+    assert_true(
+        io_error_kind(IoError.CONNREFUSED) == IOErrorKind.connection_refused
+    )
+    assert_true(io_error_kind(IoError.PIPE) == IOErrorKind.broken_pipe)
+    assert_true(io_error_kind(IoError.STOPPED) == IOErrorKind.uncategorized)
+
+    var std_err = to_std_io_error(
+        IoError.CONNRESET, operation="recv", message="peer reset"
+    )
+    assert_true(std_err.kind() == IOErrorKind.connection_reset)
+    assert_true("peer reset" in String(std_err))
+
+    # 4. `sender_group` alias avoids collision with `perno.pipeline.group`
+    var env = _LocalEnv()
+    var wh = _make_worker(env)
+    var out = _Outcome()
+    var op = (sender_group(Just(Int(4))) | then(_double_var)).connect(
+        _OutcomeRecv(Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op.start(wh)
+    _drain(wh)
+    _ = op
+    assert_equal(out.last_val, 8)
     _ = env
 
 

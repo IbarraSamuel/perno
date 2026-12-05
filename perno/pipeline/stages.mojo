@@ -114,9 +114,9 @@ comptime _OwnedSumGroupCount[
 
 @inline(.always)
 def _init_branch_bufs[N: Int](out bufs: Array[BranchTraceBuffer, N]):
-    bufs = _uninit[Array[BranchTraceBuffer, N]]()
-    comptime for i in range(N):
-        Pointer(to=bufs[i]).unsafe_write(BranchTraceBuffer())
+    bufs = Array[BranchTraceBuffer, N](
+        fill_with=lambda (_i: Int) -> BranchTraceBuffer: BranchTraceBuffer()
+    )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -265,7 +265,16 @@ trait ComposableStage(Stage):
     ](ref[so] self, ref[oo] other: Other) -> Sequence[
         O1=so, O2=oo, T1=Self, T2=Other
     ]:
-        comptime assert Self.O == Other.I
+        comptime assert Self.O == Other.I, (
+            "Pipeline `|` type mismatch: stage "
+            + reflect[Self].name()
+            + " outputs "
+            + reflect[Self.O].name()
+            + ", but "
+            + reflect[Other].name()
+            + " expects "
+            + reflect[Other.I].name()
+        )
         return {self, other}
 
     def __and__[
@@ -277,7 +286,16 @@ trait ComposableStage(Stage):
     ]:
         comptime assert AllSameStageInput[
             TypeList.of[Trait=Stage, Self, Other]()
-        ]
+        ], (
+            "Pipeline `&` input type mismatch: "
+            + reflect[Self].name()
+            + " takes "
+            + reflect[Self.I].name()
+            + ", while "
+            + reflect[Other].name()
+            + " takes "
+            + reflect[Other.I].name()
+        )
         return {self, other}
 
     def __and__[
@@ -296,7 +314,14 @@ trait ComposableStage(Stage):
     ):
         comptime assert AllSameStageInput[
             _concat_stage_many[TypeList.of[Trait=Stage, Self](), other_elems]()
-        ]
+        ], (
+            "Pipeline `&` flattened input type mismatch: "
+            + reflect[Self].name()
+            + " takes "
+            + reflect[Self.I].name()
+            + ", incompatible with RHS Parallel branch input "
+            + reflect[other_elems[0].I].name()
+        )
         final = _uninit[type_of(final)]()
         comptime t0 = type_of(final.tasks[0])
         Pointer(to=final.tasks[0]).unsafe_write(
@@ -306,6 +331,12 @@ trait ComposableStage(Stage):
             var ptr = rebind[Pointer[other_elems[i], po]](other.tasks[i])
             comptime ti = type_of(final.tasks[i + 1])
             Pointer(to=final.tasks[i + 1]).unsafe_write(rebind_var[ti](ptr))
+
+    @inline(.always)
+    def grouped[so: ImmOrigin](ref[so] self) -> Group[origin=so, Self]:
+        """Wraps `self` as an opaque `Group` (`s.grouped()`, avoiding `group` name collision, `11.7`).
+        """
+        return Group[origin=so, Self](self)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -692,6 +723,12 @@ struct Parallel[
                 rebind_var[tj](ptr)
             )
 
+    @inline(.always)
+    def grouped[so: ImmOrigin](ref[so] self) -> Group[origin=so, Self]:
+        """Wraps this `Parallel` fan-out as an opaque `Group` (`(a & b).grouped()`, `11.7`).
+        """
+        return Group[origin=so, Self](self)
+
 
 # ===-----------------------------------------------------------------------===#
 # Leaf Function Stages & Zero-Cost `Named` Wrapper
@@ -860,6 +897,11 @@ struct OwnedSequence[T1: _MovableStage, T2: _MovableStage](Movable, Stage):
         Self.O == Other.I
     ):
         return OwnedSequence(self^, other^)
+
+    @inline(.always)
+    def grouped(deinit self) -> OwnedGroup[Self]:
+        """Wraps this stage as an opaque `OwnedGroup` (`11.7`)."""
+        return OwnedGroup[Self](self^)
 
     def __and__[
         Other: _MovableStage
@@ -1079,6 +1121,11 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
     ):
         return OwnedSequence(self^, other^)
 
+    @inline(.always)
+    def grouped(deinit self) -> OwnedGroup[Self]:
+        """Wraps this stage as an opaque `OwnedGroup` (`11.7`)."""
+        return OwnedGroup[Self](self^)
+
     def __and__[
         Other: _MovableStage
     ](deinit self, var other: Other) -> OwnedParallel[
@@ -1142,6 +1189,11 @@ struct OwnedGroup[Inner: _MovableStage](Movable, Stage):
         Self.O == Other.I
     ):
         return OwnedSequence(self^, other^)
+
+    @inline(.always)
+    def grouped(deinit self) -> OwnedGroup[Self]:
+        """Wraps this stage as an opaque `OwnedGroup` (`11.7`)."""
+        return OwnedGroup[Self](self^)
 
     def __and__[
         Other: _MovableStage
@@ -1235,6 +1287,12 @@ struct Owned[Inner: _MovableStage](Movable, Stage):
                 Tuple(self.inner^).concat(other^._into_tasks())
             )
         )
+
+    @inline(.always)
+    def grouped(deinit self) -> OwnedGroup[Self.Inner]:
+        """Wraps this owned stage as an opaque `OwnedGroup` (`owned(s).grouped()`, `11.7`).
+        """
+        return OwnedGroup[Self.Inner](self.inner^)
 
 
 def owned[T: _MovableStage](var stage: T) -> Owned[T]:

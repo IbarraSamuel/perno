@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic, Ordering
 from std.collections import Array, List
+from std.ffi import OwnedDLHandle
 from std.memory import (
     Allocation,
     ImmPointer,
@@ -13,14 +14,15 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.os import remove
+from std.os import getenv, remove
 from std.os.path import exists
 from std.subprocess import run
-from std.sys import CompilationTarget, inlined_assembly
+from std.sys import CompilationTarget, inlined_assembly, size_of
 from std.testing import (
     TestSuite,
     assert_equal,
     assert_false,
+    assert_raises,
     assert_true,
 )
 
@@ -76,16 +78,23 @@ from perno.sys.posix import (
 from perno.sys.thread import Thread
 
 from perno_gpu.domain import (
+    DEFAULT_GPU_POLL_INTERVAL_NS,
     EventQueryProvider,
     GpuCompletionBridge,
     PinnedIoBuffer,
     PinnedMemProvider,
 )
 from perno_gpu.max_bridge import (
+    DeviceGraphGate,
+    HostToGpuGate,
     MaxCompletionFlag,
+    MaxCudaHostCallbackBridge,
     MaxGpuEventPoller,
+    MaxHalEventPoller,
     MaxHostBuffer,
     MaxPinnedIoBuffer,
+    PinnedBufLease,
+    PinnedBufPool,
 )
 from perno_gpu.pipeline import (
     GpuBackendKind,
@@ -1703,6 +1712,313 @@ def test_fused_gpu_pipeline_bridge_integration() raises:
 
     _ = src^
     _ = dst^
+
+
+def test_wave3_tick_poll_hook_pending_deadline() raises:
+    """Verifies `TickPollHook.pending_poll_interval_ns` and `has_pending_work()` clamping (`Gap 13.1`).
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxHalEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    var hook = bridge.as_tick_poll_hook(pending_poll_interval_ns=UInt64(25_000))
+    assert_true(hook.is_active())
+    assert_equal(hook.pending_poll_interval_ns, UInt64(25_000))
+    # Idle (0 pending GPU ops) -> must NOT clamp park timeout!
+    assert_false(hook.has_pending_work())
+    assert_false(Bool(hook.pending_poll_deadline_ns()))
+
+    var log = _GpuOpCompletionLog()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    var op = _GpuTrackedOp(log_ptr, UInt32(7))
+    _pin_keep_alive(
+        Pointer(to=op)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var op_ptr = Pointer(to=op.header).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hal_ev = MaxHalEventPoller()
+    var hal_ctl = hal_ev.clone_handle()
+    _ = bridge.register_poll(hal_ev^, op_ptr)
+
+    # Active pending GPU op -> clamps park wait interval to 25_000 ns
+    assert_true(hook.has_pending_work())
+    assert_equal(
+        hook.pending_poll_deadline_ns().or_else(UInt64(0)), UInt64(25_000)
+    )
+
+    # Signal ready and poll -> returns to idle (None)
+    hal_ctl.mark_ready()
+    shard.set_tick_poll_hook(hook)
+    _ = shard.run_one_tick()
+    assert_equal(log.completed_count.load[ordering=Ordering.acquire](), 1)
+    assert_false(hook.has_pending_work())
+    assert_false(Bool(hook.pending_poll_deadline_ns()))
+    assert_true(DEFAULT_GPU_POLL_INTERVAL_NS == UInt64(50_000))
+    _pin_keep_alive(
+        Pointer(to=op)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = hal_ctl^
+    _ = op
+    _ = log
+    _ = bridge^
+    _ = shard
+
+
+def test_wave3_host_to_gpu_gate_and_hal_event_poller_and_cuda_cb() raises:
+    """Verifies Host->GPU `HostToGpuGate`/`DeviceGraphGate`, GPU->Host `MaxHalEventPoller`, and `MaxCudaHostCallbackBridge` (`Gap 13.1`).
+    """
+    # 1. Host -> GPU gate (true MAX CompletionFlag direction)
+    var gate = HostToGpuGate()
+    var graph_gate: DeviceGraphGate = gate.copy()
+    assert_false(gate.is_released(1))
+    assert_equal(graph_gate.current_seq(), UInt64(0))
+    gate.signal_release(1)
+    assert_true(graph_gate.is_released(1))
+    assert_equal(graph_gate.current_seq(), UInt64(1))
+    gate.reset()
+    assert_false(graph_gate.is_released(1))
+
+    # 2. GPU -> Host push callback via MaxCudaHostCallbackBridge
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxHalEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var log = _GpuOpCompletionLog()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    var op = _GpuTrackedOp(log_ptr, UInt32(55))
+    _pin_keep_alive(
+        Pointer(to=op)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var op_ptr = Pointer(to=op.header).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ev = MaxHalEventPoller()
+    _ = bridge.register_poll(ev^, op_ptr)
+
+    var cb_payload = MaxCudaHostCallbackBridge[MaxHalEventPoller](
+        bridge_ptr, op_ptr
+    )
+    var cb_ptr = (
+        Pointer(to=cb_payload)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(cb_ptr)
+    MaxCudaHostCallbackBridge[MaxHalEventPoller].callback_trampoline(cb_ptr)
+
+    _ = shard.run_one_tick()
+    assert_equal(log.completed_count.load[ordering=Ordering.acquire](), 1)
+    assert_equal(log.sum_tags.load[ordering=Ordering.acquire](), Int64(55))
+    assert_equal(bridge.total_external_wakes(), 1)
+    assert_equal(bridge.pending_count(), 0)
+    _pin_keep_alive(
+        Pointer(to=op)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = cb_payload
+    _ = op
+    _ = log
+    _ = bridge^
+    _ = shard
+
+
+def _inline_hal_ready(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+    var p = ctx.unsafe_bitcast[Atomic[UInt8]]()
+    return p[].load[ordering=Ordering.acquire]() != UInt8(0)
+
+
+def test_wave3_zero_alloc_inline_register_poll() raises:
+    """Verifies inline 64B SBO `register_poll` incurs 0 heap allocations (`alloc_spy == 0`, `Gap 13.1`).
+    """
+    comptime assert size_of[MaxHalEventPoller]() <= 64
+
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1":
+        assert_true(spy_active, "alloc_spy required for register_poll check")
+
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var bridge = GpuCompletionBridge[MaxHalEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var flag = Atomic[UInt8](1)
+    var flag_ptr = (
+        Pointer(to=flag)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _pin_keep_alive(flag_ptr)
+    var log = _GpuOpCompletionLog()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+
+    # Warm one slot so the backing Vec/List capacity is already initialized
+    var warm_op = _GpuTrackedOp(log_ptr, UInt32(1))
+    _pin_keep_alive(
+        Pointer(to=warm_op)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var warm_ptr = Pointer(to=warm_op.header).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    _ = bridge.register_poll(
+        MaxHalEventPoller(_inline_hal_ready, flag_ptr), warm_ptr
+    )
+    _ = shard.run_one_tick()
+    assert_equal(log.completed_count.load[ordering=Ordering.acquire](), 1)
+    _ = warm_op
+
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+
+    for i in range(64):
+        var op = _GpuTrackedOp(log_ptr, UInt32(i))
+        _pin_keep_alive(
+            Pointer(to=op)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var op_ptr = Pointer(to=op.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _ = bridge.register_poll(
+            MaxHalEventPoller(_inline_hal_ready, flag_ptr), op_ptr
+        )
+        _ = shard.run_one_tick()
+        assert_true(op.header.is_done())
+        _ = op
+
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"register_poll SBO fast path allocated {allocs} times!"),
+        )
+    assert_equal(log.completed_count.load[ordering=Ordering.acquire](), 65)
+    assert_equal(bridge.pending_count(), 0)
+    _ = flag
+    _ = log
+    _ = bridge^
+    _ = shard
+
+
+def test_wave3_pinned_buf_pool_linear_zero_alloc() raises:
+    """Verifies linear `PinnedBufPool`/`PinnedBufLease` (`IoBufferDomain.GPU_PINNED`, 4096B DMA, `alloc_spy == 0`, `Gap 13.2`).
+    """
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+
+    var pool = PinnedBufPool(slot_count=2, slot_bytes=4096, base_reg_index=10)
+    assert_equal(pool.capacity(), 2)
+    assert_equal(pool.available(), 2)
+    assert_equal(pool.in_use(), 0)
+
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+
+    for _ in range(128):
+        var l0 = pool.acquire()
+        var l1_opt = pool.try_acquire()
+        var has_l1 = Bool(l1_opt)
+        var aligned0 = l0.is_dma_aligned()
+        var aligned1 = False
+        var dom0 = l0.io_domain_kind()
+        var dom1 = UInt8(0)
+        var len0 = l0.io_len()
+        var reg0 = l0.io_reg_index()
+        var reg1 = Int32(-1)
+        var avail_full = 0
+        var in_use_full = 0
+        var saw_no_bufs = False
+        if has_l1:
+            var l1 = l1_opt.unsafe_take()
+            l1_opt^.deinit_assert_empty()
+            aligned1 = l1.is_dma_aligned()
+            dom1 = l1.io_domain_kind()
+            reg1 = l1.io_reg_index()
+            avail_full = pool.available()
+            in_use_full = pool.in_use()
+
+            # Exhausted pool raises IoError.NO_BUFS
+            try:
+                var extra = pool.acquire()
+                extra^.release()
+            except err:
+                saw_no_bufs = err == IoError.NO_BUFS
+            l1^.release()
+        else:
+            l1_opt^.deinit_assert_empty()
+
+        # Write & read back via typed DMA span
+        l0.unsafe_ptr[DType.float32]()[unsafe_offset=0] = Float32(42.5)
+        var readback = l0.as_span[DType.float32]()[0]
+        l0^.release()
+
+        assert_true(has_l1)
+        assert_true(aligned0)
+        assert_true(aligned1)
+        assert_equal(dom0, IoBufferDomain.GPU_PINNED)
+        assert_equal(dom1, IoBufferDomain.GPU_PINNED)
+        assert_equal(len0, 4096)
+        assert_equal(reg0, Int32(10))
+        assert_equal(reg1, Int32(11))
+        assert_equal(avail_full, 0)
+        assert_equal(in_use_full, 2)
+        assert_true(saw_no_bufs)
+        assert_equal(readback, Float32(42.5))
+        assert_equal(pool.available(), 2)
+        assert_equal(pool.in_use(), 0)
+
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"PinnedBufPool hot acquire/release allocated {allocs}!"),
+        )
+    _ = pool^
 
 
 def main() raises:

@@ -19,7 +19,8 @@ while allowing zero-overhead wrapping of live `max.gpu.host.HostBuffer` /
 hooks or `max_bridge` adapters on GPU-enabled hosts (`perno_gpu/pixi.toml`).
 """
 
-from std.atomic import Atomic
+from std.atomic import Atomic, Ordering
+from std.collections import List
 from std.memory import (
     Allocation,
     ArcPointer,
@@ -33,8 +34,14 @@ from std.memory import (
 from std.memory.alloc import Alignment
 from std.sys import size_of
 
+from perno.core.error import IoError
+from perno.core.header import IntrusiveOpHeader
 from perno.core.traits import IoBuffer, IoBufferDomain
-from perno_gpu.domain import EventQueryProvider, PinnedMemProvider
+from perno_gpu.domain import (
+    EventQueryProvider,
+    GpuCompletionBridge,
+    PinnedMemProvider,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -337,3 +344,370 @@ struct MaxGpuEventPoller(Deinitable, EventQueryProvider):
         """Strictly non-blocking `CompletionFlag.load() >= target_value` poll.
         """
         return self.current_value() >= self.target_value
+
+
+# ===-----------------------------------------------------------------------===#
+# Gap 13.1: True MAX Directionality (Host->GPU Gate + GPU->Host HAL/CUDA)
+# ===-----------------------------------------------------------------------===#
+
+
+struct HostToGpuGate(Copyable, Defaultable, Movable):
+    """Host->GPU release gate matching real MAX `max.gpu.host.CompletionFlag`.
+
+    In MAX (`device_context_dispatch/host_types.mojo:357-376`,
+    `hal/extensions/completion_flag.mojo:94`), `CompletionFlag` is a 64-bit
+    flag that **the host signals** (`signal_release(seq)`) and a **GPU stream
+    or pre-enqueued `DeviceGraph` waits on** (`DeviceStream.wait_for_flag`).
+
+    This enables pre-enqueueing GPU graph replays ahead of time and releasing
+    them with sub-microsecond latency the instant the final network packet or
+    batch item arrives on a Perno `CoreShard`.
+    """
+
+    var _flag: MaxCompletionFlag
+
+    def __init__(out self):
+        self._flag = MaxCompletionFlag()
+
+    def __init__(out self, flag: MaxCompletionFlag):
+        self._flag = flag.copy()
+
+    @inline(.always)
+    def signal_release(self, seq: UInt64 = 1):
+        """Host signals the GPU queue / pre-enqueued `DeviceGraph` to proceed.
+        """
+        self._flag.signal(seq)
+
+    @inline(.always)
+    def current_seq(self) -> UInt64:
+        """Returns the last sequence value signaled by the host."""
+        return self._flag.load()
+
+    @inline(.always)
+    def is_released(self, target_seq: UInt64 = 1) -> Bool:
+        return self._flag.load() >= target_seq
+
+    @inline(.always)
+    def reset(self):
+        self._flag.reset()
+
+    @inline(.always)
+    def raw_flag(self) -> MaxCompletionFlag:
+        return self._flag.copy()
+
+
+comptime DeviceGraphGate = HostToGpuGate
+comptime MaxHalEventReadyFn = def(
+    MutOpaquePointer[MutUntrackedOrigin]
+) thin -> Bool
+
+
+struct _HalEventState(Defaultable, Movable):
+    var ready: Atomic[UInt8]
+
+    def __init__(out self):
+        self.ready = Atomic[UInt8](0)
+
+    def __init__(out self, *, deinit move: Self):
+        self.ready = Atomic[UInt8](move.ready.load[ordering=.relaxed]())
+
+
+struct MaxHalEventPoller(Deinitable, EventQueryProvider):
+    """Cross-vendor GPU->Host completion poller matching MAX HAL `Event[EVENT_FLAG_CPU_VISIBLE].is_ready()`.
+
+    Fits inside `PendingGpuSlot`'s 64 B inline buffer (`alloc_spy == 0`).
+    Works with either a host-simulated/mock `MaxHalEventPoller` handle or a
+    real MAX HAL `Event.is_ready()` thunk on GPU hosts (Metal / HIP / CUDA).
+    """
+
+    var _state: Optional[ArcPointer[_HalEventState]]
+    var _ready_fn: Optional[MaxHalEventReadyFn]
+    var _ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _release_fn: MaxReleaseHookFn
+    var _owns_ctx: Bool
+
+    def __init__(out self):
+        self._state = Optional(ArcPointer(_HalEventState()))
+        self._ready_fn = None
+        self._ctx = None
+        self._release_fn = _noop_release_hook
+        self._owns_ctx = False
+
+    def __init__(
+        out self,
+        ready_fn: MaxHalEventReadyFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        release_fn: MaxReleaseHookFn = _noop_release_hook,
+        owns_ctx: Bool = False,
+    ):
+        """Wraps a real MAX HAL `Event[EVENT_FLAG_CPU_VISIBLE].is_ready()` thunk.
+        """
+        self._state = None
+        self._ready_fn = Optional(ready_fn)
+        self._ctx = Optional(ctx)
+        self._release_fn = release_fn
+        self._owns_ctx = owns_ctx
+
+    def __init__(out self, *, deinit move: Self):
+        self._state = move._state^
+        self._ready_fn = move._ready_fn
+        self._ctx = move._ctx
+        self._release_fn = move._release_fn
+        self._owns_ctx = move._owns_ctx
+
+    def __deinit__(deinit self):
+        if self._owns_ctx:
+            if case .some(c) = self._ctx:
+                self._release_fn(c)
+
+    def clone_handle(self) -> MaxHalEventPoller:
+        """Creates a second handle referencing the same HAL event state."""
+        var out = MaxHalEventPoller()
+        if case .some(ref st) = self._state:
+            out._state = Optional(st.copy())
+        out._ready_fn = self._ready_fn
+        out._ctx = self._ctx
+        out._release_fn = _noop_release_hook
+        out._owns_ctx = False
+        return out^
+
+    @inline(.always)
+    def mark_ready(self):
+        """Marks an inline/simulated HAL event ready (GPU->Host completion)."""
+        if case .some(ref st) = self._state:
+            st[].ready.store[ordering=.release](UInt8(1))
+
+    @inline(.always)
+    def reset(self):
+        if case .some(ref st) = self._state:
+            st[].ready.store[ordering=.release](UInt8(0))
+
+    @inline(.always)
+    def is_ready(self) -> Bool:
+        """Strictly non-blocking HAL `Event.is_ready()` check."""
+        if case .some(ref st) = self._state:
+            return st[].ready.load[ordering=.acquire]() != UInt8(0)
+        if case .some(rfn) = self._ready_fn:
+            if case .some(c) = self._ctx:
+                return rfn(c)
+        return False
+
+
+struct MaxCudaHostCallbackBridge[Q: EventQueryProvider = MaxGpuEventPoller](
+    Copyable, Movable
+):
+    """CUDA GPU->Host push adapter for `DeviceStream.enqueue_host_func` (Gap 13.1).
+
+    Provides an ABI-clean callback payload `(bridge_ptr, op_ptr)` that CUDA's
+    host callback thread invokes via `on_cuda_host_func_complete(raw_ctx)`,
+    directly waking the owning `CoreShard` via `GpuCompletionBridge.notify_external`
+    with zero polling overhead.
+    """
+
+    var bridge: MutPointer[GpuCompletionBridge[Self.Q], MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        bridge: MutPointer[GpuCompletionBridge[Self.Q], MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    ):
+        self.bridge = bridge
+        self.op = op
+
+    @inline(.always)
+    def trigger(self):
+        """Wakes the owning `CoreShard` from a CUDA host callback thread."""
+        self.bridge[].notify_external(self.op)
+
+    @staticmethod
+    def callback_trampoline(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+        """Thin C-compatible host callback entrypoint for `enqueue_host_func`.
+        """
+        var payload = raw_ctx.unsafe_bitcast[Self]()
+        payload[].trigger()
+
+
+# ===-----------------------------------------------------------------------===#
+# Gap 13.2: Linear Zero-Alloc `PinnedBufPool` & `PinnedBufLease`
+# ===-----------------------------------------------------------------------===#
+
+
+struct PinnedBufLease(
+    not Deinitable else "Release PinnedBufLease via lease^.release() to return GPU-pinned DMA memory without leaking.",
+    IoBuffer,
+    Movable,
+):
+    """Linear (`not Deinitable`) GPU-pinned 4096B DMA-aligned buffer lease (`Gap 13.2`).
+
+    Implements `perno.core.traits.IoBuffer` with `io_domain_kind() ==
+    IoBufferDomain.GPU_PINNED` (`3`) so proactors and GPU pipelines share one
+    zero-copy buffer without per-op heap allocation (`alloc_spy == 0`).
+    """
+
+    var _pool: MutPointer[PinnedBufPool, MutUntrackedOrigin]
+    var _ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _slot_idx: Int
+    var _byte_len: Int
+    var _reg_index: Int32
+
+    @inline(.always)
+    def __init__(
+        out self,
+        pool: MutPointer[PinnedBufPool, MutUntrackedOrigin],
+        ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        slot_idx: Int,
+        byte_len: Int,
+        reg_index: Int32 = -1,
+    ):
+        self._pool = pool
+        self._ptr = ptr
+        self._slot_idx = slot_idx
+        self._byte_len = byte_len
+        self._reg_index = reg_index
+
+    @inline(.always)
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+        return self._ptr
+
+    @inline(.always)
+    def io_len(self) -> Int:
+        return self._byte_len
+
+    @inline(.always)
+    def io_domain_kind(self) -> UInt8:
+        return IoBufferDomain.GPU_PINNED
+
+    @inline(.always)
+    def io_reg_index(self) -> Int32:
+        return self._reg_index
+
+    @inline(.always)
+    def slot_index(self) -> Int:
+        return self._slot_idx
+
+    @inline(.always)
+    def unsafe_ptr[
+        dtype: DType = DType.uint8
+    ](self) -> MutPointer[Scalar[dtype], MutUntrackedOrigin]:
+        return self._ptr.unsafe_bitcast[Scalar[dtype]]()
+
+    @inline(.always)
+    def elem_count[dtype: DType = DType.uint8](self) -> Int:
+        return self._byte_len // size_of[Scalar[dtype]]()
+
+    @inline(.always)
+    def as_span[
+        dtype: DType = DType.uint8
+    ](ref self) -> Span[Scalar[dtype], origin_of(self)]:
+        return Span[Scalar[dtype], origin_of(self)](
+            unsafe_ptr=self._ptr.unsafe_bitcast[Scalar[dtype]]()
+            .unsafe_mut_cast[origin_of(self).mut]()
+            .unsafe_origin_cast[origin_of(self)](),
+            length=self._byte_len // size_of[Scalar[dtype]](),
+        )
+
+    @inline(.always)
+    def is_dma_aligned(self) -> Bool:
+        return (UInt(Int(self._ptr)) & UInt(4095)) == UInt(0)
+
+    @inline(.always)
+    def release(deinit self):
+        """Returns this pinned DMA buffer slot back to its `PinnedBufPool` in O(1).
+        """
+        self._pool[]._return_slot(self._slot_idx)
+
+
+struct PinnedBufPool(Deinitable, not Movable):
+    """Pre-allocated 4096B DMA-aligned GPU-pinned buffer pool (`alloc_spy == 0`, Gap 13.2).
+
+    Allocates one contiguous 4096B-aligned backing slab at construction and hands
+    out linear `PinnedBufLease`s in O(1) with zero per-op heap allocations.
+    """
+
+    var _slab: Allocation[UInt8, alignment=HOST_DMA_ALIGN]
+    var _base_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _slot_stride: Int
+    var _slot_bytes: Int
+    var _capacity: Int
+    var _free_stack: List[Int]
+    var _base_reg_index: Int32
+
+    def __init__(
+        out self,
+        slot_count: Int,
+        slot_bytes: Int,
+        base_reg_index: Int32 = -1,
+    ):
+        var cap = slot_count if slot_count > 0 else 1
+        var req_bytes = slot_bytes if slot_bytes > 0 else 4096
+        # Round each slot stride up to 4096B so EVERY slot is 4096B DMA-aligned.
+        var stride = ((req_bytes + 4095) // 4096) * 4096
+        var total_bytes = cap * stride
+        self._slab = alloc(
+            Layout[UInt8, alignment=HOST_DMA_ALIGN](length=total_bytes)
+        )
+        self._base_ptr = self._slab.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        for i in range(total_bytes):
+            self._base_ptr[unsafe_offset=i] = UInt8(0)
+        self._slot_stride = stride
+        self._slot_bytes = req_bytes
+        self._capacity = cap
+        self._free_stack = List[Int](capacity=cap)
+        for i in range(cap - 1, -1, -1):
+            self._free_stack.append(i)
+        self._base_reg_index = base_reg_index
+
+    def __deinit__(deinit self):
+        dealloc(self._slab^)
+
+    @inline(.always)
+    def capacity(self) -> Int:
+        return self._capacity
+
+    @inline(.always)
+    def available(self) -> Int:
+        return len(self._free_stack)
+
+    @inline(.always)
+    def in_use(self) -> Int:
+        return self._capacity - len(self._free_stack)
+
+    @inline(.always)
+    def slot_bytes(self) -> Int:
+        return self._slot_bytes
+
+    @inline(.always)
+    def _return_slot(mut self, slot_idx: Int):
+        if slot_idx >= 0 and slot_idx < self._capacity:
+            self._free_stack.append(slot_idx)
+
+    @inline(.always)
+    def try_acquire(mut self) -> Optional[PinnedBufLease]:
+        """Acquires a linear 4096B-aligned `PinnedBufLease` in O(1) (`alloc_spy == 0`).
+        """
+        if len(self._free_stack) == 0:
+            return None
+        var idx = self._free_stack.pop()
+        var ptr = self._base_ptr.unsafe_offset(idx * self._slot_stride)
+        var reg = self._base_reg_index + Int32(
+            idx
+        ) if self._base_reg_index >= 0 else Int32(-1)
+        var pool_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        return Optional(
+            PinnedBufLease(pool_ptr, ptr, idx, self._slot_bytes, reg)
+        )
+
+    @inline(.always)
+    def acquire(mut self) raises IoError -> PinnedBufLease:
+        """Acquires a `PinnedBufLease` or raises `IoError.NO_BUFS` when exhausted.
+        """
+        var opt = self.try_acquire()
+        if not Bool(opt):
+            opt^.deinit_assert_empty()
+            raise IoError.NO_BUFS
+        var lease = opt.unsafe_take()
+        opt^.deinit_assert_empty()
+        return lease^

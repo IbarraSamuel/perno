@@ -1,0 +1,15 @@
+[workspace]
+name = "perno_py"
+version = "0.1.0"
+description = "Isolated Option A Python extension & C-ABI embedding bridge for Perno (0 Python deps in core perno)"
+channels = ["conda-forge", "https://conda.modular.com/max-nightly/"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = ">=1.3.0.dev0"
+python = ">=3.11,<3.14"
+
+[tasks]
+build = "mojo build -O2 --emit shared-lib -I .. -I . perno_py/bridge.mojo -o perno_py.so"
+check = "mojo build -O2 --Werror --emit=llvm -I .. -I . perno_py/bridge.mojo -o /tmp/perno_py_check.ll && rm -f /tmp/perno_py_check.ll"
+format = "mojo format perno_py"

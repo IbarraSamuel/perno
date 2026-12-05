@@ -38,6 +38,7 @@ from perno.proactor.readiness import PendingIo, ReadinessArmMask
 from perno.proactor.linux_epoll import (
     EpollProactor,
     LinuxProactorKind,
+    probe_linux_proactor_kind,
     probe_or_fallback,
     select_linux_proactor,
 )
@@ -63,7 +64,28 @@ from perno.proactor.linux_uring import (
 from perno.sched.heartbeat import ComputeCtx
 from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
-from perno.sys.thread import Thread
+from perno.sys import (
+    SIGHUP,
+    SIGINT,
+    SIGTERM,
+    SIGUSR1,
+    SIGUSR2,
+    SignalSet,
+    SignalWatcher,
+    block_signals_current_thread,
+    getpid,
+    kill,
+    pthread_kill,
+    unblock_signals_current_thread,
+    verify_signal_abi,
+)
+from perno.sys.posix import (
+    sigaction,
+    sigaction_linux_t,
+    sigaction_macos_t,
+    sigaction_t,
+)
+from perno.sys.thread import Thread, pthread_self
 from perno.sys.linux_epoll import (
     EPOLLERR,
     EPOLLHUP,
@@ -894,7 +916,10 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
 
     assert_equal(_score_tier(.TIER0_6_12), 0)
     assert_equal(_score_tier(.UNSUPPORTED), 255)
-    assert_equal(UringTier.UNSUPPORTED.value, UInt8(255))
+    assert_equal(UringTier.UNSUPPORTED.to_u8(), UInt8(255))
+    assert_equal(size_of[UringTier](), 1)
+    assert_equal(size_of[UringRingProfile](), 1)
+    assert_equal(size_of[LinuxProactorKind](), 1)
     assert_true(UringTier.TIER0_6_12 != UringTier.UNSUPPORTED)
     assert_equal(String(UringTier.UNSUPPORTED), "Unsupported")
 
@@ -1889,6 +1914,382 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
         _pin_stack(wh)
         _pin_stack(now_ns)
         _pin_stack(proactor)
+
+
+def test_wave1_uring_and_epoll_fused_sq_and_configurable_pool() raises:
+    """Wave 1: fused `io_uring` `should_flush_sq()` batch watermark (`10.4`),
+    `retain_buf` lease refcounting (`13.3`), configurable `EpollProactor` pool (`2.8`),
+    and single-ADD kernel interest tracking (`10.5`)."""
+    # 1. IoUringProactor fused SQ batch watermark (should_flush_sq False below watermark)
+    var uring = IoUringProactor(ProactorConfig())
+    uring.init_synthetic_plan()
+    uring._sq_entries = UInt32(256)
+    uring._sq_unsubmitted = UInt32(1)
+    assert_false(
+        uring.should_flush_sq(),
+        "1 pending SQE must defer to poll_and_wait fused io_uring_enter",
+    )
+    uring._sq_unsubmitted = UInt32(63)
+    assert_false(uring.should_flush_sq())
+    uring._sq_unsubmitted = UInt32(64)
+    assert_true(uring.should_flush_sq())
+
+    # 2. UringBufRingState retain_buf refcount cloning (1 -> 2 -> 1 -> 0)
+    uring.pbuf_pool.on_cqe_buffer(UInt16(0), UInt32(0), Int32(32))
+    assert_equal(uring.active_lease_total(), 1)
+    assert_true(uring.retain_buf(UInt16(0), UInt16(0), UInt32(0)))
+    assert_equal(uring.active_lease_total(), 2)
+    uring.recycle_buf(UInt16(0), UInt16(0), UInt32(0))
+    assert_equal(uring.active_lease_total(), 1)
+    uring.recycle_buf(UInt16(0), UInt16(0), UInt32(0))
+    assert_equal(uring.active_lease_total(), 0)
+    # retain_buf on unleased bid returns False
+    assert_false(uring.retain_buf(UInt16(0), UInt16(0), UInt32(0)))
+
+    # 3. EpollProactor configurable readiness buffer pool + single-ADD kernel interest
+    var ecfg = ProactorConfig(
+        pbuf_ring_entries=UInt32(16),
+        pbuf_size=UInt32(512),
+        allow_epoll_fallback=True,
+    )
+    var ep = EpollProactor.create_checked(ecfg)
+    assert_equal(ep.adapter.buf_count(), 16)
+    assert_equal(ep.adapter.buf_size(), 512)
+    assert_equal(ep.init_error(), IoError.OK)
+    # Non-listener stream FD arms both EPOLLIN|EPOLLOUT in kernel on first ARM_READ
+    _ = ep.adapter.fd_table.ensure_slot(Int32(7), is_listener=False)
+    ep._apply_arm_mask(Int32(7), ReadinessArmMask.ARM_READ.bits)
+    assert_equal(ep.epoll_read_arm_count, 1)
+    assert_equal(ep.epoll_write_arm_count, 0)
+    assert_true((ep._kernel_interest[7] & EPOLLIN) != 0)
+    assert_true((ep._kernel_interest[7] & EPOLLOUT) != 0)
+    # Listener FD must NOT speculatively arm EPOLLOUT
+    _ = ep.adapter.fd_table.ensure_slot(Int32(8), is_listener=True)
+    ep._apply_arm_mask(Int32(8), ReadinessArmMask.ARM_READ.bits)
+    assert_true((ep._kernel_interest[8] & EPOLLIN) != 0)
+    assert_true((ep._kernel_interest[8] & EPOLLOUT) == 0)
+
+
+struct _SignalWakeArgs(Defaultable, Movable):
+    var watcher_addr: UInt
+    var delay_sec: Float64
+
+    def __init__(out self):
+        self.watcher_addr = UInt(0)
+        self.delay_sec = 0.0
+
+    def __init__(out self, watcher_addr: UInt, delay_sec: Float64):
+        self.watcher_addr = watcher_addr
+        self.delay_sec = delay_sec
+
+
+def _signal_waker_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var args_ptr = arg.unsafe_bitcast[_SignalWakeArgs]()
+    if args_ptr[].delay_sec > 0.0:
+        sleep(args_ptr[].delay_sec)
+    var watcher_ptr = MutPointer[SignalWatcher, MutUntrackedOrigin](
+        unsafe_from_address=Int(args_ptr[].watcher_addr)
+    )
+    watcher_ptr[].wake()
+    return arg
+
+
+def _query_sigaction_handler(sig: c_int) -> UInt:
+    var old_act = sigaction_t()
+    var old_ptr = (
+        Pointer(to=old_act)
+        .unsafe_bitcast[sigaction_t]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var rc = sigaction(sig, None, Optional(old_ptr))
+    var handler: UInt = 0
+    if rc == 0:
+        comptime if CompilationTarget.is_macos():
+            handler = (
+                Pointer(to=old_act)
+                .unsafe_bitcast[sigaction_macos_t]()[]
+                .handler
+            )
+        else:
+            handler = (
+                Pointer(to=old_act)
+                .unsafe_bitcast[sigaction_linux_t]()[]
+                .handler
+            )
+    _ = old_act
+    return handler
+
+
+def test_signal_abi_and_set_ops() raises:
+    verify_signal_abi()
+
+    comptime if CompilationTarget.is_macos():
+        assert_equal(SIGUSR1, c_int(30))
+        assert_equal(SIGUSR2, c_int(31))
+    else:
+        assert_equal(SIGUSR1, c_int(10))
+        assert_equal(SIGUSR2, c_int(12))
+
+    var empty = SignalSet()
+    assert_true(empty.is_empty())
+    assert_false(empty.contains(SIGINT))
+    assert_false(empty.contains(c_int(0)))
+    assert_false(empty.contains(c_int(-1)))
+    assert_false(empty.contains(c_int(65)))
+
+    var custom = SignalSet()
+    custom.add(c_int(0))
+    custom.add(c_int(65))
+    assert_true(custom.is_empty())
+    custom.add(SIGUSR1)
+    custom.add(SIGUSR2)
+    assert_false(custom.is_empty())
+    assert_true(custom.contains(SIGUSR1))
+    assert_true(custom.contains(SIGUSR2))
+    assert_false(custom.contains(SIGTERM))
+
+    var copied = custom.copy()
+    assert_true(copied == custom)
+    copied.remove(SIGUSR2)
+    assert_false(copied.contains(SIGUSR2))
+    assert_true(copied.contains(SIGUSR1))
+    assert_false(copied == custom)
+
+    var dflt = SignalSet.shutdown_default()
+    assert_true(dflt.contains(SIGINT))
+    assert_true(dflt.contains(SIGTERM))
+    assert_true(dflt.contains(SIGHUP))
+    assert_false(dflt.contains(SIGUSR1))
+    assert_false(dflt.contains(SIGUSR2))
+
+    var mask_set = SignalSet()
+    mask_set.add(SIGUSR1)
+    assert_true(block_signals_current_thread(mask_set))
+    assert_true(unblock_signals_current_thread(mask_set))
+    assert_equal(pthread_kill(pthread_self(), c_int(0)), c_int(0))
+
+
+def _run_signal_watcher_round_trip(set: SignalSet) raises:
+    var watcher = SignalWatcher(set)
+    assert_equal(watcher.received_count(), UInt64(0))
+    assert_equal(watcher.try_take(), c_int(0))
+
+    # Timed wait with no signal returns 0 without incrementing received_count.
+    assert_equal(watcher.wait(25), c_int(0))
+    assert_equal(watcher.received_count(), UInt64(0))
+
+    # Deliver SIGUSR1 and verify wait() observes it.
+    comptime if CompilationTarget.is_linux():
+        assert_equal(pthread_kill(pthread_self(), SIGUSR1), c_int(0))
+    else:
+        # Darwin kqueue EVFILT_SIGNAL observes process-directed signals.
+        assert_equal(kill(getpid(), SIGUSR1), c_int(0))
+
+    var got = watcher.wait(2000)
+    assert_equal(got, SIGUSR1)
+    assert_equal(watcher.received_count(), UInt64(1))
+    assert_equal(watcher.try_take(), c_int(0))
+
+    # Second round trip via kill(getpid(), SIGUSR1).
+    assert_equal(kill(getpid(), SIGUSR1), c_int(0))
+    var got2 = watcher.wait(2000)
+    assert_equal(got2, SIGUSR1)
+    assert_equal(watcher.received_count(), UInt64(2))
+
+
+def _run_linux_unblocked_usr2_round_trip(set2: SignalSet) raises:
+    var watcher2 = SignalWatcher(set2)
+    assert_equal(pthread_kill(pthread_self(), SIGUSR2), c_int(0))
+    assert_equal(watcher2.wait(2000), SIGUSR2)
+    assert_equal(watcher2.received_count(), UInt64(1))
+
+
+def test_signal_watcher_round_trip_timeout_and_restore() raises:
+    var set = SignalSet()
+    set.add(SIGUSR1)
+
+    var orig_handler = _query_sigaction_handler(SIGUSR1)
+    assert_true(block_signals_current_thread(set))
+    try:
+        _run_signal_watcher_round_trip(set)
+        # Prior sigaction disposition must be restored by SignalWatcher.__deinit__.
+        assert_equal(_query_sigaction_handler(SIGUSR1), orig_handler)
+    finally:
+        _ = unblock_signals_current_thread(set)
+
+    comptime if CompilationTarget.is_linux():
+        # Verify Linux unblocked-thread fallback sigaction -> self-pipe path.
+        var set2 = SignalSet()
+        set2.add(SIGUSR2)
+        _ = unblock_signals_current_thread(set2)
+        var orig_usr2 = _query_sigaction_handler(SIGUSR2)
+        _run_linux_unblocked_usr2_round_trip(set2)
+        assert_equal(_query_sigaction_handler(SIGUSR2), orig_usr2)
+
+
+def test_signal_watcher_cross_thread_wake() raises:
+    var set = SignalSet()
+    set.add(SIGUSR1)
+
+    var watcher = SignalWatcher(set)
+
+    # Pre-wait wake() must be latched and returned once as -1.
+    watcher.wake()
+    assert_equal(watcher.try_take(), c_int(-1))
+    assert_equal(watcher.try_take(), c_int(0))
+    assert_equal(watcher.received_count(), UInt64(0))
+
+    # Concurrent wake() from another OS thread must unblock wait() with -1.
+    var w_addr = UInt(
+        Int(Pointer(to=watcher).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    var args = _SignalWakeArgs(w_addr, 0.03)
+    var args_ptr = (
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var th = Thread.spawn(_signal_waker_thread_entry, args_ptr)
+    var wake_rc = watcher.wait(5000)
+    assert_equal(th.join(), Int32(0))
+    _ = args
+    assert_equal(wake_rc, c_int(-1))
+    assert_equal(watcher.received_count(), UInt64(0))
+    assert_equal(watcher.try_take(), c_int(0))
+
+
+def test_probe_linux_proactor_kind_host() raises:
+    comptime if CompilationTarget.is_linux():
+        # With explicit opt-in, probe must always succeed with IO_URING or EPOLL
+        # on Linux >= 5.15 without allocating rings or proactors.
+        var fallback_cfg = ProactorConfig(allow_epoll_fallback=True)
+        var kind = probe_linux_proactor_kind(fallback_cfg)
+        assert_true(
+            kind == LinuxProactorKind.IO_URING
+            or kind == LinuxProactorKind.EPOLL
+        )
+
+        # Strict LD-3 probe (allow_epoll_fallback=False): returns IO_URING when
+        # available, EPOLL only if PERNO_ALLOW_EPOLL_FALLBACK=1, else raises
+        # IoError.EPOLL_FALLBACK_REQUIRED.
+        var strict_cfg = ProactorConfig(allow_epoll_fallback=False)
+        var strict_ok = False
+        var strict_kind = LinuxProactorKind.IO_URING
+        var strict_err = IoError.OK
+        try:
+            strict_kind = probe_linux_proactor_kind(strict_cfg)
+            strict_ok = True
+        except err:
+            strict_err = err
+        if strict_ok:
+            if should_allow_epoll_fallback(strict_cfg):
+                assert_true(
+                    strict_kind == LinuxProactorKind.IO_URING
+                    or strict_kind == LinuxProactorKind.EPOLL
+                )
+            else:
+                assert_equal(strict_kind, LinuxProactorKind.IO_URING)
+        else:
+            assert_equal(strict_err, IoError.EPOLL_FALLBACK_REQUIRED)
+    else:
+        # On non-Linux hosts (macOS), probe_linux_proactor_kind compiles and
+        # raises IoError.NOT_SUPPORTED as documented.
+        var err_default = IoError.OK
+        try:
+            _ = probe_linux_proactor_kind(ProactorConfig())
+        except err:
+            err_default = err
+        assert_equal(err_default, IoError.NOT_SUPPORTED)
+
+        var err_fallback = IoError.OK
+        try:
+            _ = probe_linux_proactor_kind(
+                ProactorConfig(allow_epoll_fallback=True)
+            )
+        except err:
+            err_fallback = err
+        assert_equal(err_fallback, IoError.NOT_SUPPORTED)
+
+
+from perno.sys.socket import msghdr
+
+
+def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
+    """Gap 2.2 + 2.7: Verifies `IoUringProactor` & `EpollProactor` `submit_recv_from`,
+    `submit_send_to`, `submit_pipe_read`, and `submit_pipe_write` contracts."""
+    var now_ns: UInt64 = 1_000_000
+    var cb_hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=cb_hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var uring = IoUringProactor(ProactorConfig())
+    uring.init_synthetic_plan()
+    var msg = msghdr()
+    var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+    var buf = Array[UInt8, 16](fill=UInt8(0))
+    var bp = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. IoUringProactor submit_recv_from & submit_send_to
+    var rf_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    var rfp = Pointer(to=rf_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_recv_from(rfp, Int32(5), msg_ptr, wh)
+    assert_equal(rf_hdr.op_kind, OpKind.RECV_FROM)
+    assert_equal(rf_hdr.state, OpStateCode.SUBMITTED)
+    assert_equal(uring._inflight_ops, 1)
+    assert_true(uring.process_cqe(UInt64(Int(rfp)), Int32(12), UInt32(0), wh))
+    assert_equal(rf_hdr.state, OpStateCode.DONE)
+    assert_equal(rf_hdr.res, Int32(12))
+
+    var st_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    var stp = Pointer(to=st_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_send_to(stp, Int32(5), msg_ptr, wh)
+    assert_equal(st_hdr.op_kind, OpKind.SEND_TO)
+    assert_equal(st_hdr.state, OpStateCode.SUBMITTED)
+    assert_true(uring.process_cqe(UInt64(Int(stp)), Int32(12), UInt32(0), wh))
+    assert_equal(st_hdr.res, Int32(12))
+
+    # 2. IoUringProactor submit_pipe_read / submit_pipe_write + negative length guard
+    var pr_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    var prp = Pointer(to=pr_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_pipe_read(prp, Int32(6), bp, 16, wh)
+    assert_equal(pr_hdr.op_kind, OpKind.RECV)
+    assert_true(uring.process_cqe(UInt64(Int(prp)), Int32(8), UInt32(0), wh))
+    assert_equal(pr_hdr.res, Int32(8))
+
+    var pw_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    var pwp = Pointer(to=pw_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_pipe_write(pwp, Int32(6), bp.unsafe_mut_cast[False](), -1, wh)
+    assert_equal(pw_hdr.res, IoError.INVAL.code)
+    assert_equal(uring._inflight_ops, 0)
+    assert_true(uring.verify_zero_leaks())
+
+    # 3. EpollProactor negative FD rejection on recv_from / send_to / pipe_read / pipe_write
+    var ep = EpollProactor(ProactorConfig(allow_epoll_fallback=True))
+    var ep_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    var epp = Pointer(to=ep_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    ep.submit_recv_from(epp, Int32(-1), msg_ptr, wh)
+    assert_equal(ep_hdr.res, IoError.BADF.code)
+
+    ep_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    ep.submit_send_to(epp, Int32(-1), msg_ptr, wh)
+    assert_equal(ep_hdr.res, IoError.BADF.code)
+
+    ep_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    ep.submit_pipe_read(epp, Int32(-1), bp, 16, wh)
+    assert_equal(ep_hdr.res, IoError.BADF.code)
+
+    ep_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
+    ep.submit_pipe_write(epp, Int32(-1), bp.unsafe_mut_cast[False](), 16, wh)
+    assert_equal(ep_hdr.res, IoError.BADF.code)
+
+    _ = msg
+    _ = buf
+    _pin_stack(cb_hits)
+    _pin_stack(now_ns)
 
 
 def main() raises:

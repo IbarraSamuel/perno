@@ -1,8 +1,6 @@
 """Explicit opt-in Linux `epoll` (`EPOLLET`, `eventfd` doorbell) `Proactor` & LD-3 gate."""
 
 from std.atomic import Atomic, fence
-from std.builtin.enum_like import EnumLike
-from std.builtin.variadics import ParameterList, TypeList
 from std.collections import Array
 from std.ffi import c_int, c_size_t, c_ssize_t, external_call
 from std.memory import (
@@ -12,11 +10,12 @@ from std.memory import (
     MutPointer,
     Pointer,
 )
-from std.sys import CompilationTarget
+from std.sys import CompilationTarget, inlined_assembly
 
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
 from perno.core.linear import BufLease
+from perno.core.trampoline import run_or_defer
 from perno.core.waker import (
     DoorbellHandle,
     PARK_PARKED,
@@ -25,6 +24,8 @@ from perno.core.waker import (
 from perno.proactor.linux_uring import (
     IoUringProactor,
     LinuxKernelVersion,
+    URING_MIN_KERNEL_MAJOR,
+    URING_MIN_KERNEL_MINOR,
     UringTier,
     build_uring_probe_plan,
     format_uring_fallback_diagnostic,
@@ -55,12 +56,15 @@ from perno.sys.linux_epoll import (
     epoll_event,
     epoll_event_arm64,
     epoll_event_x86_64,
+    epoll_pwait2,
     epoll_wait,
     eventfd,
 )
-from perno.sys.posix import errno_val
+from perno.sys.linux_uring import io_uring_params, io_uring_setup
+from perno.sys.posix import errno_val, timespec_t
 from perno.sys.socket import (
     close,
+    msghdr,
     set_nonblocking,
     set_tcp_nodelay,
 )
@@ -133,32 +137,11 @@ def _epoll_ev_data(ev: epoll_event) -> UInt64:
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct LinuxProactorKind(
-    EnumLike, Equatable, TrivialRegisterPassable, Writable
-):
+__enum LinuxProactorKind(Equatable, TrivialRegisterPassable, Writable):
     """Selected Linux proactor backend."""
 
-    var value: UInt8
-
-    comptime IO_URING = Self(0)
-    comptime EPOLL = Self(1)
-
-    comptime _enum_case_names = ParameterList.of[
-        "IO_URING".value, "EPOLL".value
-    ].values
-    comptime _enum_case_types = TypeList.splat[2, Tuple[]].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 1 else 1
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "LinuxProactorKind has no payload"
+    case IO_URING
+    case EPOLL
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -220,6 +203,57 @@ def select_linux_proactor(
     raise IoError.EPOLL_FALLBACK_REQUIRED
 
 
+@inline(.always)
+def _epoll_pin_ptr[T: AnyType](p: MutPointer[T, MutUntrackedOrigin]):
+    """Compiler barrier preventing ASAP `lifetime.end` / DSE across syscalls."""
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p.unsafe_bitcast[NoneType]())
+
+
+def probe_linux_proactor_kind(
+    config: ProactorConfig = ProactorConfig(),
+) raises IoError -> LinuxProactorKind:
+    """Zero-allocation runtime probe selecting `IO_URING` vs `EPOLL` under LD-3.
+
+    Executes a minimal 2-entry `io_uring_setup` syscall and immediately closes
+    the returned ring FD — allocating zero 1 MiB rings and constructing no
+    proactor state:
+    - On Linux: enforces the Linux 5.15 kernel floor (`IoError.NOT_SUPPORTED`
+      if older). Returns `LinuxProactorKind.IO_URING` if `io_uring_setup`
+      succeeds. On `ENOSYS` / `EPERM` / `EOPNOTSUPP` (e.g. Docker/seccomp),
+      returns `LinuxProactorKind.EPOLL` iff `config.allow_epoll_fallback` is
+      `True` or `PERNO_ALLOW_EPOLL_FALLBACK=1`; otherwise fails loudly with
+      `IoError.EPOLL_FALLBACK_REQUIRED` (LD-3). Other errors are re-raised.
+    - On non-Linux targets (e.g. macOS): raises `IoError.NOT_SUPPORTED`.
+    """
+    comptime if CompilationTarget.is_linux():
+        var ver = LinuxKernelVersion.detect()
+        if ver.major > 0 and not ver.is_at_least(
+            URING_MIN_KERNEL_MAJOR, URING_MIN_KERNEL_MINOR
+        ):
+            raise IoError.NOT_SUPPORTED
+
+        var params = io_uring_params()
+        var params_ptr = Pointer(to=params).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _epoll_pin_ptr(params_ptr)
+        var fd = io_uring_setup(UInt32(2), params_ptr)
+        _epoll_pin_ptr(params_ptr)
+        _ = params
+        if fd >= 0:
+            _ = close(fd)
+            return LinuxProactorKind.IO_URING
+
+        var err = IoError.from_errno(errno_val())
+        if handle_uring_init_failure(err, config):
+            return LinuxProactorKind.EPOLL
+        raise IoError.EPOLL_FALLBACK_REQUIRED
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
 def probe_or_fallback(
     mut uring: IoUringProactor,
     mut epoll: EpollProactor,
@@ -277,15 +311,20 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     var _wakeup_efd: c_int
     var _events: Array[epoll_event, EPOLL_BATCH_CAP]
     var _fd_interest: List[UInt32]
+    var _kernel_interest: List[UInt32]
     var _local_park_state: Atomic[UInt8]
     var _using_local_park: Bool
     var _doorbell_bound: Bool
     var _initialized: Bool
+    var _init_err: IoError
+    var _pwait2_unsupported: Bool
 
     # Telemetry counters
     var epoll_read_arm_count: Int
     var epoll_write_arm_count: Int
+    var epoll_ctl_syscalls: Int
     var epoll_wait_syscalls: Int
+    var epoll_pwait2_syscalls: Int
     var inline_write_completions: Int
     var inline_read_completions: Int
     var inline_accept_completions: Int
@@ -297,38 +336,84 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
     ):
         self.config = config.copy()
-        self.adapter = ReadinessAdapter(file_pool_threads)
+        self.adapter = ReadinessAdapter(
+            file_pool_threads,
+            Int(config.pbuf_ring_entries),
+            Int(config.pbuf_size),
+        )
         self._epfd = -1
         self._wakeup_efd = -1
         self._events = Array[epoll_event, EPOLL_BATCH_CAP](fill=epoll_event())
         self._fd_interest = List[UInt32]()
         self._fd_interest.resize(256, UInt32(0))
+        self._kernel_interest = List[UInt32]()
+        self._kernel_interest.resize(256, UInt32(0))
         self._local_park_state = Atomic[UInt8](PARK_RUNNING)
         self._using_local_park = True
         self._doorbell_bound = False
         self._initialized = False
+        self._init_err = IoError.OK
+        self._pwait2_unsupported = False
 
         self.epoll_read_arm_count = 0
         self.epoll_write_arm_count = 0
+        self.epoll_ctl_syscalls = 0
         self.epoll_wait_syscalls = 0
+        self.epoll_pwait2_syscalls = 0
         self.inline_write_completions = 0
         self.inline_read_completions = 0
         self.inline_accept_completions = 0
         self.doorbell_wake_events = 0
 
         comptime if CompilationTarget.is_linux():
-            _ = self._open_epoll_fds()
+            self._init_err = self._open_epoll_fds()
 
     @staticmethod
     def create_checked(
         config: ProactorConfig,
         file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
-    ) raises IoError -> Self:
-        """Creates `EpollProactor` only if LD-3 explicit fallback opt-in is enabled.
-        """
+        out proactor: Self,
+    ) raises IoError:
+        """Creates `EpollProactor` only if LD-3 explicit fallback opt-in is enabled,
+        failing loudly if `epoll_create1()` or `eventfd()` fails on Linux."""
         if not should_allow_epoll_fallback(config):
             raise IoError.EPOLL_FALLBACK_REQUIRED
-        return Self(config, file_pool_threads)
+        proactor = Self(config, file_pool_threads)
+        comptime if CompilationTarget.is_linux():
+            if proactor._epfd < 0:
+                var err = (
+                    proactor._init_err if proactor._init_err
+                    != IoError.OK else IoError.BADF
+                )
+                raise err
+
+    @inline(.always)
+    def init_error(self) -> IoError:
+        """Returns `IoError.OK` if `epoll_create1` succeeded, else the captured error.
+        """
+        return self._init_err
+
+    def ensure_initialized(mut self) raises IoError:
+        """Raises loudly if `epoll_create1()` / `eventfd()` failed on Linux."""
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                if self._init_err != IoError.OK:
+                    raise self._init_err
+                var err = self._open_epoll_fds()
+                if err != IoError.OK:
+                    self._init_err = err
+                    raise err
+
+    @inline(.never)
+    def _fail_uninit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        var err = (
+            self._init_err if self._init_err != IoError.OK else IoError.BADF
+        )
+        run_or_defer(worker, op, err.code, UInt32(0))
 
     def _open_epoll_fds(mut self) -> IoError:
         comptime if CompilationTarget.is_linux():
@@ -427,6 +512,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
             while new_len <= idx:
                 new_len *= 2
             self._fd_interest.resize(new_len, UInt32(0))
+            self._kernel_interest.resize(new_len, UInt32(0))
 
     @inline(.always)
     def _apply_arm_mask(mut self, fd: Int32, mask: UInt8):
@@ -450,18 +536,35 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
             self.epoll_write_arm_count += 1
         self._fd_interest[idx] = desired
 
+        # For non-listener stream sockets, register both EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET
+        # in a single EPOLL_CTL_ADD so subsequent write/read arming requires zero EPOLL_CTL_MOD.
+        var kprev = self._kernel_interest[idx]
+        var kdesired = desired
+        if kprev == 0:
+            var is_listener = False
+            if case .some(slot) = self.adapter.fd_table.get_slot(fd):
+                is_listener = slot[].is_listener
+            if not is_listener:
+                kdesired |= EPOLLIN | EPOLLOUT
+        else:
+            kdesired |= kprev
+        if kdesired == kprev:
+            return
+        self._kernel_interest[idx] = kdesired
+
         comptime if CompilationTarget.is_linux():
             if self._epfd >= 0:
-                var op = EPOLL_CTL_ADD if prev == 0 else EPOLL_CTL_MOD
+                var op = EPOLL_CTL_ADD if kprev == 0 else EPOLL_CTL_MOD
                 var gen = self.adapter.fd_table.slot_gen(fd)
                 var packed_data = (UInt64(gen) << 32) | UInt64(UInt32(fd))
-                var ev = _make_epoll_event(desired, packed_data)
+                var ev = _make_epoll_event(kdesired, packed_data)
                 _ = epoll_ctl(
                     self._epfd,
                     op,
                     fd,
                     Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
                 )
+                self.epoll_ctl_syscalls += 1
                 _ = ev
 
     # ===-------------------------------------------------------------------===#
@@ -500,6 +603,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        return self.adapter.retain_buf(bgid, bid, flags)
+
+    @inline(.always)
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         self.adapter.recycle_buf(bgid, bid, flags)
 
@@ -533,6 +640,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_accept_multi(op, listen_fd, worker)
         self._apply_arm_mask(listen_fd, mask)
 
@@ -545,6 +656,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         len: Int,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_recv(op, fd, buf, len, worker)
         self._apply_arm_mask(fd, mask)
 
@@ -556,6 +671,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         bgid: UInt16,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_recv_buffered(op, fd, bgid, worker)
         self._apply_arm_mask(fd, mask)
 
@@ -568,7 +687,75 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         len: Int,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_send(op, fd, buf, len, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_recv_from(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_recv_from(op, fd, msg, worker)
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_send_to(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_send_to(op, fd, msg, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_pipe_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_pipe_read(op, fd, buf, len, worker)
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_pipe_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_pipe_write(op, fd, buf, len, worker)
         self.inline_write_completions = self.adapter.inline_write_completions
         self._apply_arm_mask(fd, mask)
 
@@ -580,6 +767,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_connect(
             op, fd, addr_ptr, addr_len, worker
         )
@@ -625,19 +816,13 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         fd: Int32,
         mut worker: WorkerHandle,
     ):
+        # Elide redundant EPOLL_CTL_DEL before close(fd): Linux automatically
+        # removes the closed file description from epoll, and `adapter.submit_close`
+        # bumps the FdSlot generation so any in-flight event is discarded.
         var idx = Int(fd)
-        if (
-            idx >= 0
-            and idx < len(self._fd_interest)
-            and self._fd_interest[idx] != 0
-        ):
+        if idx >= 0 and idx < len(self._fd_interest):
             self._fd_interest[idx] = 0
-            comptime if CompilationTarget.is_linux():
-                if self._epfd >= 0:
-                    var null_ev = Optional[
-                        MutPointer[epoll_event, MutUntrackedOrigin]
-                    ]()
-                    _ = epoll_ctl(self._epfd, EPOLL_CTL_DEL, fd, null_ev)
+            self._kernel_interest[idx] = 0
         self.adapter.submit_close(op, fd, worker)
 
     def submit_cancel(
@@ -734,25 +919,57 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                         EPOLL_BATCH_CAP, worker
                     )
 
-            var timeout_ms: c_int = -1
-            if case .some(ns) = timeout_ns:
-                if ns == 0:
-                    timeout_ms = 0
-                else:
-                    var ms = ns // 1_000_000
-                    if ms == 0:
-                        ms = 1
-                    timeout_ms = c_int(ms) if ms < 2_000_000_000 else c_int(
-                        2_000_000_000
-                    )
-
             var ev_ptr = self._events.unsafe_ptr().unsafe_origin_cast[
                 MutUntrackedOrigin
             ]()
-            var rc = epoll_wait(
-                self._epfd, ev_ptr, c_int(EPOLL_BATCH_CAP), timeout_ms
-            )
-            self.epoll_wait_syscalls += 1
+            var rc: c_int = 0
+            var used_pwait2 = False
+            if not self._pwait2_unsupported:
+                if case .some(ns) = timeout_ns:
+                    if ns > 0:
+                        var ts = timespec_t(
+                            Int64(ns // 1_000_000_000),
+                            Int64(ns % 1_000_000_000),
+                        )
+                        var ts_ptr = (
+                            Pointer(to=ts)
+                            .unsafe_mut_cast[False]()
+                            .unsafe_origin_cast[ImmUntrackedOrigin]()
+                        )
+                        rc = epoll_pwait2(
+                            self._epfd,
+                            ev_ptr,
+                            c_int(EPOLL_BATCH_CAP),
+                            Optional(ts_ptr),
+                        )
+                        _ = ts
+                        if (
+                            rc < 0
+                            and IoError.from_errno(errno_val()) == IoError.NOSYS
+                        ):
+                            self._pwait2_unsupported = True
+                        else:
+                            used_pwait2 = True
+                            self.epoll_pwait2_syscalls += 1
+                            self.epoll_wait_syscalls += 1
+
+            if not used_pwait2:
+                var timeout_ms: c_int = -1
+                if case .some(ns) = timeout_ns:
+                    if ns == 0:
+                        timeout_ms = 0
+                    else:
+                        var ms = ns // 1_000_000
+                        if ms == 0:
+                            ms = 1
+                        timeout_ms = c_int(ms) if ms < 2_000_000_000 else c_int(
+                            2_000_000_000
+                        )
+
+                rc = epoll_wait(
+                    self._epfd, ev_ptr, c_int(EPOLL_BATCH_CAP), timeout_ms
+                )
+                self.epoll_wait_syscalls += 1
 
             if local_park_fence:
                 self._local_park_state.store[ordering=.relaxed](PARK_RUNNING)

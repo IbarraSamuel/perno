@@ -18,6 +18,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
+from std.os import getenv
 from std.sys import size_of
 
 from perno.core.error import IoError
@@ -37,7 +38,42 @@ from perno.sys.arch import cpu_relax
 from perno.sys.thread import Thread
 
 
+comptime DEFAULT_FUZZ_SEED: UInt64 = 0x5045524E4F5F4655
 comptime FUZZ_ITERS: Int = 12_000
+
+
+def _parse_env_u64(name: String, default_val: UInt64) -> UInt64:
+    var raw = getenv(name)
+    if raw.byte_length() == 0:
+        return default_val
+    var bytes = raw.as_bytes()
+    var n = len(bytes)
+    var i = 0
+    var base = UInt64(10)
+    if (
+        n >= 2
+        and bytes[0] == UInt8(48)
+        and (bytes[1] == UInt8(120) or bytes[1] == UInt8(88))
+    ):
+        base = UInt64(16)
+        i = 2
+    var acc = UInt64(0)
+    var saw = False
+    while i < n:
+        var b = bytes[i]
+        var d: UInt64
+        if b >= UInt8(48) and b <= UInt8(57):
+            d = UInt64(b - UInt8(48))
+        elif base == UInt64(16) and b >= UInt8(97) and b <= UInt8(102):
+            d = UInt64(10) + UInt64(b - UInt8(97))
+        elif base == UInt64(16) and b >= UInt8(65) and b <= UInt8(70):
+            d = UInt64(10) + UInt64(b - UInt8(65))
+        else:
+            break
+        acc = acc * base + d
+        saw = True
+        i += 1
+    return acc if saw else default_val
 
 
 # ===-----------------------------------------------------------------------===#
@@ -203,14 +239,14 @@ def _append_static(
         pos += 1
 
 
-def _fuzz_parsers(mut rng: Xoshiro256StarStar) raises -> Int:
+def _fuzz_parsers(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
     comptime CAP: Int = 512
     var buf_alloc = alloc(Layout[UInt8](length=CAP))
     var buf = buf_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var total_frames_parsed = 0
 
     try:
-        for iter_idx in range(FUZZ_ITERS):
+        for iter_idx in range(iters):
             var pos = 0
             var mode = Int(rng.next_bound(3))
             if mode == 0:
@@ -319,14 +355,14 @@ def _spsc_fuzz_producer(
     return arg
 
 
-def _fuzz_spsc(mut rng: Xoshiro256StarStar) raises -> Int:
+def _fuzz_spsc(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
     # Phase A: Single-thread adversarial push/pop/wraparound vs shadow FIFO
     var ring = RigtorpSpsc[UInt64, 64]()
     var shadow = List[UInt64]()
     var next_seq: UInt64 = 1
     var total_ops = 0
 
-    for _ in range(FUZZ_ITERS):
+    for _ in range(iters):
         var op = Int(rng.next_bound(3))
         var burst = Int(rng.next_bound(16)) + 1
         if op <= 1:
@@ -369,7 +405,7 @@ def _fuzz_spsc(mut rng: Xoshiro256StarStar) raises -> Int:
     var ring_alloc = alloc(Layout[RigtorpSpsc[UInt64, 64]](length=1))
     var rptr = ring_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     rptr.unsafe_write(RigtorpSpsc[UInt64, 64]())
-    var fargs = _SpscFuzzArgs(rptr, UInt64(FUZZ_ITERS))
+    var fargs = _SpscFuzzArgs(rptr, UInt64(iters))
     var fargs_ptr = (
         Pointer(to=fargs)
         .unsafe_bitcast[NoneType]()
@@ -379,7 +415,7 @@ def _fuzz_spsc(mut rng: Xoshiro256StarStar) raises -> Int:
     try:
         var th = Thread.spawn(_spsc_fuzz_producer, fargs_ptr)
         var got: UInt64 = 1
-        while got <= UInt64(FUZZ_ITERS):
+        while got <= UInt64(iters):
             if case .some(val) = rptr[].try_pop():
                 var expected = got ^ UInt64(0x55AA55AA55AA55AA)
                 if val != expected:
@@ -394,7 +430,7 @@ def _fuzz_spsc(mut rng: Xoshiro256StarStar) raises -> Int:
         _ = rptr.unsafe_take_pointee()
         dealloc(ring_alloc^)
 
-    return total_ops + FUZZ_ITERS
+    return total_ops + iters
 
 
 # ===-----------------------------------------------------------------------===#
@@ -443,7 +479,7 @@ def _wheel_fuzz_cb(
     oracle[].fired_count[idx] += 1
 
 
-def _fuzz_timing_wheel(mut rng: Xoshiro256StarStar) raises -> Int:
+def _fuzz_timing_wheel(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
     var now_ns: UInt64 = TICK_NS * 100
     var wheel = TimingWheel(now_ns)
     var oracle = _WheelFuzzOracle()
@@ -479,7 +515,7 @@ def _fuzz_timing_wheel(mut rng: Xoshiro256StarStar) raises -> Int:
     )
 
     var total_fired = 0
-    for step in range(FUZZ_ITERS):
+    for step in range(iters):
         var action = Int(rng.next_bound(10))
         var idx = Int(rng.next_bound(UInt64(WHEEL_FUZZ_SLOTS)))
         var nptr = Pointer(to=nodes[idx]).unsafe_origin_cast[
@@ -550,12 +586,14 @@ def _fuzz_timing_wheel(mut rng: Xoshiro256StarStar) raises -> Int:
 # ===-----------------------------------------------------------------------===#
 
 
-def _fuzz_sim_proactor(mut rng: Xoshiro256StarStar) raises -> Int:
-    comptime NUM_SEEDS: Int = 500
-    comptime OPS_PER_SEED: Int = 24  # 500 * 24 = 12,000 op steps
+def _fuzz_sim_proactor(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
+    comptime OPS_PER_SEED: Int = 24
+    var num_seeds = iters // OPS_PER_SEED
+    if num_seeds < 1:
+        num_seeds = 1
     var total_ops = 0
 
-    for s in range(NUM_SEEDS):
+    for s in range(num_seeds):
         var seed = rng.next_u64()
         var sim = SimProactor(seed=seed, faults=SimFaultConfig.chaos())
         var now_ns: UInt64 = 0
@@ -680,30 +718,36 @@ def _fuzz_sim_proactor(mut rng: Xoshiro256StarStar) raises -> Int:
 
 
 def main() raises:
-    var rng = Xoshiro256StarStar(0x5045524E4F5F4655)
-    print("=== Perno Phase 6 Seeded Fuzzer Suite ===")
-
-    var parsed = _fuzz_parsers(rng)
+    var seed = _parse_env_u64("PERNO_FUZZ_SEED", DEFAULT_FUZZ_SEED)
+    var iters = Int(_parse_env_u64("PERNO_FUZZ_ITERS", UInt64(FUZZ_ITERS)))
+    if iters < 64:
+        iters = 64
+    var rng = Xoshiro256StarStar(seed)
     print(
-        t"[PASS] HTTP/1.1 & RESP Parser Fuzzer  : {FUZZ_ITERS} iters,"
+        t"=== Perno Phase 6 Seeded Fuzzer Suite (seed={seed}, iters={iters})"
+        t" ==="
+    )
+
+    var parsed = _fuzz_parsers(rng, iters)
+    print(
+        t"[PASS] HTTP/1.1 & RESP Parser Fuzzer  : {iters} iters,"
         t" frames_parsed={parsed}"
     )
 
-    var spsc_ops = _fuzz_spsc(rng)
+    var spsc_ops = _fuzz_spsc(rng, iters)
     print(
-        t"[PASS] RigtorpSpsc State-Machine Fuzzer: {FUZZ_ITERS} single +"
-        t" {FUZZ_ITERS} threaded ops (total={spsc_ops})"
+        t"[PASS] RigtorpSpsc State-Machine Fuzzer: {iters} single +"
+        t" {iters} threaded ops (total={spsc_ops})"
     )
 
-    var wheel_fired = _fuzz_timing_wheel(rng)
+    var wheel_fired = _fuzz_timing_wheel(rng, iters)
     print(
-        t"[PASS] TimingWheel State-Machine Fuzzer: {FUZZ_ITERS} steps,"
+        t"[PASS] TimingWheel State-Machine Fuzzer: {iters} steps,"
         t" timers_fired={wheel_fired}"
     )
 
-    var sim_ops = _fuzz_sim_proactor(rng)
+    var sim_ops = _fuzz_sim_proactor(rng, iters)
     print(
-        t"[PASS] SimProactor Chaos DST Fuzzer    : {sim_ops} chaos ops (500"
-        t" seeds x 24 ops), 0 leaks"
+        t"[PASS] SimProactor Chaos DST Fuzzer    : {sim_ops} chaos ops, 0 leaks"
     )
     print("ALL FUZZERS PASSED (0 crashes, 0 leaks)!")

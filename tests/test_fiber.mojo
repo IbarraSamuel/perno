@@ -30,39 +30,64 @@ from perno.core.header import (
     OpStateCode,
     WorkerHandle,
 )
+from perno.core.stop import StopSource, StopToken
+from perno.core.traits import SendInt
 from perno.core.waker import WaitNode
 from perno.fiber.context import (
     FiberContext,
     FiberContextArm64,
     FiberContextX86_64,
+    asan_fiber_hooks_enabled,
     init_context,
+    set_context_stack_bounds,
     switch_context,
     use_asm_oracle,
     verify_fiber_context_abi,
 )
 from perno.fiber.executor import (
     FIBER_DONE,
+    FIBER_READY,
+    FIBER_RUNNING,
     FIBER_SUSPENDED,
     Fiber,
     FiberExecutor,
     FiberIo,
+    FiberSnapshot,
+    fiber_state_name,
     fiber_suspend,
+    op_kind_name,
     run_fiber,
     spawn_fiber,
 )
 from perno.fiber.stack_pool import (
+    FIBER_STACK_LARGE_BYTES,
+    FIBER_STACK_MEDIUM_BYTES,
     FIBER_STACK_USABLE_BYTES,
     StackPool,
     VirtualStack,
+    guard_registry_active_count,
+    guard_registry_chunk_count,
 )
 from perno.io.tcp import RecvSender
 from perno.io.traits import IoGroup
 from perno.mem.clock import CalibratedClock
+from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
+from perno.sched.heartbeat import ComputeCtx
+from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
+from perno.sync.channels import OneshotSender
 from perno.sys.arch import os_page_size
+from perno.sys.posix import (
+    SS_DISABLE,
+    sigaltstack,
+    stack_linux_t,
+    stack_macos_t,
+    stack_t,
+)
+from perno.sys.thread import Thread
 from perno.sys.socket import (
     AF_INET,
     SOCK_STREAM,
@@ -732,13 +757,10 @@ def test_sigaltstack_guard_page_bounds_check() raises:
     assert_true(status != c_int(0), "child must fail due to guard page fault")
 
     var termsig = Int(status) & 0x7F
-    var exited_signal_code = (termsig == 0) and (
-        ((Int(status) >> 8) & 0xFF) == 139
-    )
     var signaled = termsig != 0
     assert_true(
-        signaled or exited_signal_code,
-        "child must terminate via fault signal or signal-exit 139",
+        signaled,
+        "child must terminate via re-raised OS fault signal (SIG_DFL + kill)",
     )
 
     var stderr_str = String(
@@ -761,6 +783,18 @@ def test_sigaltstack_guard_page_bounds_check() raises:
     assert_true(
         Bool(stderr_str.find("stack_top=")),
         String(t"missing stack_top in stderr: {stderr_str}"),
+    )
+    assert_true(
+        Bool(stderr_str.find("pc="))
+        and Bool(stderr_str.find("sp="))
+        and Bool(stderr_str.find("fp=")),
+        String(
+            t"missing ucontext_t pc/sp/fp registers in stderr: {stderr_str}"
+        ),
+    )
+    assert_true(
+        Bool(stderr_str.find("PERNO BACKTRACE:")),
+        String(t"missing bounded backtrace in stderr: {stderr_str}"),
     )
 
 
@@ -1724,6 +1758,935 @@ def test_r3_ux_04_08_default_proactor_and_sim_virtual_clock() raises:
     assert_equal(sim_exec.pool.total_allocated(), 1)
     _ = sim_exec^
     _ = sim^
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 1 Regression Tests: 1.6 Dekker Park, 9.3 Deinit/Stop, 1.5/9.4/9.8/12.8
+# ===-----------------------------------------------------------------------===#
+
+
+struct _DekkerOneshotThreadArgs(Movable):
+    var tx: Optional[OneshotSender[SendInt]]
+    var delay_secs: Float64
+    var val: Int
+
+    def __init__(
+        out self,
+        var tx: OneshotSender[SendInt],
+        delay_secs: Float64,
+        val: Int,
+    ):
+        self.tx = Optional(tx^)
+        self.delay_secs = delay_secs
+        self.val = val
+
+
+def _dekker_oneshot_sender_thread(
+    raw: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = raw.unsafe_bitcast[_DekkerOneshotThreadArgs]()
+    if a[].delay_secs > 0.0:
+        sleep(a[].delay_secs)
+    var tx = a[].tx.take()
+    _ = tx^.send(SendInt(a[].val))
+    return raw
+
+
+def test_w1_1_6_fiber_dekker_park_cross_thread_oneshot_wake() raises:
+    """Gap 1.6 regression: a parked `FiberExecutor(shard)` MUST transition
+    `CoreShard._park_state` to `PARK_PARKED` + SeqCst fence so cross-thread
+    `OneshotSender.send` reliably wakes `poll_and_wait` with zero lost wakeups.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    var exec = FiberExecutor[P](shard)
+
+    # 1. Delayed cross-thread wake while fiber executor is deeply parked in OS poll_and_wait
+    var tx1, rx1 = shard.oneshot[SendInt]()
+    var rx1_opt = Optional(rx1^)
+    var rx1_ptr = Pointer(to=rx1_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+    var targs1 = _DekkerOneshotThreadArgs(tx1^, 0.015, 98765)
+    var th1 = Thread.spawn(
+        _dekker_oneshot_sender_thread,
+        Pointer(to=targs1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    def _await_rx1(mut io: FiberIo[P]) raises IoError {imm rx1_ptr} -> Int:
+        var r = rx1_ptr[].take()
+        var v = io.async_op(r^)
+        return v.value
+
+    var got1 = exec.run_fiber(_await_rx1)
+    _ = th1.join()
+    assert_equal(got1, 98765)
+    _ = targs1
+    _ = rx1_opt
+
+    # 2. Rapid 32-round zero-delay Dekker race stress (hitting park/wake race window)
+    for r in range(32):
+        var tx, rx = shard.oneshot[SendInt]()
+        var rx_opt = Optional(rx^)
+        var rx_ptr = Pointer(to=rx_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+        var targs = _DekkerOneshotThreadArgs(tx^, 0.0, 1000 + r)
+        var th = Thread.spawn(
+            _dekker_oneshot_sender_thread,
+            Pointer(to=targs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        def _await_rx(mut io: FiberIo[P]) raises IoError {imm rx_ptr} -> Int:
+            var rx_val = rx_ptr[].take()
+            var v = io.async_op(rx_val^)
+            return v.value
+
+        var got = exec.run_fiber(_await_rx)
+        _ = th.join()
+        assert_equal(got, 1000 + r)
+        _ = targs
+        _ = rx_opt
+
+    assert_equal(exec.active_fibers, 0)
+    _ = exec^
+    _ = shard^
+
+
+def test_w1_1_6_fiber_dekker_park_blocking_file_pool_wake() raises:
+    """Gap 1.6 regression: `BlockingFilePool` completions inside a shard-backed
+    `FiberExecutor` MUST wake parked `poll_and_wait` via `CoreShard.doorbell()`.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    _ = shard.doorbell()
+    var exec = FiberExecutor[P](shard)
+
+    var tmp_path = String("/tmp/perno_w1_dekker_file_test.bin")
+    var open_flags: c_int = c_int(
+        0x0202
+    ) if CompilationTarget.is_macos() else c_int(0x0042)
+    # O_RDWR | O_CREAT | O_TRUNC: macOS = 0x0602, Linux = 0x0242
+    var flags: c_int = c_int(0x0602) if CompilationTarget.is_macos() else c_int(
+        0x0242
+    )
+    _ = open_flags
+    var path_ptr = Pointer(to=tmp_path).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _file_job(
+        mut io: FiberIo[P],
+    ) raises IoError {imm path_ptr, imm flags} -> Int:
+        var fd = io.io_file_open(path_ptr[], flags, c_int(0o644))
+        var tx = Array[UInt8, 16](fill=UInt8(0))
+        for i in range(16):
+            tx[i] = UInt8(0x40 + i)
+        var n_w = io.io_file_write(fd, tx.unsafe_ptr().as_imm(), 16, Int64(0))
+        io.io_fsync(fd, False)
+        var rx = Array[UInt8, 16](fill=UInt8(0))
+        var n_r = io.io_file_read(
+            fd,
+            rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            16,
+            Int64(0),
+        )
+        io.io_close(fd)
+        if n_w != 16 or n_r != 16:
+            raise IoError.IO
+        var sum = 0
+        for i in range(16):
+            if rx[i] != UInt8(0x40 + i):
+                raise IoError.IO
+            sum += Int(rx[i])
+        return sum
+
+    var res = exec.run_fiber(_file_job)
+    _ = external_call["unlink", c_int](tmp_path.as_c_string_span())
+    assert_equal(res, 16 * 0x40 + 120)
+    assert_equal(exec.active_fibers, 0)
+    _ = exec^
+    _ = shard^
+
+
+struct _StoppableAcceptAbandonArg(Movable):
+    var listen_fd: Int32
+    var stop_src: MutPointer[StopSource, MutUntrackedOrigin]
+    var got_err_code: Int32
+
+    def __init__(
+        out self,
+        listen_fd: Int32,
+        stop_src: MutPointer[StopSource, MutUntrackedOrigin],
+    ):
+        self.listen_fd = listen_fd
+        self.stop_src = stop_src
+        self.got_err_code = 0
+
+
+def _stoppable_accept_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    raw_arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    var a = raw_arg.unsafe_bitcast[_StoppableAcceptAbandonArg]()
+    try:
+        _ = io[].io_accept_stoppable(a[].listen_fd, a[].stop_src[].token())
+    except e:
+        a[].got_err_code = e.code
+
+
+def test_w1_9_3_deinit_drain_and_stoppable_accept_no_shadowing() raises:
+    """Gap 9.3 regression:
+    1. `io_accept_stoppable` forwards caller `StopToken` cancellation.
+    2. `io_accept_stoppable` does NOT shadow executor `active_stop_src`:
+       abandoning the fiber cancels the accept op AND unlinks the external
+       forwarding callback so later `caller_stop.request_stop()` cannot UAF.
+    3. Abandoning a fiber mid-`SEND_ZC` (`WAIT_NOTIF`) drains `CQE_F_NOTIF`
+       in `FiberExecutor.__deinit__` before unmapping the fiber stack.
+    """
+    # 1. Caller StopToken cancels io_accept_stoppable cleanly
+    var sim = SimProactor(seed=UInt64(11))
+    var lfd = sim.virtual_tcp_bind(UInt16(0))
+    var caller_stop = StopSource()
+    var arg1 = _StoppableAcceptAbandonArg(
+        lfd, Pointer(to=caller_stop).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var exec1 = FiberExecutor(sim)
+    _ = exec1.spawn_fiber(
+        _stoppable_accept_entry,
+        Pointer(to=arg1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    _ = exec1.run_one_tick()
+    assert_equal(exec1.active_fibers, 1)
+    assert_true(sim.pending_count() >= 1)
+    _ = caller_stop.request_stop(exec1._wh)
+    exec1.run_until_idle()
+    assert_equal(exec1.active_fibers, 0)
+    assert_equal(sim.pending_count(), 0)
+    assert_true(arg1.got_err_code < 0)
+    _ = exec1^
+
+    # 2. Abandon fiber in io_accept_stoppable WITHOUT triggering caller_stop:
+    #    __deinit__ must cancel accept via active_stop_src AND unlink caller_stop cb!
+    var sim2 = SimProactor(seed=UInt64(22))
+    var lfd2 = sim2.virtual_tcp_bind(UInt16(0))
+    var caller_stop2 = StopSource()
+    var arg2 = _StoppableAcceptAbandonArg(
+        lfd2, Pointer(to=caller_stop2).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    def _run_abandon_accept(
+        mut s: SimProactor,
+        mut a: _StoppableAcceptAbandonArg,
+    ) raises:
+        var ex = FiberExecutor(s)
+        _ = ex.spawn_fiber(
+            _stoppable_accept_entry,
+            Pointer(to=a)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        _ = ex.run_one_tick()
+        assert_equal(ex.active_fibers, 1)
+        assert_true(s.pending_count() >= 1)
+        _ = ex^
+        # `ex.__deinit__` runs here: must cancel & drain accept AND unlink forwarding cb!
+
+    _run_abandon_accept(sim2, arg2)
+    assert_equal(
+        sim2.pending_count(),
+        0,
+        (
+            "io_accept_stoppable must NOT shadow executor active_stop_src on"
+            " abandon"
+        ),
+    )
+    # Triggering caller_stop2 AFTER stack unmap must NOT touch freed fiber stack!
+    var dummy_wh = WorkerHandle.standalone(
+        MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8), UInt16(0)
+    )
+    assert_true(caller_stop2.request_stop(dummy_wh))
+    _ = arg2
+    _ = sim2^
+    _ = sim^
+
+    # 3. Abandon fiber mid-SEND_ZC (WAIT_NOTIF) -> __deinit__ MUST flush + drain
+    #    CQE_F_NOTIF before unmapping the fiber stack!
+    var sim3 = SimProactor(seed=UInt64(33))
+    var pair3 = sim3.create_socket_pair()
+    var fd3 = pair3[0]
+    var buf3_alloc = alloc(Layout[UInt8](length=4096))
+    var buf3_ptr = buf3_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    for i in range(4096):
+        buf3_ptr[unsafe_offset=i] = UInt8(i & 0xFF)
+
+    def _run_abandon_send_zc(
+        mut s: SimProactor,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+    ) raises:
+        var ex = FiberExecutor(s)
+
+        def _send_zc_entry(
+            io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+            raw_arg: MutOpaquePointer[MutUntrackedOrigin],
+        ):
+            var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+            var pair_arg = raw_arg.unsafe_bitcast[
+                Tuple[Int32, MutPointer[UInt8, MutUntrackedOrigin]]
+            ]()
+            try:
+                _ = io[].io_send(
+                    pair_arg[][0],
+                    pair_arg[][1].unsafe_mut_cast[False](),
+                    4096,
+                )
+            except:
+                pass
+
+        var pa = (fd, buf)
+        _ = ex.spawn_fiber(
+            _send_zc_entry,
+            Pointer(to=pa)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        _ = ex.run_one_tick()
+        assert_equal(ex.active_fibers, 1)
+        assert_true(s.pending_count() >= 1)
+        _ = pa
+        _ = ex^
+        # `ex.__deinit__` runs here and MUST drain pending SEND_ZC / CQE_F_NOTIF!
+
+    try:
+        _run_abandon_send_zc(sim3, fd3, buf3_ptr)
+        assert_equal(
+            sim3.pending_count(),
+            0,
+            (
+                "FiberExecutor.__deinit__ must drain SEND_ZC/WAIT_NOTIF before"
+                " unmap"
+            ),
+        )
+    finally:
+        dealloc(buf3_alloc^)
+    _ = sim3^
+
+
+def test_w1_1_5_stack_pool_multi_size_class_reuse() raises:
+    """Gap 1.5 regression: `StackPool` pools 64 KiB, 256 KiB, and 1 MiB classes
+    with zero-`mmap` warm reuse across all three size classes."""
+    var pool = StackPool(max_cached=8, warm_watermark=4)
+
+    # 1. Acquire one stack from each class (including intermediate rounding)
+    var s64 = pool.acquire(FIBER_STACK_USABLE_BYTES)
+    var s256 = pool.acquire(131_072)  # rounds up -> 256 KiB class
+    var s1m = pool.acquire(524_288)  # rounds up -> 1 MiB class
+    assert_equal(s64[].usable_bytes(), FIBER_STACK_USABLE_BYTES)
+    assert_equal(s256[].usable_bytes(), FIBER_STACK_MEDIUM_BYTES)
+    assert_equal(s1m[].usable_bytes(), FIBER_STACK_LARGE_BYTES)
+    assert_equal(pool.total_allocated(), 3)
+
+    pool.release(s64)
+    pool.release(s256)
+    pool.release(s1m)
+    assert_equal(pool.cached_count(), 3)
+    assert_equal(pool.cached_count_for_size(FIBER_STACK_USABLE_BYTES), 1)
+    assert_equal(pool.cached_count_for_size(FIBER_STACK_MEDIUM_BYTES), 1)
+    assert_equal(pool.cached_count_for_size(FIBER_STACK_LARGE_BYTES), 1)
+
+    # 2. 16 warm acquire/release rounds per class -> ZERO additional mmap allocations!
+    for _ in range(16):
+        var a64 = pool.acquire(FIBER_STACK_USABLE_BYTES)
+        var a256 = pool.acquire(FIBER_STACK_MEDIUM_BYTES)
+        var a1m = pool.acquire(FIBER_STACK_LARGE_BYTES)
+        assert_equal(a64[].usable_bytes(), FIBER_STACK_USABLE_BYTES)
+        assert_equal(a256[].usable_bytes(), FIBER_STACK_MEDIUM_BYTES)
+        assert_equal(a1m[].usable_bytes(), FIBER_STACK_LARGE_BYTES)
+        pool.release(a64)
+        pool.release(a256)
+        pool.release(a1m)
+
+    assert_equal(
+        pool.total_allocated(),
+        3,
+        (
+            "all 3 size classes (64K/256K/1M) must reuse cached stacks without"
+            " mmap"
+        ),
+    )
+    assert_equal(pool.total_reclaimed(), 0)
+
+    # 3. Oversized (> 1 MiB) stack works unpooled and frees on release
+    var s2m = pool.acquire(2 * FIBER_STACK_LARGE_BYTES)
+    assert_equal(s2m[].usable_bytes(), 2 * FIBER_STACK_LARGE_BYTES)
+    assert_equal(pool.total_allocated(), 4)
+    pool.release(s2m)
+    assert_equal(pool.cached_count(), 3)
+
+
+def test_w1_1_5_9_4_guard_registry_over_1024_and_nested_altstack() raises:
+    """Gap 1.5 + 9.4 regression:
+    1. Lock-free chunked `_GuardRegistry` scales past 1,024 simultaneous stacks
+       with every stack registered and O(1) unregistered cleanly.
+    2. Nested `StackPool.ensure_sigaltstack_installed()` saves & restores the
+       enclosing altstack instead of clobbering it with `SS_DISABLE`.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    # 1. Scale past 1,024 simultaneous live VirtualStacks (1,100 > 1,024)
+    comptime N_STACKS = 1100
+    var base_active = guard_registry_active_count()
+    var stacks_mem = alloc(
+        Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](length=N_STACKS)
+    )
+    var stacks_ptr = stacks_mem.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var created = 0
+    try:
+        for i in range(N_STACKS):
+            var st_a = alloc(Layout[VirtualStack](length=1))
+            var st_p = st_a.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+
+            def _mk_vs() -> VirtualStack:
+                return VirtualStack()
+
+            st_p.unsafe_write(init_with=_mk_vs)
+            try:
+                st_p[].init_mapped(FIBER_STACK_USABLE_BYTES)
+            except e:
+                st_p.unsafe_deinit_pointee()
+                dealloc(st_a^)
+                raise e^
+            _ = st_a^.unsafe_leak()
+            stacks_ptr.unsafe_offset(i)[] = st_p
+            created += 1
+            assert_true(
+                st_p[].is_guard_registered(),
+                (
+                    "every stack beyond 1,024 must register in growable"
+                    " _GuardRegistry"
+                ),
+            )
+        assert_true(guard_registry_active_count() >= base_active + N_STACKS)
+        assert_true(guard_registry_chunk_count() >= 5)
+    finally:
+        for i in range(created):
+            var st_p = stacks_ptr.unsafe_offset(i)[]
+            st_p.unsafe_deinit_pointee()
+            dealloc(
+                Allocation(
+                    unsafe_owned_ptr=st_p,
+                    layout=Layout[VirtualStack](length=1),
+                )
+            )
+        dealloc(stacks_mem^)
+
+    assert_equal(
+        guard_registry_active_count(),
+        base_active,
+        "all >1,024 guard slots must unregister cleanly",
+    )
+
+    # 2. Nested sigaltstack save & restore (must NOT clobber outer altstack!)
+    var outer = StackPool(max_cached=2)
+    outer.ensure_sigaltstack_installed()
+
+    var before_inner = stack_t()
+    assert_equal(
+        sigaltstack(
+            None,
+            Optional(
+                Pointer(to=before_inner)
+                .unsafe_bitcast[stack_t]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        ),
+        c_int(0),
+    )
+
+    def _run_inner_altstack() raises:
+        var inner = StackPool(max_cached=2)
+        inner.ensure_sigaltstack_installed()
+        _ = inner^
+
+    _run_inner_altstack()
+
+    var after_inner = stack_t()
+    assert_equal(
+        sigaltstack(
+            None,
+            Optional(
+                Pointer(to=after_inner)
+                .unsafe_bitcast[stack_t]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            ),
+        ),
+        c_int(0),
+    )
+
+    comptime if CompilationTarget.is_macos():
+        var bm = Pointer(to=before_inner).unsafe_bitcast[stack_macos_t]()
+        var am = Pointer(to=after_inner).unsafe_bitcast[stack_macos_t]()
+        assert_equal(am[].ss_flags & SS_DISABLE, c_int(0))
+        assert_equal(
+            UInt(Int(am[].ss_sp.value())),
+            UInt(Int(bm[].ss_sp.value())),
+            "inner StackPool.__deinit__ must restore outer sigaltstack ss_sp",
+        )
+    else:
+        var bl = Pointer(to=before_inner).unsafe_bitcast[stack_linux_t]()
+        var al = Pointer(to=after_inner).unsafe_bitcast[stack_linux_t]()
+        assert_equal(al[].ss_flags & SS_DISABLE, c_int(0))
+        assert_equal(
+            UInt(Int(al[].ss_sp.value())),
+            UInt(Int(bl[].ss_sp.value())),
+            "inner StackPool.__deinit__ must restore outer sigaltstack ss_sp",
+        )
+    _ = outer^
+
+
+def _root_sentinel_noop(raw: MutOpaquePointer[MutUntrackedOrigin]):
+    pass
+
+
+def test_w1_9_8_12_8_root_return_sentinel_zeroed() raises:
+    """Gap 9.8 + 12.8 regression: `init_context` zeroes the root frame/return
+    sentinel even on dirty pooled stacks so debuggers/profilers terminate
+    unwinding cleanly at fiber entry."""
+    var stack = _AlignedStack(65536)
+    var top = stack.top()
+    # Poison the top 32 bytes of the stack with non-zero garbage
+    var poison = MutPointer[UInt64, MutUntrackedOrigin](
+        unsafe_from_address=Int(top - UInt(32))
+    )
+    for i in range(4):
+        poison[unsafe_offset=i] = UInt64(0xDEADBEEF_CAFEBABE)
+
+    var ctx = FiberContext()
+    var dummy = 0
+    init_context(
+        ctx,
+        top,
+        _root_sentinel_noop,
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    comptime if CompilationTarget.is_x86():
+        var root_slot = MutPointer[UInt64, MutUntrackedOrigin](
+            unsafe_from_address=Int(top - UInt(8))
+        )[]
+        assert_equal(
+            root_slot,
+            UInt64(0),
+            "x86_64 init_context must zero root return slot at top - 8",
+        )
+    else:
+        var s0 = MutPointer[UInt64, MutUntrackedOrigin](
+            unsafe_from_address=Int(top - UInt(16))
+        )[unsafe_offset=0]
+        var s1 = MutPointer[UInt64, MutUntrackedOrigin](
+            unsafe_from_address=Int(top - UInt(16))
+        )[unsafe_offset=1]
+        assert_equal(
+            s0,
+            UInt64(0),
+            "ARM64 init_context must zero root frame sentinel fp at top - 16",
+        )
+        assert_equal(
+            s1,
+            UInt64(0),
+            "ARM64 init_context must zero root frame sentinel lr at top - 8",
+        )
+    _ = dummy
+    _ = stack
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 2 Tests: 13.7 Admission Cap, 12.7 dump_fibers(), 12.5 ASAN Hooks
+# ===-----------------------------------------------------------------------===#
+
+
+def _w2_sleep_tagged_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    try:
+        io[].io_sleep_ns(UInt64(5_000_000_000))
+    except:
+        pass
+
+
+def test_w2_13_7_fiber_admission_cap_max_active_fibers() raises:
+    """Gap 13.7: `FiberExecutor.max_active_fibers` enforces admission cap with
+    `ENOMEM` BEFORE allocating extra mmap stacks (preventing `vm.max_map_count`
+    exhaustion), and restores capacity once fibers complete."""
+    var sim = SimProactor(seed=UInt64(137))
+    var exec = FiberExecutor(sim, max_active_fibers=3)
+    assert_equal(exec.max_active_fibers(), 3)
+
+    var dummy = 0
+    var dp = (
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp, tag="cap-1")
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp, tag="cap-2")
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp, tag="cap-3")
+    assert_equal(exec.active_fibers, 3)
+    assert_equal(exec.pool.total_allocated(), 3)
+
+    # 4th spawn must fail with ENOMEM without allocating a 4th VirtualStack
+    var rejected = False
+    try:
+        _ = exec.spawn_fiber(_noop_fiber_entry, dp, tag="cap-4-reject")
+    except e:
+        rejected = "ENOMEM" in String(e)
+    assert_true(rejected, "4th fiber must be rejected with ENOMEM at cap=3")
+    assert_equal(exec.active_fibers, 3)
+    assert_equal(
+        exec.pool.total_allocated(),
+        3,
+        "rejected spawn must not mmap a 4th VirtualStack",
+    )
+
+    # Also verify FiberIo / IoGroup surfaces IoError.NOMEM at the cap
+    var io_err_nomem = False
+    var top_io = FiberIo[SimProactor](exec)
+    var grp = IoGroup[FiberIo[SimProactor]]()
+
+    def _cap_child(mut cio: FiberIo[SimProactor]) raises IoError:
+        pass
+
+    try:
+        grp.spawn(top_io, _cap_child)
+    except err:
+        io_err_nomem = err == IoError.NOMEM
+    assert_true(io_err_nomem, "IoGroup.spawn must surface IoError.NOMEM at cap")
+    _ = grp^
+
+    # Drain all 3 fibers -> slots freed -> new spawns succeed cleanly
+    exec.run_until_idle()
+    assert_equal(exec.active_fibers, 0)
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp)
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp)
+    _ = exec.spawn_fiber(_noop_fiber_entry, dp)
+    exec.run_until_idle()
+    assert_equal(exec.active_fibers, 0)
+
+    # Unbounding via set_max_active_fibers(0) lifts the cap
+    exec.set_max_active_fibers(0)
+    assert_equal(exec.max_active_fibers(), 0)
+    for _ in range(5):
+        _ = exec.spawn_fiber(_noop_fiber_entry, dp)
+    assert_equal(exec.active_fibers, 5)
+    exec.run_until_idle()
+    assert_equal(exec.active_fibers, 0)
+    _ = dummy
+
+
+def test_w2_12_7_live_fiber_introspection_dump_fibers() raises:
+    """Gap 12.7: cold `Fiber` metadata (`fiber_id`, `tag`, `state_entered_ns`,
+    `wait_fd` in `io_wait.header.user_tag`) and `FiberExecutor.dump_fibers()` /
+    `collect_fiber_snapshots()` report live blocked fibers cleanly with zero
+    uninitialized reads."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(3))
+    var pair = shard.proactor_ref().create_socket_pair()
+    var fd_rx = pair[0]
+    var exec = FiberExecutor(shard)
+
+    var fd_arg = fd_rx
+    var fd_ptr = (
+        Pointer(to=fd_arg)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var dummy = 0
+    var dp = (
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    # 1. Spawn a fiber blocked on io_recv(fd_rx) and a fiber blocked on sleep
+    var f_recv = exec.spawn_fiber(
+        _recv_forever_entry, fd_ptr, tag="http-conn-rx"
+    )
+    var f_sleep = exec.spawn_fiber(
+        _w2_sleep_tagged_entry, dp, tag="timer-worker"
+    )
+    assert_true(f_recv[].fiber_id >= UInt64(1))
+    assert_equal(f_sleep[].fiber_id, f_recv[].fiber_id + UInt64(1))
+
+    # Run one tick so both fibers enter their blocking waits and suspend
+    _ = exec.run_one_tick()
+    assert_equal(f_recv[].state, FIBER_SUSPENDED)
+    assert_equal(f_sleep[].state, FIBER_SUSPENDED)
+
+    # Spawn a 3rd fiber that has NOT started yet (READY / RUN_QUEUE)
+    var f_queued = exec.spawn_fiber(_noop_fiber_entry, dp, tag="queued-job")
+    assert_equal(f_queued[].state, FIBER_READY)
+
+    # Advance virtual clock by 25ms without waking the 5s sleep
+    shard.proactor_ref().virtual_now_ns += UInt64(25_000_000)
+
+    var snaps = exec.collect_fiber_snapshots()
+    assert_equal(len(snaps), 3)
+
+    var saw_recv = False
+    var saw_sleep = False
+    var saw_queued = False
+    for i in range(len(snaps)):
+        var s = snaps[i].copy()
+        if s.tag == "http-conn-rx":
+            saw_recv = True
+            assert_equal(s.state, FIBER_SUSPENDED)
+            assert_equal(s.blocked_op_kind, OpKind.RECV)
+            assert_equal(s.wait_fd, fd_rx)
+            assert_true(s.wait_age_ms >= UInt64(25))
+            assert_true(s.stack_used > 0)
+            assert_equal(s.stack_usable, FIBER_STACK_USABLE_BYTES)
+            assert_true(s.pc != UInt64(0))
+        elif s.tag == "timer-worker":
+            saw_sleep = True
+            assert_equal(s.state, FIBER_SUSPENDED)
+            assert_equal(s.blocked_op_kind, OpKind.TIMEOUT)
+            assert_equal(s.wait_fd, Int32(-1))
+            assert_true(s.wait_age_ms >= UInt64(25))
+            assert_true(s.stack_used > 0)
+        elif s.tag == "queued-job":
+            saw_queued = True
+            assert_equal(s.state, FIBER_READY)
+            assert_equal(s.wait_fd, Int32(-1))
+            assert_true(s.pc != UInt64(0))
+    assert_true(saw_recv, "missing http-conn-rx snapshot")
+    assert_true(saw_sleep, "missing timer-worker snapshot")
+    assert_true(saw_queued, "missing queued-job snapshot")
+
+    var table = exec.dump_fibers_to_string()
+    assert_true("Perno Live Fibers (active=3" in table)
+    assert_true("shard=3" in table)
+    assert_true("http-conn-rx" in table)
+    assert_true(String(t"RECV(fd={fd_rx})") in table)
+    assert_true("timer-worker" in table)
+    assert_true("SLEEP/TIMEOUT" in table)
+    assert_true("queued-job" in table)
+    assert_true("RUN_QUEUE" in table)
+    assert_true("0x" in table)
+
+    # Also verify self-dump from inside a RUNNING fiber (before ever yielding)
+    var self_dump = String()
+    var sd_ptr = Pointer(to=self_dump).unsafe_origin_cast[MutUntrackedOrigin]()
+    var cur_id: UInt64 = 0
+    var cid_ptr = Pointer(to=cur_id).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _self_inspect(
+        mut io: FiberIo[SimProactor],
+    ) raises IoError {imm sd_ptr, imm cid_ptr}:
+        io.set_current_fiber_tag("admin-dump")
+        cid_ptr[] = io.current_fiber_id()
+        sd_ptr[] = io.dump_fibers_to_string()
+
+    var exec2 = FiberExecutor(shard)
+    exec2.run_fiber(_self_inspect)
+    assert_true(cur_id >= UInt64(1))
+    assert_true("admin-dump" in self_dump)
+    assert_true("ON_CPU" in self_dump)
+    assert_equal(fiber_state_name(FIBER_RUNNING), "RUNNING")
+    assert_equal(op_kind_name(OpKind.ACCEPT), "ACCEPT")
+    _ = exec2^
+    _ = exec^
+    _ = fd_arg
+    _ = dummy
+    _ = shard^
+
+
+def test_w2_12_5_asan_fiber_hook_api_and_stack_bounds() raises:
+    """Gap 12.5: verifies `asan_fiber_hooks_enabled()`, `set_context_stack_bounds`,
+    and `init_context(..., stack_bottom, stack_size)` compile and run with zero
+    overhead in normal builds while preserving exact `FiberContext` ABI sizes.
+    """
+    verify_fiber_context_abi()
+    if not asan_fiber_hooks_enabled():
+        assert_equal(size_of[FiberContextX86_64](), 64)
+        assert_equal(size_of[FiberContextArm64](), 176)
+
+    var stack = _AlignedStack(65536)
+    var ctx = FiberContext()
+    var dummy = 0
+    var bot = stack.top() - UInt(65536)
+    init_context(
+        ctx,
+        stack.top(),
+        _root_sentinel_noop,
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+        bot,
+        UInt(65536),
+    )
+    set_context_stack_bounds(ctx, bot, UInt(65536))
+    _ = dummy
+    _ = stack
+
+
+def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
+    """Gap 1.1: verifies `FiberIo.spawn_blocking`, `spawn_blocking_stoppable`,
+    and `async_compute` suspend & resume fibers cleanly across both real parked
+    E-core blocking pools (Dekker wake onto home shard) and P-core work-stealing
+    compute queues.
+    """
+    # 1. CoreShard[SimProactor] without blocking pool: fallback onto stealable send queue
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _sim_offload_job(mut io: FiberIo[SimProactor]) raises IoError -> Int:
+        def _blk_pure() -> Int:
+            return 100
+
+        def _blk_raise() raises -> Int:
+            return 23
+
+        def _blk_fail() raises -> Int:
+            raise Error("boom")
+
+        def _blk_stop(tok: StopToken) raises -> Int:
+            if tok.stop_requested():
+                raise Error("stopped")
+            return 7
+
+        def _cmp_pure(mut ctx: ComputeCtx) -> Int:
+            return 1000 + Int(ctx.worker_id)
+
+        def _cmp_raise(mut ctx: ComputeCtx) raises -> Int:
+            return 2000
+
+        var a = io.spawn_blocking(_blk_pure)
+        var b = io.spawn_blocking(_blk_raise)
+        var saw_io_err = False
+        try:
+            _ = io.spawn_blocking(_blk_fail)
+        except err:
+            saw_io_err = err == IoError.IO
+        if not saw_io_err:
+            raise IoError.INVAL
+
+        var ss = StopSource()
+        var c = io.spawn_blocking_stoppable(_blk_stop, ss.token())
+        _ = ss.request_stop(io.worker())
+        var saw_stopped = False
+        try:
+            _ = io.spawn_blocking_stoppable(_blk_stop, ss.token())
+        except err:
+            saw_stopped = err == IoError.STOPPED
+        if not saw_stopped:
+            raise IoError.INVAL
+
+        var d = io.async_compute(_cmp_pure)
+        var e = io.async_compute(_cmp_raise)
+        return a + b + c + d + e
+
+    var total = exec.run_fiber(_sim_offload_job)
+    assert_equal(total, 100 + 23 + 7 + 1000 + 2000)
+
+    # 2. Standalone FiberExecutor fallback for spawn_blocking
+    var sim = SimProactor(seed=UInt64(11))
+    var standalone_exec = FiberExecutor(sim)
+
+    def _standalone_blk(mut io: FiberIo[SimProactor]) raises IoError -> Int:
+        def _work() -> Int:
+            return 42
+
+        return io.spawn_blocking(_work)
+
+    assert_equal(standalone_exec.run_fiber(_standalone_blk), 42)
+    _ = standalone_exec^
+    _ = sim^
+
+    # 3. Live Runtime with 2 P-shards + 1 parked E-core blocking worker:
+    #    verifies fiber suspends -> Dekker parks -> E-core worker executes
+    #    spawn_blocking on a DIFFERENT OS thread -> wakes fiber back onto its
+    #    exact home P-shard OS thread, AND async_compute runs cleanly!
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        comptime LiveP = (
+            KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+        )
+        var cfg = RuntimeConfig(
+            num_p_shards=2, num_e_workers=1, enable_ecore_offload=True
+        )
+        var rt = Runtime[LiveP](cfg)
+        rt.start()
+        var before_tid: UInt64 = 0
+        var worker_tid: UInt64 = 0
+        var after_tid: UInt64 = 0
+        var btp = Pointer(to=before_tid).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wtp = Pointer(to=worker_tid).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var atp = Pointer(to=after_tid).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _live_offload(
+            mut io: FiberIo[LiveP],
+        ) raises IoError {imm btp, imm wtp, imm atp}:
+            btp[] = external_call["pthread_self", UInt64]()
+
+            def _bg_work() raises {imm wtp} -> Int:
+                sleep(0.005)
+                wtp[] = external_call["pthread_self", UInt64]()
+                return 777
+
+            var v = io.spawn_blocking(_bg_work)
+            atp[] = external_call["pthread_self", UInt64]()
+            if v != 777:
+                raise IoError.INVAL
+
+            def _cmp_work(mut ctx: ComputeCtx) -> Int:
+                return 1234
+
+            var cv = io.async_compute(_cmp_work)
+            if cv != 1234:
+                raise IoError.INVAL
+
+        rt.run_fiber(_live_offload)
+        rt.shutdown()
+
+        assert_true(before_tid != UInt64(0))
+        assert_equal(
+            after_tid,
+            before_tid,
+            "fiber must resume on its home reactor P-shard OS thread",
+        )
+        assert_true(worker_tid != UInt64(0), "E-core pool must execute job")
+        assert_true(
+            worker_tid != before_tid,
+            "spawn_blocking must run on a different OS thread from reactor",
+        )
+
+    _ = exec^
+    _ = shard^
 
 
 def main() raises:

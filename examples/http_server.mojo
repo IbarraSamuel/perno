@@ -1,26 +1,29 @@
-"""Concurrent HTTP/1.1 server with routing, pipelining, and graceful shutdown.
+"""Concurrent multi-shard HTTP/1.1 server with routing, pipelining, and graceful drain.
 
 Demonstrates:
-- `with Runtime(RuntimeConfig(num_p_shards=2)) as rt:` + `rt[].run_fiber(...)`
+- `with Runtime(RuntimeConfig(num_p_shards=2)) as rt:` + `rt[].start_serving_all_shards(...)`
+  (Linux `SO_REUSEPORT` per-shard listeners / macOS multi-shard FD handoff + `accept_resilient`)
+- Zero-leak `IoGroup` completed-task reaping & bounded `RuntimeLimits`
 - Zero-copy `BufLease` request parsing via `RecvStream.next_scoped(io)`
 - Zero-copy `StringSpan` responses over keep-alive and HTTP/1.1 pipelined requests
-- Move-capturing `IoGroup.spawn(io, stream^, ...)` with linear `ClosingListener`/`ClosingStream`
-- Graceful shutdown via `StopSource` + `TcpListener.accept_stoppable`
+- Graceful two-phase shutdown via `MultiShardStopSource` & `rt[].drain(...)`
 """
 
+from std.atomic import Atomic, Ordering
+from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
+    CoreShard,
     DefaultProactor,
+    Duration,
+    FiberExecutor,
     FiberIo,
-    IoError,
     IoGroup,
     Runtime,
     RuntimeConfig,
     SockAddr,
-    StopSource,
     StopToken,
-    TcpListener,
     TcpStream,
 )
 
@@ -66,126 +69,159 @@ def _route_response(req_line: StringSpan) -> StaticString:
     )
 
 
-def _run_http_server_demo(mut io: FiberIo[]) raises -> Int:
-    with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as listener:
-        var addr = listener[].local_addr()
-        var stop_src = StopSource()
-        var srv_grp = IoGroup.for_io(io)
-        var served_requests = 0
+def main() raises:
+    var served_requests = Atomic[Int](0)
+    var shard0_conns = Atomic[Int](0)
+    var shard1_conns = Atomic[Int](0)
+    var served_ptr = Pointer(to=served_requests).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var s0_ptr = Pointer(to=shard0_conns).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var s1_ptr = Pointer(to=shard1_conns).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
 
-        def _accept_loop(
-            mut sio: FiberIo[], var tok: StopToken
-        ) raises {var listener, mut served_requests}:
-            var conn_grp = IoGroup.for_io(sio)
-            while True:
-                var stream: TcpStream[DefaultProactor.Fd]
-                try:
-                    stream = listener[].accept_stoppable(sio, tok)
-                except err:
-                    if err == IoError.STOPPED or err == IoError.CANCELED:
-                        break
-                    raise err
+    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
 
-                def _serve_conn(
-                    mut cio: FiberIo[],
-                    var conn: TcpStream[DefaultProactor.Fd],
-                ) raises {mut served_requests}:
-                    with conn^.closing(cio) as c:
-                        var rstream = c[].recv_stream()
-                        var pending = List[UInt8](capacity=512)
-                        while case .some(var chunk) = rstream.next_scoped(cio):
-                            with chunk^ as data:
-                                for i in range(len(data)):
-                                    pending.append(data[i])
+        def _serve_conn(
+            mut cio: FiberIo[],
+            var conn: TcpStream[DefaultProactor.Fd],
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {imm served_ptr, imm s0_ptr, imm s1_ptr}:
+            if shard_idx == 0:
+                _ = s0_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+            else:
+                _ = s1_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+            with conn^.closing(cio) as c:
+                var rstream = c[].recv_stream()
+                var pending = List[UInt8](capacity=512)
+                while case .some(var chunk) = rstream.next_scoped(cio):
+                    with chunk^ as data:
+                        for i in range(len(data)):
+                            pending.append(data[i])
 
-                            # Parse all complete pipelined requests in `pending`.
-                            var pos = 0
-                            while True:
-                                var end = _find_crlf_crlf(Span(pending), pos)
-                                if end < 0:
-                                    break
-                                var req_slice = StringSpan(
-                                    unsafe_from_utf8=Span(pending)[pos:end]
-                                )
-                                var resp = _route_response(req_slice)
-                                _ = c[].send_all(cio, resp)
-                                served_requests += 1
-                                pos = end
+                    # Parse all complete pipelined requests in `pending`.
+                    var pos = 0
+                    while True:
+                        var end = _find_crlf_crlf(Span(pending), pos)
+                        if end < 0:
+                            break
+                        var req_slice = StringSpan(
+                            unsafe_from_utf8=Span(pending)[pos:end]
+                        )
+                        var resp = _route_response(req_slice)
+                        _ = c[].send_all(cio, resp)
+                        _ = served_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+                        pos = end
 
-                            if pos > 0:
-                                var rem = len(pending) - pos
-                                for k in range(rem):
-                                    pending[k] = pending[pos + k]
-                                pending.shrink(rem)
+                    if pos > 0:
+                        var rem = len(pending) - pos
+                        for k in range(rem):
+                            pending[k] = pending[pos + k]
+                        pending.shrink(rem)
 
-                conn_grp.spawn(sio, stream^, _serve_conn)
-            conn_grp^.wait_all_raising(sio)
+        var srv = rt[].start_serving_all_shards(
+            SockAddr.localhost(0), _serve_conn
+        )
+        var addr = srv.local_addr()
 
-        srv_grp.spawn(io, stop_src.token(), _accept_loop)
-
-        # Spawn 3 concurrent clients:
+        # Spawn 4 concurrent clients against the 2-shard HTTP server:
         #   - Client 0: pipelined keep-alive batch (GET /health + GET /items/42)
         #   - Client 1: 404 Not Found check
         #   - Client 2: sequential keep-alive pair on one TCP connection
-        var cli_grp = IoGroup.for_io(io)
+        #   - Client 3: extra health check (ensures both shards serve traffic)
+        var cli_shard = CoreShard()
+        var cli_exec = FiberExecutor(cli_shard)
 
-        def _client_pipelined(mut cio: FiberIo[]) raises {imm addr}:
-            with TcpStream.connect(cio, addr).closing(cio) as cli:
-                var batch: StringSpan = (
-                    "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                    "GET /items/42 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                )
-                _ = cli[].send_all(cio, batch)
-                var expected_len = (
-                    _route_response("GET /health ").byte_length()
-                    + _route_response("GET /items/42 ").byte_length()
-                )
-                var rx = List[UInt8](length=expected_len, fill=UInt8(0))
-                cli[].recv_exact(cio, Span(rx))
-                var body = StringSpan(unsafe_from_utf8=Span(rx))
-                assert_true(body.startswith("HTTP/1.1 200 OK"))
-                assert_true(body.endswith('{"id":42,"v":1}'))
+        def _run_clients(mut io: FiberIo[]) raises {imm addr}:
+            var cli_grp = IoGroup.for_io(io)
 
-        def _client_not_found(mut cio: FiberIo[]) raises {imm addr}:
-            with TcpStream.connect(cio, addr).closing(cio) as cli:
-                _ = cli[].send_all(
-                    cio, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                )
-                var expected_len = _route_response(
-                    "GET /missing "
-                ).byte_length()
-                var rx = List[UInt8](length=expected_len, fill=UInt8(0))
-                cli[].recv_exact(cio, Span(rx))
-                var body = StringSpan(unsafe_from_utf8=Span(rx))
-                assert_true(body.startswith("HTTP/1.1 404 Not Found"))
-                assert_true(body.endswith("not found"))
+            def _client_pipelined(mut cio: FiberIo[]) raises {imm addr}:
+                with TcpStream.connect(cio, addr).closing(cio) as cli:
+                    var batch: StringSpan = (
+                        "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "GET /items/42 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    )
+                    _ = cli[].send_all(cio, batch)
+                    var expected_len = (
+                        _route_response("GET /health ").byte_length()
+                        + _route_response("GET /items/42 ").byte_length()
+                    )
+                    var rx = List[UInt8](length=expected_len, fill=UInt8(0))
+                    cli[].recv_exact(cio, Span(rx))
+                    var body = StringSpan(unsafe_from_utf8=Span(rx))
+                    assert_true(body.startswith("HTTP/1.1 200 OK"))
+                    assert_true(body.endswith('{"id":42,"v":1}'))
 
-        def _client_keepalive(mut cio: FiberIo[]) raises {imm addr}:
-            with TcpStream.connect(cio, addr).closing(cio) as cli:
-                var expected_len = _route_response("GET /health ").byte_length()
-                var rx = List[UInt8](length=expected_len, fill=UInt8(0))
-                for _ in range(2):
+            def _client_not_found(mut cio: FiberIo[]) raises {imm addr}:
+                with TcpStream.connect(cio, addr).closing(cio) as cli:
+                    _ = cli[].send_all(
+                        cio, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    )
+                    var expected_len = _route_response(
+                        "GET /missing "
+                    ).byte_length()
+                    var rx = List[UInt8](length=expected_len, fill=UInt8(0))
+                    cli[].recv_exact(cio, Span(rx))
+                    var body = StringSpan(unsafe_from_utf8=Span(rx))
+                    assert_true(body.startswith("HTTP/1.1 404 Not Found"))
+                    assert_true(body.endswith("not found"))
+
+            def _client_keepalive(mut cio: FiberIo[]) raises {imm addr}:
+                with TcpStream.connect(cio, addr).closing(cio) as cli:
+                    var expected_len = _route_response(
+                        "GET /health "
+                    ).byte_length()
+                    var rx = List[UInt8](length=expected_len, fill=UInt8(0))
+                    for _ in range(2):
+                        _ = cli[].send_all(
+                            cio,
+                            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                        )
+                        cli[].recv_exact(cio, Span(rx))
+                        assert_true(
+                            StringSpan(unsafe_from_utf8=Span(rx)).endswith("OK")
+                        )
+
+            def _client_health(mut cio: FiberIo[]) raises {imm addr}:
+                with TcpStream.connect(cio, addr).closing(cio) as cli:
                     _ = cli[].send_all(
                         cio, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
                     )
+                    var expected_len = _route_response(
+                        "GET /health "
+                    ).byte_length()
+                    var rx = List[UInt8](length=expected_len, fill=UInt8(0))
                     cli[].recv_exact(cio, Span(rx))
                     assert_true(
                         StringSpan(unsafe_from_utf8=Span(rx)).endswith("OK")
                     )
 
-        cli_grp.spawn(io, _client_pipelined)
-        cli_grp.spawn(io, _client_not_found)
-        cli_grp.spawn(io, _client_keepalive)
-        cli_grp^.wait_all_raising(io)
+            cli_grp.spawn(io, _client_pipelined)
+            cli_grp.spawn(io, _client_not_found)
+            cli_grp.spawn(io, _client_keepalive)
+            cli_grp.spawn(io, _client_health)
+            cli_grp^.wait_all_raising(io)
 
-        _ = stop_src.request_stop(io.worker())
-        srv_grp^.wait_all_raising(io)
-        return served_requests
+        cli_exec.run_fiber(_run_clients)
+        rt[].request_stop()
+        srv^.wait()
+        var drain_res = rt[].drain(Duration.zero(), Duration.secs(2))
+        assert_true(drain_res.graceful)
 
-
-def main() raises:
-    var served: Int
-    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
-        served = rt[].run_fiber(_run_http_server_demo)
-    assert_equal(served, 5)
-    print("http_server OK: served_requests=", served)
+    var served = served_requests.load[ordering=Ordering.acquire]()
+    var c0 = shard0_conns.load[ordering=Ordering.acquire]()
+    var c1 = shard1_conns.load[ordering=Ordering.acquire]()
+    assert_equal(served, 6)
+    assert_equal(c0 + c1, 4)
+    print(
+        "http_server OK: served_requests=",
+        served,
+        "shard0=",
+        c0,
+        "shard1=",
+        c1,
+    )

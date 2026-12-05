@@ -8,6 +8,8 @@ from perno.core.header import IntrusiveOpHeader, OpStateCode
 from perno.sys.arch import os_page_size
 from perno.sys.linux_uring import IORING_CQE_F_MORE
 from perno.sys.posix import (
+    MADV_DONTNEED,
+    MADV_FREE,
     MADV_HUGEPAGE,
     MAP_ANONYMOUS,
     MAP_PRIVATE,
@@ -127,11 +129,57 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
         return len(self._chunks)
 
     @inline(.always)
+    def chunk_base_at(self, idx: Int) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return self._chunks[idx].base
+
+    @inline(.always)
+    def chunk_size_at(self, idx: Int) -> Int:
+        return self._chunks[idx].size
+
+    @inline(.always)
     def total_mapped_bytes(self) -> Int:
         var total = 0
         for i in range(len(self._chunks)):
             total += self._chunks[i].size
         return total
+
+    @inline(.never)
+    @staticmethod
+    def advise_pages_free(
+        addr: MutOpaquePointer[MutUntrackedOrigin], length: Int
+    ) -> Bool:
+        """Cold-path advisory release of physical pages back to the OS."""
+        if length <= 0:
+            return False
+        comptime if CompilationTarget.is_macos():
+            return madvise(addr, length, MADV_FREE) == 0
+        elif CompilationTarget.is_linux():
+            return madvise(addr, length, MADV_DONTNEED) == 0
+        else:
+            return False
+
+    @inline(.never)
+    def release_chunk(
+        mut self, base: MutOpaquePointer[MutUntrackedOrigin]
+    ) -> Bool:
+        """Cold-path `munmap` of a completely empty arena chunk."""
+        var target = UInt(Int(base))
+        for i in range(len(self._chunks)):
+            if UInt(Int(self._chunks[i].base)) == target:
+                var chunk_base = self._chunks[i].base
+                var chunk_size = self._chunks[i].size
+                var last = len(self._chunks) - 1
+                if i != last:
+                    self._chunks[i] = self._chunks[last].copy()
+                _ = self._chunks.pop()
+                if case .some(cur_ptr) = self._cur_base:
+                    if UInt(Int(cur_ptr)) == target:
+                        self._cur_base = None
+                        self._cur_offset = 0
+                        self._cur_size = 0
+                _ = munmap(chunk_base, chunk_size)
+                return True
+        return False
 
     def __deinit__(deinit self):
         for i in range(len(self._chunks)):

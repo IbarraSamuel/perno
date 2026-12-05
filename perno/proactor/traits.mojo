@@ -1,40 +1,48 @@
 """Monomorphized `Proactor` trait, capability profile, configuration, and completion types."""
 
 from std.atomic import Atomic
-from std.builtin.enum_like import EnumLike
-from std.builtin.variadics import ParameterList, TypeList
 from std.memory import ImmOpaquePointer, ImmPointer, MutPointer
 
+from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
 from perno.core.traits import AsyncCancelSink, BufferRecycler
+from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle
+from perno.sys.socket import msghdr
 
 
-@fieldwise_init
-struct RingProfile(EnumLike, Equatable, TrivialRegisterPassable, Writable):
+comptime FAULT_SHORT_IO: UInt32 = 1 << 0
+comptime FAULT_REORDER: UInt32 = 1 << 1
+comptime FAULT_ENOBUFS: UInt32 = 1 << 2
+comptime FAULT_DELAYED_NOTIF: UInt32 = 1 << 3
+comptime FAULT_CANCEL_RACE: UInt32 = 1 << 4
+comptime FAULT_BUF_INC: UInt32 = 1 << 5
+comptime FAULT_UDP_LOSS: UInt32 = 1 << 6
+comptime FAULT_UDP_DUP: UInt32 = 1 << 7
+comptime FAULT_RESET: UInt32 = 1 << 8
+comptime FAULT_CONNECT_FAIL: UInt32 = 1 << 9
+comptime FAULT_TAIL_SPIKE: UInt32 = 1 << 10
+comptime FAULT_ENOSPC: UInt32 = 1 << 11
+comptime FAULT_EIO: UInt32 = 1 << 12
+comptime FAULT_SCHED_SHUFFLE: UInt32 = 1 << 13
+comptime FAULT_ALL: UInt32 = 0xFFFF_FFFF
+
+
+@inline(.always)
+def _traits_splitmix64(mut state: UInt64) -> UInt64:
+    state += 0x9E3779B97F4A7C15
+    var z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+
+
+__enum RingProfile(Equatable, TrivialRegisterPassable, Writable):
     """Tuning profile guiding SQ/CQ sizing, polling, and batch thresholds."""
 
-    var value: UInt8
-
-    comptime LOW_LATENCY = Self(0)
-    comptime THROUGHPUT = Self(1)
-    comptime MINIMAL_MEMORY = Self(2)
-
-    comptime _enum_case_names = ParameterList.of[
-        "LOW_LATENCY".value, "THROUGHPUT".value, "MINIMAL_MEMORY".value
-    ].values
-    comptime _enum_case_types = TypeList.splat[3, Tuple[]].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 2 else 2
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "RingProfile has no payload"
+    case LOW_LATENCY
+    case THROUGHPUT
+    case MINIMAL_MEMORY
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -109,6 +117,17 @@ struct SimFaultConfig(Copyable, Movable):
     var buf_inc_pct: UInt8
     var min_delay_ns: UInt64
     var max_delay_ns: UInt64
+    var udp_loss_pct: UInt8
+    var udp_dup_pct: UInt8
+    var reset_pct: UInt8
+    var connect_fail_pct: UInt8
+    var tail_spike_pct: UInt8
+    var tail_spike_max_ns: UInt64
+    var enospc_pct: UInt8
+    var eio_pct: UInt8
+    var sched_shuffle_pct: UInt8
+    var rx_buf_cap: Int
+    var fault_mask: UInt32
 
     def __init__(
         out self,
@@ -120,6 +139,17 @@ struct SimFaultConfig(Copyable, Movable):
         buf_inc_pct: UInt8 = 0,
         min_delay_ns: UInt64 = 1_000,
         max_delay_ns: UInt64 = 50_000,
+        udp_loss_pct: UInt8 = 0,
+        udp_dup_pct: UInt8 = 0,
+        reset_pct: UInt8 = 0,
+        connect_fail_pct: UInt8 = 0,
+        tail_spike_pct: UInt8 = 0,
+        tail_spike_max_ns: UInt64 = 0,
+        enospc_pct: UInt8 = 0,
+        eio_pct: UInt8 = 0,
+        sched_shuffle_pct: UInt8 = 0,
+        rx_buf_cap: Int = 0,
+        fault_mask: UInt32 = FAULT_ALL,
     ):
         self.short_io_pct = short_io_pct
         self.reorder_pct = reorder_pct
@@ -129,6 +159,55 @@ struct SimFaultConfig(Copyable, Movable):
         self.buf_inc_pct = buf_inc_pct
         self.min_delay_ns = min_delay_ns
         self.max_delay_ns = max_delay_ns
+        self.udp_loss_pct = udp_loss_pct
+        self.udp_dup_pct = udp_dup_pct
+        self.reset_pct = reset_pct
+        self.connect_fail_pct = connect_fail_pct
+        self.tail_spike_pct = tail_spike_pct
+        self.tail_spike_max_ns = tail_spike_max_ns
+        self.enospc_pct = enospc_pct
+        self.eio_pct = eio_pct
+        self.sched_shuffle_pct = sched_shuffle_pct
+        self.rx_buf_cap = rx_buf_cap
+        self.fault_mask = fault_mask
+
+    @inline(.always)
+    def has_fault(self, bit: UInt32) -> Bool:
+        return (self.fault_mask & bit) != 0
+
+    def with_mask(self, mask: UInt32) -> Self:
+        """Returns a copy restricted to fault classes enabled in `mask`."""
+        var out = self.copy()
+        out.fault_mask = mask
+        if (mask & FAULT_SHORT_IO) == 0:
+            out.short_io_pct = 0
+        if (mask & FAULT_REORDER) == 0:
+            out.reorder_pct = 0
+        if (mask & FAULT_ENOBUFS) == 0:
+            out.enobufs_pct = 0
+        if (mask & FAULT_DELAYED_NOTIF) == 0:
+            out.delayed_notif_pct = 0
+        if (mask & FAULT_CANCEL_RACE) == 0:
+            out.cancel_race_pct = 0
+        if (mask & FAULT_BUF_INC) == 0:
+            out.buf_inc_pct = 0
+        if (mask & FAULT_UDP_LOSS) == 0:
+            out.udp_loss_pct = 0
+        if (mask & FAULT_UDP_DUP) == 0:
+            out.udp_dup_pct = 0
+        if (mask & FAULT_RESET) == 0:
+            out.reset_pct = 0
+        if (mask & FAULT_CONNECT_FAIL) == 0:
+            out.connect_fail_pct = 0
+        if (mask & FAULT_TAIL_SPIKE) == 0:
+            out.tail_spike_pct = 0
+        if (mask & FAULT_ENOSPC) == 0:
+            out.enospc_pct = 0
+        if (mask & FAULT_EIO) == 0:
+            out.eio_pct = 0
+        if (mask & FAULT_SCHED_SHUFFLE) == 0:
+            out.sched_shuffle_pct = 0
+        return out^
 
     @staticmethod
     def chaos() -> Self:
@@ -144,6 +223,43 @@ struct SimFaultConfig(Copyable, Movable):
             min_delay_ns=500,
             max_delay_ns=100_000,
         )
+
+    @staticmethod
+    def swarm(seed: UInt64) -> Self:
+        """Swarm-testing preset: derives a deterministic subset of fault classes from `seed`.
+
+        Records the active class bitmask in `fault_mask` so failures can be replayed
+        verbatim via `PERNO_DST_SEED` + `PERNO_DST_FAULT_MASK`.
+        """
+        var st = seed if seed != 0 else UInt64(0x9E3779B97F4A7C15)
+        var raw_mask = UInt32(_traits_splitmix64(st) & UInt64(0x3FFF))
+        if raw_mask == 0:
+            raw_mask = FAULT_SHORT_IO | FAULT_REORDER | FAULT_CANCEL_RACE
+        var r1 = _traits_splitmix64(st)
+        var r2 = _traits_splitmix64(st)
+        var r3 = _traits_splitmix64(st)
+        var cfg = Self(
+            short_io_pct=UInt8(10 + Int(r1 % 45)),
+            reorder_pct=UInt8(10 + Int((r1 >> 8) % 50)),
+            enobufs_pct=UInt8(5 + Int((r1 >> 16) % 20)),
+            delayed_notif_pct=UInt8(25 + Int((r1 >> 24) % 60)),
+            cancel_race_pct=UInt8(10 + Int((r1 >> 32) % 40)),
+            buf_inc_pct=UInt8(10 + Int((r1 >> 40) % 40)),
+            min_delay_ns=UInt64(200 + Int((r1 >> 48) % 2_000)),
+            max_delay_ns=UInt64(20_000 + Int((r2 & 0xFFFF) % 150_000)),
+            udp_loss_pct=UInt8(5 + Int((r2 >> 16) % 25)),
+            udp_dup_pct=UInt8(5 + Int((r2 >> 24) % 20)),
+            reset_pct=UInt8(2 + Int((r2 >> 32) % 10)),
+            connect_fail_pct=UInt8(5 + Int((r2 >> 40) % 15)),
+            tail_spike_pct=UInt8(5 + Int((r2 >> 48) % 15)),
+            tail_spike_max_ns=UInt64(500_000 + Int((r3 & 0xFFFF) * 50)),
+            enospc_pct=UInt8(2 + Int((r3 >> 16) % 8)),
+            eio_pct=UInt8(2 + Int((r3 >> 24) % 8)),
+            sched_shuffle_pct=UInt8(15 + Int((r3 >> 32) % 50)),
+            rx_buf_cap=0,
+            fault_mask=raw_mask,
+        )
+        return cfg.with_mask(raw_mask)
 
 
 struct ProactorConfig(Copyable, Movable):
@@ -306,3 +422,49 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
         mut worker: WorkerHandle,
     ):
         ...
+
+    def submit_recv_from(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `recvmsg` datagram receive (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_send_to(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `sendmsg` datagram send (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_pipe_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Self.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async non-blocking POSIX pipe `read` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_pipe_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Self.Fd,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async non-blocking POSIX pipe `write` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)

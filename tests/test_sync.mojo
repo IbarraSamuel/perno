@@ -1,23 +1,76 @@
 from std.atomic import Atomic, Ordering
+from std.builtin.rebind import rebind_var
 from std.collections import Array
+from std.ffi import OwnedDLHandle
 from std.memory import Layout, alloc, dealloc
+from std.os import getenv
+from std.sys import inlined_assembly
 from std.sys.info import size_of, align_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
+from perno.core.combinators import (
+    ComposableSender,
+    then,
+    with_stop_token,
+    with_timeout,
+)
+from perno.core.duration import Duration
+from perno.core.error import IoError
+from perno.core.header import IntrusiveOpHeader, TimerNode, WorkerHandle
+from perno.core.stop import (
+    StopAwareSender,
+    StopSource,
+    StopToken,
+    StopTokenProvider,
+)
 from perno.core.traits import (
+    Receiver,
     Send,
     SendBytes,
     SendInt,
+    SendList,
+    SendOptional,
+    SendResult,
     SendScalar,
     SendString,
+    Sync,
 )
-from perno.core.waker import DoorbellHandle, PARK_PARKED
+from perno.core.waker import DoorbellHandle, PARK_PARKED, ShardWaker
+from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.io.traits import IoGroup
 from perno.mem.slab import SlabAllocator
+from perno.proactor.sim import SimProactor
+from perno.proactor.traits import ProactorConfig
+from perno.sched.worker import CoreShard
 from perno.sync.channels import (
     CoreMpscChannel,
     CoreSpscChannel,
+    LocalOneshotSender,
     OneshotChannel,
+    OneshotSender,
+    OneshotSlot,
+    local_oneshot_channel,
     oneshot_channel,
+)
+from perno.sync.primitives import (
+    AsyncMutex,
+    AsyncMutexGuard,
+    AsyncSemaphore,
+    BoundedChannel,
+    LocalBoundedChannel,
+    LocalMutex,
+    LocalMutexGuard,
+    LocalNotify,
+    LocalSemaphore,
+    LocalSemaphorePermit,
+    LocalWatch,
+    MutexLockSender,
+    NotifiedSender,
+    Notify,
+    SemaphoreAcquireSender,
+    SemaphorePermit,
+    SemaphorePermitSender,
+    Watch,
 )
 from perno.sys.arch import cpu_relax
 from perno.sys.thread import Thread
@@ -858,6 +911,1578 @@ def test_r3_ux03_send_wrappers_and_spsc_batch_bind() raises:
     _ = park_state
     _ = sender_bits
     _ = wakes
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 1 Regression Tests (9.2 OneshotOpState races, 3.5 Send* compound wrappers)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _OneshotTestRecv(Receiver):
+    var got_val: MutPointer[Int, MutUntrackedOrigin]
+    var got_err: MutPointer[Int32, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        got_val: MutPointer[Int, MutUntrackedOrigin],
+        got_err: MutPointer[Int32, MutUntrackedOrigin],
+    ):
+        self.got_val = got_val
+        self.got_err = got_err
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        comptime assert T == SendInt
+        var v = rebind_var[SendInt](value^)
+        self.got_val[] = v.value
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime if E == IoError:
+            self.got_err[] = Pointer(to=err).unsafe_bitcast[IoError]()[].code
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.got_err[] = IoError.STOPPED.code
+
+
+def _sync_fifo_counter_push(
+    shard: MutOpaquePointer[MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+):
+    var cnt = shard.unsafe_bitcast[Atomic[Int]]()
+    _ = cnt[].fetch_add[ordering=Ordering.release](1)
+
+
+def _sync_noop_timer(
+    shard: MutOpaquePointer[MutUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    delay_ns: UInt64,
+):
+    pass
+
+
+def _sync_noop_cancel_timer(
+    shard: MutOpaquePointer[MutUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUntrackedOrigin],
+):
+    pass
+
+
+struct _OneshotThreadSendArgs:
+    var tx_slot: Optional[OneshotSender[SendInt]]
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var payload: Int
+
+    def __init__(
+        out self,
+        var tx: OneshotSender[SendInt],
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        payload: Int,
+    ):
+        self.tx_slot = Optional(tx^)
+        self.go = go
+        self.payload = payload
+
+
+def _oneshot_thread_send_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_OneshotThreadSendArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    if a[].tx_slot:
+        var tx = a[].tx_slot.take()
+        tx^.send(SendInt(a[].payload))
+    return arg
+
+
+def _park_and_drop_oneshot_op(
+    mut mpsc: VyukovMpscQueue,
+    waker: ShardWaker,
+    mut wh: WorkerHandle,
+    payload: Int,
+) raises:
+    """Parks `OneshotOpState` on stack, triggers cross-thread send into `mpsc`,
+    then returns (destroying `OneshotOpState`) BEFORE `mpsc` is drained!
+    """
+    var tx, rx = oneshot_channel[SendInt](waker)
+    var got_val = -1
+    var got_err: Int32 = 0
+    var op = rx^.connect(
+        _OneshotTestRecv(
+            Pointer(to=got_val).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=got_err).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+    )
+    op.start(wh)
+
+    var go = Atomic[UInt8](0)
+    var args = _OneshotThreadSendArgs(
+        tx^,
+        Pointer(to=go).unsafe_origin_cast[MutUntrackedOrigin](),
+        payload,
+    )
+    var th = Thread.spawn(
+        _oneshot_thread_send_entry,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go.store[ordering=Ordering.release](UInt8(1))
+    # Wait until remote thread has pushed `slot.wake_hdr` into `mpsc`
+    while not mpsc.has_pending_nonblocking():
+        cpu_relax()
+    _ = th.join()
+    _ = args
+    _ = go
+    # `op` is destroyed right here while `wake_hdr` is STILL queued in `mpsc`!
+    _ = op
+
+
+def _clobber_stack_frame() -> Int:
+    var junk = Array[UInt64, 64](fill=UInt64(0xDEADBEEFDEADBEEF))
+    var acc = 0
+    for i in range(64):
+        acc += Int(junk[i] & UInt64(1))
+    return acc
+
+
+def test_oneshot_slot_wake_drop_uaf_and_local_sender_9_2() raises:
+    """9.2 regressions:
+    1) `LocalOneshotSender` is `!Send`; `OneshotSender` is `Send`.
+    2) `OneshotSlot.wake_hdr` sits at offset 0 of `OneshotSlot`.
+    3) Cross-thread drop-after-send before MPSC drain never UAFs dropped `OneshotOpState`.
+    4) Off-thread send on waker-less `OneshotOpState` never mutates receiver's `fifo_queue`.
+    """
+    comptime assert not conforms_to(LocalOneshotSender[SendInt], Send)
+    comptime assert conforms_to(OneshotSender[SendInt], Send)
+
+    # Verify wake_hdr is at offset 0 of OneshotSlot
+    var probe_slot = OneshotSlot[SendInt]()
+    assert_equal(
+        Int(Pointer(to=probe_slot)), Int(Pointer(to=probe_slot.wake_hdr))
+    )
+    _ = probe_slot
+
+    # 1. LocalOneshotSender via local_oneshot_channel() & OneshotChannel.split_local()
+    var ltx, lrx = local_oneshot_channel[SendInt]()
+    ltx^.send(SendInt(77))
+    assert_equal(lrx.try_recv().or_else(SendInt(-1)), SendInt(77))
+
+    var local_ch = OneshotChannel[SendInt]()
+    var ltx2, lrx2 = local_ch.split_local()
+    ltx2^.close()
+    assert_true(lrx2.is_closed())
+    _ = local_ch
+
+    # 2. Race B: drop OneshotOpState on stack BEFORE draining mpsc_inbox (200 rounds)
+    var mpsc = VyukovMpscQueue()
+    var park_state = Atomic[UInt8](PARK_PARKED)
+    var wakes = 0
+    var db = DoorbellHandle(
+        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin](),
+        _sync_test_wake_cb,
+        Pointer(to=wakes)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var waker = ShardWaker(
+        Pointer(to=mpsc).unsafe_origin_cast[MutUntrackedOrigin](), db.copy()
+    )
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+
+    for i in range(200):
+        park_state.store[ordering=Ordering.release](PARK_PARKED)
+        _park_and_drop_oneshot_op(mpsc, waker, wh, 1000 + i)
+        _ = _clobber_stack_frame()
+        # Drain queued wake node AFTER OneshotOpState was destroyed & stack clobbered!
+        var drained = False
+        while not drained:
+            match mpsc.try_pop():
+                case .item(node_ptr):
+                    var hdr = node_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+                    hdr[].complete(wh, hdr[].res, hdr[].flags)
+                    drained = True
+                case .retry_later():
+                    cpu_relax()
+                case .empty():
+                    raise Error("expected wake_hdr in mpsc_inbox")
+    assert_equal(wakes, 200)
+    assert_false(mpsc.has_pending_nonblocking())
+
+    # 3. Race A: off-thread send on waker-less OneshotOpState NEVER calls local_worker.push_fifo!
+    var fifo_pushes = Atomic[Int](0)
+    var fake_wh = WorkerHandle(
+        shard_ptr=Pointer(to=fifo_pushes)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+        now_ns_ptr=Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        shard_id=UInt16(0),
+        inline_depth=UInt8(0),
+        in_block_on=False,
+        push_lifo_fn=_sync_fifo_counter_push,
+        push_fifo_fn=_sync_fifo_counter_push,
+        schedule_timer_fn=_sync_noop_timer,
+        cancel_timer_fn=_sync_noop_cancel_timer,
+    )
+    var tx_nw, rx_nw = oneshot_channel[SendInt]()
+    var gv = -1
+    var ge: Int32 = 0
+    var op_nw = rx_nw^.connect(
+        _OneshotTestRecv(
+            Pointer(to=gv).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ge).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+    )
+    op_nw.start(fake_wh)
+    var go_nw = Atomic[UInt8](0)
+    var nw_args = _OneshotThreadSendArgs(
+        tx_nw^,
+        Pointer(to=go_nw).unsafe_origin_cast[MutUntrackedOrigin](),
+        55,
+    )
+    var th_nw = Thread.spawn(
+        _oneshot_thread_send_entry,
+        Pointer(to=nw_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go_nw.store[ordering=Ordering.release](UInt8(1))
+    _ = th_nw.join()
+    assert_equal(
+        fifo_pushes.load[ordering=Ordering.acquire](),
+        0,
+        "off-thread send mutated receiver's thread-confined fifo_queue!",
+    )
+    _ = op_nw
+    _ = nw_args
+    _ = go_nw
+    _ = park_state
+    _ = wakes
+    _ = now_ns
+
+
+def test_send_optional_list_result_wrappers_3_5() raises:
+    """3.5 regression: strictly `Send`-constrained `SendOptional`, `SendList`, `SendResult`.
+    """
+    comptime assert conforms_to(SendOptional[SendInt], Send)
+    comptime assert conforms_to(SendList[SendString], Send)
+    comptime assert conforms_to(SendResult[SendInt, SendString], Send)
+
+    # 1. SendOptional
+    var opt_none = SendOptional[SendInt].none()
+    assert_true(opt_none.is_none())
+    assert_false(Bool(opt_none))
+    assert_equal(String(opt_none), "SendOptional(None)")
+    assert_equal(opt_none^.or_else(SendInt(99)), SendInt(99))
+
+    var opt_some = SendOptional[SendInt].some(SendInt(42))
+    assert_true(opt_some.is_some())
+    assert_true(Bool(opt_some))
+    assert_equal(opt_some, SendOptional[SendInt](SendInt(42)))
+    assert_equal(String(opt_some), "SendOptional(42)")
+
+    var mpsc_opt = CoreMpscChannel[SendOptional[SendInt]]()
+    assert_true(mpsc_opt.send_and_wake(opt_some^))
+    var got_opt = mpsc_opt.try_recv().or_else(SendOptional[SendInt].none())
+    assert_equal(got_opt^.or_else(SendInt(-1)), SendInt(42))
+
+    # 2. SendList
+    var sl = SendList[SendString](capacity=4)
+    assert_true(sl.is_empty())
+    sl.append(SendString("alpha"))
+    sl.append(SendString("beta"))
+    assert_equal(len(sl), 2)
+    assert_equal(sl[0], SendString("alpha"))
+    assert_equal(String(sl), "SendList([alpha, beta])")
+
+    var spsc_list = CoreSpscChannel[SendList[SendString], 8]()
+    assert_true(spsc_list.try_send(sl^))
+    var got_sl = spsc_list.try_recv().or_else(SendList[SendString]())
+    assert_equal(len(got_sl), 2)
+    assert_equal(got_sl.pop(), SendString("beta"))
+    assert_equal(got_sl.pop(), SendString("alpha"))
+    assert_true(got_sl.is_empty())
+
+    # 3. SendResult (including pattern matching + channel round-trip)
+    var r_ok = SendResult[SendInt, SendString].ok(SendInt(200))
+    var r_err = SendResult[SendInt, SendString].err(SendString("boom"))
+    assert_true(r_ok.is_ok())
+    assert_false(r_ok.is_err())
+    assert_true(r_err.is_err())
+    assert_true(r_ok != r_err)
+    assert_equal(r_ok.copy(), SendResult[SendInt, SendString].ok(SendInt(200)))
+
+    var os_res = OneshotChannel[SendResult[SendInt, SendString]]()
+    var rtx, rrx = os_res.split()
+    rtx^.send(r_ok^)
+    var recv_r = rrx.try_recv().or_else(
+        SendResult[SendInt, SendString].err(SendString("missing"))
+    )
+    var matched_code: Int
+    match recv_r:
+        case .ok(v):
+            matched_code = v.value
+        case .err(_):
+            matched_code = -1
+    assert_equal(matched_code, 200)
+    assert_equal(recv_r^.take_ok(), SendInt(200))
+    assert_equal(r_err.copy().take_err(), SendString("boom"))
+    assert_equal(r_err^.unwrap_or(SendInt(7)), SendInt(7))
+    _ = os_res
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 2 (3.1): Fiber-Awaitable Sync Primitives & Backpressured Channels
+# ===-----------------------------------------------------------------------===#
+
+
+struct _PrimOutcome:
+    var values: Int
+    var errors: Int
+    var stopped: Int
+    var last_err: Int32
+    var last_u64: UInt64
+    var last_int: Int
+    var order_log: List[Int]
+
+    def __init__(out self):
+        self.values = 0
+        self.errors = 0
+        self.stopped = 0
+        self.last_err = 0
+        self.last_u64 = 0
+        self.last_int = -1
+        self.order_log = List[Int]()
+
+    def reset(mut self):
+        self.values = 0
+        self.errors = 0
+        self.stopped = 0
+        self.last_err = 0
+        self.last_u64 = 0
+        self.last_int = -1
+        self.order_log.clear()
+
+
+struct _PrimVoidRecv(Receiver, StopTokenProvider):
+    var outcome: MutPointer[_PrimOutcome, MutUntrackedOrigin]
+    var tag: Int
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        outcome: MutPointer[_PrimOutcome, MutUntrackedOrigin],
+        tag: Int = 0,
+        tok: StopToken = StopToken(),
+    ):
+        self.outcome = outcome
+        self.tag = tag
+        self.tok = tok.copy()
+
+    def get_stop_token(self) -> StopToken:
+        return self.tok.copy()
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self.outcome[].values += 1
+        if self.tag != 0:
+            self.outcome[].order_log.append(self.tag)
+        comptime if T == UInt64:
+            self.outcome[].last_u64 = rebind_var[UInt64](value^)
+        elif T == Int:
+            self.outcome[].last_int = rebind_var[Int](value^)
+        elif T == SendInt:
+            var si = rebind_var[SendInt](value^)
+            self.outcome[].last_int = si.value
+        elif T == SemaphorePermit:
+            var p = rebind_var[SemaphorePermit](value^)
+            _ = p^.forget()
+        elif T == LocalSemaphorePermit:
+            var p = rebind_var[LocalSemaphorePermit](value^)
+            _ = p^.forget()
+        elif T == AsyncMutexGuard:
+            var lk = rebind_var[AsyncMutexGuard](value^)
+            lk^.forget()
+        elif T == LocalMutexGuard:
+            var lk = rebind_var[LocalMutexGuard](value^)
+            lk^.forget()
+        else:
+            _ = rebind_var[NoneType](value^)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self.outcome[].errors += 1
+        comptime if E == IoError:
+            self.outcome[].last_err = (
+                Pointer(to=err).unsafe_bitcast[IoError]()[].code
+            )
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.outcome[].stopped += 1
+        self.outcome[].last_err = IoError.STOPPED.code
+
+
+struct _PrimStringRecv(Receiver, StopTokenProvider):
+    var out_str: MutPointer[String, MutUntrackedOrigin]
+    var outcome: MutPointer[_PrimOutcome, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        out_str: MutPointer[String, MutUntrackedOrigin],
+        outcome: MutPointer[_PrimOutcome, MutUntrackedOrigin],
+        tok: StopToken = StopToken(),
+    ):
+        self.out_str = out_str
+        self.outcome = outcome
+        self.tok = tok.copy()
+
+    def get_stop_token(self) -> StopToken:
+        return self.tok.copy()
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        comptime assert T == SendString
+        var s = rebind_var[SendString](value^)
+        self.out_str[] = s.value.copy()
+        self.outcome[].values += 1
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self.outcome[].errors += 1
+        comptime if E == IoError:
+            self.outcome[].last_err = (
+                Pointer(to=err).unsafe_bitcast[IoError]()[].code
+            )
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.outcome[].stopped += 1
+        self.outcome[].last_err = IoError.STOPPED.code
+
+
+struct _PrimZeroAllocRecv(Receiver, StopTokenProvider):
+    """Allocation-free receiver for `alloc_spy == 0` steady-state checks."""
+
+    var values: MutPointer[Int, MutUntrackedOrigin]
+    var stopped: MutPointer[Int, MutUntrackedOrigin]
+    var last_int: MutPointer[Int, MutUntrackedOrigin]
+    var tok: StopToken
+
+    def __init__(
+        out self,
+        values: MutPointer[Int, MutUntrackedOrigin],
+        stopped: MutPointer[Int, MutUntrackedOrigin],
+        last_int: MutPointer[Int, MutUntrackedOrigin],
+        tok: StopToken = StopToken(),
+    ):
+        self.values = values
+        self.stopped = stopped
+        self.last_int = last_int
+        self.tok = tok.copy()
+
+    def get_stop_token(self) -> StopToken:
+        return self.tok.copy()
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self.values[] += 1
+        comptime if T == Int:
+            self.last_int[] = rebind_var[Int](value^)
+        elif T == UInt64:
+            self.last_int[] = Int(rebind_var[UInt64](value^))
+        elif T == SemaphorePermit:
+            var p = rebind_var[SemaphorePermit](value^)
+            p^.release()
+        elif T == LocalSemaphorePermit:
+            var p = rebind_var[LocalSemaphorePermit](value^)
+            p^.release()
+        elif T == AsyncMutexGuard:
+            var lk = rebind_var[AsyncMutexGuard](value^)
+            lk^.unlock()
+        elif T == LocalMutexGuard:
+            var lk = rebind_var[LocalMutexGuard](value^)
+            lk^.unlock()
+        else:
+            _ = rebind_var[NoneType](value^)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        pass
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.stopped[] += 1
+
+
+def test_sync_prim_semaphore_fast_fifo_and_permits() raises:
+    comptime assert conforms_to(AsyncSemaphore, Sync)
+    comptime assert not conforms_to(LocalSemaphore, Sync)
+    comptime assert conforms_to(SemaphoreAcquireSender, ComposableSender)
+    comptime assert conforms_to(SemaphoreAcquireSender, StopAwareSender)
+    comptime assert conforms_to(SemaphoreAcquireSender, Send)
+    comptime assert conforms_to(SemaphorePermitSender, ComposableSender)
+    comptime assert conforms_to(SemaphorePermitSender, StopAwareSender)
+    comptime assert conforms_to(SemaphorePermit, Send)
+    comptime assert not conforms_to(LocalSemaphorePermit, Send)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Cross-shard AsyncSemaphore: fast path, RAII permit, move, forget
+    var sem = AsyncSemaphore(3)
+    assert_equal(sem.permits(), 3)
+    assert_equal(sem.available_permits(), 3)
+    assert_false(sem.is_closed())
+    assert_true(sem.try_acquire(2))
+    assert_equal(sem.permits(), 1)
+    assert_false(sem.try_acquire(2))
+
+    # RAII permit auto-releases on scope exit
+    if case .some(var p1) = sem.try_acquire_permit(1):
+        assert_equal(sem.permits(), 0)
+        assert_equal(p1.num_permits(), 1)
+        var p2 = p1^
+        assert_equal(p2.num_permits(), 1)
+        _ = p2^
+    assert_equal(sem.permits(), 1)
+
+    # 2. Strict FIFO fairness: waiter A wants 2 permits, waiter B wants 1 permit
+    var op_a = sem.acquire(2).connect(_PrimVoidRecv(st_ptr, tag=1))
+    op_a.start(wh)
+    assert_equal(st.values, 0)
+    assert_equal(sem.waiter_count(), 1)
+    # No barging: try_acquire(1) MUST fail while A is waiting at head!
+    assert_false(sem.try_acquire(1))
+
+    var op_b = sem.acquire(1).connect(_PrimVoidRecv(st_ptr, tag=2))
+    op_b.start(wh)
+    assert_equal(st.values, 0)
+    assert_equal(sem.waiter_count(), 2)
+
+    # Releasing 1 permit gives total 2 -> A wakes FIRST; B still waits!
+    sem.release(1)
+    assert_equal(st.values, 1)
+    assert_equal(len(st.order_log), 1)
+    assert_equal(st.order_log[0], 1)
+    assert_equal(sem.permits(), 0)
+    assert_equal(sem.waiter_count(), 1)
+
+    # Releasing 1 more permit wakes B SECOND!
+    sem.release(1)
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[1], 2)
+    assert_equal(sem.permits(), 0)
+    assert_equal(sem.waiter_count(), 0)
+    _ = op_a
+    _ = op_b
+
+    # 3. Head waiter StopToken cancel unblocks smaller waiter behind it!
+    sem.release(1)  # 1 permit available
+    st.reset()
+    var stop_head = StopSource()
+    var op_head = sem.acquire(2).connect(
+        _PrimVoidRecv(st_ptr, tag=10, tok=stop_head.token())
+    )
+    var op_behind = sem.acquire(1).connect(_PrimVoidRecv(st_ptr, tag=20))
+    op_head.start(wh)
+    op_behind.start(wh)
+    assert_equal(st.values, 0)
+    assert_equal(st.stopped, 0)
+    assert_equal(sem.waiter_count(), 2)
+
+    # Cancel head waiter -> behind waiter immediately acquires the 1 existing permit!
+    assert_true(stop_head.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_equal(st.values, 1)
+    assert_equal(st.order_log[0], 20)
+    assert_equal(sem.permits(), 0)
+    assert_equal(sem.waiter_count(), 0)
+    _ = op_head
+    _ = op_behind
+    _ = stop_head
+
+    # 4. Close semantics
+    st.reset()
+    var op_c = sem.acquire(1).connect(_PrimVoidRecv(st_ptr, tag=30))
+    op_c.start(wh)
+    assert_equal(sem.waiter_count(), 1)
+    sem.close()
+    assert_true(sem.is_closed())
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.CANCELED.code)
+    assert_false(sem.try_acquire(1))
+    var op_c2 = sem.acquire(1).connect(_PrimVoidRecv(st_ptr))
+    op_c2.start(wh)
+    assert_equal(st.errors, 2)
+    assert_equal(st.last_err, IoError.CANCELED.code)
+    _ = op_c
+    _ = op_c2
+    _ = sem
+
+    # 5. Shard-local zero-atomic LocalSemaphore
+    var lsem = LocalSemaphore(1)
+    st.reset()
+    if case .some(var lp) = lsem.try_acquire_permit(1):
+        assert_equal(lsem.permits(), 0)
+        var lop1 = lsem.acquire(1).connect(_PrimVoidRecv(st_ptr, tag=1))
+        var lop2 = lsem.acquire_permit(1).connect(_PrimVoidRecv(st_ptr, tag=2))
+        lop1.start(wh)
+        lop2.start(wh)
+        assert_equal(st.values, 0)
+        lp^.release()  # wakes lop1
+        assert_equal(st.values, 1)
+        assert_equal(st.order_log[0], 1)
+        lsem.release(1)  # wakes lop2
+        assert_equal(st.values, 2)
+        assert_equal(st.order_log[1], 2)
+        _ = lop1
+        _ = lop2
+    lsem.release(2)
+    assert_equal(lsem.permits(), 2)
+    lsem.close()
+    assert_true(lsem.is_closed())
+    assert_false(lsem.try_acquire(1))
+    _ = lsem
+    _ = st
+    _ = now_ns
+
+
+def test_sync_prim_mutex_and_notify() raises:
+    comptime assert conforms_to(AsyncMutex, Sync)
+    comptime assert not conforms_to(LocalMutex, Sync)
+    comptime assert conforms_to(MutexLockSender, ComposableSender)
+    comptime assert conforms_to(MutexLockSender, StopAwareSender)
+    comptime assert conforms_to(Notify, Sync)
+    comptime assert not conforms_to(LocalNotify, Sync)
+    comptime assert conforms_to(NotifiedSender, ComposableSender)
+    comptime assert conforms_to(NotifiedSender, StopAwareSender)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. AsyncMutex FIFO handoff + middle StopToken cancel + RAII guard
+    var mtx = AsyncMutex()
+    assert_false(mtx.is_locked())
+    if case .some(var lk) = mtx.try_lock_guard():
+        assert_true(mtx.is_locked())
+        assert_false(mtx.try_lock())
+        _ = lk^
+    assert_false(mtx.is_locked())
+
+    assert_true(mtx.try_lock())
+    var stop_mid = StopSource()
+    var m1 = mtx.lock().connect(_PrimVoidRecv(st_ptr, tag=1))
+    var m2 = mtx.lock().connect(
+        _PrimVoidRecv(st_ptr, tag=2, tok=stop_mid.token())
+    )
+    var m3 = mtx.lock_raw().connect(_PrimVoidRecv(st_ptr, tag=3))
+    m1.start(wh)
+    m2.start(wh)
+    m3.start(wh)
+    assert_equal(st.values, 0)
+
+    # Cancel middle waiter #2 before unlock
+    assert_true(stop_mid.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_true(mtx.is_locked())
+
+    # Unlock hands directly to #1 (our _PrimVoidRecv forgets the guard so lock stays held)
+    mtx.unlock()
+    assert_equal(st.values, 1)
+    assert_equal(st.order_log[0], 1)
+    assert_true(mtx.is_locked())
+
+    # Next unlock skips canceled #2 and hands directly to #3
+    mtx.unlock()
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[1], 3)
+    assert_true(mtx.is_locked())
+
+    # Final unlock releases mutex cleanly
+    mtx.unlock()
+    assert_false(mtx.is_locked())
+    _ = m1
+    _ = m2
+    _ = m3
+    _ = stop_mid
+    _ = mtx
+
+    # 2. LocalMutex zero-atomic FIFO
+    var lmtx = LocalMutex()
+    st.reset()
+    assert_true(lmtx.try_lock())
+    var lm1 = lmtx.lock().connect(_PrimVoidRecv(st_ptr, tag=11))
+    var lm2 = lmtx.lock_raw().connect(_PrimVoidRecv(st_ptr, tag=22))
+    lm1.start(wh)
+    lm2.start(wh)
+    lmtx.unlock()
+    assert_equal(st.order_log[0], 11)
+    lmtx.unlock()
+    assert_equal(st.order_log[1], 22)
+    lmtx.unlock()
+    assert_false(lmtx.is_locked())
+    _ = lm1
+    _ = lm2
+    _ = lmtx
+
+    # 3. Notify: permit saturation, FIFO notify_one, notify_all, StopToken cancel
+    var ntf = Notify()
+    st.reset()
+    # Two notify_one calls saturate at 1 stored permit
+    ntf.notify_one()
+    ntf.notify_one()
+    var n0 = ntf.notified().connect(_PrimVoidRecv(st_ptr, tag=1))
+    n0.start(wh)
+    assert_equal(st.values, 1)
+    _ = n0
+
+    # Next two notified() park; notify_one wakes oldest (#2)
+    var n1 = ntf.notified().connect(_PrimVoidRecv(st_ptr, tag=2))
+    var n2 = ntf.notified().connect(_PrimVoidRecv(st_ptr, tag=3))
+    n1.start(wh)
+    n2.start(wh)
+    assert_equal(ntf.waiter_count(), 2)
+    ntf.notify_one()
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[1], 2)
+    assert_equal(ntf.waiter_count(), 1)
+
+    # Add two more + one canceled waiter, then notify_all wakes remaining 3
+    var stop_n = StopSource()
+    var n3 = ntf.notified().connect(
+        _PrimVoidRecv(st_ptr, tag=4, tok=stop_n.token())
+    )
+    var n4 = ntf.notified().connect(_PrimVoidRecv(st_ptr, tag=5))
+    n3.start(wh)
+    n4.start(wh)
+    assert_true(stop_n.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_equal(ntf.waiter_count(), 2)
+    ntf.notify_all()
+    assert_equal(st.values, 4)
+    assert_equal(ntf.waiter_count(), 0)
+    # notify_all does NOT store a permit for subsequent waiters
+    assert_false(ntf.try_consume())
+    _ = n1
+    _ = n2
+    _ = n3
+    _ = n4
+    _ = stop_n
+    _ = ntf
+
+    # 4. LocalNotify
+    var lntf = LocalNotify()
+    st.reset()
+    var ln1 = lntf.notified().connect(_PrimVoidRecv(st_ptr, tag=7))
+    var ln2 = lntf.notified().connect(_PrimVoidRecv(st_ptr, tag=8))
+    ln1.start(wh)
+    ln2.start(wh)
+    lntf.notify_all()
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[0], 7)
+    assert_equal(st.order_log[1], 8)
+    _ = ln1
+    _ = ln2
+    _ = lntf
+    _ = st
+    _ = now_ns
+
+
+def test_sync_prim_watch() raises:
+    comptime assert conforms_to(Watch[SendInt], Sync)
+    comptime assert not conforms_to(LocalWatch[SendInt], Sync)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var w = Watch[Int](10)
+    assert_equal(w.version(), UInt64(0))
+    assert_equal(w.borrow(), 10)
+    var rx = w.subscribe()
+    assert_false(rx.has_changed())
+    assert_equal(rx.borrow(), 10)
+
+    def _double_ref(v: Int) -> Int:
+        return v * 2
+
+    assert_equal(w.with_borrow(_double_ref), 20)
+
+    # Park two watchers + one StopToken-canceled watcher on version 0
+    var stop_w = StopSource()
+    var wop1 = rx.changed().connect(_PrimVoidRecv(st_ptr, tag=1))
+    var wop2 = w.changed(UInt64(0)).connect(_PrimVoidRecv(st_ptr, tag=2))
+    var wop3 = w.changed(UInt64(0)).connect(
+        _PrimVoidRecv(st_ptr, tag=3, tok=stop_w.token())
+    )
+    wop1.start(wh)
+    wop2.start(wh)
+    wop3.start(wh)
+    assert_equal(st.values, 0)
+    assert_true(stop_w.request_stop(wh))
+    assert_equal(st.stopped, 1)
+
+    # Publish 42 -> version becomes 1 and wakes both remaining watchers
+    assert_true(w.send(42))
+    assert_equal(w.version(), UInt64(1))
+    assert_equal(st.values, 2)
+    assert_equal(st.last_u64, UInt64(1))
+    assert_true(rx.has_changed())
+    assert_equal(rx.borrow_and_update(), 42)
+    assert_false(rx.has_changed())
+    assert_equal(rx.seen_version(), UInt64(1))
+    _ = wop1
+    _ = wop2
+    _ = wop3
+    _ = stop_w
+
+    # Immediate completion when seen_version is stale
+    var prev_val = w.send_replace(99)
+    assert_equal(prev_val, 42)
+    assert_equal(w.version(), UInt64(2))
+    st.reset()
+    var wop_imm = w.changed(UInt64(1)).connect(_PrimVoidRecv(st_ptr))
+    wop_imm.start(wh)
+    assert_equal(st.values, 1)
+    assert_equal(st.last_u64, UInt64(2))
+    _ = wop_imm
+
+    # Close wakes pending waiter with IoError.EOF
+    st.reset()
+    var wop_cl = w.changed(UInt64(2)).connect(_PrimVoidRecv(st_ptr))
+    wop_cl.start(wh)
+    assert_equal(st.errors, 0)
+    w.close()
+    assert_true(w.is_closed())
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.EOF.code)
+    assert_false(w.send(100))
+    assert_equal(w.borrow(), 99)
+    _ = wop_cl
+    _ = w
+
+    # LocalWatch zero-copy borrow + changed
+    var lw = LocalWatch[Int](7)
+    var lrx = lw.subscribe()
+    assert_equal(lw.borrow(), 7)
+    st.reset()
+    var lwop = lrx.changed().connect(_PrimVoidRecv(st_ptr))
+    lwop.start(wh)
+    assert_equal(st.values, 0)
+    assert_true(lw.send(88))
+    assert_equal(st.values, 1)
+    assert_equal(st.last_u64, UInt64(1))
+    assert_equal(lrx.borrow_and_update(), 88)
+    _ = lwop
+    _ = lw
+    _ = st
+    _ = now_ns
+
+
+def test_sync_prim_bounded_channel() raises:
+    comptime assert conforms_to(BoundedChannel[SendInt], Sync)
+    comptime assert not conforms_to(LocalBoundedChannel[SendInt], Sync)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Ring wraparound + try_send_or_return
+    var ch = BoundedChannel[Int](2)
+    assert_equal(ch.capacity(), 2)
+    assert_true(ch.is_empty())
+    for i in range(50):
+        assert_true(ch.try_send(i * 10))
+        assert_true(ch.try_send(i * 10 + 1))
+        assert_true(ch.is_full())
+        var rejected = ch.try_send_or_return(999)
+        assert_equal(rejected.or_else(-1), 999)
+        assert_equal(ch.try_recv().or_else(-1), i * 10)
+        assert_equal(ch.try_recv().or_else(-1), i * 10 + 1)
+    assert_true(ch.is_empty())
+
+    # 2. Backpressure: send waits when full, FIFO wake on recv, middle StopToken cancel
+    assert_true(ch.try_send(10))
+    assert_true(ch.try_send(20))
+    var stop_s = StopSource()
+    var sop1 = ch.send(30).connect(_PrimVoidRecv(st_ptr, tag=1))
+    var sop2 = ch.send(999).connect(
+        _PrimVoidRecv(st_ptr, tag=2, tok=stop_s.token())
+    )
+    var sop3 = ch.send(40).connect(_PrimVoidRecv(st_ptr, tag=3))
+    sop1.start(wh)
+    sop2.start(wh)
+    sop3.start(wh)
+    assert_equal(st.values, 0)
+
+    # Cancel middle sender (999)
+    assert_true(stop_s.request_stop(wh))
+    assert_equal(st.stopped, 1)
+
+    # Recv 10 -> wakes sop1 (moves 30 into ring)
+    assert_equal(ch.try_recv().or_else(-1), 10)
+    assert_equal(st.values, 1)
+    assert_equal(st.order_log[0], 1)
+
+    # Recv 20 -> skips canceled sop2, wakes sop3 (moves 40 into ring)
+    assert_equal(ch.try_recv().or_else(-1), 20)
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[1], 3)
+
+    assert_equal(ch.try_recv().or_else(-1), 30)
+    assert_equal(ch.try_recv().or_else(-1), 40)
+    assert_true(ch.is_empty())
+    _ = sop1
+    _ = sop2
+    _ = sop3
+    _ = stop_s
+
+    # 3. Direct handoff when empty + recv StopToken cancel
+    st.reset()
+    var stop_r = StopSource()
+    var rop1 = ch.recv().connect(_PrimVoidRecv(st_ptr, tag=100))
+    var rop2 = ch.recv().connect(
+        _PrimVoidRecv(st_ptr, tag=200, tok=stop_r.token())
+    )
+    var rop3 = ch.recv().connect(_PrimVoidRecv(st_ptr, tag=300))
+    rop1.start(wh)
+    rop2.start(wh)
+    rop3.start(wh)
+    assert_equal(st.values, 0)
+    assert_true(stop_r.request_stop(wh))
+    assert_equal(st.stopped, 1)
+
+    assert_true(ch.try_send(777))
+    assert_equal(st.values, 1)
+    assert_equal(st.order_log[0], 100)
+    assert_equal(st.last_int, 777)
+
+    var sop_direct = ch.send(888).connect(_PrimVoidRecv(st_ptr, tag=400))
+    sop_direct.start(wh)
+    assert_equal(st.values, 3)  # rop3 woken with 888 AND sop_direct completed!
+    assert_equal(st.last_int, 888)
+    _ = rop1
+    _ = rop2
+    _ = rop3
+    _ = sop_direct
+    _ = stop_r
+
+    # 4. Close semantics with owned heap-backed SendString (verifies no leak/double-free)
+    var sch = BoundedChannel[SendString](2)
+    st.reset()
+    assert_true(sch.try_send(SendString("first")))
+    assert_true(sch.try_send(SendString("second")))
+    var blocked_send = sch.send(SendString("dropped_on_close")).connect(
+        _PrimVoidRecv(st_ptr)
+    )
+    blocked_send.start(wh)
+    assert_equal(st.errors, 0)
+    sch.close()
+    assert_true(sch.is_closed())
+    # Blocked sender wakes with IoError.PIPE and cleanly drops unsent SendString
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.PIPE.code)
+    assert_false(sch.try_send(SendString("rejected")))
+    # Buffered items remain drainable in FIFO order!
+    var got_s = String()
+    var r_str1 = sch.recv().connect(
+        _PrimStringRecv(
+            Pointer(to=got_s).unsafe_origin_cast[MutUntrackedOrigin](), st_ptr
+        )
+    )
+    r_str1.start(wh)
+    assert_equal(got_s, "first")
+    var r_str2 = sch.recv().connect(
+        _PrimStringRecv(
+            Pointer(to=got_s).unsafe_origin_cast[MutUntrackedOrigin](), st_ptr
+        )
+    )
+    r_str2.start(wh)
+    assert_equal(got_s, "second")
+    # Now empty + closed -> IoError.EOF
+    var r_eof = sch.recv().connect(
+        _PrimStringRecv(
+            Pointer(to=got_s).unsafe_origin_cast[MutUntrackedOrigin](), st_ptr
+        )
+    )
+    r_eof.start(wh)
+    assert_equal(st.last_err, IoError.EOF.code)
+    _ = blocked_send
+    _ = r_str1
+    _ = r_str2
+    _ = r_eof
+    _ = sch
+
+    # 5. Close on empty channel wakes waiting receivers with IoError.EOF
+    st.reset()
+    var r_wait_cl = ch.recv().connect(_PrimVoidRecv(st_ptr))
+    r_wait_cl.start(wh)
+    ch.close()
+    assert_equal(st.errors, 1)
+    assert_equal(st.last_err, IoError.EOF.code)
+    _ = r_wait_cl
+    _ = ch
+
+    # 6. LocalBoundedChannel zero-atomic backpressure + close
+    var lch = LocalBoundedChannel[Int](2)
+    st.reset()
+    assert_true(lch.try_send(1))
+    assert_true(lch.try_send(2))
+    var lsop = lch.send(3).connect(_PrimVoidRecv(st_ptr, tag=9))
+    lsop.start(wh)
+    assert_equal(st.values, 0)
+    assert_equal(lch.try_recv().or_else(-1), 1)
+    assert_equal(st.values, 1)
+    assert_equal(lch.try_recv().or_else(-1), 2)
+    assert_equal(lch.try_recv().or_else(-1), 3)
+    lch.close()
+    var lrop_eof = lch.recv().connect(_PrimVoidRecv(st_ptr))
+    lrop_eof.start(wh)
+    assert_equal(st.last_err, IoError.EOF.code)
+    _ = lsop
+    _ = lrop_eof
+    _ = lch
+    _ = st
+    _ = now_ns
+
+
+struct _CrossShardSyncArgs:
+    var ready: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var sem: MutPointer[AsyncSemaphore, MutUntrackedOrigin]
+    var mtx: MutPointer[AsyncMutex, MutUntrackedOrigin]
+    var ntf: MutPointer[Notify, MutUntrackedOrigin]
+    var watch: MutPointer[Watch[SendInt], MutUntrackedOrigin]
+    var ch: MutPointer[BoundedChannel[SendInt], MutUntrackedOrigin]
+    var stop_src: MutPointer[StopSource, MutUntrackedOrigin]
+    var step: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        ready: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        sem: MutPointer[AsyncSemaphore, MutUntrackedOrigin],
+        mtx: MutPointer[AsyncMutex, MutUntrackedOrigin],
+        ntf: MutPointer[Notify, MutUntrackedOrigin],
+        watch: MutPointer[Watch[SendInt], MutUntrackedOrigin],
+        ch: MutPointer[BoundedChannel[SendInt], MutUntrackedOrigin],
+        stop_src: MutPointer[StopSource, MutUntrackedOrigin],
+        step: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.ready = ready
+        self.sem = sem
+        self.mtx = mtx
+        self.ntf = ntf
+        self.watch = watch
+        self.ch = ch
+        self.stop_src = stop_src
+        self.step = step
+
+
+def _cross_shard_waker_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_CrossShardSyncArgs]()
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+
+    # Step 1: release semaphore once waiter is queued
+    while a[].sem[].waiter_count() == 0:
+        cpu_relax()
+    a[].sem[].release(1)
+
+    # Step 2: unlock mutex once main signals step == 2
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(2):
+        cpu_relax()
+    while not a[].mtx[].is_locked():
+        cpu_relax()
+    # Brief spin to let main park on mtx.lock()
+    for _ in range(2000):
+        cpu_relax()
+    a[].mtx[].unlock()
+
+    # Step 3: notify_one once waiter queued
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(3):
+        cpu_relax()
+    while a[].ntf[].waiter_count() == 0:
+        cpu_relax()
+    a[].ntf[].notify_one()
+
+    # Step 4: watch.send once step == 4
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(4):
+        cpu_relax()
+    for _ in range(2000):
+        cpu_relax()
+    _ = a[].watch[].send(SendInt(5150))
+
+    # Step 5: ch.try_send to wake blocked recv
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(5):
+        cpu_relax()
+    for _ in range(2000):
+        cpu_relax()
+    _ = a[].ch[].try_send(SendInt(4242))
+
+    # Step 6: ch.try_recv to wake backpressured send
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(6):
+        cpu_relax()
+    for _ in range(2000):
+        cpu_relax()
+    _ = a[].ch[].try_recv()
+
+    # Step 7: cross-thread StopSource.request_stop on parked semaphore waiter
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(7):
+        cpu_relax()
+    while a[].sem[].waiter_count() == 0:
+        cpu_relax()
+    _ = a[].stop_src[].request_stop(wh)
+
+    a[].ready[].store[ordering=Ordering.release](UInt8(1))
+    _ = now_ns
+    return arg
+
+
+struct _OffThreadSemReleaseArgs:
+    var sem: MutPointer[AsyncSemaphore, MutUntrackedOrigin]
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        sem: MutPointer[AsyncSemaphore, MutUntrackedOrigin],
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.sem = sem
+        self.go = go
+
+
+def _off_thread_sem_release_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_OffThreadSemReleaseArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == UInt8(0):
+        cpu_relax()
+    a[].sem[].release(1)
+    return arg
+
+
+def _tag_sem_val(var _x: NoneType) -> Int:
+    return 777
+
+
+def test_sync_prim_core_shard_block_on_and_cross_thread_wake() raises:
+    # 1. Cross-thread wakeups into parked CoreShard.block_on via ShardWaker.wake_header
+    var shard = CoreShard()
+    var waker = shard.waker()
+    var sem = AsyncSemaphore(0)
+    var mtx = AsyncMutex()
+    var ntf = Notify()
+    var watch = Watch[SendInt](SendInt(1))
+    var ch = BoundedChannel[SendInt](1)
+    var stop_src = StopSource()
+    var step = Atomic[UInt8](UInt8(1))
+    var done = Atomic[UInt8](UInt8(0))
+
+    var args = _CrossShardSyncArgs(
+        Pointer(to=done).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=sem).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=mtx).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ntf).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=watch).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ch).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=step).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th = Thread.spawn(
+        _cross_shard_waker_thread,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    # Step 1: Semaphore acquire + composable pipe `| then(...)`
+    var piped = shard.block_on(
+        sem.acquire(1).with_waker(waker) | then(_tag_sem_val)
+    )
+    assert_equal(piped, 777)
+
+    # Step 2: Mutex lock woken by foreign thread unlock
+    assert_true(mtx.try_lock())
+    step.store[ordering=Ordering.release](UInt8(2))
+    var lk = shard.block_on(mtx.lock().with_waker(waker))
+    assert_true(mtx.is_locked())
+    lk^.unlock()
+    assert_false(mtx.is_locked())
+
+    # Step 3: Notify woken by foreign thread notify_one
+    step.store[ordering=Ordering.release](UInt8(3))
+    _ = shard.block_on(ntf.notified().with_waker(waker))
+
+    # Step 4: Watch woken by foreign thread send
+    step.store[ordering=Ordering.release](UInt8(4))
+    var new_ver = shard.block_on(watch.changed(UInt64(0)).with_waker(waker))
+    assert_equal(new_ver, UInt64(1))
+    assert_equal(watch.borrow(), SendInt(5150))
+
+    # Step 5: BoundedChannel recv woken by foreign thread send
+    step.store[ordering=Ordering.release](UInt8(5))
+    var got_item = shard.block_on(ch.recv().with_waker(waker))
+    assert_equal(got_item, SendInt(4242))
+
+    # Step 6: BoundedChannel backpressured send woken by foreign thread recv
+    assert_true(ch.try_send(SendInt(100)))
+    step.store[ordering=Ordering.release](UInt8(6))
+    _ = shard.block_on(ch.send(SendInt(200)).with_waker(waker))
+    assert_equal(ch.try_recv().or_else(SendInt(-1)), SendInt(200))
+
+    # Step 7: Cross-thread StopToken cancellation wakes parked block_on cleanly
+    step.store[ordering=Ordering.release](UInt8(7))
+    var got_stopped = False
+    try:
+        _ = shard.block_on(
+            sem.acquire(1).with_waker(waker) | with_stop_token(stop_src.token())
+        )
+    except:
+        got_stopped = True
+    assert_true(got_stopped)
+
+    _ = th.join()
+    assert_equal(done.load[ordering=Ordering.acquire](), UInt8(1))
+
+    # 2. Composable `with_timeout` on blocked semaphore using SimProactor virtual clock!
+    var sim_shard = CoreShard[SimProactor](
+        shard_id=UInt16(0), config=ProactorConfig(seed=UInt64(42))
+    )
+    var timed_out = False
+    try:
+        _ = sim_shard.block_on(sem.acquire(1) | with_timeout(Duration.ms(5)))
+    except:
+        timed_out = True
+    assert_true(timed_out)
+    assert_equal(sem.waiter_count(), 0)
+
+    # 3. Race-A guard: off-thread release on waker-less waiter NEVER mutates fifo_queue!
+    var fifo_pushes = Atomic[Int](0)
+    var now_ns: UInt64 = 0
+    var fake_wh = WorkerHandle(
+        shard_ptr=Pointer(to=fifo_pushes)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+        now_ns_ptr=Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        shard_id=UInt16(0),
+        inline_depth=UInt8(0),
+        in_block_on=False,
+        push_lifo_fn=_sync_fifo_counter_push,
+        push_fifo_fn=_sync_fifo_counter_push,
+        schedule_timer_fn=_sync_noop_timer,
+        cancel_timer_fn=_sync_noop_cancel_timer,
+    )
+    var sem_nw = AsyncSemaphore(0)
+    var st = _PrimOutcome()
+    var op_nw = sem_nw.acquire(1).connect(
+        _PrimVoidRecv(Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]())
+    )
+    op_nw.start(fake_wh)
+    var go_nw = Atomic[UInt8](UInt8(0))
+    var rel_args = _OffThreadSemReleaseArgs(
+        Pointer(to=sem_nw).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go_nw).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th_nw = Thread.spawn(
+        _off_thread_sem_release_entry,
+        Pointer(to=rel_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go_nw.store[ordering=Ordering.release](UInt8(1))
+    _ = th_nw.join()
+    assert_equal(
+        fifo_pushes.load[ordering=Ordering.acquire](),
+        0,
+        "off-thread semaphore release mutated foreign fifo_queue!",
+    )
+    _ = op_nw
+    _ = sem_nw
+    _ = rel_args
+    _ = go_nw
+
+    # 4. Multi-fiber FiberIo.async_op backpressure + mutex + stoppable cancel!
+    var exec = FiberExecutor(sim_shard)
+
+    def _fiber_sync_suite(mut io: FiberIo[SimProactor]) raises -> Int:
+        var f_ch = BoundedChannel[Int](3)
+        var f_mtx = LocalMutex()
+        var f_sem = LocalSemaphore(0)
+        var f_ch_ptr = Pointer(to=f_ch).unsafe_origin_cast[MutUntrackedOrigin]()
+        var f_mtx_ptr = Pointer(to=f_mtx).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var f_sem_ptr = Pointer(to=f_sem).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var sum_out = 0
+        var sum_ptr = Pointer(to=sum_out).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp = IoGroup.for_io(io)
+
+        var f_ch_ptr1 = f_ch_ptr
+        var f_mtx_ptr1 = f_mtx_ptr
+
+        def _producer(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var f_ch_ptr1, var f_mtx_ptr1}:
+            for i in range(1, 21):
+                var lk = fio.async_op(f_mtx_ptr1[].lock())
+                lk^.unlock()
+                _ = fio.async_op(f_ch_ptr1[].send(i))
+            f_ch_ptr1[].close()
+
+        var f_ch_ptr2 = f_ch_ptr
+        var sum_ptr2 = sum_ptr
+        var f_sem_ptr2 = f_sem_ptr
+
+        def _consumer(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var f_ch_ptr2, var sum_ptr2, var f_sem_ptr2}:
+            while True:
+                try:
+                    var v = fio.async_op(f_ch_ptr2[].recv())
+                    sum_ptr2[] += v
+                except err:
+                    if err == IoError.EOF:
+                        break
+                    raise err
+            f_sem_ptr2[].release(1)
+
+        grp.spawn(io, _producer)
+        grp.spawn(io, _consumer)
+        _ = io.async_op(f_sem.acquire(1))
+        grp^.wait_all_raising(io)
+
+        # Verify async_op_stoppable cancels parked acquire immediately
+        var f_stop = StopSource()
+        var f_stop_ptr = Pointer(to=f_stop).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var f_cancel_sem = AsyncSemaphore(0)
+        var f_csem_ptr = Pointer(to=f_cancel_sem).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _canceler(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var f_stop_ptr, var f_csem_ptr}:
+            while f_csem_ptr[].waiter_count() == 0:
+                fio.yield_now()
+            _ = f_stop_ptr[].request_stop(fio.worker())
+
+        var grp2 = IoGroup.for_io(io)
+        grp2.spawn(io, _canceler)
+        var fiber_stopped = False
+        try:
+            _ = io.async_op_stoppable(f_cancel_sem.acquire(1), f_stop.token())
+        except err:
+            if err == IoError.STOPPED:
+                fiber_stopped = True
+            else:
+                raise err
+        grp2^.wait_all_raising(io)
+        assert_true(fiber_stopped)
+        _ = f_cancel_sem
+        _ = f_stop
+        _ = f_sem
+        _ = f_mtx
+        _ = f_ch
+        return sum_out
+
+    var fiber_sum = exec.run_fiber(_fiber_sync_suite)
+    assert_equal(fiber_sum, 210)  # sum(1..20)
+    _ = exec^
+    _ = sim_shard^
+    _ = args
+    _ = stop_src
+    _ = ch
+    _ = watch
+    _ = ntf
+    _ = mtx
+    _ = sem
+    _ = shard^
+
+
+def test_sync_prim_zero_alloc_spy() raises:
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+
+    # Construct all primitives BEFORE resetting alloc_spy (only BoundedChannel
+    # allocates its fixed ring once at construction; hot paths must be 0 allocs).
+    var sem = AsyncSemaphore(2)
+    var lsem = LocalSemaphore(2)
+    var mtx = AsyncMutex()
+    var lmtx = LocalMutex()
+    var ntf = Notify()
+    var lntf = LocalNotify()
+    var watch = Watch[Int](0)
+    var lwatch = LocalWatch[Int](0)
+    var ch = BoundedChannel[Int](4)
+    var lch = LocalBoundedChannel[Int](4)
+
+    var vals = 0
+    var stops = 0
+    var last_i = 0
+    var vp = Pointer(to=vals).unsafe_origin_cast[MutUntrackedOrigin]()
+    var sp = Pointer(to=stops).unsafe_origin_cast[MutUntrackedOrigin]()
+    var lp = Pointer(to=last_i).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1":
+        assert_true(
+            spy_active, "PERNO_REQUIRE_ALLOC_SPY=1 but alloc_spy missing"
+        )
+
+    if spy_active:
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
+        reset_fn()
+        var probe = List[Int](capacity=16)
+        probe.append(1)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](probe.unsafe_ptr())
+        assert_true(count_fn() > UInt64(0), "alloc_spy probe failed")
+        _ = probe^
+        reset_fn()
+
+    for i in range(500):
+        # 1. AsyncSemaphore & LocalSemaphore (uncontended + contended + cancel)
+        var op_s1 = sem.acquire_permit(1).connect(
+            _PrimZeroAllocRecv(vp, sp, lp)
+        )
+        op_s1.start(wh)
+        _ = op_s1
+
+        assert_true(sem.try_acquire(2))
+        var stop_a = StopSource()
+        var op_sw = sem.acquire(1).connect(_PrimZeroAllocRecv(vp, sp, lp))
+        var op_sc = sem.acquire(1).connect(
+            _PrimZeroAllocRecv(vp, sp, lp, stop_a.token())
+        )
+        op_sw.start(wh)
+        op_sc.start(wh)
+        _ = stop_a.request_stop(wh)
+        sem.release(2)
+        sem.release(1)  # return op_sw's acquired permit
+        _ = op_sw
+        _ = op_sc
+        _ = stop_a
+
+        var op_ls = lsem.acquire_permit(1).connect(
+            _PrimZeroAllocRecv(vp, sp, lp)
+        )
+        op_ls.start(wh)
+        _ = op_ls
+
+        # 2. AsyncMutex & LocalMutex (uncontended + contended)
+        assert_true(mtx.try_lock())
+        var op_m = mtx.lock().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_m.start(wh)
+        mtx.unlock()  # wakes op_m, whose recv unlocks immediately
+        _ = op_m
+
+        assert_true(lmtx.try_lock())
+        var op_lm = lmtx.lock().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_lm.start(wh)
+        lmtx.unlock()
+        _ = op_lm
+
+        # 3. Notify & LocalNotify
+        var op_n = ntf.notified().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_n.start(wh)
+        ntf.notify_one()
+        _ = op_n
+
+        var op_ln = lntf.notified().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_ln.start(wh)
+        lntf.notify_one()
+        _ = op_ln
+
+        # 4. Watch & LocalWatch
+        var ver = watch.version()
+        var op_w = watch.changed(ver).connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_w.start(wh)
+        _ = watch.send(i + 1)
+        _ = op_w
+
+        var lver = lwatch.version()
+        var op_lw = lwatch.changed(lver).connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_lw.start(wh)
+        _ = lwatch.send(i + 1)
+        _ = op_lw
+
+        # 5. BoundedChannel & LocalBoundedChannel (handoff + backpressure)
+        var op_r = ch.recv().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_r.start(wh)
+        var op_s = ch.send(i).connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_s.start(wh)
+        _ = op_r
+        _ = op_s
+
+        var op_lr = lch.recv().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_lr.start(wh)
+        var op_lsend = lch.send(i).connect(_PrimZeroAllocRecv(vp, sp, lp))
+        op_lsend.start(wh)
+        _ = op_lr
+        _ = op_lsend
+
+    if spy_active:
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
+        var allocs = count_fn()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(
+                t"Expected 0 heap allocations on sync primitive hot paths, got"
+                t" {allocs}"
+            ),
+        )
+
+    assert_equal(stops, 500)
+    assert_true(vals >= 500 * 12)
+    _ = lch
+    _ = ch
+    _ = lwatch
+    _ = watch
+    _ = lntf
+    _ = ntf
+    _ = lmtx
+    _ = mtx
+    _ = lsem
+    _ = sem
+    _ = now_ns
 
 
 def main() raises:

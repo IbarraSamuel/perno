@@ -171,6 +171,15 @@ jobs:
         if: runner.os == 'macOS'
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-dst" pixi run test-dst
 
+      - name: Seeded Fuzzer, Slab-Stats, Conformance & Stress Suites (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for task in test-fuzz test-slab-stats test-conformance test-stress; do
+            echo "::group::pixi run $task"
+            bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" pixi run "$task"
+            echo "::endgroup::"
+          done
+
       - name: Compile-fail linear/Send safety guards (macOS)
         if: runner.os == 'macOS'
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-compile-fail" pixi run test-compile-fail
@@ -190,7 +199,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-linux-core" pixi run test-linux-core
 
-      # Live Linux io_uring integration suites (all 6 strictly gated across
+      # Live Linux io_uring integration suites (all strictly gated across
       # both x86_64 and aarch64).
       - name: "Linux io_uring integration suites"
         if: runner.os == 'Linux'
@@ -198,7 +207,7 @@ jobs:
           status=0
           passed=""
           failed=""
-          for task in test-linux-policy test-challenger test-resilience test-quickstart test-examples test-mojoc-core; do
+          for task in test-linux-policy test-conformance test-stress test-challenger test-resilience test-quickstart test-examples test-mojoc-core; do
             echo "::group::pixi run $task"
             rc=0
             if bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" timeout -k 10 420 pixi run "$task"; then

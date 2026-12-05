@@ -12,7 +12,7 @@ Provides:
 
 from std.atomic import Atomic, Ordering
 from std.builtin.rebind import downcast
-from std.collections import List
+from std.collections import Array, List
 from std.memory import (
     Allocation,
     Layout,
@@ -23,13 +23,20 @@ from std.memory import (
     Pointer,
     alloc,
     dealloc,
+    forget_deinit,
 )
-from std.sys import inlined_assembly
+from std.sys import align_of, inlined_assembly, size_of
 
 from perno.core.header import IntrusiveOpHeader, OpStateCode, WorkerHandle
 from perno.core.traits import IoBuffer, IoBufferDomain
 from perno.core.trampoline import run_or_defer
-from perno.core.waker import ShardWaker, TickPollHook, WaitNode
+from perno.core.waker import (
+    DoorbellHandle,
+    ShardWaker,
+    TickPendingFn,
+    TickPollHook,
+    WaitNode,
+)
 from perno.sync.mpsc import VyukovMpscNode
 from perno.sys.arch import cpu_relax
 
@@ -150,6 +157,19 @@ def _q_drop[Q: EventQueryProvider](raw: MutOpaquePointer[MutUntrackedOrigin]):
     dealloc(Allocation(unsafe_owned_ptr=q_ptr, layout=Layout[Q](length=1)))
 
 
+def _q_drop_inline[
+    Q: EventQueryProvider
+](raw: MutOpaquePointer[MutUntrackedOrigin]):
+    var q_ptr = raw.unsafe_bitcast[Q]()
+    comptime if conforms_to(Q, Deinitable):
+        q_ptr.unsafe_bitcast[downcast[Q, Deinitable]]().unsafe_deinit_pointee()
+
+
+comptime DEFAULT_GPU_POLL_INTERVAL_NS: UInt64 = UInt64(50_000)
+comptime _INLINE_POLL_WORDS: Int = 8
+comptime _INLINE_POLL_BYTES: Int = _INLINE_POLL_WORDS * 8
+
+
 @inline(.always)
 def _try_claim_gpu_completion(
     op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
@@ -200,15 +220,21 @@ def _wait_node_complete_cb(
     wn_ptr[].notify_done(worker, Int64(res), res if res < 0 else Int32(0))
 
 
-@fieldwise_init
 struct PendingGpuSlot(Copyable, Movable):
-    """Single non-blocking poll slot tracked by `GpuCompletionBridge`."""
+    """Single non-blocking poll slot tracked by `GpuCompletionBridge`.
+
+    Carries 64 B inline small-buffer storage (`inline_buf`) so standard
+    `EventQueryProvider`s (`MaxGpuEventPoller`, `MaxHalEventPoller`) register
+    with 0 heap allocations (`alloc_spy == 0`, Gap 13.1).
+    """
 
     var query_ctx: MutOpaquePointer[MutUntrackedOrigin]
     var is_ready_fn: GpuPollReadyFn
     var drop_fn: GpuPollDropFn
     var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     var active: Bool
+    var is_inline: Bool
+    var inline_buf: Array[UInt64, _INLINE_POLL_WORDS]
 
     def __init__(out self):
         var dummy = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
@@ -219,6 +245,33 @@ struct PendingGpuSlot(Copyable, Movable):
             unsafe_from_address=8
         )
         self.active = False
+        self.is_inline = False
+        self.inline_buf = Array[UInt64, _INLINE_POLL_WORDS](fill=UInt64(0))
+
+    def __init__(
+        out self,
+        query_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        is_ready_fn: GpuPollReadyFn,
+        drop_fn: GpuPollDropFn,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        active: Bool,
+        is_inline: Bool = False,
+    ):
+        self.query_ctx = query_ctx
+        self.is_ready_fn = is_ready_fn
+        self.drop_fn = drop_fn
+        self.op = op
+        self.active = active
+        self.is_inline = is_inline
+        self.inline_buf = Array[UInt64, _INLINE_POLL_WORDS](fill=UInt64(0))
+
+    @inline(.always)
+    def inline_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return (
+            self.inline_buf.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
 
 
 struct _DefaultEventQuery(EventQueryProvider):
@@ -237,6 +290,13 @@ def _bridge_tick_poll_cb[
 ](ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle,) -> Int:
     var bridge = ctx.unsafe_bitcast[GpuCompletionBridge[Q]]()
     return GpuCompletionBridge[Q].poll_pending_ptr(bridge, worker)
+
+
+def _bridge_has_pending_cb[
+    Q: EventQueryProvider
+](ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+    var bridge = ctx.unsafe_bitcast[GpuCompletionBridge[Q]]()
+    return bridge[].pending_count() > 0
 
 
 struct _GpuBridgeState(Defaultable, Deinitable, not Movable):
@@ -295,11 +355,16 @@ struct _GpuBridgeState(Defaultable, Deinitable, not Movable):
         return idx
 
     def __deinit__(deinit self):
+        var base = self._slots.unsafe_ptr()
         for i in range(len(self._slots)):
-            if self._slots[i].active:
-                var drop_fn = self._slots[i].drop_fn
-                var q_ctx = self._slots[i].query_ctx
-                self._slots[i].active = False
+            var sp = base.unsafe_offset(i)
+            if sp[].active:
+                var drop_fn = sp[].drop_fn
+                var q_ctx = sp[].query_ctx
+                if sp[].is_inline:
+                    q_ctx = sp[].inline_ptr()
+                sp[].active = False
+                sp[].is_inline = False
                 drop_fn(q_ctx)
 
 
@@ -373,14 +438,18 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
             )
             st[]._acquire_lock()
             if st[]._active_count.load[ordering=Ordering.relaxed]() > 0:
+                var base = st[]._slots.unsafe_ptr()
                 for i in range(len(st[]._slots)):
-                    if (
-                        st[]._slots[i].active
-                        and Int(st[]._slots[i].op) == target_addr
-                    ):
-                        drop_fn = st[]._slots[i].drop_fn
-                        q_ctx = st[]._slots[i].query_ctx
-                        st[]._slots[i].active = False
+                    var sp = base.unsafe_offset(i)
+                    if sp[].active and Int(sp[].op) == target_addr:
+                        drop_fn = sp[].drop_fn
+                        if sp[].is_inline:
+                            drop_fn(sp[].inline_ptr())
+                            drop_fn = _noop_gpu_drop
+                            sp[].is_inline = False
+                        else:
+                            q_ctx = sp[].query_ctx
+                        sp[].active = False
                         _ = st[]._active_count.fetch_sub[
                             ordering=Ordering.release
                         ](1)
@@ -402,8 +471,19 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         _ = st[]._total_external_wakes.fetch_add[ordering=Ordering.release](1)
         self.waker.wake_with_node(node)
 
-    def as_tick_poll_hook(mut self) -> TickPollHook:
+    @inline(.always)
+    def doorbell(self) -> DoorbellHandle:
+        """Returns the shard's `DoorbellHandle` for cross-thread GPU wakeups."""
+        return self.waker.doorbell.copy()
+
+    def as_tick_poll_hook(
+        mut self,
+        pending_poll_interval_ns: UInt64 = DEFAULT_GPU_POLL_INTERVAL_NS,
+    ) -> TickPollHook:
         """Builds a `TickPollHook` bound to this pinned `GpuCompletionBridge`.
+
+        Advertises `pending_poll_interval_ns` while `pending_count() > 0` so
+        parked shards never hang indefinitely on poll-only GPU ops (Gap 13.1).
         """
         self._ensure_pinned()
         var ctx_ptr = (
@@ -411,12 +491,20 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        return TickPollHook(_bridge_tick_poll_cb[Self.Q], Optional(ctx_ptr))
+        return TickPollHook(
+            _bridge_tick_poll_cb[Self.Q],
+            Optional(ctx_ptr),
+            pending_poll_interval_ns,
+            Optional[TickPendingFn](_bridge_has_pending_cb[Self.Q]),
+        )
 
     @inline(.always)
-    def tick_poll_hook(mut self) -> TickPollHook:
-        """Alias for `as_tick_poll_hook()`."""
-        return self.as_tick_poll_hook()
+    def tick_poll_hook(
+        mut self,
+        pending_poll_interval_ns: UInt64 = DEFAULT_GPU_POLL_INTERVAL_NS,
+    ) -> TickPollHook:
+        """Alias for `as_tick_poll_hook(pending_poll_interval_ns)`."""
+        return self.as_tick_poll_hook(pending_poll_interval_ns)
 
     def register_poll_raw(
         mut self,
@@ -470,16 +558,20 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
                 unsafe_from_address=8
             )
             st[]._acquire_lock()
+            var base = st[]._slots.unsafe_ptr()
             for i in range(len(st[]._slots)):
-                if (
-                    st[]._slots[i].active
-                    and Int(st[]._slots[i].op) == target_addr
-                ):
+                var sp = base.unsafe_offset(i)
+                if sp[].active and Int(sp[].op) == target_addr:
                     if not removed:
                         _ = _try_claim_gpu_completion(op)
-                    drop_fn = st[]._slots[i].drop_fn
-                    q_ctx = st[]._slots[i].query_ctx
-                    st[]._slots[i].active = False
+                    drop_fn = sp[].drop_fn
+                    if sp[].is_inline:
+                        drop_fn(sp[].inline_ptr())
+                        drop_fn = _noop_gpu_drop
+                        sp[].is_inline = False
+                    else:
+                        q_ctx = sp[].query_ctx
+                    sp[].active = False
                     _ = st[]._active_count.fetch_sub[ordering=Ordering.release](
                         1
                     )
@@ -508,19 +600,53 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         var query: P,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     ) -> Int:
-        """Registers an owned `P: EventQueryProvider` to be polled during `CoreShard` Step C.
+        """Registers an owned `P: EventQueryProvider` for Step C polling.
+
+        Uses inline 64 B slot storage when `size_of[P]() <= 64 and
+        align_of[P]() <= 8` (`alloc_spy == 0`, Gap 13.1), falling back to heap
+        allocation only for oversized pollers.
         """
         self._ensure_pinned()
-        var qa = alloc(Layout[P](length=1))
-        var qp = qa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        qp.unsafe_write(query^)
-        _ = qa^.unsafe_leak()
-        return self.register_poll_raw(
-            _q_is_ready[P],
-            qp.unsafe_bitcast[NoneType](),
-            op,
-            _q_drop[P],
-        )
+        comptime if size_of[P]() <= _INLINE_POLL_BYTES and align_of[P]() <= 8:
+            var st = self._state.ptr().unsafe_mut_cast[True]()
+            st[]._acquire_lock()
+            if not _try_arm_gpu_op_for_poll(op):
+                st[]._release_lock()
+                _q_drop_inline[P](
+                    Pointer(to=query)
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+                forget_deinit(query^)
+                return -1
+            var dummy = MutOpaquePointer[MutUntrackedOrigin](
+                unsafe_from_address=8
+            )
+            var slot = PendingGpuSlot(
+                query_ctx=dummy,
+                is_ready_fn=_q_is_ready[P],
+                drop_fn=_q_drop_inline[P],
+                op=op,
+                active=True,
+                is_inline=True,
+            )
+            var idx = st[]._insert_slot_locked(slot^)
+            var sp = st[]._slots.unsafe_ptr().unsafe_offset(idx)
+            var dst_ptr = sp[].inline_ptr().unsafe_bitcast[P]()
+            dst_ptr.unsafe_write(query^)
+            st[]._release_lock()
+            return idx
+        else:
+            var qa = alloc(Layout[P](length=1))
+            var qp = qa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            qp.unsafe_write(query^)
+            _ = qa^.unsafe_leak()
+            return self.register_poll_raw(
+                _q_is_ready[P],
+                qp.unsafe_bitcast[NoneType](),
+                op,
+                _q_drop[P],
+            )
 
     def register_poll_wait[
         P: EventQueryProvider
@@ -564,15 +690,24 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
 
             st[]._acquire_lock()
             var n = len(st[]._slots)
+            var base = st[]._slots.unsafe_ptr()
             while i < n:
-                if st[]._slots[i].active:
-                    var ready_fn = st[]._slots[i].is_ready_fn
-                    var cur_ctx = st[]._slots[i].query_ctx
+                var sp = base.unsafe_offset(i)
+                if sp[].active:
+                    var ready_fn = sp[].is_ready_fn
+                    var cur_ctx = sp[].query_ctx
+                    if sp[].is_inline:
+                        cur_ctx = sp[].inline_ptr()
                     if ready_fn(cur_ctx):
-                        op_ptr = st[]._slots[i].op
-                        drop_fn = st[]._slots[i].drop_fn
-                        q_ctx = cur_ctx
-                        st[]._slots[i].active = False
+                        op_ptr = sp[].op
+                        drop_fn = sp[].drop_fn
+                        if sp[].is_inline:
+                            drop_fn(cur_ctx)
+                            drop_fn = _noop_gpu_drop
+                            sp[].is_inline = False
+                        else:
+                            q_ctx = cur_ctx
+                        sp[].active = False
                         _ = st[]._active_count.fetch_sub[
                             ordering=Ordering.release
                         ](1)

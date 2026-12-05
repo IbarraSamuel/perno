@@ -1,6 +1,8 @@
 from std.atomic import Atomic, Ordering
+from std.collections import Array
 from std.ffi import OwnedDLHandle
 from std.memory import (
+    Allocation,
     ImmPointer,
     Layout,
     MaybeUninit,
@@ -15,6 +17,7 @@ from std.sys import inlined_assembly
 from std.sys.info import align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
+from perno.bytes import BufChain, Bytes, BytesMut
 from perno.core.combinators import (
     IoSelect,
     Just,
@@ -27,9 +30,10 @@ from perno.core.combinators import (
     WhenAll,
     WithStopToken,
     WithTimeout,
+    with_stop_token,
 )
 from perno.core.duration import Duration, verify_duration_abi
-from perno.core.error import IoError
+from perno.core.error import IoError, IoErrorContext
 from perno.core.header import (
     CANCEL_TAG_BIT,
     IntrusiveOpHeader,
@@ -52,6 +56,12 @@ from perno.core.stop import (
     StopCallbackNode,
     StopSource,
     StopToken,
+    StopTokenProvider,
+)
+from perno.core.timer import (
+    Interval,
+    IntervalTickSender,
+    MissedTickBehavior,
 )
 from perno.core.traits import (
     AsyncCancelSink,
@@ -78,10 +88,29 @@ from perno.core.waker import (
     TickPollHook,
     WaitNode,
 )
+from perno.io.traits import EagerIo, Io
 from perno.mem.arena import CancelQuarantine
 from perno.mem.wheel import TICK_NS, TimingWheel
+from perno.proactor.traits import RingProfile
+from perno.service import (
+    IdentityLayer,
+    Layer,
+    Service,
+    ServiceBuilder,
+    map_error,
+    map_request,
+    map_response,
+    observe,
+    service_fn,
+    stop_check,
+    try_service_fn,
+)
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
+from perno.sys.arch import cpu_relax
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
+from perno.sys.random import fill_random, random_u64
+from perno.sys.socket import iovec
+from perno.sys.thread import Thread
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1848,6 +1877,7 @@ def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
         op_pre.start(worker)
         _drain_worker(worker)
         _ = op_pre
+        _ = src_cancel
 
     if spy_active:
         var allocs = dl.get_function[UInt64](
@@ -1864,6 +1894,1040 @@ def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
     assert_true(env.wheel.is_empty())
     _ = src_ok
     _ = st
+    _ = env
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 1 Regression Tests (9.1 StopState, 13.3 BufLease, 13.6/12.9 IoError,
+# 5.2 CSPRNG, 11.1 RingProfile __enum, 9.3 WithStopToken parent forwarding)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _SelfDestructStopCtx:
+    var tok: StopToken
+    var cb_alloc: MutPointer[StopCallbackNode, MutUntrackedOrigin]
+    var hits: MutPointer[Int, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        tok: StopToken,
+        cb_alloc: MutPointer[StopCallbackNode, MutUntrackedOrigin],
+        hits: MutPointer[Int, MutUntrackedOrigin],
+    ):
+        self.tok = tok.copy()
+        self.cb_alloc = cb_alloc
+        self.hits = hits
+
+
+def _self_destruct_stop_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    var c = ctx.unsafe_bitcast[_SelfDestructStopCtx]()
+    c[].hits[] += 1
+    # Re-entrantly unregister AND destroy/free our own StopCallbackNode inside the callback!
+    c[].tok.unregister_callback(c[].cb_alloc)
+    c[].cb_alloc.unsafe_deinit_pointee()
+    dealloc(
+        Allocation(
+            unsafe_owned_ptr=c[].cb_alloc,
+            layout=Layout[StopCallbackNode](length=1),
+        )
+    )
+
+
+struct _ConcurrentStopCtx:
+    var entered: Atomic[UInt8]
+    var finished: Atomic[UInt8]
+    var poison: Atomic[UInt64]
+    var saw_poison: Atomic[UInt8]
+
+    def __init__(out self):
+        self.entered = Atomic[UInt8](0)
+        self.finished = Atomic[UInt8](0)
+        self.poison = Atomic[UInt64](UInt64(0x1122334455667788))
+        self.saw_poison = Atomic[UInt8](0)
+
+
+def _concurrent_stop_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    var c = ctx.unsafe_bitcast[_ConcurrentStopCtx]()
+    c[].entered.store[ordering=Ordering.release](UInt8(1))
+    # Hold the callback active briefly while reading ctx so any premature UAF
+    # from the remote unregistering thread would immediately poison `c[].poison`.
+    for _ in range(256):
+        if c[].poison.load[ordering=Ordering.acquire]() != UInt64(
+            0x1122334455667788
+        ):
+            c[].saw_poison.store[ordering=Ordering.release](UInt8(1))
+        cpu_relax()
+    c[].finished.store[ordering=Ordering.release](UInt8(1))
+
+
+struct _StopTriggerThreadArgs:
+    var src_ptr: MutPointer[StopSource, MutUntrackedOrigin]
+    var go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        src_ptr: MutPointer[StopSource, MutUntrackedOrigin],
+        go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.src_ptr = src_ptr
+        self.go_flag = go_flag
+
+
+def _stop_trigger_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_StopTriggerThreadArgs]()
+    while a[].go_flag[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    _ = a[].src_ptr[].request_stop(wh)
+    _ = now_ns
+    return arg
+
+
+def test_stop_state_cpp20_self_destruct_and_concurrent_unregister_9_1() raises:
+    """9.1 regression: C++20 `std::stop_state` protocol prevents UAF on concurrent
+    `unregister_callback` while allowing same-thread self-unregister + node free.
+    """
+    var env = _LocalWorkerEnv()
+    var worker = _make_worker(env)
+
+    # 1. Same-thread callback re-entrantly unregisters AND frees its own StopCallbackNode
+    var src1 = StopSource()
+    var tok1 = src1.token()
+    var hits = 0
+    var second_hits = 0
+
+    def _second_cb(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut w: WorkerHandle
+    ):
+        ctx.unsafe_bitcast[Int]()[] += 1
+
+    var cb_second = StopCallbackNode(
+        _second_cb,
+        Pointer(to=second_hits)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    assert_true(
+        tok1.register_callback(
+            Pointer(to=cb_second).unsafe_origin_cast[MutUntrackedOrigin](),
+            worker,
+        )
+    )
+
+    var cb_heap = alloc(Layout[StopCallbackNode](length=1)).unsafe_leak()
+    var sd_ctx = _SelfDestructStopCtx(
+        tok1,
+        cb_heap,
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var sd_ptr = (
+        Pointer(to=sd_ctx)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    def _mk_sd_node() {imm sd_ptr} -> StopCallbackNode:
+        return StopCallbackNode(_self_destruct_stop_cb, sd_ptr)
+
+    cb_heap.unsafe_write(init_with=_mk_sd_node)
+    assert_true(tok1.register_callback(cb_heap, worker))
+    assert_true(src1.request_stop(worker))
+    assert_equal(hits, 1)
+    assert_equal(second_hits, 1)
+    _ = cb_second
+    _ = sd_ctx
+    _ = src1
+
+    # 2. Cross-thread concurrent request_stop vs unregister_callback (200 rounds):
+    #    unregister_callback MUST wait until the remote callback finishes before returning!
+    for _ in range(200):
+        var src = StopSource()
+        var tok = src.token()
+        var ctx = _ConcurrentStopCtx()
+        var slot = OptionalStopSlot[True]()
+        slot.arm(
+            tok^,
+            _concurrent_stop_cb,
+            Pointer(to=ctx)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        assert_true(slot.register(worker))
+
+        var go_flag = Atomic[UInt8](0)
+        var targs = _StopTriggerThreadArgs(
+            Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=go_flag).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var th = Thread.spawn(
+            _stop_trigger_thread_entry,
+            Pointer(to=targs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        go_flag.store[ordering=Ordering.release](UInt8(1))
+
+        # Wait until the remote thread is actively inside _concurrent_stop_cb
+        while ctx.entered.load[ordering=Ordering.acquire]() == 0:
+            cpu_relax()
+
+        # Must block until _concurrent_stop_cb completes on the remote thread!
+        slot.unregister_if_registered()
+        assert_equal(
+            ctx.finished.load[ordering=Ordering.acquire](),
+            UInt8(1),
+            (
+                "unregister_if_registered returned before concurrent callback"
+                " finished"
+            ),
+        )
+        # Immediately poison ctx as if its stack frame were destroyed
+        ctx.poison.store[ordering=Ordering.release](UInt64(0xDEADDEADDEADDEAD))
+        _ = th.join()
+        assert_equal(
+            ctx.saw_poison.load[ordering=Ordering.acquire](),
+            UInt8(0),
+            "concurrent stop callback observed poisoned ctx (UAF!)",
+        )
+        _ = targs
+        _ = go_flag
+        _ = slot
+        _ = ctx
+        _ = src
+
+    _ = env
+
+
+struct _RefCountRecycler(BufferRecycler):
+    var active: Array[Int, 8]
+    var freed: Int
+    var retained: Int
+
+    def __init__(out self):
+        self.active = Array[Int, 8](fill=0)
+        self.freed = 0
+        self.retained = 0
+
+    def acquire(mut self, bid: UInt16):
+        self.active[Int(bid)] += 1
+
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        var idx = Int(bid)
+        if idx < 0 or idx >= 8 or self.active[idx] <= 0:
+            return False
+        self.active[idx] += 1
+        self.retained += 1
+        return True
+
+    def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
+        var idx = Int(bid)
+        if idx >= 0 and idx < 8 and self.active[idx] > 0:
+            self.active[idx] -= 1
+            if self.active[idx] == 0:
+                self.freed += 1
+
+
+def test_buf_lease_advance_slice_and_try_clone_13_3() raises:
+    """13.3 regression: zero-copy `BufLease.advance`, `slice`, `try_clone`, `try_slice`
+    with 0 extra bytes (`size_of[BufLease]() == 32`).
+    """
+    comptime assert size_of[BufLease]() == 32
+    var data: Array[UInt8, 8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    var raw = Pointer(to=data[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Default BufferRecycler without retain_buf override returns None
+    var plain_rec = _MockRecycler()
+    var l_plain = BufLease(UInt16(0), UInt16(1), raw, 8, UInt32(0))
+    var no_clone = l_plain.try_clone(plain_rec)
+    var had_no_clone = Bool(no_clone)
+    if no_clone:
+        no_clone.unsafe_take().release(plain_rec)
+    no_clone^.deinit_assert_empty()
+    l_plain^.release(plain_rec)
+    assert_false(had_no_clone)
+    assert_equal(plain_rec.recycled_count, 1)
+
+    # 2. Refcounted recycler: try_clone + advance + slice + try_slice
+    var rec = _RefCountRecycler()
+    rec.acquire(UInt16(3))
+    var lease = BufLease(UInt16(0), UInt16(3), raw, 8, UInt32(0))
+    var orig_len = len(lease)
+    var orig_empty = lease.is_empty()
+
+    # Clone while active (refcount 1 -> 2)
+    var clone_opt = lease.try_clone(rec)
+    var has_clone = Bool(clone_opt)
+    var active_after_clone = rec.active[3]
+    var retained_after_clone = rec.retained
+
+    # try_slice clones and narrows to [2, 6) (refcount 2 -> 3)
+    var sub_opt = lease.try_slice(rec, 2, 6)
+    var has_sub = Bool(sub_opt)
+    var active_after_sub = rec.active[3]
+
+    # In-place advance on original (normal, negative no-op, clamped)
+    lease.advance(-5)
+    var len_after_neg = len(lease)
+    lease.advance(3)
+    var len_after_3 = len(lease)
+    var b0_after_3 = lease.as_span()[0]
+    var b4_after_3 = lease.as_span()[4]
+    lease.advance(99)
+    var len_after_99 = len(lease)
+    var empty_after_99 = lease.is_empty()
+    lease^.release(rec)
+    var active_after_rel1 = rec.active[3]
+    var freed_after_rel1 = rec.freed
+
+    # Consuming slice on clone (clamped & inverted checks)
+    var narrowed_len = -1
+    var narrowed_b0 = UInt8(0)
+    var narrowed_b3 = UInt8(0)
+    var inv_empty = False
+    if clone_opt:
+        var c = clone_opt.unsafe_take()
+        var narrowed = c^.slice(1, 5)
+        narrowed_len = len(narrowed)
+        narrowed_b0 = narrowed.as_span()[0]
+        narrowed_b3 = narrowed.as_span()[3]
+        var empty_inv = narrowed^.slice(4, 2)
+        inv_empty = empty_inv.is_empty()
+        empty_inv^.release(rec)
+    clone_opt^.deinit_assert_empty()
+    var active_after_rel2 = rec.active[3]
+    var freed_after_rel2 = rec.freed
+
+    var sub_len = -1
+    var sub_b0 = UInt8(0)
+    var sub_b3 = UInt8(0)
+    if sub_opt:
+        var s = sub_opt.unsafe_take()
+        sub_len = len(s)
+        sub_b0 = s.as_span()[0]
+        sub_b3 = s.as_span()[3]
+        s^.release(rec)
+    sub_opt^.deinit_assert_empty()
+
+    assert_equal(orig_len, 8)
+    assert_false(orig_empty)
+    assert_true(has_clone)
+    assert_equal(active_after_clone, 2)
+    assert_equal(retained_after_clone, 1)
+    assert_true(has_sub)
+    assert_equal(active_after_sub, 3)
+    assert_equal(len_after_neg, 8)
+    assert_equal(len_after_3, 5)
+    assert_equal(b0_after_3, UInt8(40))
+    assert_equal(b4_after_3, UInt8(80))
+    assert_equal(len_after_99, 0)
+    assert_true(empty_after_99)
+    assert_equal(active_after_rel1, 2)
+    assert_equal(freed_after_rel1, 0)
+    assert_equal(narrowed_len, 4)
+    assert_equal(narrowed_b0, UInt8(20))
+    assert_equal(narrowed_b3, UInt8(50))
+    assert_true(inv_empty)
+    assert_equal(active_after_rel2, 1)
+    assert_equal(freed_after_rel2, 0)
+    assert_equal(sub_len, 4)
+    assert_equal(sub_b0, UInt8(30))
+    assert_equal(sub_b3, UInt8(60))
+    assert_equal(rec.active[3], 0)
+    assert_equal(rec.freed, 1)
+    _ = data
+
+
+def test_io_error_classifiers_and_ring_profile_enum_13_6_12_9_11_1() raises:
+    """13.6, 12.9, 11.1 regressions: 4B `IoError` classifiers (`NFILE`, transient/retryable)
+    and native 1B Mojo 1.3 `__enum RingProfile`.
+    """
+    comptime assert size_of[IoError]() == 4
+    comptime assert size_of[RingProfile]() == 1
+
+    assert_equal(IoError.NFILE.code, Int32(-23))
+    assert_equal(String(IoError.NFILE), "IoError(ENFILE)")
+
+    # Transient accept errors
+    assert_true(IoError.AGAIN.is_transient_accept_error())
+    assert_true(IoError.INTR.is_transient_accept_error())
+    assert_true(IoError.CONNABORTED.is_transient_accept_error())
+    assert_true(IoError.CONNRESET.is_transient_accept_error())
+    assert_true(IoError.MFILE.is_transient_accept_error())
+    assert_true(IoError.NFILE.is_transient_accept_error())
+    assert_true(IoError.NO_BUFS.is_transient_accept_error())
+    assert_true(IoError.NOMEM.is_transient_accept_error())
+    assert_false(IoError.OK.is_transient_accept_error())
+    assert_false(IoError.INVAL.is_transient_accept_error())
+    assert_false(IoError.BADF.is_transient_accept_error())
+    assert_false(IoError.ADDRINUSE.is_transient_accept_error())
+    assert_false(IoError.STOPPED.is_transient_accept_error())
+    assert_false(IoError.CANCELED.is_transient_accept_error())
+
+    # Transient & retryable classifiers
+    assert_true(IoError.TIMED_OUT.is_transient())
+    assert_true(IoError.RING_FULL.is_transient())
+    assert_true(IoError.NETRESET.is_transient())
+    assert_false(IoError.CONNREFUSED.is_transient())
+    assert_true(IoError.CONNREFUSED.is_retryable())
+    assert_true(IoError.TIMED_OUT.is_retryable())
+    assert_true(IoError.NFILE.is_retryable())
+    assert_false(IoError.STOPPED.is_retryable())
+    assert_false(IoError.CANCELED.is_retryable())
+    assert_false(IoError.INVAL.is_retryable())
+    assert_false(IoError.EOF.is_retryable())
+    assert_false(IoError.PERM.is_retryable())
+    assert_false(IoError.OK.is_retryable())
+
+    # Native __enum RingProfile
+    assert_true(RingProfile.LOW_LATENCY == RingProfile.LOW_LATENCY)
+    assert_true(RingProfile.LOW_LATENCY != RingProfile.THROUGHPUT)
+    assert_equal(String(RingProfile.LOW_LATENCY), "RingProfile.LOW_LATENCY")
+    assert_equal(String(RingProfile.THROUGHPUT), "RingProfile.THROUGHPUT")
+    assert_equal(
+        String(RingProfile.MINIMAL_MEMORY), "RingProfile.MINIMAL_MEMORY"
+    )
+
+
+struct _RandomThreadArgs:
+    var out_val: MutPointer[UInt64, MutUntrackedOrigin]
+    var err_code: MutPointer[Int32, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        out_val: MutPointer[UInt64, MutUntrackedOrigin],
+        err_code: MutPointer[Int32, MutUntrackedOrigin],
+    ):
+        self.out_val = out_val
+        self.err_code = err_code
+
+
+def _random_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_RandomThreadArgs]()
+    try:
+        var buf = Array[UInt8, 64](fill=UInt8(0))
+        fill_random(Span(buf))
+        var acc: UInt64 = random_u64()
+        for i in range(64):
+            acc ^= UInt64(buf[i]) << UInt64((i & 7) * 8)
+        a[].out_val[] = acc
+        a[].err_code[] = 0
+    except e:
+        a[].err_code[] = e.code
+    return arg
+
+
+def test_sys_csprng_fill_random_and_multithreaded_5_2() raises:
+    """5.2 regression: thread-safe zero-TLS OS CSPRNG (`fill_random` / `random_u64`).
+    """
+    # Empty span is a valid no-op
+    var empty = List[UInt8]()
+    fill_random(Span(empty))
+
+    # Consecutive 32-byte fills differ and contain non-zero entropy
+    var b1 = Array[UInt8, 32](fill=UInt8(0))
+    var b2 = Array[UInt8, 32](fill=UInt8(0))
+    fill_random(Span(b1))
+    fill_random(Span(b2))
+    var any_nonzero = False
+    var any_diff = False
+    for i in range(32):
+        if b1[i] != 0:
+            any_nonzero = True
+        if b1[i] != b2[i]:
+            any_diff = True
+    assert_true(any_nonzero, "fill_random returned all zeros")
+    assert_true(any_diff, "two consecutive 32-byte fill_random calls collided")
+
+    # Larger buffer (4096 bytes)
+    var big = List[UInt8](length=4096, fill=UInt8(0))
+    fill_random(Span(big))
+    var big_nonzero = 0
+    for i in range(4096):
+        if big[i] != 0:
+            big_nonzero += 1
+    assert_true(big_nonzero > 3500)
+
+    # random_u64 uniqueness
+    var r1 = random_u64()
+    var r2 = random_u64()
+    assert_true(r1 != r2)
+
+    # 4 concurrent OS threads invoking fill_random + random_u64 simultaneously
+    var outs = Array[UInt64, 4](fill=UInt64(0))
+    var errs = Array[Int32, 4](fill=Int32(-1))
+    var targs = List[_RandomThreadArgs](capacity=4)
+    for i in range(4):
+        targs.append(
+            _RandomThreadArgs(
+                Pointer(to=outs[i]).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=errs[i]).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        )
+    var threads = List[Thread](capacity=4)
+    for i in range(4):
+        threads.append(
+            Thread.spawn(
+                _random_thread_entry,
+                Pointer(to=targs[i])
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        )
+    for i in range(4):
+        _ = threads[i].join()
+        assert_equal(errs[i], Int32(0))
+    assert_true(outs[0] != outs[1] or outs[1] != outs[2])
+    _ = targs^
+    _ = outs
+    _ = errs
+
+
+struct _ParentStopReceiver(Receiver, StopTokenProvider):
+    var box: MutPointer[_StopStatusBox, MutUntrackedOrigin]
+    var parent_tok: StopToken
+
+    def __init__(
+        out self,
+        box: MutPointer[_StopStatusBox, MutUntrackedOrigin],
+        parent_tok: StopToken,
+    ):
+        self.box = box
+        self.parent_tok = parent_tok.copy()
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self.box[].values += 1
+        forget_deinit(value^)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self.box[].errors += 1
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.box[].stopped += 1
+
+    def get_stop_token(self) -> StopToken:
+        return self.parent_tok.copy()
+
+
+def test_with_stop_token_forwards_parent_and_user_tokens_9_3() raises:
+    """9.3 Bug B regression: `WithStopToken` must forward BOTH parent receiver's
+    `StopTokenProvider` AND user `tok` (never shadowing parent cancellation).
+    """
+    var env = _LocalWorkerEnv(UInt64(1_000_000))
+    var worker = _make_worker(env)
+
+    # Case 1: Parent token cancels inner SleepSender even when user token is active!
+    var parent_src = StopSource()
+    var user_src = StopSource()
+    var st1 = _StopStatusBox()
+    var op1 = WithStopToken(
+        SleepSender(Duration.secs(10)), user_src.token()
+    ).connect(
+        _ParentStopReceiver(
+            Pointer(to=st1).unsafe_origin_cast[MutUntrackedOrigin](),
+            parent_src.token(),
+        )
+    )
+    op1.start(worker)
+    assert_false(env.wheel.is_empty())
+    assert_true(parent_src.request_stop(worker))
+    _drain_worker(worker)
+    _ = op1
+    assert_equal(st1.stopped, 1)
+    assert_true(env.wheel.is_empty())
+
+    # Case 2: User token cancels inner SleepSender while parent token remains unstopped!
+    var parent_src2 = StopSource()
+    var user_src2 = StopSource()
+    var st2 = _StopStatusBox()
+    var op2 = WithStopToken(
+        SleepSender(Duration.secs(10)), user_src2.token()
+    ).connect(
+        _ParentStopReceiver(
+            Pointer(to=st2).unsafe_origin_cast[MutUntrackedOrigin](),
+            parent_src2.token(),
+        )
+    )
+    op2.start(worker)
+    assert_true(user_src2.request_stop(worker))
+    _drain_worker(worker)
+    _ = op2
+    assert_equal(st2.stopped, 1)
+    assert_true(env.wheel.is_empty())
+    _ = parent_src
+    _ = user_src
+    _ = parent_src2
+    _ = user_src2
+    _ = env
+
+
+# ===-----------------------------------------------------------------------===#
+# Wave 2 Tests (3.3 Interval, 12.9 IoErrorContext, 13.3 perno.bytes,
+# 13.4 perno.service)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _U64Box(Defaultable):
+    var values: Int
+    var errors: Int
+    var stopped: Int
+    var last: UInt64
+
+    def __init__(out self):
+        self.values = 0
+        self.errors = 0
+        self.stopped = 0
+        self.last = 0
+
+
+struct _U64Receiver(Receiver):
+    var box: MutPointer[_U64Box, MutUntrackedOrigin]
+
+    def __init__(out self, box: MutPointer[_U64Box, MutUntrackedOrigin]):
+        self.box = box
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        self.box[].values += 1
+        comptime if T == UInt64:
+            self.box[].last = rebind[UInt64](value)
+        forget_deinit(value^)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        self.box[].errors += 1
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self.box[].stopped += 1
+
+
+def test_interval_drift_free_missed_ticks_stop_and_zero_alloc_3_3() raises:
+    """3.3: Drift-free `Interval`, `MissedTickBehavior.{BURST,DELAY,SKIP}`,
+    `StopToken` cancellation, and `alloc_spy == 0`.
+    """
+    var t0 = UInt64(10_000_000)
+    var env = _LocalWorkerEnv(t0)
+    var worker = _make_worker(env)
+    var box = _U64Box()
+    var bp = Pointer(to=box).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Drift-free over 10 ticks even with non-TICK_NS-multiple period (1 ms).
+    var period = Duration.ms(1)
+    var iv = Interval.every(period)
+    for k in range(10):
+        var op = iv.tick().connect(_U64Receiver(bp))
+        op.start(worker)
+        if k == 0:
+            # First tick completes immediately inline at t0.
+            assert_equal(box.values, 1)
+            assert_equal(box.last, t0)
+        else:
+            # Advance past wheel round-up by 2 * TICK_NS; schedule must NOT drift!
+            env.now_ns = t0 + UInt64(k) * period.as_ns() + UInt64(2) * TICK_NS
+            _ = env.wheel.advance(env.now_ns, worker)
+            _drain_worker(worker)
+            assert_equal(box.values, k + 1)
+            assert_equal(box.last, t0 + UInt64(k) * period.as_ns())
+        _ = op
+    assert_equal(iv.ticks, UInt64(10))
+    assert_equal(iv.next_deadline_ns, t0 + UInt64(10) * period.as_ns())
+    assert_true(env.wheel.is_empty())
+
+    # 2. MissedTickBehavior.BURST catches up all missed ticks inline.
+    var p2 = Duration.ms(5)
+    var iv_burst = Interval.starting_at(
+        env.now_ns, p2, MissedTickBehavior.Burst
+    )
+    var base_b = env.now_ns
+    var op_b0 = iv_burst.tick().connect(_U64Receiver(bp))
+    op_b0.start(worker)
+    _ = op_b0
+    assert_equal(box.last, base_b)
+    # Jump 3.5 periods late -> ticks at +1p, +2p, +3p all fire immediately inline!
+    env.now_ns = base_b + UInt64(3) * p2.as_ns() + p2.as_ns() // 2
+    for j in range(1, 4):
+        var op_bj = iv_burst.tick().connect(_U64Receiver(bp))
+        op_bj.start(worker)
+        _ = op_bj
+        assert_equal(box.last, base_b + UInt64(j) * p2.as_ns())
+    assert_equal(iv_burst.next_deadline_ns, base_b + UInt64(4) * p2.as_ns())
+
+    # 3. MissedTickBehavior.DELAY restarts schedule from late `now_ns + period`.
+    var iv_delay = Interval.starting_at(
+        env.now_ns, p2, MissedTickBehavior.Delay
+    )
+    var base_d = env.now_ns
+    env.now_ns = base_d + UInt64(3) * p2.as_ns() + UInt64(777)
+    var op_d = iv_delay.tick().connect(_U64Receiver(bp))
+    op_d.start(worker)
+    _ = op_d
+    assert_equal(box.last, base_d)
+    assert_equal(iv_delay.next_deadline_ns, env.now_ns + p2.as_ns())
+
+    # 4. MissedTickBehavior.SKIP drops missed ticks and stays grid-aligned.
+    var iv_skip = Interval.starting_at(env.now_ns, p2, MissedTickBehavior.Skip)
+    var base_s = env.now_ns
+    env.now_ns = base_s + UInt64(3) * p2.as_ns() + UInt64(100)
+    var op_s = iv_skip.tick().connect(_U64Receiver(bp))
+    op_s.start(worker)
+    _ = op_s
+    assert_equal(box.last, base_s)
+    assert_equal(iv_skip.next_deadline_ns, base_s + UInt64(4) * p2.as_ns())
+    assert_equal(String(MissedTickBehavior.BURST), "MissedTickBehavior.BURST")
+    assert_equal(String(MissedTickBehavior.DELAY), "MissedTickBehavior.DELAY")
+    assert_equal(String(MissedTickBehavior.SKIP), "MissedTickBehavior.SKIP")
+
+    # 5. StopToken cancels an in-flight tick cleanly.
+    var src = StopSource()
+    var iv_stop = Interval.starting_at(
+        env.now_ns + Duration.secs(5).as_ns(), Duration.secs(5)
+    )
+    var prev_stopped = box.stopped
+    var op_stp = (iv_stop.tick() | with_stop_token(src.token())).connect(
+        _U64Receiver(bp)
+    )
+    op_stp.start(worker)
+    assert_false(env.wheel.is_empty())
+    assert_true(src.request_stop(worker))
+    _drain_worker(worker)
+    _ = op_stp
+    assert_equal(box.stopped, prev_stopped + 1)
+    assert_true(env.wheel.is_empty())
+
+    # 6. Zero heap allocations (`alloc_spy == 0`) over 200 ticks!
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    var iv_fast = Interval(Duration.ms(1))
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+    for _ in range(200):
+        var op_f = iv_fast.tick().connect(_U64Receiver(bp))
+        op_f.start(worker)
+        if not env.wheel.is_empty():
+            env.now_ns = iv_fast.next_deadline_ns + TICK_NS
+            _ = env.wheel.advance(env.now_ns, worker)
+            _drain_worker(worker)
+        _ = op_f
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"Interval.tick allocated {allocs} times on heap!"),
+        )
+    assert_equal(iv_fast.ticks, UInt64(200))
+    _ = src
+    _ = box
+    _ = env
+
+
+def test_io_error_context_cold_path_12_9() raises:
+    """12.9: `IoError` stays strictly 4 bytes; cold `IoErrorContext` formats cleanly.
+    """
+    assert_equal(size_of[IoError](), 4)
+    var ctx = IoError.MFILE.with_context(
+        "accept", fd=7, shard_id=2, detail="fd table full"
+    )
+    assert_equal(
+        String(ctx), "accept(fd=7, shard=2): IoError(EMFILE) [fd table full]"
+    )
+    assert_true(ctx.is_transient())
+    assert_true(ctx.is_retryable())
+
+    var ctx_min = IoError.CONNREFUSED.with_context("connect")
+    assert_equal(String(ctx_min), "connect(): IoError(ECONNREFUSED)")
+    assert_false(ctx_min.is_transient())
+    assert_true(ctx_min.is_retryable())
+
+    var ctx_shard_only = IoError.BADF.with_context("close", shard_id=0)
+    assert_equal(String(ctx_shard_only), "close(shard=0): IoError(EBADF)")
+    assert_false(ctx_shard_only.is_retryable())
+    assert_equal(String(ctx_shard_only.to_error()), String(ctx_shard_only))
+
+
+def test_perno_bytes_zero_copy_slice_mut_and_buf_chain_13_3() raises:
+    """13.3: `Bytes` O(1) refcounted slicing, `BytesMut` split/freeze, and `BufChain` iovecs.
+    """
+    # 1. Static Bytes: zero refcount, zero heap allocations on slice/split/copy.
+    var st = Bytes.from_static("hello world!")
+    assert_true(st.is_static())
+    assert_equal(st.ref_count(), 0)
+    assert_equal(len(st), 12)
+    var st_hi = st.slice(0, 5)
+    assert_equal(st_hi, Bytes.from_static("hello"))
+
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    var owned = Bytes.copy_from("0123456789abcdef")
+    assert_false(owned.is_static())
+    assert_true(owned.is_unique())
+    assert_equal(owned.ref_count(), 1)
+
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+    for _ in range(200):
+        var c1 = owned.copy()
+        var c2 = c1.split_to(6)
+        var c3 = c1.split_off(4)
+        c2.advance(2)
+        c3.truncate(3)
+        assert_equal(len(c2), 4)
+        assert_equal(len(c1), 4)
+        assert_equal(len(c3), 3)
+        assert_equal(owned.ref_count(), 4)
+        _ = c1
+        _ = c2
+        _ = c3
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"Bytes copy/slice/split allocated {allocs} times!"),
+        )
+    assert_equal(owned.ref_count(), 1)
+    assert_true(owned.is_unique())
+
+    # 2. BytesMut: grow, put_u16_be/put_u32_be, disjoint split_to/split_off, O(1) freeze, front reclaim.
+    var bm = BytesMut(capacity=8)
+    bm.extend("HEADER")
+    bm.put_u16_be(UInt16(0x0102))
+    bm.put_u32_be(UInt32(0x03040506))
+    assert_equal(len(bm), 12)
+    var hdr = bm.split_to(6)
+    var hdr_b = hdr^.freeze()
+    assert_equal(hdr_b, Bytes.from_static("HEADER"))
+    assert_equal(hdr_b.ref_count(), 2)  # shared with `bm`
+    var body_b = bm^.freeze()
+    assert_equal(len(body_b), 6)
+    assert_equal(body_b[0], UInt8(0x01))
+    assert_equal(body_b[1], UInt8(0x02))
+    assert_equal(body_b[5], UInt8(0x06))
+    assert_equal(body_b.ref_count(), 2)
+    _ = hdr_b^
+    assert_equal(body_b.ref_count(), 1)
+
+    # Unique block front-reclaim avoids reallocation after advance().
+    var bm2 = BytesMut(capacity=16)
+    bm2.extend("0123456789ab")
+    var orig_blk = bm2._block
+    bm2.advance(10)
+    bm2.extend("CDEFGHIJ")
+    assert_equal(bm2._block, orig_blk)
+    assert_equal(bm2^.freeze(), Bytes.from_static("abCDEFGHIJ"))
+
+    # 3. BufChain: iovec filling and partial-write advance across segments.
+    var chain = BufChain()
+    chain.push(Bytes.from_static("HTTP/1.1 200 OK\r\n"))
+    chain.push(Bytes.copy_from("Content-Length: 4\r\n\r\n"))
+    var tail_mut = BytesMut(capacity=4)
+    tail_mut.extend("PING")
+    chain.push(tail_mut^)
+    assert_equal(chain.segment_count(), 3)
+    assert_equal(len(chain), 17 + 21 + 4)
+
+    var iovs = Array[iovec, 4]()
+    var n_iov = chain.fill_iovecs(
+        iovs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), 4
+    )
+    assert_equal(n_iov, 3)
+    assert_equal(Int(iovs[0].iov_len), 17)
+    assert_equal(Int(iovs[1].iov_len), 21)
+    assert_equal(Int(iovs[2].iov_len), 4)
+
+    # Simulate partial writev consuming 10 bytes (inside seg 0), then 25 bytes (across seg 0+1).
+    chain.advance(10)
+    assert_equal(chain.segment_count(), 3)
+    assert_equal(len(chain), 32)
+    chain.advance(25)
+    assert_equal(chain.segment_count(), 2)
+    assert_equal(len(chain), 7)
+    assert_equal(chain.to_bytes(), Bytes.from_static("\n\r\nPING"))
+    chain.advance(7)
+    assert_true(chain.is_empty())
+    assert_equal(chain.segment_count(), 0)
+
+
+struct _IoEchoIntService(Defaultable, Deinitable, Service):
+    """Custom polymorphic `Service` exercising explicit `mut io: I`."""
+
+    comptime Request = Int
+    comptime Response = Int
+    comptime Error = IoError
+
+    var calls: Int
+
+    def __init__(out self):
+        self.calls = 0
+
+    def call[
+        I: Io
+    ](mut self, mut io: I, var req: Int, tok: StopToken) raises IoError -> Int:
+        if tok.stop_requested():
+            raise IoError.STOPPED
+        if req < 0:
+            raise IoError.INVAL
+        self.calls += 1
+        return req * 3 + (1 if io.io_is_simulated() else 0)
+
+
+def _svc_double(var x: Int) -> Int:
+    return x * 2
+
+
+def _svc_add5(var x: Int) -> Int:
+    return x + 5
+
+
+def _svc_sub1(var x: Int) -> Int:
+    return x - 1
+
+
+def _svc_err_to_int(var e: IoError) -> Int:
+    return Int(e.code)
+
+
+def _svc_try_pos(var x: Int, tok: StopToken) raises IoError -> Int:
+    if tok.stop_requested():
+        raise IoError.STOPPED
+    if x == 0:
+        raise IoError.AGAIN
+    return x + 100
+
+
+def test_perno_service_zero_vtable_composition_and_zero_alloc_13_4() raises:
+    """13.4: Zero-vtable, zero-TLS `Service` & `Layer` composable via `|` (`alloc_spy == 0`).
+    """
+    var io = EagerIo()
+    var req_seen = 0
+    var resp_seen = 0
+    var req_p = Pointer(to=req_seen).unsafe_origin_cast[MutUntrackedOrigin]()
+    var resp_p = Pointer(to=resp_seen).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _on_req(r: Int) {imm req_p}:
+        req_p[] += r
+
+    def _on_resp(r: Int) {imm resp_p}:
+        resp_p[] += r
+
+    # 1. Pipe composition: svc | map_request | map_response | observe | stop_check
+    var svc = (
+        service_fn(_svc_double)
+        | map_request(_svc_add5)
+        | map_response(_svc_sub1)
+        | observe(_on_req, _on_resp)
+        | stop_check()
+    )
+    # call(10): add5(10)=15 -> double(15)=30 -> sub1(30)=29
+    assert_equal(svc.call(io, 10, StopToken()), 29)
+    assert_equal(req_seen, 10)
+    assert_equal(resp_seen, 29)
+
+    # 2. StopToken cancellation short-circuits before inner service.
+    var stop_src = StopSource()
+    var env = _LocalWorkerEnv(UInt64(1_000))
+    var worker = _make_worker(env)
+    _ = stop_src.request_stop(worker)
+    var got_stopped = False
+    try:
+        _ = svc.call(io, 99, stop_src.token())
+    except err:
+        got_stopped = err == IoError.STOPPED
+    assert_true(got_stopped)
+    assert_equal(req_seen, 10)  # observer & inner not invoked when stopped
+
+    # 3. Layer | Layer -> StackLayer & ServiceBuilder & IdentityLayer
+    var stack = (
+        IdentityLayer() | map_request(_svc_add5) | map_response(_svc_sub1)
+    )
+    var svc2 = _IoEchoIntService() | stack^
+    assert_equal(svc2.call(io, 4, StopToken()), 26)  # (4+5)*3 - 1 = 26
+
+    var svc3 = (
+        ServiceBuilder()
+        .layer(map_request(_svc_add5))
+        .layer(map_error(_svc_err_to_int))
+        .service(try_service_fn(_svc_try_pos))
+    )
+    assert_equal(svc3.call(io, 2, StopToken()), 107)
+    var mapped_err = 0
+    try:
+        _ = svc3.call(io, -5, StopToken())  # -5 + 5 = 0 -> IoError.AGAIN
+    except code:
+        mapped_err = code
+    assert_equal(mapped_err, Int(IoError.AGAIN.code))
+
+    # 4. Zero heap allocations (`alloc_spy == 0`) over 500 composed calls!
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+    var acc = 0
+    for i in range(500):
+        acc += svc.call(io, i, StopToken())
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"Composed Service.call allocated {allocs} times!"),
+        )
+    assert_true(acc > 0)
+    _ = stop_src
     _ = env
 
 

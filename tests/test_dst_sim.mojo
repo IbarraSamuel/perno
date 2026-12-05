@@ -1,6 +1,8 @@
+from std.collections import Array, List
 from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.os import getenv
 from std.sys import CompilationTarget
-from std.testing import TestSuite, assert_equal, assert_true
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -15,14 +17,33 @@ from perno.core.linear import BufLease, InFlightOp, OwnedInFlightOp
 from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.io.fs import File
 from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
+from perno.io.traits import Io, IoGroup, ProactorIo
+from perno.io.udp import UdpSocket
 from perno.mem.arena import CancelQuarantine
 from perno.mem.clock import CalibratedClock
-from perno.mem.slab import SlabAllocator
+from perno.mem.slab import StatsSlabAllocator
 from perno.mem.wheel import TICK_NS, TimingWheel
 from perno.proactor import DefaultProactor
-from perno.proactor.sim import SimFaultConfig, SimProactor
-from perno.proactor.traits import ProactorConfig
+from perno.proactor.sim import (
+    SIM_ERR_NOSPC,
+    SimCluster,
+    SimFaultConfig,
+    SimProactor,
+    SimWorld,
+    read_dst_fault_mask,
+    read_dst_seed,
+    shrink_fault_mask,
+    shrink_fault_sequence,
+)
+from perno.proactor.traits import (
+    FAULT_ALL,
+    FAULT_ENOBUFS,
+    FAULT_REORDER,
+    FAULT_SHORT_IO,
+    FAULT_TAIL_SPIKE,
+    ProactorConfig,
+)
+from perno.sys.socket import O_CREAT, O_RDWR
 from perno.sched.worker import CoreShard
 
 
@@ -94,7 +115,7 @@ def _slab_op_cleanup(
     op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     ctx: MutOpaquePointer[MutUntrackedOrigin],
 ):
-    var slab = ctx.unsafe_bitcast[SlabAllocator[]]()
+    var slab = ctx.unsafe_bitcast[StatsSlabAllocator]()
     slab[].free(op.unsafe_bitcast[NoneType]())
 
 
@@ -123,7 +144,7 @@ def _init_hdr() -> IntrusiveOpHeader:
 
 def _run_seeded_scenario(
     seed: UInt64,
-    mut slab: SlabAllocator,
+    mut slab: StatsSlabAllocator,
 ) raises -> UInt64:
     var cfg = SimFaultConfig(
         short_io_pct=UInt8(35),
@@ -311,19 +332,23 @@ def _run_seeded_scenario(
         slab.free(io_mem)
         slab.free(t_op_mem)
 
-    # Mandatory per-seed invariants
+    # Close virtual socket pair so strict_fds invariant verifies zero FD leaks
+    sim.close_fd(fd_a)
+    sim.close_fd(fd_b)
+
+    # Mandatory per-seed invariants (StatsSlabAllocator ensures local_allocs() > 0!)
+    assert_true(
+        slab.local_allocs() > 0,
+        String(
+            t"StatsSlabAllocator blind spot: local_allocs()==0 on seed {seed}"
+        ),
+    )
     assert_equal(
         slab.local_allocs(),
         slab.local_frees() + slab.remote_reclaimed(),
         String(t"slab leak on DST seed {seed}"),
     )
-    assert_true(
-        sim.verify_zero_leaks(),
-        String(
-            t"SimProactor leak on DST seed {seed}:"
-            t" alloc={sim.allocated_slabs} freed={sim.freed_slabs} active={sim.active_lease_total()}"
-        ),
-    )
+    sim.assert_invariants(strict_fds=True)
     assert_true(
         quarantine.is_empty(),
         String(t"non-empty CancelQuarantine on DST seed {seed}"),
@@ -331,15 +356,64 @@ def _run_seeded_scenario(
     return digest
 
 
+def _parse_dst_seed_env() -> Optional[UInt64]:
+    """Parses optional `PERNO_DST_SEED` (decimal or `0x` hex) for single-seed replay (`12.3`).
+    """
+    var raw = getenv("PERNO_DST_SEED", "")
+    if raw.byte_length() == 0:
+        return None
+    var bytes = raw.as_bytes()
+    var n = len(bytes)
+    var i = 0
+    var base: UInt64 = 10
+    if (
+        n >= 2
+        and bytes[0] == UInt8(ord("0"))
+        and (bytes[1] == UInt8(ord("x")) or bytes[1] == UInt8(ord("X")))
+    ):
+        base = 16
+        i = 2
+    var acc: UInt64 = 0
+    var saw_digit = False
+    while i < n:
+        var ch = bytes[i]
+        var digit: UInt64
+        if ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")):
+            digit = UInt64(ch - UInt8(ord("0")))
+        elif base == 16 and ch >= UInt8(ord("a")) and ch <= UInt8(ord("f")):
+            digit = UInt64(10 + ch - UInt8(ord("a")))
+        elif base == 16 and ch >= UInt8(ord("A")) and ch <= UInt8(ord("F")):
+            digit = UInt64(10 + ch - UInt8(ord("A")))
+        else:
+            break
+        acc = acc * base + digit
+        saw_digit = True
+        i += 1
+    if not saw_digit:
+        return None
+    return Optional(acc)
+
+
 def test_dst_10000_plus_fault_injection_seeds() raises:
-    var slab = SlabAllocator(UInt16(0))
+    var slab = StatsSlabAllocator(UInt16(0))
     var aggregate_digest: UInt64 = 0
+
+    if case .some(replay_seed) = _parse_dst_seed_env():
+        var d1 = _run_seeded_scenario(replay_seed, slab)
+        var d2 = _run_seeded_scenario(replay_seed, slab)
+        assert_equal(d1, d2)
+        assert_true(slab.local_allocs() > 0)
+        assert_equal(
+            slab.local_allocs(), slab.local_frees() + slab.remote_reclaimed()
+        )
+        return
 
     for i in range(NUM_DST_SEEDS):
         var seed = UInt64(0x1000 + i)
         var d = _run_seeded_scenario(seed, slab)
         aggregate_digest = _mix_digest(aggregate_digest, d)
 
+    assert_true(slab.local_allocs() >= NUM_DST_SEEDS)
     assert_equal(
         slab.local_allocs(), slab.local_frees() + slab.remote_reclaimed()
     )
@@ -347,8 +421,8 @@ def test_dst_10000_plus_fault_injection_seeds() raises:
 
 
 def test_dst_bit_exact_seed_replay() raises:
-    var slab_a = SlabAllocator(UInt16(0))
-    var slab_b = SlabAllocator(UInt16(0))
+    var slab_a = StatsSlabAllocator(UInt16(0))
+    var slab_b = StatsSlabAllocator(UInt16(0))
 
     for i in range(500):
         var seed = UInt64(0xBEEF_0000 + i * 17)
@@ -360,6 +434,8 @@ def test_dst_bit_exact_seed_replay() raises:
             String(t"non-deterministic SimProactor replay on seed {seed}"),
         )
 
+    assert_true(slab_a.local_allocs() >= 500)
+    assert_equal(slab_a.local_allocs(), slab_b.local_allocs())
     assert_equal(
         slab_a.local_allocs(), slab_a.local_frees() + slab_a.remote_reclaimed()
     )
@@ -462,7 +538,7 @@ def test_r3_ux_04_dual_default_and_sim_proactor_250_sim_secs() raises:
         total_echoed += sim_exec.run_fiber(_run_sim)
         var last_vnow = sim_shard.proactor_ref().virtual_now_ns
         assert_true(last_vnow >= Duration.secs(5).as_ns())
-        assert_true(sim_shard.proactor_ref().verify_zero_leaks())
+        sim_shard.proactor_ref().assert_invariants(strict_fds=True)
         _ = sim_exec^
         _ = sim_shard^
 
@@ -475,6 +551,620 @@ def test_r3_ux_04_dual_default_and_sim_proactor_250_sim_secs() raises:
             t" < 10 ms)"
         ),
     )
+
+
+def test_sim_proactor_strict_badf_and_invariants() raises:
+    """Gap 12.3: `SimProactor(strict_badf=True)` rejects bogus/closed FDs with `BADF`
+    and `verify_invariants(strict_fds=True)` catches open FD leaks."""
+    var sim = SimProactor(seed=UInt64(999))
+    assert_true(sim.strict_badf)
+    var harness = _SimHarness(UInt64(1_000_000))
+    var worker = _make_sim_worker(harness)
+
+    var dummy = UInt8(0)
+    var dp = Pointer(to=dummy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hdr = IntrusiveOpHeader()
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # Bogus FD 777 must return IoError.BADF across recv, recv_buffered, send, accept, file_read, file_write, fsync, close
+    sim.submit_recv(hp, Int32(777), dp, 1, worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_recv_buffered(hp, Int32(777), UInt16(0), worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_send(hp, Int32(777), dp.unsafe_mut_cast[False](), 1, worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_accept_multi(hp, Int32(777), worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_file_read(hp, Int32(777), dp, 1, Int64(0), worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_file_write(
+        hp, Int32(777), dp.unsafe_mut_cast[False](), 1, Int64(0), worker
+    )
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_fsync(hp, Int32(777), True, worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    hdr = IntrusiveOpHeader()
+    sim.submit_close(hp, Int32(777), worker)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(hdr.res, IoError.BADF.code)
+
+    # verify_invariants(strict_fds=True) detects leaked open virtual FDs
+    var pair = sim.create_socket_pair()
+    assert_equal(sim.open_fd_count(), 2)
+    assert_false(sim.verify_invariants(strict_fds=True))
+    assert_true(sim.verify_invariants(strict_fds=False))
+
+    sim.close_fd(pair[0])
+    sim.close_fd(pair[1])
+    assert_equal(sim.open_fd_count(), 0)
+    sim.assert_invariants(strict_fds=True)
+    _ = dummy
+    _ = hdr
+
+
+def test_wave3_sim_udp_loss_dup_reorder_and_connected() raises:
+    """Gap 6.3 + 2.2: Virtual UDP `send_to`/`recv_from`, connected UDP, loss/dup/reorder faults.
+    """
+    # 1. Clean virtual UDP round-trip + connected UDP via ProactorIo[SimProactor]
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    var sim = shard.proactor_ptr()
+
+    with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as srv:
+        var srv_addr = srv[].local_addr()
+        with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as cli:
+            var cli_addr = cli[].local_addr()
+            var n_sent = cli[].send_to(
+                pio, StaticString("hello-sim-udp"), srv_addr
+            )
+            assert_equal(n_sent, 13)
+            var rx = Array[UInt8, 32](fill=UInt8(0))
+            var got = srv[].recv_from(pio, Span(rx))
+            assert_equal(got[0], 13)
+            assert_equal(got[1].port(), cli_addr.port())
+            assert_equal(rx[0], UInt8(ord("h")))
+            assert_equal(rx[12], UInt8(ord("p")))
+
+            # Connected UDP on SimProactor
+            cli[].connect(pio, srv_addr)
+            assert_equal(cli[].peer_addr(pio).port(), srv_addr.port())
+            var n2 = cli[].send(pio, StaticString("conn-dgram"))
+            assert_equal(n2, 10)
+            var rx2 = Array[UInt8, 32](fill=UInt8(0))
+            var n2_rx = srv[].recv(pio, Span(rx2))
+            assert_equal(n2_rx, 10)
+            assert_equal(rx2[0], UInt8(ord("c")))
+            assert_equal(rx2[9], UInt8(ord("m")))
+    sim[].assert_invariants(strict_fds=True)
+    _ = pio
+    _ = shard^
+
+    # 2. Seeded UDP loss + duplication + reorder injection
+    var loss_cfg = ProactorConfig(
+        seed=UInt64(0xCAFE_1234),
+        sim_faults=SimFaultConfig(
+            udp_loss_pct=100, min_delay_ns=100, max_delay_ns=500
+        ),
+    )
+    var shard_loss = CoreShard[SimProactor](shard_id=UInt16(0), config=loss_cfg)
+    var pio_loss = ProactorIo(shard_loss)
+    var sim_loss = shard_loss.proactor_ptr()
+    with UdpSocket.bind(pio_loss, SockAddr.localhost(0)).closing(pio_loss) as s:
+        with UdpSocket.unbound(pio_loss).closing(pio_loss) as c:
+            _ = c[].send_to(pio_loss, StaticString("drop-me"), s[].local_addr())
+            assert_equal(sim_loss[]._udp_dropped_count, 1)
+            # Timed recv_from must hit TIMED_OUT since datagram was dropped
+            var buf = Array[UInt8, 16](fill=UInt8(0))
+            var timed_out = False
+            try:
+                _ = s[].recv_from_timeout(pio_loss, Span(buf), Duration.ms(5))
+            except err:
+                timed_out = err == IoError.TIMED_OUT
+            assert_true(timed_out)
+    sim_loss[].assert_invariants(strict_fds=True)
+    _ = pio_loss
+    _ = shard_loss^
+
+    var dup_cfg = ProactorConfig(
+        seed=UInt64(0xBEEF_5678),
+        sim_faults=SimFaultConfig(
+            udp_dup_pct=100, min_delay_ns=100, max_delay_ns=500
+        ),
+    )
+    var shard_dup = CoreShard[SimProactor](shard_id=UInt16(0), config=dup_cfg)
+    var pio_dup = ProactorIo(shard_dup)
+    var sim_dup = shard_dup.proactor_ptr()
+    with UdpSocket.bind(pio_dup, SockAddr.localhost(0)).closing(pio_dup) as s:
+        with UdpSocket.unbound(pio_dup).closing(pio_dup) as c:
+            _ = c[].send_to(pio_dup, StaticString("dup!"), s[].local_addr())
+            assert_equal(sim_dup[]._udp_duplicated_count, 1)
+            var b1 = Array[UInt8, 8](fill=UInt8(0))
+            var b2 = Array[UInt8, 8](fill=UInt8(0))
+            assert_equal(s[].recv_from(pio_dup, Span(b1))[0], 4)
+            assert_equal(s[].recv_from(pio_dup, Span(b2))[0], 4)
+            assert_equal(b1[0], UInt8(ord("d")))
+            assert_equal(b2[0], UInt8(ord("d")))
+    sim_dup[].assert_invariants(strict_fds=True)
+    _ = pio_dup
+    _ = shard_dup^
+
+
+def test_wave3_sim_unix_pipe_signals_and_wall_clock() raises:
+    """Gap 6.3: Virtual `AF_UNIX`, virtual pipes, virtual signals, and virtual `WallClock` NTP jumps.
+    """
+    var sim = SimProactor(seed=UInt64(0x7777))
+    var harness = _SimHarness(UInt64(1_000_000))
+    var worker = _make_sim_worker(harness)
+
+    # 1. Virtual AF_UNIX bind -> connect -> accept -> send/recv
+    var lfd = sim.virtual_unix_bind(String("/sim/app.sock"))
+    var cfd = sim.virtual_unix_connect(String("/sim/app.sock"))
+    var acc_hdr = IntrusiveOpHeader()
+    var acc_hp = Pointer(to=acc_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_accept_multi(acc_hp, lfd, worker)
+    while acc_hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(acc_hdr.res >= 0)
+    var sfd = acc_hdr.res
+
+    var tx = Array[UInt8, 6](fill=UInt8(0x41))
+    var rx = Array[UInt8, 6](fill=UInt8(0))
+    var sh = IntrusiveOpHeader()
+    var rh = IntrusiveOpHeader()
+    var shp = Pointer(to=sh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(
+        shp,
+        cfd,
+        tx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        6,
+        worker,
+    )
+    sim.submit_recv(
+        rhp,
+        sfd,
+        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        6,
+        worker,
+    )
+    while sh.state != OpStateCode.DONE or rh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(sh.res, Int32(6))
+    assert_equal(rh.res, Int32(6))
+    assert_equal(rx[0], UInt8(0x41))
+    sim.close_fd(cfd)
+    sim.close_fd(sfd)
+    sim.close_fd(lfd)
+
+    # 2. Virtual pipe pair + submit_pipe_write / submit_pipe_read
+    var pipe_pair = sim.virtual_pipe_pair()
+    var rfd = pipe_pair[0]
+    var wfd = pipe_pair[1]
+    var ptx = Array[UInt8, 4](fill=UInt8(0x5A))
+    var prx = Array[UInt8, 4](fill=UInt8(0))
+    sh = IntrusiveOpHeader()
+    rh = IntrusiveOpHeader()
+    sim.submit_pipe_write(
+        shp,
+        wfd,
+        ptx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        4,
+        worker,
+    )
+    sim.submit_pipe_read(
+        rhp,
+        rfd,
+        prx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        4,
+        worker,
+    )
+    while sh.state != OpStateCode.DONE or rh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(sh.res, Int32(4))
+    assert_equal(rh.res, Int32(4))
+    assert_equal(prx[3], UInt8(0x5A))
+    sim.close_fd(wfd)
+    sim.close_fd(rfd)
+
+    # 3. Virtual signals (FIFO inject/pop)
+    assert_equal(sim.pending_signal_count(), 0)
+    sim.inject_signal(Int32(2))  # SIGINT
+    sim.inject_signal(Int32(15))  # SIGTERM
+    assert_equal(sim.pending_signal_count(), 2)
+    assert_true(sim.has_pending_signal(Int32(15)))
+    assert_equal(sim.pop_signal().value(), Int32(2))
+    assert_equal(sim.pop_signal().value(), Int32(15))
+    assert_false(Bool(sim.pop_signal()))
+
+    # 4. Virtual WallClock skew & backward NTP jump (monotonic clock never regresses!)
+    var mono_before = sim.virtual_now_ns
+    var wall_before = sim.wall_now_ns()
+    sim.advance_wall_clock_jump(Int64(-5_000_000_000))  # -5s backward NTP step
+    assert_equal(sim.virtual_now_ns, mono_before)
+    assert_equal(sim.wall_now_ns(), wall_before - Int64(5_000_000_000))
+    sim.set_wall_clock_skew_ns(Int64(10_000_000_000))  # +10s forward skew
+    assert_equal(
+        sim.wall_now_ns(),
+        sim.wall_clock_base_ns + Int64(mono_before) + Int64(10_000_000_000),
+    )
+
+    sim.assert_invariants(strict_fds=True)
+    _ = tx
+    _ = rx
+    _ = ptx
+    _ = prx
+    _ = acc_hdr
+    _ = sh
+    _ = rh
+
+
+def test_wave3_sim_network_chaos_and_crash_storage() raises:
+    """Gap 12.2: Partitions/blackholes, bounded `rx_buf_cap` backpressure, tail spikes,
+    `ENOSPC`/`EIO`, and crash-consistent `durable_data` vs `dirty_data` power loss.
+    """
+    # 1. Directional partition + heal + bounded rx_buf_cap backpressure + bimodal tail spikes
+    var faults = SimFaultConfig(
+        min_delay_ns=1_000,
+        max_delay_ns=2_000,
+        tail_spike_pct=100,
+        tail_spike_max_ns=10_000_000,
+    )
+    var sim = SimProactor(UInt64(0x4242), faults)
+    var harness = _SimHarness(UInt64(0))
+    var worker = _make_sim_worker(harness)
+
+    var pair = sim.create_socket_pair()
+    var a = pair[0]
+    var b = pair[1]
+
+    # Partition a -> b: send completes locally but b receives nothing until healed
+    sim.partition_fd(a, b, bidirectional=False)
+    assert_true(sim.is_partitioned(a, b))
+    assert_false(sim.is_partitioned(b, a))
+
+    var tx = Array[UInt8, 8](fill=UInt8(0x33))
+    var rx = Array[UInt8, 8](fill=UInt8(0))
+    var sh = IntrusiveOpHeader()
+    var rh = IntrusiveOpHeader()
+    var shp = Pointer(to=sh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    sim.submit_send(
+        shp,
+        a,
+        tx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        8,
+        worker,
+    )
+    while sh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(sh.res, Int32(8))
+    assert_true(sim._tail_spike_count >= 1)
+
+    # b's recv must park since a->b was partitioned; cancel it cleanly
+    sim.submit_recv(
+        rhp,
+        b,
+        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        8,
+        worker,
+    )
+    _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(rh.state != OpStateCode.DONE)
+    sim.submit_cancel(rhp)
+    while rh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(rh.res, IoError.CANCELED.code)
+
+    # Heal partition & test bounded rx_buf_cap (4 bytes): 2nd send parks until b reads!
+    sim.heal_partition(a, b, bidirectional=False)
+    sim.set_rx_buf_cap(b, 4)
+
+    sh = IntrusiveOpHeader()
+    sim.submit_send(
+        shp,
+        a,
+        tx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        8,
+        worker,
+    )
+    while sh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    # Clamped to 4-byte receive window!
+    assert_equal(sh.res, Int32(4))
+
+    # Next send must park in send_waiters because b's rx_buf is full (4/4)
+    var sh2 = IntrusiveOpHeader()
+    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(
+        shp2,
+        a,
+        tx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        4,
+        worker,
+    )
+    _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(sh2.state != OpStateCode.DONE)
+
+    # Once b drains 4 bytes, parked sender wakes and completes with 4 bytes!
+    rh = IntrusiveOpHeader()
+    sim.submit_recv(
+        rhp,
+        b,
+        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        4,
+        worker,
+    )
+    while rh.state != OpStateCode.DONE or sh2.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh.res, Int32(4))
+    assert_equal(sh2.res, Int32(4))
+    sim.close_fd(a)
+    sim.close_fd(b)
+
+    # 2. Crash-consistent storage: durable_data survives power loss, dirty_data is lost!
+    var ffd = sim.virtual_file_open(String("/sim/wal.log"), O_CREAT | O_RDWR)
+    var w1: Array[UInt8, 4] = [UInt8(1), UInt8(2), UInt8(3), UInt8(4)]
+    var w2: Array[UInt8, 4] = [UInt8(9), UInt8(8), UInt8(7), UInt8(6)]
+    var fw = IntrusiveOpHeader()
+    var fwp = Pointer(to=fw).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_file_write(
+        fwp,
+        ffd,
+        w1.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        4,
+        Int64(0),
+        worker,
+    )
+    while fw.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_true(sim.is_file_dirty(ffd))
+    assert_equal(sim.file_size(ffd), 4)
+    assert_equal(sim.durable_file_size(ffd), 0)
+
+    # fsync commits w1 -> durable_data
+    fw = IntrusiveOpHeader()
+    sim.submit_fsync(fwp, ffd, True, worker)
+    while fw.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_false(sim.is_file_dirty(ffd))
+    assert_equal(sim.durable_file_size(ffd), 4)
+
+    # Write w2 at offset 4 WITHOUT fsync, then cut power (clean rollback mode)!
+    fw = IntrusiveOpHeader()
+    sim.submit_file_write(
+        fwp,
+        ffd,
+        w2.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        4,
+        Int64(4),
+        worker,
+    )
+    while fw.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(sim.file_size(ffd), 8)
+    assert_true(sim.is_file_dirty(ffd))
+
+    var lost_files = sim.crash_and_recover(tear_sectors=False)
+    assert_equal(lost_files, 1)
+    assert_equal(sim.open_fd_count(), 0)
+
+    # Reopen WAL after reboot: w1 survived, un-fsynced w2 vanished!
+    var ffd2 = sim.virtual_file_open(String("/sim/wal.log"), O_RDWR)
+    assert_equal(sim.file_size(ffd2), 4)
+    var rbuf = Array[UInt8, 8](fill=UInt8(0))
+    fw = IntrusiveOpHeader()
+    sim.submit_file_read(
+        fwp,
+        ffd2,
+        rbuf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        8,
+        Int64(0),
+        worker,
+    )
+    while fw.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(fw.res, Int32(4))
+    assert_equal(rbuf[0], UInt8(1))
+    assert_equal(rbuf[3], UInt8(4))
+    sim.close_fd(ffd2)
+    sim.assert_invariants(strict_fds=True)
+
+    # 3. ENOSPC & EIO injection
+    var disk_faults = SimFaultConfig(enospc_pct=100)
+    var sim_nospc = SimProactor(UInt64(0x9999), disk_faults)
+    var fd_d = sim_nospc.create_file(0)
+    fw = IntrusiveOpHeader()
+    sim_nospc.submit_file_write(
+        fwp,
+        fd_d,
+        w1.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        4,
+        Int64(0),
+        worker,
+    )
+    while fw.state != OpStateCode.DONE:
+        _ = sim_nospc.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_equal(fw.res, SIM_ERR_NOSPC.code)
+    sim_nospc.close_fd(fd_d)
+    sim_nospc.assert_invariants(strict_fds=True)
+
+    _ = tx
+    _ = rx
+    _ = w1
+    _ = w2
+    _ = rbuf
+    _ = sh
+    _ = sh2
+    _ = rh
+    _ = fw
+
+
+def test_wave3_sim_world_swarm_flight_and_shrinker() raises:
+    """Gap 12.1 + 12.3: Multi-node single-threaded `SimWorld`, `SimFaultConfig.swarm`,
+    `SimFlightRecorder` reproducer, and `shrink_fault_sequence` / `shrink_fault_mask`.
+    """
+    # 1. Multi-node SimWorld (3 nodes, 1 OS thread, cross-node routing & partitions)
+    var world_faults = SimFaultConfig(
+        min_delay_ns=500, max_delay_ns=2_000, sched_shuffle_pct=50
+    )
+    var world = SimCluster(3, seed=UInt64(0x11223344), faults=world_faults)
+    assert_equal(world.node_count(), 3)
+    var harness = _SimHarness(UInt64(0))
+    var worker = _make_sim_worker(harness)
+
+    var n1_udp = world.node_ptr(1)[].virtual_udp_bind(UInt16(5001))
+    var n2_udp = world.node_ptr(2)[].virtual_udp_bind(UInt16(5002))
+
+    # Partition node 0 -> node 2; allow node 0 -> node 1
+    world.partition_nodes(0, 2, bidirectional=False)
+    var msg_a = StaticString("ping-node1")
+    var msg_b = StaticString("blocked-node2")
+    assert_true(
+        world.send_cross_node(
+            0, 1, n1_udp, msg_a.as_bytes(), is_dgram=True, src_port=UInt16(4000)
+        )
+    )
+    assert_false(
+        world.send_cross_node(
+            0, 2, n2_udp, msg_b.as_bytes(), is_dgram=True, src_port=UInt16(4000)
+        )
+    )
+    assert_equal(world.cross_node_dropped, 1)
+
+    # Park recv on node 1 and step world until idle
+    var rx1 = Array[UInt8, 32](fill=UInt8(0))
+    var rh1 = IntrusiveOpHeader()
+    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    world.node_ptr(1)[].submit_recv(
+        rhp1,
+        n1_udp,
+        rx1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        32,
+        worker,
+    )
+    _ = world.run_until_idle(worker)
+    assert_equal(rh1.state, OpStateCode.DONE)
+    assert_equal(rh1.res, Int32(10))
+    assert_equal(rx1[0], UInt8(ord("p")))
+    assert_equal(world.cross_node_delivered, 1)
+
+    # Heal 0 -> 2 and deliver message to node 2
+    world.heal_nodes(0, 2, bidirectional=False)
+    assert_true(
+        world.send_cross_node(
+            0, 2, n2_udp, msg_b.as_bytes(), is_dgram=True, src_port=UInt16(4000)
+        )
+    )
+    var rx2 = Array[UInt8, 32](fill=UInt8(0))
+    var rh2 = IntrusiveOpHeader()
+    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    world.node_ptr(2)[].submit_recv(
+        rhp2,
+        n2_udp,
+        rx2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        32,
+        worker,
+    )
+    _ = world.run_until_idle(worker)
+    assert_equal(rh2.res, Int32(13))
+    assert_equal(rx2[0], UInt8(ord("b")))
+    assert_equal(world.cross_node_delivered, 2)
+
+    world.node_ptr(1)[].close_fd(n1_udp)
+    world.node_ptr(2)[].close_fd(n2_udp)
+    world.assert_all_invariants(strict_fds=True)
+
+    # 2. SimFaultConfig.swarm(seed) determinism & SimFlightRecorder reproducer
+    var sw1 = SimFaultConfig.swarm(UInt64(0xABCD_1234))
+    var sw2 = SimFaultConfig.swarm(UInt64(0xABCD_1234))
+    assert_equal(sw1.fault_mask, sw2.fault_mask)
+    assert_true(sw1.fault_mask != 0)
+    assert_equal(sw1.short_io_pct, sw2.short_io_pct)
+    assert_equal(sw1.udp_loss_pct, sw2.udp_loss_pct)
+
+    var sim_rec = SimProactor(UInt64(0xABCD_1234), sw1)
+    sim_rec.inject_signal(Int32(2))
+    sim_rec.advance_wall_clock_jump(Int64(1_000_000))
+    var repro = sim_rec.format_reproducer()
+    assert_true(repro.byte_length() > 20)
+    assert_true(sim_rec.flight.total_recorded() >= 2)
+    _ = read_dst_seed(UInt64(123))
+    _ = read_dst_fault_mask(FAULT_ALL)
+
+    # 3. Delta-debugging shrinker: shrinks 20-event trace to exact 2-event minimal trigger [7, 13]
+    var trace = List[UInt32]()
+    for i in range(20):
+        trace.append(UInt32(i))
+
+    def _bug_pred(seq: Span[UInt32, _]) -> Bool:
+        var saw7 = False
+        for i in range(len(seq)):
+            if seq[i] == UInt32(7):
+                saw7 = True
+            elif seq[i] == UInt32(13) and saw7:
+                return True
+        return False
+
+    var minimal = shrink_fault_sequence(trace, _bug_pred)
+    assert_equal(len(minimal), 2)
+    assert_equal(minimal[0], UInt32(7))
+    assert_equal(minimal[1], UInt32(13))
+
+    # Mask shrinker: shrinks FAULT_ALL to exact minimal failing bit (FAULT_ENOBUFS | FAULT_TAIL_SPIKE)
+    def _mask_pred(m: UInt32) -> Bool:
+        return (m & FAULT_ENOBUFS) != 0 and (m & FAULT_TAIL_SPIKE) != 0
+
+    var min_mask = shrink_fault_mask(FAULT_ALL, _mask_pred)
+    assert_equal(min_mask, FAULT_ENOBUFS | FAULT_TAIL_SPIKE)
+    _ = rx1
+    _ = rx2
+    _ = rh1
+    _ = rh2
 
 
 def main() raises:

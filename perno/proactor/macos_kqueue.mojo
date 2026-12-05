@@ -25,6 +25,7 @@ from std.sys import CompilationTarget
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
 from perno.core.linear import BufLease
+from perno.core.trampoline import run_or_defer
 from perno.core.waker import (
     DoorbellHandle,
     PARK_PARKED,
@@ -36,6 +37,7 @@ from perno.proactor.readiness import (
     ReadinessArmMask,
 )
 from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
+from perno.sys.posix import errno_val
 from perno.sys.macos_kqueue import (
     EV_ADD,
     EV_CLEAR,
@@ -55,6 +57,7 @@ from perno.sys.macos_kqueue import (
 )
 from perno.sys.socket import (
     close,
+    msghdr,
     set_nonblocking,
     set_nosigpipe,
     set_tcp_nodelay,
@@ -116,6 +119,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     var _local_park_state: Atomic[UInt8]
     var _using_local_park: Bool
     var _doorbell_bound: Bool
+    var _init_err: IoError
 
     # Telemetry counters exposed for Phase 2 gates and tests
     var kqueue_write_arm_count: Int
@@ -132,7 +136,11 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
     ):
         self.config = config.copy()
-        self.adapter = ReadinessAdapter(file_pool_threads)
+        self.adapter = ReadinessAdapter(
+            file_pool_threads,
+            Int(config.pbuf_ring_entries),
+            Int(config.pbuf_size),
+        )
         self._kq = -1
         self._changelist = Array[kevent64_s, KQUEUE_BATCH_CAP](
             fill=kevent64_s()
@@ -142,6 +150,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self._local_park_state = Atomic[UInt8](PARK_RUNNING)
         self._using_local_park = True
         self._doorbell_bound = False
+        self._init_err = IoError.OK
 
         self.kqueue_write_arm_count = 0
         self.kqueue_read_arm_count = 0
@@ -154,7 +163,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         comptime if CompilationTarget.is_macos():
             _ignore_sigpipe_once()
             self._kq = kqueue()
-            if self._kq >= 0:
+            if self._kq < 0:
+                self._init_err = IoError.from_errno(errno_val())
+            else:
                 var reg = kevent64_s(
                     ident=KQUEUE_USER_DOORBELL_IDENT,
                     filter=EVFILT_USER,
@@ -180,6 +191,30 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                     empty_to,
                 )
                 _ = reg
+
+    @staticmethod
+    def create_checked(
+        config: ProactorConfig = ProactorConfig(),
+        file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
+        out proactor: Self,
+    ) raises IoError:
+        """Creates `KqueueProactor` and raises `IoError` loudly if `kqueue()` fails (e.g. `EMFILE`).
+        """
+        proactor = Self(config, file_pool_threads)
+        if proactor._init_err != IoError.OK:
+            raise proactor._init_err
+
+    @inline(.always)
+    def init_error(self) -> IoError:
+        """Returns `IoError.OK` if `kqueue()` succeeded, else the captured errno.
+        """
+        return self._init_err
+
+    @inline(.always)
+    def ensure_initialized(self) raises IoError:
+        """Raises loudly if `kqueue()` failed during construction."""
+        if self._init_err != IoError.OK:
+            raise self._init_err
 
     def __deinit__(deinit self):
         comptime if CompilationTarget.is_macos():
@@ -271,7 +306,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def should_flush_sq(self) -> Bool:
-        return self._nchanges > 0
+        return self._nchanges >= KQUEUE_BATCH_CAP
 
     def flush_sq(mut self) -> Int:
         var n = self._nchanges
@@ -318,6 +353,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        return self.adapter.retain_buf(bgid, bid, flags)
+
+    @inline(.always)
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         self.adapter.recycle_buf(bgid, bid, flags)
 
@@ -345,12 +384,27 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     # Submissions
     # ===-------------------------------------------------------------------===#
 
+    @inline(.never)
+    def _fail_uninit(
+        self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        var err = (
+            self._init_err if self._init_err != IoError.OK else IoError.BADF
+        )
+        run_or_defer(worker, op, err.code, 0)
+
     def submit_accept_multi(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_accept_multi(op, listen_fd, worker)
         self._queue_arm_mask(listen_fd, mask)
 
@@ -363,6 +417,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         length: Int,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_recv(op, fd, buf, length, worker)
         self._queue_arm_mask(fd, mask)
 
@@ -374,6 +432,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         bgid: UInt16,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_recv_buffered(op, fd, bgid, worker)
         self._queue_arm_mask(fd, mask)
 
@@ -386,7 +448,75 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         length: Int,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_send(op, fd, buf, length, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_recv_from(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_recv_from(op, fd, msg, worker)
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_send_to(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_send_to(op, fd, msg, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_pipe_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_pipe_read(op, fd, buf, len, worker)
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_pipe_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        len: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_pipe_write(op, fd, buf, len, worker)
         self.inline_write_completions = self.adapter.inline_write_completions
         self._queue_arm_mask(fd, mask)
 
@@ -398,6 +528,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
         var mask = self.adapter.submit_connect(
             op, fd, addr_ptr, addr_len, worker
         )

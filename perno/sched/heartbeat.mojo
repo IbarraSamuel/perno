@@ -12,8 +12,9 @@ Implements zero-TLS Heartbeat / Oldest-First Work-Stealing Scheduling:
     spins until `right_frame.done.load[ordering=Ordering.acquire]() == 1` before unwinding
 """
 
-from std.atomic import Atomic, Ordering
+from std.atomic import Atomic, Ordering, fence
 from std.collections import Array, List
+from std.ffi import c_int, external_call
 from std.memory import (
     ImmOpaquePointer,
     MaybeUninit,
@@ -22,11 +23,12 @@ from std.memory import (
     Pointer,
     forget_deinit,
 )
-from std.sys import align_of, inlined_assembly, size_of
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 from std.sys.intrinsics import likely
 from std.time import sleep
 
 from perno.sys.arch import cpu_relax
+from perno.sys.posix import CLOCK_REALTIME, clock_gettime, timespec_t
 from perno.sys.thread import (
     QOS_CLASS_USER_INITIATED,
     Thread,
@@ -63,90 +65,108 @@ def _noop_fork_work(
 # ===-----------------------------------------------------------------------===#
 
 
-@align(128)
-struct ComputeWorkerSlot(Defaultable, not Movable):
-    """128B-padded per-worker 32-slot fork-join deque (FIFO steal / LIFO local).
-
-    Owner pushes and pops LIFO at `q_tail`; thieves steal oldest-first (FIFO) at
-    `q_head`. `steal_slot` publishes the current count of stealable frames so
-    idle peers perform a single acquire load without locking empty deques.
-    """
-
-    var steal_slot: Atomic[UInt]
-    var heartbeat: Atomic[UInt8]
-    var lock: Atomic[UInt8]
-    var q_head: Int
-    var q_tail: Int
-    var q_buf: Array[UInt, COMPUTE_DEQUE_CAP]
+struct _AtomicUIntSlot(Defaultable, not Movable):
+    var v: Atomic[UInt]
 
     def __init__(out self):
-        self.steal_slot = Atomic[UInt](0)
+        self.v = Atomic[UInt](UInt(0))
+
+
+@align(128)
+struct ComputeWorkerSlot(Defaultable, not Movable):
+    """128B cache-line-split lock-free Chase-Lev 32-slot work-stealing deque (`10.6`).
+
+    - Cache line 0 (`@align(128)`): thief-contended `top` + `HeartbeatMonitor`
+      `heartbeat` + backward-compat `steal_slot` (padded to 128B).
+    - Cache line 1 (`@align(128)`): owner-private `bottom` + TSAN-clean atomic
+      ring `q_buf`.
+    Owner `push_tail` uses zero locks and zero CAS; owner `try_pop_tail` only
+    uses a CAS on the last remaining item (`t == b`).
+    """
+
+    # Line 0 (128B): thief/monitor line
+    var top: Atomic[Int64]
+    var heartbeat: Atomic[UInt8]
+    var steal_slot: Atomic[UInt]
+    var _pad0: Array[UInt64, 13]
+
+    # Line 1+ (128B-aligned): owner-written bottom + ring
+    var bottom: Atomic[Int64]
+    var q_buf: Array[_AtomicUIntSlot, COMPUTE_DEQUE_CAP]
+    var _pad1: Array[UInt64, 15]
+
+    def __init__(out self):
+        self.top = Atomic[Int64](Int64(0))
         self.heartbeat = Atomic[UInt8](0)
-        self.lock = Atomic[UInt8](0)
-        self.q_head = 0
-        self.q_tail = 0
-        self.q_buf = Array[UInt, COMPUTE_DEQUE_CAP](fill=UInt(0))
+        self.steal_slot = Atomic[UInt](0)
+        self._pad0 = Array[UInt64, 13](fill=UInt64(0))
+        self.bottom = Atomic[Int64](Int64(0))
+        self.q_buf = Array[_AtomicUIntSlot, COMPUTE_DEQUE_CAP]()
+        self._pad1 = Array[UInt64, 15](fill=UInt64(0))
 
     @inline(.always)
     def has_work(self) -> Bool:
-        return self.steal_slot.load[ordering=Ordering.relaxed]() != UInt(0)
-
-    @inline(.always)
-    def _lock(mut self):
-        var exp: UInt8 = 0
-        while not self.lock.compare_exchange[
-            success_ordering=Ordering.acquire_release,
-            failure_ordering=Ordering.relaxed,
-        ](exp, UInt8(1)):
-            exp = 0
-            cpu_relax()
-
-    @inline(.always)
-    def _unlock(mut self):
-        self.lock.store[ordering=Ordering.release](UInt8(0))
+        var t = self.top.load[ordering=Ordering.acquire]()
+        var b = self.bottom.load[ordering=Ordering.acquire]()
+        return b > t
 
     @inline(.always)
     def push_tail(mut self, faddr: UInt) -> Bool:
-        self._lock()
-        var cnt = self.q_tail - self.q_head
-        if cnt >= COMPUTE_DEQUE_CAP:
-            self._unlock()
+        """Lock-free, CAS-free owner push onto the bottom of the Chase-Lev deque.
+        """
+        var b = self.bottom.load[ordering=Ordering.relaxed]()
+        var t = self.top.load[ordering=Ordering.acquire]()
+        if b - t >= Int64(COMPUTE_DEQUE_CAP):
             return False
-        self.q_buf[self.q_tail & COMPUTE_DEQUE_MASK] = faddr
-        self.q_tail += 1
-        self.steal_slot.store[ordering=Ordering.release](UInt(cnt + 1))
-        self._unlock()
+        self.q_buf[Int(b) & COMPUTE_DEQUE_MASK].v.store[
+            ordering=Ordering.relaxed
+        ](faddr)
+        self.bottom.store[ordering=Ordering.release](b + Int64(1))
         return True
 
     @inline(.always)
     def try_pop_tail(mut self, faddr: UInt) -> Bool:
-        self._lock()
-        var cnt = self.q_tail - self.q_head
-        if (
-            cnt > 0
-            and self.q_buf[(self.q_tail - 1) & COMPUTE_DEQUE_MASK] == faddr
-        ):
-            self.q_tail -= 1
-            self.steal_slot.store[ordering=Ordering.release](UInt(cnt - 1))
-            self._unlock()
-            return True
-        self._unlock()
+        """Lock-free owner LIFO pop (zero CAS when `size > 1`, seq_cst CAS on last item).
+        """
+        var b = self.bottom.load[ordering=Ordering.relaxed]() - Int64(1)
+        self.bottom.store[ordering=Ordering.relaxed](b)
+        fence[ordering=Ordering.sequential]()
+        var t = self.top.load[ordering=Ordering.relaxed]()
+        if t <= b:
+            var item = self.q_buf[Int(b) & COMPUTE_DEQUE_MASK].v.load[
+                ordering=Ordering.relaxed
+            ]()
+            if t == b:
+                var exp = t
+                if not self.top.compare_exchange[
+                    success_ordering=Ordering.sequential,
+                    failure_ordering=Ordering.relaxed,
+                ](exp, t + Int64(1)):
+                    self.bottom.store[ordering=Ordering.relaxed](b + Int64(1))
+                    return False
+                self.bottom.store[ordering=Ordering.relaxed](b + Int64(1))
+            return item == faddr
+        self.bottom.store[ordering=Ordering.relaxed](b + Int64(1))
         return False
 
     @inline(.always)
     def try_steal_head(mut self) -> UInt:
-        if self.steal_slot.load[ordering=Ordering.acquire]() == UInt(0):
-            return UInt(0)
-        self._lock()
-        var cnt = self.q_tail - self.q_head
-        if cnt == 0:
-            self._unlock()
-            return UInt(0)
-        var faddr = self.q_buf[self.q_head & COMPUTE_DEQUE_MASK]
-        self.q_head += 1
-        self.steal_slot.store[ordering=Ordering.release](UInt(cnt - 1))
-        self._unlock()
-        return faddr
+        """Lock-free oldest-first FIFO steal by an idle sibling worker."""
+        var t = self.top.load[ordering=Ordering.acquire]()
+        fence[ordering=Ordering.sequential]()
+        var b = self.bottom.load[ordering=Ordering.acquire]()
+        if t < b:
+            var faddr = self.q_buf[Int(t) & COMPUTE_DEQUE_MASK].v.load[
+                ordering=Ordering.relaxed
+            ]()
+            var exp = t
+            if not self.top.compare_exchange[
+                success_ordering=Ordering.sequential,
+                failure_ordering=Ordering.relaxed,
+            ](exp, t + Int64(1)):
+                return UInt(0)
+            return faddr
+        return UInt(0)
 
 
 def verify_heartbeat_abi():
@@ -1900,7 +1920,198 @@ def parallel_reduce[
 
 
 # ===-----------------------------------------------------------------------===#
-# HeartbeatMonitor (QOS_CLASS_USER_INITIATED, 150 us tick, idle-gated)
+# Shared POSIX Mutex/Condvar OS-Parking Helper (`_PosixCondPark`)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _sched_pt_mutex_init(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        return external_call["pthread_mutex_init", c_int](m, null_attr)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_destroy", c_int](m)
+    else:
+        return 0
+
+
+@inline(.always)
+def _sched_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_lock", c_int](m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_unlock", c_int](m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_cond_init(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        return external_call["pthread_cond_init", c_int](c, null_attr)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_destroy", c_int](c)
+    else:
+        return 0
+
+
+@inline(.always)
+def _sched_pt_cond_wait(
+    c: MutOpaquePointer[MutUntrackedOrigin],
+    m: MutOpaquePointer[MutUntrackedOrigin],
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_wait", c_int](c, m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_cond_timedwait(
+    c: MutOpaquePointer[MutUntrackedOrigin],
+    m: MutOpaquePointer[MutUntrackedOrigin],
+    abstime: MutPointer[timespec_t, MutUntrackedOrigin],
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_timedwait", c_int](c, m, abstime)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_signal", c_int](c)
+    else:
+        return -1
+
+
+@inline(.always)
+def _sched_pt_cond_broadcast(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_broadcast", c_int](c)
+    else:
+        return -1
+
+
+struct _PosixCondPark(Defaultable, Deinitable, not Movable):
+    """Pinned POSIX `pthread_mutex_t` + `pthread_cond_t` sleeper for idle threads.
+    """
+
+    var _mutex: Array[UInt64, 8]
+    var _cond: Array[UInt64, 8]
+    var _initialized: Bool
+
+    def __init__(out self):
+        self._mutex = Array[UInt64, 8](fill=UInt64(0))
+        self._cond = Array[UInt64, 8](fill=UInt64(0))
+        self._initialized = False
+
+    @inline(.always)
+    def is_initialized(self) -> Bool:
+        return self._initialized
+
+    @inline(.always)
+    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return (
+            self._mutex.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def _cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return (
+            self._cond.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def init(mut self) -> Bool:
+        """Initializes OS mutex/condvar once pinned in place (idempotent)."""
+        if self._initialized:
+            return True
+        if _sched_pt_mutex_init(self._mutex_ptr()) != 0:
+            return False
+        if _sched_pt_cond_init(self._cond_ptr()) != 0:
+            _ = _sched_pt_mutex_destroy(self._mutex_ptr())
+            return False
+        self._initialized = True
+        return True
+
+    @inline(.always)
+    def lock(mut self):
+        _ = _sched_pt_mutex_lock(self._mutex_ptr())
+
+    @inline(.always)
+    def unlock(mut self):
+        _ = _sched_pt_mutex_unlock(self._mutex_ptr())
+
+    @inline(.always)
+    def wait(mut self):
+        _ = _sched_pt_cond_wait(self._cond_ptr(), self._mutex_ptr())
+
+    def timedwait_us(mut self, wait_us: Int) -> Int32:
+        """Waits on condvar for up to `wait_us` microseconds (caller holds lock).
+        """
+        var ts = timespec_t()
+        if clock_gettime(CLOCK_REALTIME, Pointer(to=ts)) != 0:
+            return Int32(-1)
+        var add_ns = Int64(wait_us if wait_us > 0 else 1) * Int64(1_000)
+        var total_ns = ts.tv_nsec + add_ns
+        ts.tv_sec += total_ns // Int64(1_000_000_000)
+        ts.tv_nsec = total_ns % Int64(1_000_000_000)
+        var rc = _sched_pt_cond_timedwait(
+            self._cond_ptr(),
+            self._mutex_ptr(),
+            Pointer(to=ts).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        _ = ts
+        return Int32(rc)
+
+    @inline(.always)
+    def signal(mut self):
+        _ = _sched_pt_cond_signal(self._cond_ptr())
+
+    @inline(.always)
+    def broadcast(mut self):
+        _ = _sched_pt_cond_broadcast(self._cond_ptr())
+
+    def __deinit__(deinit self):
+        if self._initialized:
+            _ = _sched_pt_cond_destroy(self._cond_ptr())
+            _ = _sched_pt_mutex_destroy(self._mutex_ptr())
+
+
+@align(128)
+struct _HbAlignedAtomicU8(Defaultable, not Movable):
+    var value: Atomic[UInt8]
+
+    def __init__(out self):
+        self.value = Atomic[UInt8](0)
+
+
+# ===-----------------------------------------------------------------------===#
+# HeartbeatMonitor (QOS_CLASS_USER_INITIATED, 150 us tick, partial-idle gated)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -1909,15 +2120,85 @@ def _heartbeat_monitor_entry(
 ) -> MutOpaquePointer[MutUntrackedOrigin]:
     _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
     var mon = arg.unsafe_bitcast[HeartbeatMonitor]()
-    var sleep_sec = Float64(mon[]._interval_us) / 1_000_000.0
-    while mon[]._stop_flag.load[ordering=Ordering.acquire]() == 0:
-        sleep(sleep_sec)
-        if mon[]._stop_flag.load[ordering=Ordering.acquire]() != 0:
-            break
-        if mon[]._global_idle_workers[].load[ordering=Ordering.relaxed]() > 0:
+    var base_us = mon[]._interval_us
+    var sleep_sec = Float64(base_us) / 1_000_000.0
+    var idle_streak = 0
+    while mon[]._stop_flag.load[ordering=Ordering.acquire]() == UInt8(0):
+        var idle = (
+            mon[]._global_idle_workers[].load[ordering=Ordering.relaxed]()
+        )
+        var total = mon[]._total_workers
+        # Gate heartbeats strictly on `0 < idle < total` (when total > 0) so
+        # neither all-busy (`idle == 0`) nor all-idle (`idle >= total`) states
+        # dirty shard cache lines or cause a 6,667/s idle wakeup storm.
+        var partially_idle = idle > 0 and (total <= 0 or idle < total)
+        if partially_idle:
+            idle_streak = 0
             var count = len(mon[]._hb_ptrs)
             for i in range(count):
                 mon[]._hb_ptrs[i][].store[ordering=Ordering.release](UInt8(1))
+            _ = mon[]._emitted_ticks.fetch_add[ordering=Ordering.relaxed](
+                UInt64(1)
+            )
+            sleep(sleep_sec)
+            _ = mon[]._loop_wakeups.fetch_add[ordering=Ordering.relaxed](
+                UInt64(1)
+            )
+            continue
+
+        idle_streak += 1
+        var all_idle = total > 0 and idle >= total
+        if (
+            mon[]._park_when_idle
+            and all_idle
+            and idle_streak >= 8
+            and mon[]._sync.is_initialized()
+        ):
+            mon[]._sync.lock()
+            mon[]._parked.value.store[ordering=Ordering.release](UInt8(1))
+            fence[ordering=Ordering.sequential]()
+            while (
+                mon[]._parked.value.load[ordering=Ordering.acquire]()
+                == UInt8(1)
+                and mon[]._stop_flag.load[ordering=Ordering.acquire]()
+                == UInt8(0)
+                and mon[]
+                ._global_idle_workers[]
+                .load[ordering=Ordering.relaxed]()
+                >= total
+            ):
+                mon[]._sync.wait()
+                _ = mon[]._loop_wakeups.fetch_add[ordering=Ordering.relaxed](
+                    UInt64(1)
+                )
+            mon[]._parked.value.store[ordering=Ordering.release](UInt8(0))
+            mon[]._sync.unlock()
+            idle_streak = 0
+        else:
+            # Adaptive exponential backoff (150 us -> 300 -> ... -> 10 ms) via
+            # cond_timedwait so `stop()` / `notify_activity()` wakes immediately.
+            var shift = idle_streak if idle_streak < 6 else 6
+            var wait_us = base_us << shift
+            if wait_us > 10_000:
+                wait_us = 10_000
+            if mon[]._sync.is_initialized():
+                mon[]._sync.lock()
+                if mon[]._stop_flag.load[ordering=Ordering.acquire]() == UInt8(
+                    0
+                ):
+                    mon[]._parked.value.store[ordering=Ordering.release](
+                        UInt8(1)
+                    )
+                    _ = mon[]._sync.timedwait_us(wait_us)
+                    mon[]._parked.value.store[ordering=Ordering.release](
+                        UInt8(0)
+                    )
+                mon[]._sync.unlock()
+            else:
+                sleep(Float64(wait_us) / 1_000_000.0)
+            _ = mon[]._loop_wakeups.fetch_add[ordering=Ordering.relaxed](
+                UInt64(1)
+            )
     return arg
 
 
@@ -1926,14 +2207,21 @@ struct HeartbeatMonitor(Deinitable, not Movable):
 
     Elevated from `QOS_CLASS_UTILITY` to `QOS_CLASS_USER_INITIATED` to avoid
     macOS XNU timer coalescing (662-730 us jitter). Sets shard `heartbeat`
-    flags ONLY when `global_idle_workers > 0` so fully saturated workloads
-    incur zero promotion overhead.
+    flags ONLY when `0 < global_idle_workers < total_workers` (when
+    `total_workers > 0`), and backs off / OS-parks via POSIX condvar when all
+    shards are idle so idle runtimes burn ~0% CPU with zero cache-line thrash.
     """
 
     var _hb_ptrs: List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
     var _global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin]
     var _interval_us: Int
+    var _total_workers: Int
+    var _park_when_idle: Bool
     var _stop_flag: Atomic[UInt8]
+    var _parked: _HbAlignedAtomicU8
+    var _emitted_ticks: Atomic[UInt64]
+    var _loop_wakeups: Atomic[UInt64]
+    var _sync: _PosixCondPark
     var _started: Bool
     var _thread: Thread
     var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
@@ -1944,6 +2232,8 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         num_shards: Int,
         global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
         interval_us: Int = 150,
+        total_workers: Int = 0,
+        park_when_idle: Bool = False,
     ):
         self._hb_ptrs = List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]](
             capacity=num_shards
@@ -1952,7 +2242,13 @@ struct HeartbeatMonitor(Deinitable, not Movable):
             self._hb_ptrs.append(hb_flags.unsafe_offset(i))
         self._global_idle_workers = global_idle_workers
         self._interval_us = interval_us if interval_us > 0 else 150
+        self._total_workers = total_workers if total_workers > 0 else 0
+        self._park_when_idle = park_when_idle
         self._stop_flag = Atomic[UInt8](0)
+        self._parked = _HbAlignedAtomicU8()
+        self._emitted_ticks = Atomic[UInt64](0)
+        self._loop_wakeups = Atomic[UInt64](0)
+        self._sync = _PosixCondPark()
         self._started = False
         self._thread = Thread()
         self._pin = None
@@ -1961,11 +2257,19 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         out self,
         global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
         interval_us: Int = 150,
+        total_workers: Int = 0,
+        park_when_idle: Bool = False,
     ):
         self._hb_ptrs = List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]()
         self._global_idle_workers = global_idle_workers
         self._interval_us = interval_us if interval_us > 0 else 150
+        self._total_workers = total_workers if total_workers > 0 else 0
+        self._park_when_idle = park_when_idle
         self._stop_flag = Atomic[UInt8](0)
+        self._parked = _HbAlignedAtomicU8()
+        self._emitted_ticks = Atomic[UInt64](0)
+        self._loop_wakeups = Atomic[UInt64](0)
+        self._sync = _PosixCondPark()
         self._started = False
         self._thread = Thread()
         self._pin = None
@@ -1975,6 +2279,37 @@ struct HeartbeatMonitor(Deinitable, not Movable):
     ):
         self._hb_ptrs.append(hb_ptr)
 
+    @inline(.always)
+    def is_parked(self) -> Bool:
+        """Fast read-only check whether the monitor thread is OS-parked."""
+        return self._parked.value.load[ordering=Ordering.relaxed]() != UInt8(0)
+
+    @inline(.always)
+    def emitted_ticks(self) -> UInt64:
+        """Number of intervals where shard heartbeat flags were written."""
+        return self._emitted_ticks.load[ordering=Ordering.acquire]()
+
+    @inline(.always)
+    def loop_wakeups(self) -> UInt64:
+        """Total monitor loop wakeups (sleep/condvar returns)."""
+        return self._loop_wakeups.load[ordering=Ordering.acquire]()
+
+    @inline(.never)
+    def _wake_parked_slow(mut self):
+        if self._sync.is_initialized():
+            self._sync.lock()
+            if self._parked.value.load[ordering=Ordering.relaxed]() != UInt8(0):
+                self._parked.value.store[ordering=Ordering.release](UInt8(0))
+                self._sync.signal()
+            self._sync.unlock()
+
+    @inline(.always)
+    def notify_activity(mut self):
+        """Wakes a parked monitor when work arrives (1 relaxed load when active).
+        """
+        if self._parked.value.load[ordering=Ordering.relaxed]() != UInt8(0):
+            self._wake_parked_slow()
+
     def start(mut self) raises:
         if self._started:
             return
@@ -1983,7 +2318,9 @@ struct HeartbeatMonitor(Deinitable, not Movable):
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
+        _ = self._sync.init()
         self._stop_flag.store[ordering=Ordering.release](UInt8(0))
+        self._parked.value.store[ordering=Ordering.release](UInt8(0))
         self._thread = Thread.spawn(
             _heartbeat_monitor_entry,
             Pointer(to=self)
@@ -1996,10 +2333,20 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         if not self._started:
             return
         self._stop_flag.store[ordering=Ordering.release](UInt8(1))
+        if self._sync.is_initialized():
+            self._sync.lock()
+            self._parked.value.store[ordering=Ordering.release](UInt8(0))
+            self._sync.broadcast()
+            self._sync.unlock()
         _ = self._thread.join()
         self._started = False
 
     def __deinit__(deinit self):
         if self._started:
             self._stop_flag.store[ordering=Ordering.release](UInt8(1))
+            if self._sync.is_initialized():
+                self._sync.lock()
+                self._parked.value.store[ordering=Ordering.release](UInt8(0))
+                self._sync.broadcast()
+                self._sync.unlock()
             _ = self._thread.join()

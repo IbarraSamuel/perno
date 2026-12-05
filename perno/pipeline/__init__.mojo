@@ -45,12 +45,37 @@ from perno.pipeline.compt import (
 )
 from perno.pipeline.executors import (
     BranchTracingExecutor,
+    CancellableExecutor,
     HeartbeatExecutor,
     InlineExecutor,
     PipelineExecutor,
     Tracing,
     TracingExecutor,
+    cancellable,
     tracing,
+)
+from perno.pipeline.fallible import (
+    ComposableTryStage,
+    ComputeStageAdaptor,
+    ComputeStageSender,
+    PipeComputeOp,
+    PipeComputeSender,
+    TryComputeStageSender,
+    TryFn,
+    TryLiftStage,
+    TryMapStage,
+    TryParallel,
+    TrySequence,
+    TryStage,
+    as_try,
+    on_compute,
+    pipeline_sender,
+    rt_try_run,
+    run_cancellable,
+    try_map_cancellable,
+    try_map_stage,
+    try_pipeline_sender,
+    try_stage,
 )
 from perno.pipeline.introspect import GraphBuilder, GraphStats
 from perno.pipeline.stages import (

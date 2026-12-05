@@ -33,7 +33,7 @@ from perno.core.combinators import (
     with_timeout,
 )
 from perno.core.duration import Duration, verify_duration_abi
-from perno.core.error import IoError
+from perno.core.error import IoError, IoErrorContext
 from perno.core.header import (
     CANCEL_TAG_BIT,
     CompleteFn,
@@ -43,6 +43,12 @@ from perno.core.header import (
     OpStateCode,
     TimerNode,
     WorkerHandle,
+)
+from perno.core.timer import (
+    Interval,
+    IntervalTickOp,
+    IntervalTickSender,
+    MissedTickBehavior,
 )
 from perno.core.linear import (
     BufLease,

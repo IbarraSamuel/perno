@@ -4,6 +4,7 @@ from std.collections import Array
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     ImmOpaquePointer,
+    ImmPointer,
     MutOpaquePointer,
     MutPointer,
     OpaquePointer,
@@ -15,6 +16,7 @@ from std.sys import CompilationTarget, align_of, size_of
 # Address families, socket types, protocols, and flags
 # ===-----------------------------------------------------------------------===#
 
+comptime AF_UNSPEC: c_int = 0
 comptime AF_UNIX: c_int = 1
 comptime AF_INET: c_int = 2
 comptime AF_INET6: c_int = 30 if CompilationTarget.is_macos() else 10
@@ -27,6 +29,34 @@ comptime SOCK_CLOEXEC_LINUX: c_int = 0x80000
 comptime IPPROTO_IP: c_int = 0
 comptime IPPROTO_TCP: c_int = 6
 comptime IPPROTO_UDP: c_int = 17
+comptime IPPROTO_IPV6: c_int = 41
+
+# `<netinet/in.h>`: Darwin `IPV6_V6ONLY = 27`; Linux `IPV6_V6ONLY = 26`.
+comptime IPV6_V6ONLY: c_int = 27 if CompilationTarget.is_macos() else 26
+
+# `<netdb.h>` `addrinfo.ai_flags` (Darwin vs glibc/musl values differ).
+comptime AI_PASSIVE: c_int = 0x1
+comptime AI_CANONNAME: c_int = 0x2
+comptime AI_NUMERICHOST: c_int = 0x4
+comptime AI_NUMERICSERV: c_int = 0x1000 if CompilationTarget.is_macos() else 0x400
+comptime AI_ADDRCONFIG: c_int = 0x400 if CompilationTarget.is_macos() else 0x20
+comptime AI_V4MAPPED: c_int = 0x800 if CompilationTarget.is_macos() else 0x8
+
+# `<netdb.h>` `getaddrinfo` error codes: Darwin uses small positive values,
+# glibc/musl use negative values.
+comptime EAI_AGAIN: c_int = 2 if CompilationTarget.is_macos() else -3
+comptime EAI_BADFLAGS: c_int = 3 if CompilationTarget.is_macos() else -1
+comptime EAI_FAIL: c_int = 4 if CompilationTarget.is_macos() else -4
+comptime EAI_FAMILY: c_int = 5 if CompilationTarget.is_macos() else -6
+comptime EAI_MEMORY: c_int = 6 if CompilationTarget.is_macos() else -10
+comptime EAI_NODATA: c_int = 7 if CompilationTarget.is_macos() else -5
+comptime EAI_NONAME: c_int = 8 if CompilationTarget.is_macos() else -2
+comptime EAI_SERVICE: c_int = 9 if CompilationTarget.is_macos() else -8
+comptime EAI_SOCKTYPE: c_int = 10 if CompilationTarget.is_macos() else -7
+comptime EAI_SYSTEM: c_int = 11 if CompilationTarget.is_macos() else -11
+comptime EAI_OVERFLOW: c_int = 14 if CompilationTarget.is_macos() else -12
+# Darwin has no distinct `EAI_ADDRFAMILY` (obsolete `1`); glibc uses `-9`.
+comptime EAI_ADDRFAMILY: c_int = 1 if CompilationTarget.is_macos() else -9
 
 comptime SOL_SOCKET: c_int = 0xFFFF if CompilationTarget.is_macos() else 1
 comptime SO_REUSEADDR: c_int = 0x0004 if CompilationTarget.is_macos() else 2
@@ -36,6 +66,9 @@ comptime SO_NOSIGPIPE: c_int = 0x1022 if CompilationTarget.is_macos() else 0
 comptime SO_KEEPALIVE: c_int = 0x0008 if CompilationTarget.is_macos() else 9
 
 comptime TCP_NODELAY: c_int = 1
+comptime TCP_KEEPIDLE: c_int = 0x10 if CompilationTarget.is_macos() else 4
+comptime TCP_KEEPINTVL: c_int = 0x101 if CompilationTarget.is_macos() else 5
+comptime TCP_KEEPCNT: c_int = 0x102 if CompilationTarget.is_macos() else 6
 
 comptime MSG_DONTWAIT: c_int = 0x80 if CompilationTarget.is_macos() else 0x40
 comptime MSG_NOSIGNAL: c_int = 0x80000 if CompilationTarget.is_macos() else 0x4000
@@ -231,6 +264,101 @@ struct sockaddr_storage_linux(Copyable, Defaultable, Movable):
 
 comptime sockaddr_storage = sockaddr_storage_macos if CompilationTarget.is_macos() else sockaddr_storage_linux
 
+comptime SUN_PATH_MAX_MACOS: Int = 104
+comptime SUN_PATH_MAX_LINUX: Int = 108
+comptime SUN_PATH_MAX: Int = (
+    SUN_PATH_MAX_MACOS if CompilationTarget.is_macos() else SUN_PATH_MAX_LINUX
+)
+"""Capacity of `sockaddr_un.sun_path` in bytes (including the NUL terminator)."""
+
+comptime SUN_PATH_OFFSET: Int = 2
+"""`offsetof(struct sockaddr_un, sun_path)` on both Darwin and Linux."""
+
+
+@fieldwise_init
+struct sockaddr_un_macos(Copyable, Defaultable, Movable):
+    """Darwin `struct sockaddr_un` (106 bytes, align 1)."""
+
+    var sun_len: UInt8
+    var sun_family: UInt8
+    var sun_path: Array[UInt8, SUN_PATH_MAX_MACOS]
+
+    def __init__(out self):
+        self.sun_len = UInt8(SUN_PATH_OFFSET)
+        self.sun_family = UInt8(AF_UNIX)
+        self.sun_path = Array[UInt8, SUN_PATH_MAX_MACOS](fill=0)
+
+
+@fieldwise_init
+struct sockaddr_un_linux(Copyable, Defaultable, Movable):
+    """Linux `struct sockaddr_un` (110 bytes, align 2)."""
+
+    var sun_family: UInt16
+    var sun_path: Array[UInt8, SUN_PATH_MAX_LINUX]
+
+    def __init__(out self):
+        self.sun_family = UInt16(AF_UNIX)
+        self.sun_path = Array[UInt8, SUN_PATH_MAX_LINUX](fill=0)
+
+
+comptime sockaddr_un = sockaddr_un_macos if CompilationTarget.is_macos() else sockaddr_un_linux
+
+
+@fieldwise_init
+struct addrinfo_macos(Copyable, Defaultable, Movable):
+    """Darwin `struct addrinfo` (48 bytes; `ai_canonname` precedes `ai_addr`).
+    """
+
+    var ai_flags: c_int
+    var ai_family: c_int
+    var ai_socktype: c_int
+    var ai_protocol: c_int
+    var ai_addrlen: c_uint
+    var _pad0: c_uint
+    var ai_canonname: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_addr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_next: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.ai_flags = 0
+        self.ai_family = 0
+        self.ai_socktype = 0
+        self.ai_protocol = 0
+        self.ai_addrlen = 0
+        self._pad0 = 0
+        self.ai_canonname = None
+        self.ai_addr = None
+        self.ai_next = None
+
+
+@fieldwise_init
+struct addrinfo_linux(Copyable, Defaultable, Movable):
+    """Linux `struct addrinfo` (48 bytes; `ai_addr` precedes `ai_canonname`)."""
+
+    var ai_flags: c_int
+    var ai_family: c_int
+    var ai_socktype: c_int
+    var ai_protocol: c_int
+    var ai_addrlen: c_uint
+    var _pad0: c_uint
+    var ai_addr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_canonname: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_next: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.ai_flags = 0
+        self.ai_family = 0
+        self.ai_socktype = 0
+        self.ai_protocol = 0
+        self.ai_addrlen = 0
+        self._pad0 = 0
+        self.ai_addr = None
+        self.ai_canonname = None
+        self.ai_next = None
+
+
+comptime addrinfo = addrinfo_macos if CompilationTarget.is_macos() else addrinfo_linux
+
 
 @fieldwise_init
 struct iovec(Copyable, Defaultable, Movable):
@@ -326,6 +454,136 @@ def sockaddr_in_port(sa: sockaddr_in) -> UInt16:
         return ntohs(rebind[sockaddr_in_linux](sa).sin_port)
 
 
+@inline(.always)
+def sockaddr_in6_port(sa: sockaddr_in6) -> UInt16:
+    """Extracts host-order TCP/UDP port from a platform-native `sockaddr_in6`.
+    """
+    comptime if CompilationTarget.is_macos():
+        return ntohs(rebind[sockaddr_in6_macos](sa).sin6_port)
+    else:
+        return ntohs(rebind[sockaddr_in6_linux](sa).sin6_port)
+
+
+@inline(.always)
+def make_addrinfo_hints(
+    family: c_int = AF_UNSPEC,
+    socktype: c_int = SOCK_STREAM,
+    protocol: c_int = 0,
+    flags: c_int = 0,
+) -> addrinfo:
+    """Constructs a platform-native `addrinfo` hints struct."""
+    comptime if CompilationTarget.is_macos():
+        var h = addrinfo_macos()
+        h.ai_flags = flags
+        h.ai_family = family
+        h.ai_socktype = socktype
+        h.ai_protocol = protocol
+        return rebind[addrinfo](h).copy()
+    else:
+        var h = addrinfo_linux()
+        h.ai_flags = flags
+        h.ai_family = family
+        h.ai_socktype = socktype
+        h.ai_protocol = protocol
+        return rebind[addrinfo](h).copy()
+
+
+@inline(.always)
+def addrinfo_family(ai: addrinfo) -> c_int:
+    comptime if CompilationTarget.is_macos():
+        return rebind[addrinfo_macos](ai).ai_family
+    else:
+        return rebind[addrinfo_linux](ai).ai_family
+
+
+@inline(.always)
+def addrinfo_addrlen(ai: addrinfo) -> c_uint:
+    comptime if CompilationTarget.is_macos():
+        return rebind[addrinfo_macos](ai).ai_addrlen
+    else:
+        return rebind[addrinfo_linux](ai).ai_addrlen
+
+
+@inline(.always)
+def addrinfo_addr(
+    ai: addrinfo,
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    comptime if CompilationTarget.is_macos():
+        return rebind[addrinfo_macos](ai).ai_addr
+    else:
+        return rebind[addrinfo_linux](ai).ai_addr
+
+
+@inline(.always)
+def addrinfo_next(
+    ai: addrinfo,
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    comptime if CompilationTarget.is_macos():
+        return rebind[addrinfo_macos](ai).ai_next
+    else:
+        return rebind[addrinfo_linux](ai).ai_next
+
+
+@inline(.always)
+def sockaddr_storage_family(ss: sockaddr_storage) -> c_int:
+    """Returns the address family (`AF_INET`, `AF_INET6`, `AF_UNIX`, ...) of `ss`.
+    """
+    comptime if CompilationTarget.is_macos():
+        return c_int(rebind[sockaddr_storage_macos](ss).ss_family)
+    else:
+        return c_int(rebind[sockaddr_storage_linux](ss).ss_family)
+
+
+@inline(.always)
+def make_sockaddr_in6(
+    addr: Array[UInt8, 16],
+    port_host_order: UInt16,
+    flowinfo: UInt32 = 0,
+    scope_id: UInt32 = 0,
+) -> sockaddr_in6:
+    """Constructs a platform-native `sockaddr_in6` from network-order address bytes.
+    """
+    comptime if CompilationTarget.is_macos():
+        var sa = sockaddr_in6_macos()
+        sa.sin6_port = htons(port_host_order)
+        sa.sin6_flowinfo = htonl(flowinfo)
+        sa.sin6_addr = in6_addr(addr.copy())
+        sa.sin6_scope_id = scope_id
+        return rebind[sockaddr_in6](sa).copy()
+    else:
+        var sa = sockaddr_in6_linux()
+        sa.sin6_port = htons(port_host_order)
+        sa.sin6_flowinfo = htonl(flowinfo)
+        sa.sin6_addr = in6_addr(addr.copy())
+        sa.sin6_scope_id = scope_id
+        return rebind[sockaddr_in6](sa).copy()
+
+
+def make_sockaddr_un(path: Span[UInt8, _]) -> Tuple[sockaddr_un, UInt32]:
+    """Constructs a platform-native `sockaddr_un` and its exact `socklen_t`.
+
+    `path` must be shorter than `SUN_PATH_MAX` bytes (callers validate). A
+    leading NUL byte selects the Linux abstract namespace (no NUL terminator is
+    counted in that case).
+    """
+    var n = len(path)
+    if n > SUN_PATH_MAX - 1:
+        n = SUN_PATH_MAX - 1
+    var abstract_ns = n > 0 and path[0] == 0
+    var addr_len = UInt32(SUN_PATH_OFFSET + n + (0 if abstract_ns else 1))
+    comptime if CompilationTarget.is_macos():
+        var sa = sockaddr_un_macos()
+        for i in range(n):
+            sa.sun_path[i] = path[i]
+        sa.sun_len = UInt8(addr_len)
+        return (rebind[sockaddr_un](sa).copy(), addr_len)
+    else:
+        var sa = sockaddr_un_linux()
+        for i in range(n):
+            sa.sun_path[i] = path[i]
+        return (rebind[sockaddr_un](sa).copy(), addr_len)
+
+
 # ===-----------------------------------------------------------------------===#
 # Guarded POSIX socket & file descriptor syscalls
 # ===-----------------------------------------------------------------------===#
@@ -362,6 +620,23 @@ def accept(
     addrlen: Optional[MutPointer[c_uint, MutUntrackedOrigin]],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["accept", c_int](fd, addr, addrlen)
+    else:
+        return -1
+
+
+@inline(.always)
+def accept4(
+    fd: c_int,
+    addr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    addrlen: Optional[MutPointer[c_uint, MutUntrackedOrigin]],
+    flags: c_int,
+) -> c_int:
+    """Linux `accept4(fd, addr, addrlen, flags)` (falls back to `accept` on macOS).
+    """
+    comptime if CompilationTarget.is_linux():
+        return external_call["accept4", c_int](fd, addr, addrlen, flags)
+    elif CompilationTarget.is_macos():
         return external_call["accept", c_int](fd, addr, addrlen)
     else:
         return -1
@@ -417,6 +692,22 @@ def sendmsg(fd: c_int, msg: MutPointer[msghdr, _], flags: c_int) -> Int:
 def recvmsg(fd: c_int, msg: MutPointer[msghdr, _], flags: c_int) -> Int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return Int(external_call["recvmsg", c_ssize_t](fd, msg, flags))
+    else:
+        return -1
+
+
+@inline(.always)
+def writev(fd: c_int, iov: ImmPointer[iovec, _], iovcnt: c_int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["writev", c_ssize_t](fd, iov, iovcnt))
+    else:
+        return -1
+
+
+@inline(.always)
+def readv(fd: c_int, iov: MutPointer[iovec, _], iovcnt: c_int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["readv", c_ssize_t](fd, iov, iovcnt))
     else:
         return -1
 
@@ -513,6 +804,74 @@ def getpeername(
         return external_call["getpeername", c_int](fd, addr, addrlen)
     else:
         return -1
+
+
+@inline(.always)
+def socketpair(
+    domain: c_int, sock_type: c_int, protocol: c_int, sv: MutPointer[c_int, _]
+) -> c_int:
+    """POSIX `socketpair(domain, type, protocol, int sv[2])`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["socketpair", c_int](
+            domain, sock_type, protocol, sv
+        )
+    else:
+        return -1
+
+
+def getaddrinfo(
+    node: String,
+    hints: ImmPointer[addrinfo, _],
+    res: MutPointer[Optional[MutOpaquePointer[MutUntrackedOrigin]], _],
+) -> c_int:
+    """Blocking `getaddrinfo(node, NULL, hints, res)` (service is always NULL).
+
+    Returns `0` on success or an `EAI_*` code. On success `res[]` holds the
+    head of a `struct addrinfo` list that must be released with `freeaddrinfo`.
+    """
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var n = node.copy()
+        var service: Optional[ImmOpaquePointer[ImmUntrackedOrigin]] = None
+        var rc = external_call["getaddrinfo", c_int](
+            n.as_c_string_span(), service, hints, res
+        )
+        _ = n
+        return rc
+    else:
+        return EAI_FAIL
+
+
+@inline(.always)
+def freeaddrinfo(res: MutOpaquePointer[_]):
+    """Releases a `struct addrinfo` list returned by `getaddrinfo`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        external_call["freeaddrinfo", NoneType](res)
+
+
+def gai_strerror(code: c_int) -> String:
+    """Returns the libc description of a `getaddrinfo` `EAI_*` error code."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = external_call[
+            "gai_strerror", Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+        ](code)
+        if case .some(ptr) = p:
+            return String(unsafe_from_utf8_ptr=ptr)
+        return String("unknown getaddrinfo error")
+    else:
+        return String("getaddrinfo unsupported")
+
+
+@inline(.always)
+def set_ipv6_only(fd: c_int, enabled: Bool = True) -> c_int:
+    """Sets `IPV6_V6ONLY` on an `AF_INET6` socket."""
+    var val: c_int = 1 if enabled else 0
+    return setsockopt(
+        fd,
+        IPPROTO_IPV6,
+        IPV6_V6ONLY,
+        Pointer(to=val).unsafe_bitcast[NoneType](),
+        c_uint(size_of[c_int]()),
+    )
 
 
 @inline(.always)
@@ -659,6 +1018,64 @@ def set_nosigpipe(fd: c_int, enabled: Bool = True) -> c_int:
         return 0
 
 
+@inline(.always)
+def set_keepalive(fd: c_int, enabled: Bool = True) -> c_int:
+    """Sets `SO_KEEPALIVE` on a socket."""
+    var val: c_int = 1 if enabled else 0
+    return setsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_KEEPALIVE,
+        Pointer(to=val).unsafe_bitcast[NoneType](),
+        c_uint(size_of[c_int]()),
+    )
+
+
+@inline(.always)
+def set_keepalive_params(
+    fd: c_int,
+    idle_secs: Int = 0,
+    interval_secs: Int = 0,
+    count: Int = 0,
+) -> c_int:
+    """Configures TCP keepalive idle/interval/probe-count options (non-zero fields only).
+    """
+    if idle_secs > 0:
+        var v = c_int(idle_secs)
+        var rc = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPIDLE,
+            Pointer(to=v).unsafe_bitcast[NoneType](),
+            c_uint(size_of[c_int]()),
+        )
+        if rc != 0:
+            return rc
+    if interval_secs > 0:
+        var v = c_int(interval_secs)
+        var rc = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPINTVL,
+            Pointer(to=v).unsafe_bitcast[NoneType](),
+            c_uint(size_of[c_int]()),
+        )
+        if rc != 0:
+            return rc
+    if count > 0:
+        var v = c_int(count)
+        var rc = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPCNT,
+            Pointer(to=v).unsafe_bitcast[NoneType](),
+            c_uint(size_of[c_int]()),
+        )
+        if rc != 0:
+            return rc
+    return 0
+
+
 def verify_socket_abi():
     """Compile-time assertions for Darwin/Linux socket struct layouts and constants.
     """
@@ -686,6 +1103,13 @@ def verify_socket_abi():
     comptime assert size_of[sockaddr_in]() == 16
     comptime assert size_of[sockaddr_in6]() == 28
     comptime assert size_of[sockaddr_storage]() == 128
+    comptime assert size_of[sockaddr_un_macos]() == 106
+    comptime assert size_of[sockaddr_un_linux]() == 110
+    comptime assert align_of[sockaddr_un_linux]() == 2
+    comptime assert size_of[sockaddr_un]() <= size_of[sockaddr_storage]()
+    comptime assert size_of[addrinfo_macos]() == 48
+    comptime assert size_of[addrinfo_linux]() == 48
+    comptime assert align_of[addrinfo]() == 8
     comptime if CompilationTarget.is_macos():
         comptime assert size_of[msghdr]() == 48
         comptime assert SOL_SOCKET == 0xFFFF

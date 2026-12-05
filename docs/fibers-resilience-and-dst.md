@@ -111,29 +111,36 @@ def main() raises:
             def _accept_loop(
                 mut sio: FiberIo[], var tok: StopToken
             ) raises {var listener, mut echoed}:
-                var conn_grp = IoGroup.for_io(sio)
-                while True:
-                    var stream: TcpStream[FiberIo[].Fd]
-                    try:
-                        stream = listener[].accept_stoppable(sio, tok)
-                    except err:
-                        if err == IoError.STOPPED or err == IoError.CANCELED:
-                            break
-                        raise err
-
-                    def _handle_conn(
-                        mut cio: FiberIo[], var conn: TcpStream[FiberIo[].Fd]
-                    ) raises {mut echoed}:
-                        with conn^.closing(cio) as c:
-                            var rstream = c[].recv_stream()
-                            while case .some(var chunk) = rstream.next_scoped(
-                                cio
+                # Use structured `with sio.scope() as conn_grp:` — completed
+                # task slots are automatically reaped in O(1) as new connections
+                # arrive, keeping memory O(active connections), and all children
+                # are canceled + drained automatically on scope exit.
+                with sio.scope() as conn_grp:
+                    while True:
+                        var stream: TcpStream[FiberIo[].Fd]
+                        try:
+                            stream = listener[].accept_stoppable(sio, tok)
+                        except err:
+                            if (
+                                err == IoError.STOPPED
+                                or err == IoError.CANCELED
                             ):
-                                with chunk^ as data:
-                                    echoed += c[].send_all(cio, data)
+                                break
+                            raise err
 
-                    conn_grp.spawn(sio, stream^, _handle_conn)
-                conn_grp^.wait_all_raising(sio)
+                        def _handle_conn(
+                            mut cio: FiberIo[],
+                            var conn: TcpStream[FiberIo[].Fd],
+                        ) raises {mut echoed}:
+                            with conn^.closing(cio) as c:
+                                var rstream = c[].recv_stream()
+                                while case .some(var chunk) = rstream.next_scoped(
+                                    cio
+                                ):
+                                    with chunk^ as data:
+                                        echoed += c[].send_all(cio, data)
+
+                        conn_grp[].spawn(sio, stream^, _handle_conn)
 
             srv_grp.spawn(io, stop_src.token(), _accept_loop)
 

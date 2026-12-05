@@ -198,7 +198,7 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` detects heterogeneous core t
 | :--- | :--- | :---: | :---: |
 | **Option B (Opt-in submodules + `comptime if` DCE)** | `perno.pipeline`, `perno.introspect` (`Tracing`), `perno.simd`, `perno.resilience`, Layer-0 `\|`/`&`/`group` | `0 B` / `0 ns` | **Yes** — auto-included in `perno.mojoc`, zero core prelude bloat |
 | **Hybrid (Defaulted `Bool` param + `-D` default)** | `SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS]`, `StatsSlabAllocator` | `0` extra insns on `[False]` | **Yes** — `SlabAllocator[]` (`False`) & `StatsSlabAllocator` (`True`) coexist |
-| **Option A (Standalone package)** | `perno_gpu/` (Modular MAX GPU bridge & fused pipelines) | `0` `max` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_gpu.mojoc` |
+| **Option A (Standalone packages)** | `perno_gpu/` (Modular MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) & `perno_py/` (GIL-releasing Python extension + C-ABI shims) | `0` `max` / `std.python` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_gpu.mojoc` / `perno_py` |
 
 ### Licensing Boundary
 
@@ -218,10 +218,10 @@ pixi run build-gpu-package    # mojo precompile --Werror -I package perno_gpu/pe
 mojo run -I /path/to/package app.mojo
 mojo build -O3 -I /path/to/package app.mojo -o app
 
-# 3. Build a Conda package via rattler-build (`conda.recipe/recipe.yaml`)
-#    Installs ${{ PREFIX }}/lib/mojo/perno.mojoc, pins `pin_compatible('mojo-compiler')`,
-#    declares `license: Apache-2.0`, and smoke-tests `tests/test_mojoc_consumer.mojo`.
-rattler-build build --recipe conda.recipe/recipe.yaml
+# 3. Build Conda packages via rattler-build (`conda.recipe/recipe.yaml` &
+#    `perno_gpu/conda.recipe/recipe.yaml` — both pin `mojo-compiler` exact)
+pixi exec rattler-build build --recipe conda.recipe/recipe.yaml
+pixi exec rattler-build build --recipe perno_gpu/conda.recipe/recipe.yaml
 
 # 4. Run isolated user-perspective `.mojoc` consumer tests
 pixi run test-mojoc
@@ -253,16 +253,25 @@ flowchart LR
 
 ### Core `perno_gpu` Building Blocks
 
-- **4096 B DMA `MaxHostBuffer[dtype]` & `MaxPinnedIoBuffer` (`perno_gpu/max_bridge.mojo`)**:
-  - Allocates host-pinned memory aligned to `HOST_DMA_ALIGN = Alignment.of_bytes[4096]()` inside a refcounted `ArcPointer[_PinnedSlabBox]`, exposing `as_span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]` (`BL-06`).
+- **4096 B DMA `MaxHostBuffer[dtype]`, `MaxPinnedIoBuffer` & Linear `PinnedBufPool` (`perno_gpu/max_bridge.mojo`)**:
+  - `MaxHostBuffer[dtype]` allocates host-pinned memory aligned to `HOST_DMA_ALIGN = Alignment.of_bytes[4096]()` inside a refcounted `ArcPointer[_PinnedSlabBox]`, exposing `as_span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]` (`BL-06`).
   - `MaxPinnedIoBuffer.from_host_buffer(buf)` implements `PinnedMemProvider` and `perno.core.traits.IoBuffer` with `io_domain_kind() == IoBufferDomain.GPU_PINNED` (`3`) for zero-copy NIC ↔ GPU staging.
+  - **`PinnedBufPool` & linear `PinnedBufLease`** (`Gap 13.2`): Pre-allocates a fixed slab of 4096 B page-aligned host-pinned buffers with an O(1) LIFO free stack (`alloc_spy == 0` on acquire/recycle). `PinnedBufLease` is **`not Deinitable`** (linear) and conforms to `IoBuffer` (`io_domain_kind() == IoBufferDomain.GPU_PINNED`), so every NIC/GPU lease must be explicitly returned via `lease^.release()` or `pool.recycle(lease^)`.
 - **`DevicePassable` `GpuOpTable[dtype, MAX_OPS = 16]` & `FusedGpuStage` (`perno_gpu/pipeline.mojo`)**:
   - Encodes up to `MAX_OPS` consecutive elementwise operations inline (`GpuOpEntry[DType.float32] = 12 B`, `GpuOpTable[DType.float32, 16] = 196 B`, zero heap allocs) with identical host and GPU ABI layout (`DevicePassable`).
-  - Supports **14 `GpuOpKind` opcodes**: `NOP`, `SCALE`, `BIAS`, `LINEAR`, `CLAMP`, `RELU`, `LEAKY_RELU`, `ABS`, `NEG`, `SQUARE`, `MIN_SCALAR`, `MAX_SCALAR`, `SIGMOID`, and `SILU` — built via `gpu_scale`, `gpu_bias`, `gpu_linear`, `gpu_clamp`, `gpu_relu`, `gpu_leaky_relu`, `gpu_abs`, `gpu_neg`, `gpu_square`, `gpu_min_scalar`, `gpu_max_scalar`, `gpu_sigmoid`, `gpu_silu`, and `gpu_identity`.
-  - Composes via `|` (including at `comptime`), compacts algebraically via `.optimize()` / `fold_affine()` (stripping `NOP` and folding `SCALE|BIAS → LINEAR`, `SCALE|SCALE → SCALE`, `BIAS|BIAS → BIAS`, `LINEAR|BIAS → LINEAR`, `LINEAR|SCALE → LINEAR`), executes in a single `vectorize` SIMD pass over `MaxHostBuffer`s on host, and exposes `table.eval_element_at(src, dst, tid, n)` for 1D MAX GPU kernels.
-- **Non-Blocking `GpuCompletionBridge` & `MaxCompletionFlag` (`perno_gpu/domain.mojo`, `max_bridge.mojo`)**:
-  - `MaxCompletionFlag` mirrors `max.gpu.host.CompletionFlag` with `.acquire` `load()`, `.release` `signal(value)`, and `reset()`. `MaxGpuEventPoller` implements `EventQueryProvider` via `flag.load() >= target_value`.
-  - `GpuCompletionBridge[Q]` owns a spinlock-protected `OwnedPointer[_GpuBridgeState]` with a 0-lock idle fast path in `poll_pending_ptr`, pairing `as_tick_poll_hook()` (`CoreShard` Step C / I.3) with `notify_external(op)` (synchronous slot deactivation before `waker.wake_header(op)`) and atomic CAS arming (`INIT -> SUBMITTED`) + `_try_claim_gpu_completion` (`-> DONE`) to guarantee single completion across raced external/polled completions (`0/100,000` races at `-O3`) and clean `cancel_event(op)`.
+  - Uses native Mojo 1.3 **`__enum`** for `GpuOpKind` (14 opcodes: `NOP`, `SCALE`, `BIAS`, `LINEAR`, `CLAMP`, `RELU`, `LEAKY_RELU`, `ABS`, `NEG`, `SQUARE`, `MIN_SCALAR`, `MAX_SCALAR`, `SIGMOID`, `SILU`) and `GpuBackendKind` (`Gap 11.1`, zero `_subtree` hooks repo-wide).
+  - Composes via `|` (including at `comptime`), compacts algebraically via `.optimize()` / `fold_affine()`, executes in a single `vectorize` SIMD pass over `MaxHostBuffer`s on host, and exposes `table.eval_element_at(src, dst, tid, n)` for 1D MAX GPU kernels.
+- **MAX Direction-Accurate Primitives & Zero-Alloc `GpuCompletionBridge` (`perno_gpu/domain.mojo`, `max_bridge.mojo`)**:
+  - **Host → GPU signaling (`HostToGpuGate` / `DeviceGraphGate`, `Gap 13.1`)**: Models MAX `CompletionFlag`'s true Host → GPU direction (`signal_release()` / `is_released()` / `reset()`), gating pre-enqueued `DeviceGraph` launches without blocking the reactor.
+  - **GPU → Host completion (`MaxHalEventPoller`, `MaxCudaHostCallbackBridge`, `MaxGpuEventPoller`)**: `MaxHalEventPoller` polls cross-vendor HAL `Event[EVENT_FLAG_CPU_VISIBLE].is_ready()` non-blockingly and fits inside `PendingGpuSlot`'s **64-byte inline SBO buffer** (`0` heap allocations in `register_poll`, `alloc_spy == 0`). `MaxCudaHostCallbackBridge` bridges CUDA `enqueue_host_func` callbacks directly into `GpuCompletionBridge.notify_external` + `DoorbellHandle`.
+  - **Poll-interval clamping (`TickPollHook.pending_poll_interval_ns`)**: `GpuCompletionBridge.as_tick_poll_hook(pending_poll_interval_ns=DEFAULT_GPU_POLL_INTERVAL_NS)` wires a `TickPendingFn` predicate and 50 µs default clamp into `CoreShard` so parked shards never stall waiting on polled HAL events while idle shards (0 pending GPU ops) sleep indefinitely with zero wakeup overhead.
+  - **`GpuPipelineSender` (`ComposableSender`) & `await_gpu_pipeline`**: Conforms to `ComposableSender` (`| then(...)`, `| with_timeout(...)`, `| with_stop_token(...)`), passes `ShardWaker` + `DoorbellHandle` inside `GpuDispatchDesc`, and exposes the `await_gpu_pipeline(...)` `FiberIo` helper.
+- **Zero-TLS Cross-Fiber `DynamicBatcher[Req, Resp]` (`perno_gpu/batcher.mojo`, `Gap 13.2`)**:
+  - Coalesces concurrent fiber requests into GPU-sized batches bounded by `max_batch`, `token_budget`, and `max_wait_ns`, with pre-dispatch `StopToken` eviction so canceled callers never consume GPU slots.
+- **Standalone Python Interop (`perno_py/`, `Gap 13.5`)**:
+  - Isolated Option-A package (`perno_py/pixi.toml`, `perno_py/perno_py/bridge.mojo`) exposing `PernoRuntimeHandle` via `PythonModuleBuilder` + `std.python._cpython.GILReleased` alongside `@export` `abi("C")` `perno_rt_*` shims — keeping core `perno/` at strictly `0` `std.python` imports.
+- **Flagship AI Serving Showcase (`examples/ai_sse_gateway.mojo`)**:
+  - Demonstrates end-to-end HTTP request framing (`perno.simd.find_crlf_crlf`) → register-fused SIMD normalization → `DynamicBatcher` coalescing → `perno_gpu` fused pipeline over `PinnedBufPool` → streaming Server-Sent Events (`text/event-stream`).
 - **`GpuPipelineExecutor` Backends & Guarded `-D PERNO_GPU_ENABLE_MAX_DEVICE=1`**:
   - `GpuBackendKind.HOST_DMA_INLINE`: deterministic 1-pass SIMD over 4096 B `MaxHostBuffer` (`alloc_spy == 0`).
   - `GpuBackendKind.HOST_DMA_DEFERRED`: manual `GpuPendingDispatch.complete()` for deterministic tick-by-tick `SimProactor` DST.

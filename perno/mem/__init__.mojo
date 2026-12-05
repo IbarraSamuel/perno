@@ -9,7 +9,12 @@ from perno.mem.arena import (
     HugeArena,
     QuarantineEntry,
 )
-from perno.mem.clock import DEFAULT_CLOCK_SHIFT, CalibratedClock
+from perno.mem.clock import (
+    DEFAULT_CLOCK_SHIFT,
+    CalibratedClock,
+    SystemTime,
+    WallClock,
+)
 from perno.mem.slab import (
     DEFAULT_SLAB_STATS,
     ENABLE_SLAB_STATS,

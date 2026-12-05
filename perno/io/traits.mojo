@@ -8,7 +8,7 @@ Locked Decision 5 (LD-5):
 from std.atomic import Atomic
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import List
-from std.ffi import c_int, c_size_t, c_uint, external_call
+from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     Allocation,
     ImmOpaquePointer,
@@ -53,12 +53,22 @@ from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor
 from perno.sched.worker import CoreShard
-from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
+from perno.sys.linux_uring import (
+    IORING_CQE_BUFFER_SHIFT,
+    IORING_CQE_F_BUFFER,
+    IORING_CQE_F_MORE,
+    IORING_CQE_F_NOTIF,
+)
 from perno.sys.posix import errno_val
 from perno.sys.socket import (
     AF_INET,
+    AF_INET6,
+    AF_UNIX,
     MSG_NOSIGNAL,
     SO_ERROR,
+    SOCK_CLOEXEC_LINUX,
+    SOCK_DGRAM,
+    SOCK_NONBLOCK_LINUX,
     SOCK_STREAM,
     SOL_SOCKET,
     accept,
@@ -67,26 +77,38 @@ from perno.sys.socket import (
     connect,
     f_fullfsync,
     fsync,
+    getpeername,
     getsockname,
     getsockopt,
+    iovec,
     listen as sys_listen,
     make_sockaddr_in_ipv4,
+    msghdr,
+    msghdr_linux,
+    msghdr_macos,
     open_file,
     pread,
     pwrite,
     recv,
+    recvmsg,
     send,
+    sendmsg,
+    set_ipv6_only,
     set_nonblocking,
     set_nosigpipe,
     set_reuseaddr,
     set_reuseport,
     set_tcp_nodelay,
+    shutdown as sys_shutdown,
     sockaddr_in,
     sockaddr_in_port,
     sockaddr_storage,
+    sockaddr_storage_family,
     socket as sys_socket,
 )
 
+
+comptime DEFAULT_SPAWN_STACK_BYTES: Int = 65536
 
 comptime IoSpawnEntryFn = def(
     MutOpaquePointer[MutUntrackedOrigin],
@@ -96,12 +118,12 @@ comptime IoSpawnEntryFn = def(
 
 @inline(.always)
 def _traits_int32_to_fd[Fd: TrivialRegisterPassable](fd: Int32) -> Fd:
-    comptime if Fd == Int32:
-        return rebind[Fd](fd)
-    elif Fd == UInt:
-        return rebind[Fd](UInt(Int(fd)))
-    else:
-        return rebind[Fd](fd)
+    return rebind[Fd](fd)
+
+
+@inline(.always)
+def _traits_fd_to_int32[Fd: TrivialRegisterPassable](fd: Fd) -> Int32:
+    return rebind[Int32](fd)
 
 
 def _posix_tcp_bind[
@@ -113,15 +135,24 @@ def _posix_tcp_bind[
     backlog: Int32,
 ) raises IoError -> Tuple[Fd, sockaddr_storage, UInt32]:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
+        var domain = sockaddr_storage_family(addr_storage)
+        var sock_type = SOCK_STREAM
+        comptime if CompilationTarget.is_linux():
+            sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
+        var raw_fd = sys_socket(domain, sock_type, 0)
         if raw_fd < 0:
             raise IoError.from_errno(errno_val())
-        _ = set_reuseaddr(raw_fd, True)
-        if reuse_port:
-            _ = set_reuseport(raw_fd, True)
-        _ = set_nonblocking(raw_fd)
-        _ = set_nosigpipe(raw_fd, True)
-        _ = set_tcp_nodelay(raw_fd, True)
+        if domain != AF_UNIX:
+            _ = set_reuseaddr(raw_fd, True)
+            if reuse_port:
+                _ = set_reuseport(raw_fd, True)
+            if domain == AF_INET6:
+                _ = set_ipv6_only(raw_fd, True)
+        comptime if CompilationTarget.is_macos():
+            _ = set_nonblocking(raw_fd)
+            _ = set_nosigpipe(raw_fd, True)
+        if domain != AF_UNIX:
+            _ = set_tcp_nodelay(raw_fd, True)
 
         var sa = addr_storage.copy()
         var rc_b = sys_bind(
@@ -168,12 +199,18 @@ def _posix_tcp_connect[
     addr_len: UInt32,
 ) raises IoError -> I.Fd:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
+        var domain = sockaddr_storage_family(addr_storage)
+        var sock_type = SOCK_STREAM
+        comptime if CompilationTarget.is_linux():
+            sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
+        var raw_fd = sys_socket(domain, sock_type, 0)
         if raw_fd < 0:
             raise IoError.from_errno(errno_val())
-        _ = set_nonblocking(raw_fd)
-        _ = set_nosigpipe(raw_fd, True)
-        _ = set_tcp_nodelay(raw_fd, True)
+        comptime if CompilationTarget.is_macos():
+            _ = set_nonblocking(raw_fd)
+            _ = set_nosigpipe(raw_fd, True)
+        if domain != AF_UNIX:
+            _ = set_tcp_nodelay(raw_fd, True)
 
         var typed_fd = _traits_int32_to_fd[I.Fd](Int32(raw_fd))
         var sa = addr_storage.copy()
@@ -205,6 +242,159 @@ def _posix_tcp_connect[
         return typed_fd
     else:
         raise IoError.NOT_SUPPORTED
+
+
+def _posix_udp_unbound[
+    Fd: TrivialRegisterPassable
+](domain: c_int = AF_INET) raises IoError -> Fd:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var sock_type = SOCK_DGRAM
+        comptime if CompilationTarget.is_linux():
+            sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
+        var raw_fd = sys_socket(domain, sock_type, 0)
+        if raw_fd < 0:
+            raise IoError.from_errno(errno_val())
+        comptime if CompilationTarget.is_macos():
+            _ = set_nonblocking(raw_fd)
+            _ = set_nosigpipe(raw_fd, True)
+        return _traits_int32_to_fd[Fd](Int32(raw_fd))
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _posix_udp_bind[
+    Fd: TrivialRegisterPassable
+](
+    addr_storage: sockaddr_storage,
+    addr_len: UInt32,
+    reuse_port: Bool = False,
+) raises IoError -> Tuple[Fd, sockaddr_storage, UInt32]:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var domain = sockaddr_storage_family(addr_storage)
+        var sock_type = SOCK_DGRAM
+        comptime if CompilationTarget.is_linux():
+            sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
+        var raw_fd = sys_socket(domain, sock_type, 0)
+        if raw_fd < 0:
+            raise IoError.from_errno(errno_val())
+        if domain != AF_UNIX:
+            _ = set_reuseaddr(raw_fd, True)
+            if reuse_port:
+                _ = set_reuseport(raw_fd, True)
+            if domain == AF_INET6:
+                _ = set_ipv6_only(raw_fd, True)
+        comptime if CompilationTarget.is_macos():
+            _ = set_nonblocking(raw_fd)
+            _ = set_nosigpipe(raw_fd, True)
+
+        var sa = addr_storage.copy()
+        var rc_b = sys_bind(
+            raw_fd,
+            Pointer(to=sa).unsafe_bitcast[NoneType](),
+            c_uint(addr_len),
+        )
+        _ = sa
+        if rc_b != 0:
+            var err = IoError.from_errno(errno_val())
+            _ = close(raw_fd)
+            raise err
+
+        var bound_sa = sockaddr_storage()
+        var bound_len = c_uint(size_of[sockaddr_storage]())
+        var g_rc = getsockname(
+            raw_fd,
+            Pointer(to=bound_sa).unsafe_bitcast[NoneType](),
+            Pointer(to=bound_len),
+        )
+        if g_rc != 0:
+            var err = IoError.from_errno(errno_val())
+            _ = close(raw_fd)
+            raise err
+        return (
+            _traits_int32_to_fd[Fd](Int32(raw_fd)),
+            bound_sa^,
+            UInt32(bound_len),
+        )
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _posix_shutdown[
+    Fd: TrivialRegisterPassable
+](fd: Fd, how: Int32) raises IoError:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var rc = sys_shutdown(c_int(_traits_fd_to_int32(fd)), c_int(how))
+        if rc != 0:
+            raise IoError.from_errno(errno_val())
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _posix_local_addr[
+    Fd: TrivialRegisterPassable
+](fd: Fd) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var sa = sockaddr_storage()
+        var sa_len = c_uint(size_of[sockaddr_storage]())
+        var rc = getsockname(
+            c_int(_traits_fd_to_int32(fd)),
+            Pointer(to=sa).unsafe_bitcast[NoneType](),
+            Pointer(to=sa_len),
+        )
+        if rc != 0:
+            raise IoError.from_errno(errno_val())
+        return (sa^, UInt32(sa_len))
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _posix_peer_addr[
+    Fd: TrivialRegisterPassable
+](fd: Fd) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var sa = sockaddr_storage()
+        var sa_len = c_uint(size_of[sockaddr_storage]())
+        var rc = getpeername(
+            c_int(_traits_fd_to_int32(fd)),
+            Pointer(to=sa).unsafe_bitcast[NoneType](),
+            Pointer(to=sa_len),
+        )
+        if rc != 0:
+            raise IoError.from_errno(errno_val())
+        return (sa^, UInt32(sa_len))
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def take_proactor_lease_or_raise[
+    P: Proactor
+](
+    proactor: MutPointer[P, MutUntrackedOrigin],
+    bgid: UInt16,
+    res: Int32,
+    flags: UInt32,
+) raises IoError -> BufLease:
+    """Materializes a `BufLease` from any concrete `Proactor` CQE result & flags.
+    """
+    comptime match P:
+        case == KqueueProactor:
+            return proactor.unsafe_bitcast[
+                KqueueProactor
+            ]()[].take_lease_or_raise(bgid, res, flags)
+        case == SimProactor:
+            return proactor.unsafe_bitcast[SimProactor]()[].take_lease_or_raise(
+                bgid, res, flags
+            )
+        case == IoUringProactor:
+            return proactor.unsafe_bitcast[
+                IoUringProactor
+            ]()[].take_lease_or_raise(bgid, res, flags)
+        case == EpollProactor:
+            return proactor.unsafe_bitcast[
+                EpollProactor
+            ]()[].take_lease_or_raise(bgid, res, flags)
+        case _:
+            raise IoError.NOT_SUPPORTED
 
 
 def _posix_file_open[
@@ -576,6 +766,1358 @@ struct _IoAcceptSender[P: Proactor](Sender, StopAwareSender):
         op = Self.OpState[R](self.proactor, self.listen_fd, receiver^)
 
 
+struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation cancel/stop-aware `send` with `TimingWheel` deadline."""
+
+    var io_header: IntrusiveOpHeader
+    var timer_box: _IoTimeoutTimerBox
+    var timer_node: TimerNode
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+    var timeout_ns: UInt64
+    var io_done: Bool
+    var timer_done: Bool
+    var timed_out: Bool
+    var stopped: Bool
+    var io_res: Int32
+    var recv: MaybeUninit[Self.R]
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        timeout_ns: UInt64,
+        var recv: Self.R,
+    ):
+        self.io_header = IntrusiveOpHeader(OpKind.SEND, Self._on_io)
+        self.timer_box = _IoTimeoutTimerBox()
+        self.timer_node = TimerNode()
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.timeout_ns = timeout_ns
+        self.io_done = False
+        self.timer_done = False
+        self.timed_out = False
+        self.stopped = False
+        self.io_res = 0
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        if not sp[].io_done:
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if (
+                hdr_ptr[].state != OpStateCode.DONE
+                and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
+            ):
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_io(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        if (flags & IORING_CQE_F_NOTIF) != 0:
+            if sp[].io_header.state != OpStateCode.WAIT_NOTIF:
+                sp[].io_header.res = res
+            sp[].io_header.flags = flags
+            sp[].io_header.state = OpStateCode.DONE
+        else:
+            sp[].io_header.res = res
+            sp[].io_header.flags = flags
+            if (
+                sp[].io_header.op_kind == OpKind.SEND_ZC
+                and (flags & IORING_CQE_F_MORE) != 0
+            ):
+                sp[].io_header.state = OpStateCode.WAIT_NOTIF
+                return
+            sp[].io_header.state = OpStateCode.DONE
+        sp[].io_res = sp[].io_header.res
+        sp[].io_done = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_timeout(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        sp[].timer_done = True
+        if not sp[].io_done:
+            sp[].timed_out = True
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if (
+                hdr_ptr[].state != OpStateCode.DONE
+                and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
+            ):
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    def _try_complete(mut self, mut worker: WorkerHandle):
+        if not self.io_done or not self.timer_done or not self.has_recv:
+            return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        self.has_recv = False
+        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+        if self.stopped and self.io_res == IoError.CANCELED.code:
+            r^.set_stopped(worker)
+        elif self.timed_out and self.io_res == IoError.CANCELED.code:
+            r^.set_error(worker, IoError.TIMED_OUT)
+        elif self.io_res < 0:
+            r^.set_error(worker, IoError(self.io_res))
+        else:
+            r^.set_value(worker, Int(self.io_res))
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.io_header.state = OpStateCode.DONE
+                        self.io_done = True
+                        self.timer_done = True
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
+        self.timer_box.on_fire = Self._on_timeout
+        var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        tnode[].header = Optional(thdr)
+        worker.schedule_timer(tnode, self.timeout_ns)
+
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.io_header.state = OpStateCode.SUBMITTED
+        self.proactor[].submit_send(
+            hdr_ptr, self.fd, self.buf, self.length, worker
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                not self.io_done
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoSendTimeoutSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoSendTimeoutOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+    var timeout_ns: UInt64
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        timeout_ns: UInt64,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.timeout_ns = timeout_ns
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor,
+            self.fd,
+            self.buf,
+            self.length,
+            self.timeout_ns,
+            receiver^,
+        )
+
+
+struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware `recv_buffered` producing a linear `BufLease`.
+    """
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var bgid: UInt16
+    var has_recv: Bool
+    var stopped: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        bgid: UInt16,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.RECV_BUFFERED, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.bgid = bgid
+        self.has_recv = True
+        self.stopped = False
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            sp[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.proactor[].submit_recv_buffered(
+            hdr_ptr, self.fd, self.bgid, worker
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        sp[].header.res = res
+        sp[].header.flags = flags
+        sp[].header.state = OpStateCode.DONE
+        if not sp[].has_recv:
+            if res > 0 and (flags & IORING_CQE_F_BUFFER) != 0:
+                var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
+                sp[].proactor[].recycle_buf(sp[].bgid, bid, flags)
+            return
+        sp[].has_recv = False
+        var r = sp[].recv.unsafe_ptr().unsafe_take_pointee()
+        if sp[].stopped and res == IoError.CANCELED.code:
+            r^.set_stopped(worker)
+        elif res < 0:
+            r^.set_error(worker, IoError(res))
+        elif res == 0:
+            r^.set_error(worker, IoError.EOF)
+        else:
+            try:
+                var lease = take_proactor_lease_or_raise(
+                    sp[].proactor, sp[].bgid, res, flags
+                )
+                r^.set_value(worker, lease^)
+            except err:
+                r^.set_error(worker, err)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoRecvBufferedSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = BufLease
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoRecvBufferedOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var bgid: UInt16
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        bgid: UInt16 = 0,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.bgid = bgid
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self.proactor, self.fd, self.bgid, receiver^)
+
+
+struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
+    not Movable, OperationState
+):
+    """Zero-allocation cancel/stop-aware `recv_buffered` with `TimingWheel` deadline.
+    """
+
+    var io_header: IntrusiveOpHeader
+    var timer_box: _IoTimeoutTimerBox
+    var timer_node: TimerNode
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var bgid: UInt16
+    var timeout_ns: UInt64
+    var io_done: Bool
+    var timer_done: Bool
+    var timed_out: Bool
+    var stopped: Bool
+    var io_res: Int32
+    var io_flags: UInt32
+    var recv: MaybeUninit[Self.R]
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        bgid: UInt16,
+        timeout_ns: UInt64,
+        var recv: Self.R,
+    ):
+        self.io_header = IntrusiveOpHeader(OpKind.RECV_BUFFERED, Self._on_io)
+        self.timer_box = _IoTimeoutTimerBox()
+        self.timer_node = TimerNode()
+        self.proactor = proactor
+        self.fd = fd
+        self.bgid = bgid
+        self.timeout_ns = timeout_ns
+        self.io_done = False
+        self.timer_done = False
+        self.timed_out = False
+        self.stopped = False
+        self.io_res = 0
+        self.io_flags = 0
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        if not sp[].io_done:
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_io(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        sp[].io_header.res = res
+        sp[].io_header.flags = flags
+        sp[].io_header.state = OpStateCode.DONE
+        sp[].io_res = res
+        sp[].io_flags = flags
+        sp[].io_done = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_timeout(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        sp[].timer_done = True
+        if not sp[].io_done:
+            sp[].timed_out = True
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    def _try_complete(mut self, mut worker: WorkerHandle):
+        if not self.io_done or not self.timer_done:
+            return
+        if not self.has_recv:
+            if self.io_res > 0 and (self.io_flags & IORING_CQE_F_BUFFER) != 0:
+                var bid = UInt16(
+                    (self.io_flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF
+                )
+                self.proactor[].recycle_buf(self.bgid, bid, self.io_flags)
+            return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        self.has_recv = False
+        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+        if self.stopped and self.io_res == IoError.CANCELED.code:
+            r^.set_stopped(worker)
+        elif self.timed_out and self.io_res == IoError.CANCELED.code:
+            r^.set_error(worker, IoError.TIMED_OUT)
+        elif self.io_res < 0:
+            r^.set_error(worker, IoError(self.io_res))
+        elif self.io_res == 0:
+            r^.set_error(worker, IoError.EOF)
+        else:
+            try:
+                var lease = take_proactor_lease_or_raise(
+                    self.proactor, self.bgid, self.io_res, self.io_flags
+                )
+                r^.set_value(worker, lease^)
+            except err:
+                r^.set_error(worker, err)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.io_header.state = OpStateCode.DONE
+                        self.io_done = True
+                        self.timer_done = True
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
+        self.timer_box.on_fire = Self._on_timeout
+        var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        tnode[].header = Optional(thdr)
+        worker.schedule_timer(tnode, self.timeout_ns)
+
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.io_header.state = OpStateCode.SUBMITTED
+        self.proactor[].submit_recv_buffered(
+            hdr_ptr, self.fd, self.bgid, worker
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                not self.io_done
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoRecvBufferedTimeoutSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = BufLease
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoRecvBufferedTimeoutOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var bgid: UInt16
+    var timeout_ns: UInt64
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        bgid: UInt16,
+        timeout_ns: UInt64,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.bgid = bgid
+        self.timeout_ns = timeout_ns
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor,
+            self.fd,
+            self.bgid,
+            self.timeout_ns,
+            receiver^,
+        )
+
+
+@inline(.always)
+def _traits_pipe_read(fd: c_int, buf: MutOpaquePointer[_], length: Int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["read", c_ssize_t](fd, buf, c_size_t(length)))
+    else:
+        return -1
+
+
+@inline(.always)
+def _traits_pipe_write(fd: c_int, buf: ImmOpaquePointer[_], length: Int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["write", c_ssize_t](fd, buf, c_size_t(length)))
+    else:
+        return -1
+
+
+struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware `recvmsg` datagram operation."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var has_recv: Bool
+    var stopped: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.RECV_FROM, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+        self.has_recv = True
+        self.stopped = False
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            sp[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.proactor[].submit_recv_from(hdr_ptr, self.fd, self.msg, worker)
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        sp[].header.res = res
+        sp[].header.flags = flags
+        sp[].header.state = OpStateCode.DONE
+        if sp[].has_recv:
+            sp[].has_recv = False
+            var r = sp[].recv.unsafe_ptr().unsafe_take_pointee()
+            if sp[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoRecvFromSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoRecvFromOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self.proactor, self.fd, self.msg, receiver^)
+
+
+struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
+    not Movable, OperationState
+):
+    """Zero-allocation cancel/stop-aware `recvmsg` with `TimingWheel` deadline.
+    """
+
+    var io_header: IntrusiveOpHeader
+    var timer_box: _IoTimeoutTimerBox
+    var timer_node: TimerNode
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var timeout_ns: UInt64
+    var io_done: Bool
+    var timer_done: Bool
+    var timed_out: Bool
+    var stopped: Bool
+    var io_res: Int32
+    var recv: MaybeUninit[Self.R]
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        timeout_ns: UInt64,
+        var recv: Self.R,
+    ):
+        self.io_header = IntrusiveOpHeader(OpKind.RECV_FROM, Self._on_io)
+        self.timer_box = _IoTimeoutTimerBox()
+        self.timer_node = TimerNode()
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+        self.timeout_ns = timeout_ns
+        self.io_done = False
+        self.timer_done = False
+        self.timed_out = False
+        self.stopped = False
+        self.io_res = 0
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        if not sp[].io_done:
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_io(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        sp[].io_header.res = res
+        sp[].io_header.flags = flags
+        sp[].io_header.state = OpStateCode.DONE
+        sp[].io_res = res
+        sp[].io_done = True
+        if not sp[].timer_done:
+            sp[].timer_done = True
+            worker.cancel_timer(
+                Pointer(to=sp[].timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        sp[]._try_complete(worker)
+
+    @staticmethod
+    def _on_timeout(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        sp[].timer_done = True
+        if not sp[].io_done:
+            sp[].timed_out = True
+            var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+            if hdr_ptr[].state != OpStateCode.DONE:
+                hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+                sp[].proactor[].submit_cancel(hdr_ptr)
+        sp[]._try_complete(worker)
+
+    def _try_complete(mut self, mut worker: WorkerHandle):
+        if not self.io_done or not self.timer_done or not self.has_recv:
+            return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        self.has_recv = False
+        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+        if self.stopped and self.io_res == IoError.CANCELED.code:
+            r^.set_stopped(worker)
+        elif self.timed_out and self.io_res == IoError.CANCELED.code:
+            r^.set_error(worker, IoError.TIMED_OUT)
+        elif self.io_res < 0:
+            r^.set_error(worker, IoError(self.io_res))
+        else:
+            r^.set_value(worker, Int(self.io_res))
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.io_header.state = OpStateCode.DONE
+                        self.io_done = True
+                        self.timer_done = True
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
+        self.timer_box.on_fire = Self._on_timeout
+        var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        tnode[].header = Optional(thdr)
+        worker.schedule_timer(tnode, self.timeout_ns)
+
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.io_header.state = OpStateCode.SUBMITTED
+        self.proactor[].submit_recv_from(hdr_ptr, self.fd, self.msg, worker)
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                not self.io_done
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoRecvFromTimeoutSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoRecvFromTimeoutOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var timeout_ns: UInt64
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        timeout_ns: UInt64,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+        self.timeout_ns = timeout_ns
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor, self.fd, self.msg, self.timeout_ns, receiver^
+        )
+
+
+struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware `sendmsg` datagram operation."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var has_recv: Bool
+    var stopped: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.SEND_TO, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+        self.has_recv = True
+        self.stopped = False
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            sp[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.proactor[].submit_send_to(hdr_ptr, self.fd, self.msg, worker)
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        sp[].header.res = res
+        sp[].header.flags = flags
+        sp[].header.state = OpStateCode.DONE
+        if sp[].has_recv:
+            sp[].has_recv = False
+            var r = sp[].recv.unsafe_ptr().unsafe_take_pointee()
+            if sp[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoSendToSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoSendToOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.msg = msg
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self.proactor, self.fd, self.msg, receiver^)
+
+
+struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware async pipe `read` operation."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var length: Int
+    var has_recv: Bool
+    var stopped: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.RECV, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.has_recv = True
+        self.stopped = False
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            sp[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.proactor[].submit_pipe_read(
+            hdr_ptr, self.fd, self.buf, self.length, worker
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        sp[].header.res = res
+        sp[].header.flags = flags
+        sp[].header.state = OpStateCode.DONE
+        if sp[].has_recv:
+            sp[].has_recv = False
+            var r = sp[].recv.unsafe_ptr().unsafe_take_pointee()
+            if sp[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoPipeReadSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoPipeReadOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var length: Int
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor, self.fd, self.buf, self.length, receiver^
+        )
+
+
+struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware async pipe `write` operation."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+    var has_recv: Bool
+    var stopped: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.has_recv = True
+        self.stopped = False
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        sp[].stopped = True
+        var hdr_ptr = sp.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            sp[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.proactor[].submit_pipe_write(
+            hdr_ptr, self.fd, self.buf, self.length, worker
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        sp[].header.res = res
+        sp[].header.flags = flags
+        sp[].header.state = OpStateCode.DONE
+        if sp[].has_recv:
+            sp[].has_recv = False
+            var r = sp[].recv.unsafe_ptr().unsafe_take_pointee()
+            if sp[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoPipeWriteSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoPipeWriteOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Self.P.Fd
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Self.P.Fd,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor, self.fd, self.buf, self.length, receiver^
+        )
+
+
 # ===-----------------------------------------------------------------------===#
 # Monomorphized `trait Io`
 # ===-----------------------------------------------------------------------===#
@@ -623,6 +2165,17 @@ trait Io(BufferRecycler):
         done_node: MutPointer[WaitNode, MutUntrackedOrigin],
     ) raises IoError:
         ...
+
+    def io_spawn_raw_with_stack(
+        mut self,
+        entry: IoSpawnEntryFn,
+        arg: MutOpaquePointer[MutUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        usable_stack_bytes: Int,
+    ) raises IoError:
+        """Spawns a task with a requested usable stack size (defaults to `io_spawn_raw`).
+        """
+        self.io_spawn_raw(entry, arg, done_node)
 
     def io_await_wait_node(
         mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
@@ -748,6 +2301,302 @@ trait Io(BufferRecycler):
         mut self, listen_fd: Self.Fd, stop_token: StopToken
     ) raises IoError -> Self.Fd:
         raise IoError.NOT_SUPPORTED
+
+    def io_send_timeout(
+        mut self,
+        fd: Self.Fd,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        timeout_ns: UInt64,
+    ) raises IoError -> Int:
+        raise IoError.NOT_SUPPORTED
+
+    def io_recv_buffered_timeout(
+        mut self, fd: Self.Fd, bgid: UInt16, timeout_ns: UInt64
+    ) raises IoError -> BufLease:
+        raise IoError.NOT_SUPPORTED
+
+    def io_recv_buffered_stoppable(
+        mut self, fd: Self.Fd, bgid: UInt16, stop_token: StopToken
+    ) raises IoError -> BufLease:
+        raise IoError.NOT_SUPPORTED
+
+    def io_recv_buffered_timeout_stoppable(
+        mut self,
+        fd: Self.Fd,
+        bgid: UInt16,
+        timeout_ns: UInt64,
+        stop_token: StopToken,
+    ) raises IoError -> BufLease:
+        raise IoError.NOT_SUPPORTED
+
+    @inline(.always)
+    def io_shutdown(mut self, fd: Self.Fd, how: Int32) raises IoError:
+        _posix_shutdown(fd, how)
+
+    @inline(.always)
+    def io_local_addr(
+        mut self, fd: Self.Fd
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        return _posix_local_addr(fd)
+
+    @inline(.always)
+    def io_peer_addr(
+        mut self, fd: Self.Fd
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        return _posix_peer_addr(fd)
+
+    @inline(.always)
+    def io_udp_unbound(mut self) raises IoError -> Self.Fd:
+        return _posix_udp_unbound[Self.Fd]()
+
+    @inline(.always)
+    def io_udp_bind(
+        mut self,
+        addr_storage: sockaddr_storage,
+        addr_len: UInt32,
+        reuse_port: Bool = False,
+    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
+        return _posix_udp_bind[Self.Fd](addr_storage, addr_len, reuse_port)
+
+    def io_recv_from(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ) raises IoError -> Int:
+        """Async `recvmsg` datagram receive (default: nonblocking POSIX fallback).
+        """
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var spins = 0
+            while True:
+                var n = recvmsg(sys_fd, msg, 0)
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        if spins < 4:
+                            self.io_yield()
+                        else:
+                            self.io_sleep_ns(UInt64(50_000))
+                        spins += 1
+                    else:
+                        _wait_fd_poll(sys_fd, _POLLIN)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_send_to(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ) raises IoError -> Int:
+        """Async `sendmsg` datagram send (default: nonblocking POSIX fallback).
+        """
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var spins = 0
+            while True:
+                var n = sendmsg(sys_fd, msg, _EAGER_SEND_FLAGS)
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        if spins < 4:
+                            self.io_yield()
+                        else:
+                            self.io_sleep_ns(UInt64(50_000))
+                        spins += 1
+                    else:
+                        _wait_fd_poll(sys_fd, _POLLOUT)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_recv_from_timeout(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        timeout_ns: UInt64,
+    ) raises IoError -> Int:
+        """Async `recvmsg` with deadline (default: cooperative deadline fallback).
+        """
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var start_ns = self.worker().now_ns()
+            var end_ns = start_ns + timeout_ns
+            var elapsed_ns: UInt64 = 0
+            while True:
+                var n = recvmsg(sys_fd, msg, 0)
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        var now = self.worker().now_ns()
+                        if now >= end_ns or elapsed_ns >= timeout_ns:
+                            raise IoError.TIMED_OUT
+                        var rem = end_ns - now
+                        var step = rem if rem < UInt64(250_000) else UInt64(
+                            250_000
+                        )
+                        self.io_sleep_ns(step)
+                        elapsed_ns += step
+                    else:
+                        var ms = Int(timeout_ns // UInt64(1_000_000))
+                        if timeout_ns > 0 and ms == 0:
+                            ms = 1
+                        if not _wait_fd_poll_timeout(
+                            sys_fd, _POLLIN, c_int(ms)
+                        ):
+                            raise IoError.TIMED_OUT
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_recv_from_stoppable(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        """Async `recvmsg` cancellable via `StopToken`."""
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var spins = 0
+            while True:
+                if stop_token.stop_requested():
+                    raise IoError.STOPPED
+                var n = recvmsg(sys_fd, msg, 0)
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        if spins < 4:
+                            self.io_yield()
+                        else:
+                            self.io_sleep_ns(UInt64(50_000))
+                        spins += 1
+                    else:
+                        _ = _wait_fd_poll_timeout(sys_fd, _POLLIN, c_int(10))
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_pipe_read(
+        mut self,
+        fd: Self.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) raises IoError -> Int:
+        """Async non-blocking POSIX pipe `read`."""
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var spins = 0
+            while True:
+                var n = _traits_pipe_read(
+                    sys_fd, buf.unsafe_bitcast[NoneType](), length
+                )
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        if spins < 4:
+                            self.io_yield()
+                        else:
+                            self.io_sleep_ns(UInt64(50_000))
+                        spins += 1
+                    else:
+                        _wait_fd_poll(sys_fd, _POLLIN)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_pipe_write(
+        mut self,
+        fd: Self.Fd,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+    ) raises IoError -> Int:
+        """Async non-blocking POSIX pipe `write`."""
+        if self.io_is_simulated():
+            raise IoError.NOT_SUPPORTED
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var spins = 0
+            while True:
+                var n = _traits_pipe_write(
+                    sys_fd, raw_buf.unsafe_bitcast[NoneType](), length
+                )
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    if self.supports_concurrency():
+                        if spins < 4:
+                            self.io_yield()
+                        else:
+                            self.io_sleep_ns(UInt64(50_000))
+                        spins += 1
+                    else:
+                        _wait_fd_poll(sys_fd, _POLLOUT)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    @inline(.always)
+    def io_is_simulated(self) -> Bool:
+        return False
+
+    @inline(.always)
+    def scope[
+        io_origin: MutOrigin, //
+    ](
+        ref[io_origin] self,
+        max_concurrency: Int = 0,
+        fail_fast: Bool = True,
+        out scoped: ScopedIoGroup[io_origin=io_origin, I=Self],
+    ):
+        """Creates a linear structured-concurrency nursery (`with io.scope() as grp:`).
+        """
+        scoped = ScopedIoGroup[io_origin=io_origin, I=Self](
+            self, max_concurrency, fail_fast
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -950,6 +2799,31 @@ def _wait_fd_poll(fd: c_int, events: Int16) raises IoError:
         raise IoError.NOT_SUPPORTED
 
 
+def _wait_fd_poll_timeout(
+    fd: c_int, events: Int16, timeout_ms: c_int
+) raises IoError -> Bool:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var pfd = _PollFd(fd, events, Int16(0))
+        while True:
+            var ptr = Pointer(to=pfd).unsafe_bitcast[NoneType]()
+            var rc: c_int
+            comptime if CompilationTarget.is_macos():
+                rc = external_call["poll", c_int](ptr, c_uint(1), timeout_ms)
+            else:
+                rc = external_call["poll", c_int](ptr, c_size_t(1), timeout_ms)
+            _ = pfd
+            if rc > 0:
+                return True
+            if rc == 0:
+                return False
+            var err = IoError.from_errno(errno_val())
+            if err == IoError.INTR:
+                continue
+            raise err
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
 struct EagerIo(Io, not Movable):
     """Synchronous `Io` backend; raises `IoError.CONCURRENCY_UNAVAILABLE` on `concurrent`.
     """
@@ -994,6 +2868,12 @@ struct EagerIo(Io, not Movable):
 
     def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
         comptime if conforms_to(S, StopAwareSender):
+            var s_box = MaybeUninit[S](sender^)
+            comptime if conforms_to(S, Deinitable):
+                s_box.unsafe_ptr().unsafe_bitcast[
+                    downcast[S, Deinitable]
+                ]().unsafe_deinit_pointee()
+            forget_deinit(s_box^)
             raise IoError.CONCURRENCY_UNAVAILABLE
         self._ensure_pinned()
         var stop_src = StopSource()
@@ -1271,37 +3151,6 @@ struct EagerIo(Io, not Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-def take_proactor_lease_or_raise[
-    P: Proactor
-](
-    proactor: MutPointer[P, MutUntrackedOrigin],
-    bgid: UInt16,
-    res: Int32,
-    flags: UInt32,
-) raises IoError -> BufLease:
-    """Materializes a `BufLease` from any concrete `Proactor` CQE result & flags.
-    """
-    comptime match P:
-        case == KqueueProactor:
-            return proactor.unsafe_bitcast[
-                KqueueProactor
-            ]()[].take_lease_or_raise(bgid, res, flags)
-        case == SimProactor:
-            return proactor.unsafe_bitcast[SimProactor]()[].take_lease_or_raise(
-                bgid, res, flags
-            )
-        case == IoUringProactor:
-            return proactor.unsafe_bitcast[
-                IoUringProactor
-            ]()[].take_lease_or_raise(bgid, res, flags)
-        case == EpollProactor:
-            return proactor.unsafe_bitcast[
-                EpollProactor
-            ]()[].take_lease_or_raise(bgid, res, flags)
-        case _:
-            raise IoError.NOT_SUPPORTED
-
-
 def _proactor_io_complete_cb(
     hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     mut worker: WorkerHandle,
@@ -1482,13 +3331,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     )
                 return
 
-        var harvested = self._proactor[].harvest_completions(64, self._wh)
-        if self._proactor[].should_flush_sq():
-            _ = self._proactor[].flush_sq()
-        if allow_wait and harvested == 0 and self._pending_tasks.is_empty():
+        if allow_wait and self._pending_tasks.is_empty():
+            # Let `poll_and_wait` drain ready completions first and fuse any
+            # pending SQEs + wait into a single syscall (10.4).
             _ = self._proactor[].poll_and_wait(
                 Optional[UInt64](UInt64(1_000_000)), self._wh
             )
+            return
+
+        _ = self._proactor[].harvest_completions(64, self._wh)
+        if self._proactor[].should_flush_sq():
+            _ = self._proactor[].flush_sq()
 
     def _pump_until_done(
         mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
@@ -1591,12 +3444,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         _ = wn
         if res < 0:
             raise IoError(res)
-        comptime if Self.Fd == Int32:
-            return rebind[Self.Fd](res)
-        elif Self.Fd == UInt:
-            return rebind[Self.Fd](UInt(Int(res)))
-        else:
-            return rebind[Self.Fd](res)
+        return rebind[Self.Fd](res)
 
     def io_connect(
         mut self,
@@ -1738,6 +3586,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         self._proactor[].recycle_buf(bgid, bid, flags)
 
+    @inline(.always)
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        return self._proactor[].retain_buf(bgid, bid, flags)
+
     def io_file_read(
         mut self,
         fd: Self.Fd,
@@ -1878,6 +3730,8 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         backlog: Int32 = 128,
     ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
+            if sockaddr_storage_family(addr_storage) != AF_INET:
+                raise IoError.NOT_SUPPORTED
             var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
             var req_port = sockaddr_in_port(sa_ptr[])
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
@@ -1905,6 +3759,8 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         addr_len: UInt32,
     ) raises IoError -> Self.Fd:
         comptime if Self.P == SimProactor:
+            if sockaddr_storage_family(addr_storage) != AF_INET:
+                raise IoError.NOT_SUPPORTED
             var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
             var target_port = sockaddr_in_port(sa_ptr[])
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
@@ -1920,7 +3776,76 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             _ = addr_copy
             return rebind[Self.Fd](vfd)
         else:
-            return _posix_tcp_connect(self, addr_storage, addr_len)
+            comptime if (
+                Self.P == KqueueProactor or Self.P == EpollProactor
+            ) and (
+                CompilationTarget.is_macos() or CompilationTarget.is_linux()
+            ):
+                # Avoid duplicate socket-setup syscalls between `_posix_tcp_connect`
+                # and `ReadinessAdapter.submit_connect` by pre-registering the FdSlot.
+                var domain = sockaddr_storage_family(addr_storage)
+                var sock_type = SOCK_STREAM
+                comptime if CompilationTarget.is_linux():
+                    sock_type |= SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX
+                var raw_fd = sys_socket(domain, sock_type, 0)
+                if raw_fd < 0:
+                    raise IoError.from_errno(errno_val())
+                comptime if CompilationTarget.is_macos():
+                    _ = set_nonblocking(raw_fd)
+                    _ = set_nosigpipe(raw_fd, True)
+                if domain != AF_UNIX:
+                    _ = set_tcp_nodelay(raw_fd, True)
+                comptime if Self.P == KqueueProactor:
+                    _ = self._proactor.unsafe_bitcast[
+                        KqueueProactor
+                    ]()[].adapter.fd_table.ensure_slot(
+                        Int32(raw_fd), is_listener=False
+                    )
+                else:
+                    _ = self._proactor.unsafe_bitcast[
+                        EpollProactor
+                    ]()[].adapter.fd_table.ensure_slot(
+                        Int32(raw_fd), is_listener=False
+                    )
+                var typed_fd = rebind[Self.Fd](Int32(raw_fd))
+                var sa = addr_storage.copy()
+                var addr_ptr = (
+                    Pointer(to=sa)
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                try:
+                    inlined_assembly[
+                        "",
+                        NoneType,
+                        constraints="r,~{memory}",
+                        has_side_effect=True,
+                    ](addr_ptr)
+                    self.io_connect(typed_fd, addr_ptr, addr_len)
+                    inlined_assembly[
+                        "",
+                        NoneType,
+                        constraints="r,~{memory}",
+                        has_side_effect=True,
+                    ](addr_ptr)
+                except err:
+                    inlined_assembly[
+                        "",
+                        NoneType,
+                        constraints="r,~{memory}",
+                        has_side_effect=True,
+                    ](addr_ptr)
+                    _ = sa
+                    try:
+                        self.io_close(typed_fd)
+                    except:
+                        _ = close(raw_fd)
+                    raise err
+                _ = sa
+                return typed_fd
+            else:
+                return _posix_tcp_connect(self, addr_storage, addr_len)
 
     @inline(.always)
     def io_file_open(
@@ -1964,10 +3889,444 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             )
         )
 
+    def io_send_timeout(
+        mut self,
+        fd: Self.Fd,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        timeout_ns: UInt64,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        return self.async_op(
+            _IoSendTimeoutSender[Self.P](
+                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                fd,
+                buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                length,
+                timeout_ns,
+            )
+        )
+
+    def io_recv_buffered_timeout(
+        mut self, fd: Self.Fd, bgid: UInt16, timeout_ns: UInt64
+    ) raises IoError -> BufLease:
+        self._ensure_pinned()
+        return self.async_op(
+            _IoRecvBufferedTimeoutSender[Self.P](
+                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                fd,
+                bgid,
+                timeout_ns,
+            )
+        )
+
+    def io_recv_buffered_stoppable(
+        mut self, fd: Self.Fd, bgid: UInt16, stop_token: StopToken
+    ) raises IoError -> BufLease:
+        self._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoRecvBufferedSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    fd,
+                    bgid,
+                ),
+                stop_token,
+            )
+        )
+
+    def io_recv_buffered_timeout_stoppable(
+        mut self,
+        fd: Self.Fd,
+        bgid: UInt16,
+        timeout_ns: UInt64,
+        stop_token: StopToken,
+    ) raises IoError -> BufLease:
+        self._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoRecvBufferedTimeoutSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    fd,
+                    bgid,
+                    timeout_ns,
+                ),
+                stop_token,
+            )
+        )
+
+    @inline(.always)
+    def io_shutdown(mut self, fd: Self.Fd, how: Int32) raises IoError:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            sim[].virtual_shutdown(rebind[Int32](fd), how)
+        else:
+            _posix_shutdown(fd, how)
+
+    @inline(.always)
+    def io_local_addr(
+        mut self, fd: Self.Fd
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var port = sim[].virtual_tcp_local_port(rebind[Int32](fd))
+            var out_storage = sockaddr_storage()
+            var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
+                sa^
+            )
+            return (out_storage^, UInt32(size_of[sockaddr_in]()))
+        else:
+            return _posix_local_addr(fd)
+
+    @inline(.always)
+    def io_peer_addr(
+        mut self, fd: Self.Fd
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var port = sim[].virtual_tcp_peer_port(rebind[Int32](fd))
+            var out_storage = sockaddr_storage()
+            var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
+                sa^
+            )
+            return (out_storage^, UInt32(size_of[sockaddr_in]()))
+        else:
+            return _posix_peer_addr(fd)
+
+    @inline(.always)
+    def io_udp_unbound(mut self) raises IoError -> Self.Fd:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            return rebind[Self.Fd](sim[].virtual_udp_unbound())
+        else:
+            return _posix_udp_unbound[Self.Fd]()
+
+    @inline(.always)
+    def io_udp_bind(
+        mut self,
+        addr_storage: sockaddr_storage,
+        addr_len: UInt32,
+        reuse_port: Bool = False,
+    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
+        comptime if Self.P == SimProactor:
+            if sockaddr_storage_family(addr_storage) != AF_INET:
+                raise IoError.NOT_SUPPORTED
+            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
+            var req_port = sockaddr_in_port(sa_ptr[])
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var vfd = sim[].virtual_udp_bind(req_port, reuse_port)
+            var bound_port = sim[].virtual_udp_local_port(vfd)
+            var out_storage = sockaddr_storage()
+            var bound_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), bound_port)
+            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
+                bound_sa^
+            )
+            return (
+                rebind[Self.Fd](vfd),
+                out_storage^,
+                UInt32(size_of[sockaddr_in]()),
+            )
+        else:
+            return _posix_udp_bind[Self.Fd](addr_storage, addr_len, reuse_port)
+
+    @inline(.always)
+    def io_is_simulated(self) -> Bool:
+        return Self.P == SimProactor
+
+    def io_recv_from(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.RECV_FROM, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](msg)
+        self._proactor[].submit_recv_from(hdr_ptr, fd, msg, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](msg)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
+    def io_send_to(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.SEND_TO, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](msg)
+        self._proactor[].submit_send_to(hdr_ptr, fd, msg, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
+    def io_recv_from_timeout(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        timeout_ns: UInt64,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        return self.async_op(
+            _IoRecvFromTimeoutSender[Self.P](
+                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                fd,
+                msg,
+                timeout_ns,
+            )
+        )
+
+    def io_recv_from_stoppable(
+        mut self,
+        fd: Self.Fd,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoRecvFromSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    fd,
+                    msg,
+                ),
+                stop_token,
+            )
+        )
+
+    def io_pipe_read(
+        mut self,
+        fd: Self.Fd,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.RECV, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](buf)
+        self._proactor[].submit_pipe_read(hdr_ptr, fd, buf, length, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](buf)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
+    def io_pipe_write(
+        mut self,
+        fd: Self.Fd,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.SEND, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](raw_buf)
+        self._proactor[].submit_pipe_write(
+            hdr_ptr, fd, raw_buf, length, self._wh
+        )
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
 
 # ===-----------------------------------------------------------------------===#
-# IoGroup[I: Io] (Structured Concurrent Task Group)
+# IoGroup[I: Io], TaskTracker & Linear ScopedIoGroup (Zero-Leak Reaping + Fail-Fast)
 # ===-----------------------------------------------------------------------===#
+
+
+struct _GroupControl(Deinitable, not Movable):
+    """Intrusive doubly-linked live-task tracker with O(1) completed-task reaping.
+    """
+
+    var head: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var tail: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var live_count: Int
+    var completed_count: Int
+    var max_concurrency: Int
+    var first_io_err: IoError
+    var first_generic_err: MaybeUninit[Error]
+    var has_generic_err: Bool
+    var fail_fast_stop: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+
+    def __init__(out self, max_concurrency: Int = 0):
+        self.head = None
+        self.tail = None
+        self.live_count = 0
+        self.completed_count = 0
+        self.max_concurrency = max_concurrency if max_concurrency > 0 else 0
+        self.first_io_err = IoError.OK
+        self.first_generic_err = MaybeUninit[Error]()
+        self.has_generic_err = False
+        self.fail_fast_stop = None
+
+    @inline(.always)
+    def push_back(
+        mut self, node: MutPointer[_GroupEntryBase, MutUntrackedOrigin]
+    ):
+        node[].prev = self.tail
+        node[].next = None
+        if case .some(t) = self.tail:
+            t[].next = Optional(node)
+        else:
+            self.head = Optional(node)
+        self.tail = Optional(node)
+        self.live_count += 1
+
+    @inline(.always)
+    def unlink(mut self, node: MutPointer[_GroupEntryBase, MutUntrackedOrigin]):
+        var prev_opt = node[].prev
+        var next_opt = node[].next
+        if case .some(p) = prev_opt:
+            p[].next = next_opt
+        else:
+            self.head = next_opt
+        if case .some(n) = next_opt:
+            n[].prev = prev_opt
+        else:
+            self.tail = prev_opt
+        node[].prev = None
+        node[].next = None
+        if self.live_count > 0:
+            self.live_count -= 1
+
+    @inline(.always)
+    def harvest_error(
+        mut self,
+        node: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        var failed = False
+        if node[].has_generic_err:
+            failed = True
+            if not self.has_generic_err and self.first_io_err == IoError.OK:
+                node[].has_generic_err = False
+                self.first_generic_err.unsafe_ptr().unsafe_write(
+                    node[].generic_err.unsafe_ptr().unsafe_take_pointee()
+                )
+                self.has_generic_err = True
+        elif node[].has_err:
+            failed = True
+            if self.first_io_err == IoError.OK and not self.has_generic_err:
+                self.first_io_err = IoError(node[].err_code)
+        if failed:
+            if case .some(ss_ptr) = self.fail_fast_stop:
+                _ = ss_ptr[].request_stop(worker)
+
+    @inline(.always)
+    def record_io_err(mut self, err: IoError, mut worker: WorkerHandle):
+        if err != IoError.OK:
+            if self.first_io_err == IoError.OK and not self.has_generic_err:
+                self.first_io_err = err
+            if case .some(ss_ptr) = self.fail_fast_stop:
+                _ = ss_ptr[].request_stop(worker)
+
+    @inline(.always)
+    def unlink_and_reap(
+        mut self,
+        node: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.unlink(node)
+        self.completed_count += 1
+        self.harvest_error(node, worker)
+
+    def clear_recorded_errors(mut self):
+        self.first_io_err = IoError.OK
+        if self.has_generic_err:
+            self.has_generic_err = False
+            self.first_generic_err.unsafe_ptr().unsafe_deinit_pointee()
+
+    def __deinit__(deinit self):
+        if self.has_generic_err:
+            self.first_generic_err.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.first_generic_err^)
+
+
+@inline(.always)
+def _clobber_ctrl(ref ctrl: _GroupControl):
+    """Zero-instruction compiler barrier preventing LLVM `noalias` store-forwarding
+    of `_GroupControl` fields across cooperative fiber switches where child fibers
+    mutate `_GroupControl` via their saved `ctrl` pointer."""
+    var p = (
+        Pointer(to=ctrl)
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
 
 
 def _group_done_resume_cb(
@@ -1975,6 +4334,15 @@ def _group_done_resume_cb(
     mut worker: WorkerHandle,
 ):
     var base_ptr = node_ptr.unsafe_bitcast[_GroupEntryBase]()
+    if case .some(ctrl_ptr) = base_ptr[].ctrl:
+        # Task completed while attached to a live IoGroup: unlink in O(1),
+        # capture first error (+ trigger fail-fast StopSource if set), and
+        # immediately free the task box so long-lived accept loops never leak.
+        ctrl_ptr[].unlink_and_reap(base_ptr, worker)
+        base_ptr[].ctrl = None
+        var free_fn = base_ptr[].free_fn
+        free_fn(base_ptr.unsafe_bitcast[NoneType]())
+        return
     if base_ptr[].ref_state.fetch_sub[ordering=.acquire_release](
         UInt8(1)
     ) == UInt8(1):
@@ -1985,6 +4353,9 @@ def _group_done_resume_cb(
 struct _GroupEntryBase(Deinitable, not Movable):
     var wait_node: WaitNode
     var ref_state: Atomic[UInt8]
+    var ctrl: Optional[MutPointer[_GroupControl, MutUntrackedOrigin]]
+    var prev: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var next: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
     var err_code: Int32
     var has_err: Bool
     var generic_err: MaybeUninit[Error]
@@ -1998,6 +4369,9 @@ struct _GroupEntryBase(Deinitable, not Movable):
         self.wait_node = WaitNode()
         self.wait_node.resume_fn = _group_done_resume_cb
         self.ref_state = Atomic[UInt8](UInt8(2))
+        self.ctrl = None
+        self.prev = None
+        self.next = None
         self.err_code = 0
         self.has_err = False
         self.generic_err = MaybeUninit[Error]()
@@ -2338,29 +4712,225 @@ def _group_task_entry_arg_e[
 struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
     """Structured concurrency task group monomorphized over `I: Io`.
 
-    Use `IoGroup.for_io(io)` to infer `I` automatically, and pass move-only
-    values (`TcpStream`, `OneshotSender`, `File`, loop indices, or
-    `addr.copy()`) directly via `group.spawn(io, arg^, handler)` so they live
-    inline inside the task box (0 extra heap allocations, 0 loop-capture aliasing).
+    Tracks live tasks in an intrusive O(1) doubly-linked list and **reaps
+    completed task boxes immediately on exit** so long-lived accept loops
+    retain O(concurrent live tasks) memory with zero unbounded growth.
+
+    Supports optional `max_concurrency` caps, fail-fast cancellation via
+    `set_fail_fast(stop_source)`, and per-task stack sizing via
+    `usable_stack_bytes` (defaulting to 64 KiB with zero overhead).
     """
 
-    var _tasks: List[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var _ctrl: _GroupControl
 
-    def __init__(out self):
-        self._tasks = List[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]()
+    def __init__(out self, max_concurrency: Int = 0):
+        self._ctrl = _GroupControl(max_concurrency)
 
     @staticmethod
     @inline(.always)
-    def for_io[T: Io](mut io: T) -> IoGroup[T]:
+    def for_io[
+        T: Io
+    ](mut io: T, max_concurrency: Int = 0, out group: IoGroup[T]):
         """Creates an `IoGroup[T]` inferring `T` directly from `io`."""
-        return IoGroup[T]()
+        group = IoGroup[T](max_concurrency)
+
+    @staticmethod
+    @inline(.always)
+    def with_max_concurrency[
+        T: Io
+    ](mut io: T, max_concurrency: Int, out group: IoGroup[T]):
+        """Creates an `IoGroup[T]` enforcing a concurrency cap of `max_concurrency`.
+        """
+        group = IoGroup[T](max_concurrency)
+
+    @staticmethod
+    @inline(.always)
+    def with_fail_fast[
+        T: Io
+    ](
+        mut io: T,
+        mut stop_source: StopSource,
+        max_concurrency: Int = 0,
+        out group: IoGroup[T],
+    ):
+        """Creates an `IoGroup[T]` that triggers `stop_source.request_stop(...)` on first child error.
+        """
+        group = IoGroup[T](max_concurrency)
+        group.set_fail_fast(stop_source)
+
+    @inline(.always)
+    def set_max_concurrency(mut self, limit: Int):
+        """Sets the maximum number of concurrently live tasks (`0` = unbounded).
+        """
+        self._ctrl.max_concurrency = limit if limit > 0 else 0
+
+    @inline(.always)
+    def set_fail_fast(mut self, mut stop_source: StopSource):
+        """Binds `stop_source` so the first failing child task triggers cooperative cancellation.
+        """
+        self._ctrl.fail_fast_stop = Optional(
+            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def clear_fail_fast(mut self):
+        self._ctrl.fail_fast_stop = None
+
+    @inline(.always)
+    def live_count(self) -> Int:
+        """Number of currently live (not yet completed & reaped) tasks."""
+        _clobber_ctrl(self._ctrl)
+        return self._ctrl.live_count
+
+    @inline(.always)
+    def completed_count(self) -> Int:
+        """Total number of completed and reaped tasks in this group."""
+        _clobber_ctrl(self._ctrl)
+        return self._ctrl.completed_count
+
+    def reap_completed(mut self, mut worker: WorkerHandle) -> Int:
+        """Explicitly reaps any tasks already marked `is_done()` in the live list.
+        """
+        _clobber_ctrl(self._ctrl)
+        var reaped = 0
+        var cur = self._ctrl.head
+        while case .some(base_ptr) = cur:
+            var next_opt = base_ptr[].next
+            if base_ptr[].wait_node.is_done():
+                self._ctrl.unlink_and_reap(base_ptr, worker)
+                base_ptr[].ctrl = None
+                base_ptr[].wait_node.fiber_ctx = None
+                var free_fn = base_ptr[].free_fn
+                free_fn(base_ptr.unsafe_bitcast[NoneType]())
+                reaped += 1
+            cur = next_opt
+        _clobber_ctrl(self._ctrl)
+        return reaped
+
+    def _await_and_reap_one(
+        mut self,
+        mut io: Self.I,
+        base_ptr: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+    ) -> IoError:
+        """Unlinks `base_ptr`, awaits its `WaitNode`, and frees safely without UAF.
+        """
+        self._ctrl.unlink(base_ptr)
+        base_ptr[].ctrl = None
+        _clobber_ctrl(self._ctrl)
+        var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var await_err = IoError.OK
+        try:
+            io.io_await_wait_node(wn_ptr)
+        except err:
+            await_err = err
+        _clobber_ctrl(self._ctrl)
+
+        if wn_ptr[].is_done():
+            self._ctrl.completed_count += 1
+            self._ctrl.harvest_error(base_ptr, io.worker())
+            if await_err != IoError.OK:
+                self._ctrl.record_io_err(await_err, io.worker())
+            wn_ptr[].fiber_ctx = None
+            var free_fn = base_ptr[].free_fn
+            free_fn(base_ptr.unsafe_bitcast[NoneType]())
+        else:
+            # Child is still running (e.g. `io_await_wait_node` raised early):
+            # restore `_group_done_resume_cb` & drop our ref instead of freeing
+            # so the running child safely frees its own box on exit (zero UAF).
+            if await_err != IoError.OK:
+                self._ctrl.record_io_err(await_err, io.worker())
+            wn_ptr[].fiber_ctx = None
+            wn_ptr[].resume_fn = _group_done_resume_cb
+            if base_ptr[].ref_state.fetch_sub[ordering=.acquire_release](
+                UInt8(1)
+            ) == UInt8(1):
+                var free_fn = base_ptr[].free_fn
+                free_fn(base_ptr.unsafe_bitcast[NoneType]())
+        _clobber_ctrl(self._ctrl)
+        return await_err
+
+    def wait_one(mut self, mut io: Self.I) raises IoError -> Bool:
+        """Awaits at least one live task to complete and reap; returns `False` if empty.
+        """
+        _clobber_ctrl(self._ctrl)
+        guard case .some(var base_ptr) = self._ctrl.head else:
+            return False
+        var err = self._await_and_reap_one(io, base_ptr)
+        if err != IoError.OK:
+            raise err
+        return True
+
+    @inline(.always)
+    def _enforce_concurrency_cap(mut self, mut io: Self.I) raises IoError:
+        _clobber_ctrl(self._ctrl)
+        if (
+            self._ctrl.max_concurrency > 0
+            and self._ctrl.live_count >= self._ctrl.max_concurrency
+        ):
+            _clobber_ctrl(self._ctrl)
+            io.io_yield()
+            _clobber_ctrl(self._ctrl)
+            while self._ctrl.live_count >= self._ctrl.max_concurrency:
+                if not self.wait_one(io):
+                    break
+                _clobber_ctrl(self._ctrl)
+
+    @inline(.always)
+    def _launch_box(
+        mut self,
+        mut io: Self.I,
+        entry: IoSpawnEntryFn,
+        base_ptr: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        usable_stack_bytes: Int,
+    ) raises IoError:
+        _clobber_ctrl(self._ctrl)
+        var ctrl_ptr = Pointer(to=self._ctrl).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        base_ptr[].ctrl = Optional(ctrl_ptr)
+        self._ctrl.push_back(base_ptr)
+        _clobber_ctrl(self._ctrl)
+        var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        try:
+            if usable_stack_bytes == DEFAULT_SPAWN_STACK_BYTES:
+                io.io_spawn_raw(
+                    entry,
+                    base_ptr.unsafe_bitcast[NoneType](),
+                    wn_ptr,
+                )
+            else:
+                io.io_spawn_raw_with_stack(
+                    entry,
+                    base_ptr.unsafe_bitcast[NoneType](),
+                    wn_ptr,
+                    usable_stack_bytes,
+                )
+        except err:
+            _clobber_ctrl(self._ctrl)
+            self._ctrl.unlink(base_ptr)
+            base_ptr[].ctrl = None
+            var free_fn = base_ptr[].free_fn
+            free_fn(base_ptr.unsafe_bitcast[NoneType]())
+            raise err
+        _clobber_ctrl(self._ctrl)
 
     def spawn[
         Arg: Movable & Deinitable,
         F: def(mut Self.I, var Arg) raises IoError -> None,
-    ](mut self, mut io: Self.I, var arg: Arg, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns a `raises IoError` task taking ownership of `arg` inline in the task box.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(Layout[_GroupTaskBoxArg[Self.I, Arg, F]](length=1))
         var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var f_holder = MaybeUninit[F](f^)
@@ -2377,28 +4947,26 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
         _ = ba^.unsafe_leak()
-
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_arg_r[Self.I, Arg, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
-            )
-        except err:
-            _free_group_box_arg_r[Self.I, Arg, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+        self._launch_box(
+            io,
+            _group_task_entry_arg_r[Self.I, Arg, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
     def spawn[
         Arg: Movable & Deinitable,
         F: def(mut Self.I, var Arg) raises -> None,
-    ](mut self, mut io: Self.I, var arg: Arg, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns a standard `raises` (`Error`) task taking ownership of `arg` inline in the task box.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(Layout[_GroupTaskBoxArgErr[Self.I, Arg, F]](length=1))
         var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var f_holder = MaybeUninit[F](f^)
@@ -2415,28 +4983,26 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
         _ = ba^.unsafe_leak()
-
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_arg_e[Self.I, Arg, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
-            )
-        except err:
-            _free_group_box_arg_e[Self.I, Arg, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+        self._launch_box(
+            io,
+            _group_task_entry_arg_e[Self.I, Arg, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
     def spawn[
         Arg: Movable & Deinitable,
         F: def(mut Self.I, var Arg) -> None,
-    ](mut self, mut io: Self.I, var arg: Arg, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns an infallible task taking ownership of `arg` inline in the task box.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(
             Layout[_GroupTaskBoxArgInfallible[Self.I, Arg, F]](length=1)
         )
@@ -2457,27 +5023,24 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
         _ = ba^.unsafe_leak()
-
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_arg_i[Self.I, Arg, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
-            )
-        except err:
-            _free_group_box_arg_i[Self.I, Arg, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+        self._launch_box(
+            io,
+            _group_task_entry_arg_i[Self.I, Arg, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
     def spawn[
         F: def(mut Self.I) raises IoError -> None
-    ](mut self, mut io: Self.I, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns a `raises IoError` task on `io`. Use `{var x}` captures in loops.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(Layout[_GroupTaskBox[Self.I, F]](length=1))
         var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var f_holder = MaybeUninit[F](f^)
@@ -2489,30 +5052,24 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         _ = ba^.unsafe_leak()
-
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_r[Self.I, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
-            )
-        except err:
-            _free_group_box_r[Self.I, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+        self._launch_box(
+            io,
+            _group_task_entry_r[Self.I, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
     def spawn[
         F: def(mut Self.I) raises -> None
-    ](mut self, mut io: Self.I, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns a standard `raises` (`Error`) task on `io`. Use `{var x}` captures in loops.
-
-        Await with `wait_all_raising(io)` to propagate the original `Error`, or
-        `wait_all(io)` to map generic `Error` failures to `IoError.IO`.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(Layout[_GroupTaskBoxErr[Self.I, F]](length=1))
         var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var f_holder = MaybeUninit[F](f^)
@@ -2524,27 +5081,24 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         _ = ba^.unsafe_leak()
-
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_e[Self.I, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
-            )
-        except err:
-            _free_group_box_e[Self.I, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+        self._launch_box(
+            io,
+            _group_task_entry_e[Self.I, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
     def spawn[
         F: def(mut Self.I) -> None
-    ](mut self, mut io: Self.I, var f: F) raises IoError:
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
         """Spawns an infallible task on `io`. Use `{var x}` captures in loops.
         """
+        self._enforce_concurrency_cap(io)
         var ba = alloc(Layout[_GroupTaskBoxInfallible[Self.I, F]](length=1))
         var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var f_holder = MaybeUninit[F](f^)
@@ -2556,98 +5110,288 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         _ = ba^.unsafe_leak()
+        self._launch_box(
+            io,
+            _group_task_entry_i[Self.I, F],
+            bp.unsafe_bitcast[_GroupEntryBase](),
+            usable_stack_bytes,
+        )
 
-        var wn_ptr = Pointer(to=bp[].base.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        try:
-            io.io_spawn_raw(
-                _group_task_entry_i[Self.I, F],
-                bp.unsafe_bitcast[NoneType](),
-                wn_ptr,
+    def spawn_fail_fast[
+        F: def(mut Self.I) raises IoError -> None
+    ](
+        mut self,
+        mut io: Self.I,
+        mut stop_source: StopSource,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        """Binds `stop_source` for fail-fast cancellation and spawns `f`."""
+        self.set_fail_fast(stop_source)
+        self.spawn(io, f^, usable_stack_bytes)
+
+    def spawn_fail_fast[
+        Arg: Movable & Deinitable,
+        F: def(mut Self.I, var Arg) raises IoError -> None,
+    ](
+        mut self,
+        mut io: Self.I,
+        mut stop_source: StopSource,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        """Binds `stop_source` for fail-fast cancellation and spawns `(arg, f)`.
+        """
+        self.set_fail_fast(stop_source)
+        self.spawn(io, arg^, f^, usable_stack_bytes)
+
+    def _drain_all_live(mut self, mut io: Self.I):
+        _clobber_ctrl(self._ctrl)
+        while case .some(var base_ptr) = self._ctrl.head:
+            _ = self._await_and_reap_one(io, base_ptr)
+            _clobber_ctrl(self._ctrl)
+
+    def join_all(mut self, mut io: Self.I) raises IoError:
+        """Awaits all currently live tasks without consuming `self` and raises the first `IoError`.
+        """
+        self._drain_all_live(io)
+        _clobber_ctrl(self._ctrl)
+        var io_err = self._ctrl.first_io_err
+        var has_gen = self._ctrl.has_generic_err
+        self._ctrl.clear_recorded_errors()
+        if io_err != IoError.OK:
+            raise io_err
+        if has_gen:
+            raise IoError.IO
+
+    def join_all_raising(mut self, mut io: Self.I) raises:
+        """Awaits all currently live tasks without consuming `self` and raises the first `Error` or `IoError`.
+        """
+        self._drain_all_live(io)
+        _clobber_ctrl(self._ctrl)
+        if self._ctrl.has_generic_err:
+            self._ctrl.has_generic_err = False
+            var gerr = (
+                self._ctrl.first_generic_err.unsafe_ptr().unsafe_take_pointee()
             )
-        except err:
-            _free_group_box_i[Self.I, F](bp.unsafe_bitcast[NoneType]())
-            raise err
-
-        self._tasks.append(bp.unsafe_bitcast[_GroupEntryBase]())
+            self._ctrl.first_io_err = IoError.OK
+            raise gerr^
+        var io_err = self._ctrl.first_io_err
+        self._ctrl.first_io_err = IoError.OK
+        if io_err != IoError.OK:
+            raise Error(String(io_err))
 
     def wait_all(deinit self, mut io: Self.I) raises IoError:
-        var first_err = IoError.OK
-        for i in range(len(self._tasks)):
-            var base_ptr = self._tasks[i]
-            var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            try:
-                io.io_await_wait_node(wn_ptr)
-            except err:
-                if first_err == IoError.OK:
-                    first_err = err
-            if base_ptr[].has_err and first_err == IoError.OK:
-                first_err = IoError(base_ptr[].err_code)
-            elif base_ptr[].has_generic_err and first_err == IoError.OK:
-                first_err = IoError.IO
+        """Consumes this `IoGroup`, joins all live tasks safely, and raises the first `IoError`.
+        """
+        self.join_all(io)
 
-        for i in range(len(self._tasks)):
-            var base_ptr = self._tasks[i]
-            base_ptr[].wait_node.fiber_ctx = None
-            var free_fn = base_ptr[].free_fn
-            free_fn(base_ptr.unsafe_bitcast[NoneType]())
-
-        if first_err != IoError.OK:
-            raise first_err
+    def close_and_wait(deinit self, mut io: Self.I) raises IoError:
+        """Alias for `wait_all` matching `TaskTracker.close_and_wait(io)`."""
+        self.join_all(io)
 
     def wait_all_raising(deinit self, mut io: Self.I) raises:
-        """Awaits all spawned tasks and re-raises the first `Error` or `IoError`.
+        """Consumes this `IoGroup`, joins all live tasks safely, and raises the first `Error` or `IoError`.
         """
-        var first_io_err = IoError.OK
-        var first_generic = Optional[Error]()
-        for i in range(len(self._tasks)):
-            var base_ptr = self._tasks[i]
-            var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            try:
-                io.io_await_wait_node(wn_ptr)
-            except err:
-                if first_io_err == IoError.OK and not Bool(first_generic):
-                    first_io_err = err
-            if base_ptr[].has_generic_err:
-                if not Bool(first_generic) and first_io_err == IoError.OK:
-                    base_ptr[].has_generic_err = False
-                    first_generic = Optional(
-                        base_ptr[]
-                        .generic_err.unsafe_ptr()
-                        .unsafe_take_pointee()
-                    )
-            elif (
-                base_ptr[].has_err
-                and first_io_err == IoError.OK
-                and not Bool(first_generic)
-            ):
-                first_io_err = IoError(base_ptr[].err_code)
-
-        for i in range(len(self._tasks)):
-            var base_ptr = self._tasks[i]
-            base_ptr[].wait_node.fiber_ctx = None
-            var free_fn = base_ptr[].free_fn
-            free_fn(base_ptr.unsafe_bitcast[NoneType]())
-
-        if case .some(var err) = first_generic^:
-            raise err^
-        if first_io_err != IoError.OK:
-            raise Error(String(first_io_err))
+        self.join_all_raising(io)
 
     def __deinit__(deinit self):
-        for i in range(len(self._tasks)):
-            var base_ptr = self._tasks[i]
+        _clobber_ctrl(self._ctrl)
+        self._ctrl.fail_fast_stop = None
+        while case .some(var base_ptr) = self._ctrl.head:
+            self._ctrl.unlink(base_ptr)
+            base_ptr[].ctrl = None
             base_ptr[].wait_node.fiber_ctx = None
-            if base_ptr[].ref_state.fetch_sub[ordering=.acquire_release](
-                UInt8(1)
-            ) == UInt8(1):
+            base_ptr[].wait_node.resume_fn = _group_done_resume_cb
+            if base_ptr[].wait_node.is_done() or base_ptr[].ref_state.fetch_sub[
+                ordering=.acquire_release
+            ](UInt8(1)) == UInt8(1):
                 var free_fn = base_ptr[].free_fn
                 free_fn(base_ptr.unsafe_bitcast[NoneType]())
+
+
+comptime TaskTracker = IoGroup
+
+
+struct _ScopedIoGroupHandle[I: Io](Deinitable, not Movable):
+    """Interior handle returned by `with io.scope() as grp:` (free of `io_origin`).
+    """
+
+    var _group: IoGroup[Self.I]
+    var _stop_src: StopSource
+    var _fail_fast: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        max_concurrency: Int = 0,
+        fail_fast: Bool = True,
+    ):
+        self._group = IoGroup[Self.I](max_concurrency)
+        self._stop_src = StopSource()
+        self._fail_fast = fail_fast
+
+    @inline(.always)
+    def stop_token(mut self) -> StopToken:
+        """Returns a cooperative `StopToken` cancelled on scope error unwind or fail-fast error.
+        """
+        return self._stop_src.token()
+
+    @inline(.always)
+    def request_stop(mut self, mut io: Self.I):
+        """Requests cooperative cancellation for all tasks observing `stop_token()`.
+        """
+        _ = self._stop_src.request_stop(io.worker())
+
+    @inline(.always)
+    def live_count(self) -> Int:
+        return self._group.live_count()
+
+    @inline(.always)
+    def completed_count(self) -> Int:
+        return self._group.completed_count()
+
+    @inline(.always)
+    def set_max_concurrency(mut self, limit: Int):
+        self._group.set_max_concurrency(limit)
+
+    @inline(.always)
+    def wait_one(mut self, mut io: Self.I) raises IoError -> Bool:
+        return self._group.wait_one(io)
+
+    @inline(.always)
+    def join_all(mut self, mut io: Self.I) raises IoError:
+        self._group.join_all(io)
+
+    @inline(.always)
+    def join_all_raising(mut self, mut io: Self.I) raises:
+        self._group.join_all_raising(io)
+
+    @inline(.always)
+    def spawn[
+        Arg: Movable & Deinitable,
+        F: def(mut Self.I, var Arg) raises IoError -> None,
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, arg^, f^, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn[
+        Arg: Movable & Deinitable,
+        F: def(mut Self.I, var Arg) raises -> None,
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, arg^, f^, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn[
+        Arg: Movable & Deinitable,
+        F: def(mut Self.I, var Arg) -> None,
+    ](
+        mut self,
+        mut io: Self.I,
+        var arg: Arg,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, arg^, f^, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn[
+        F: def(mut Self.I) raises IoError -> None
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, f^, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn[
+        F: def(mut Self.I) raises -> None
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, f^, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn[
+        F: def(mut Self.I) -> None
+    ](
+        mut self,
+        mut io: Self.I,
+        var f: F,
+        usable_stack_bytes: Int = DEFAULT_SPAWN_STACK_BYTES,
+    ) raises IoError:
+        self._group.spawn(io, f^, usable_stack_bytes)
+
+
+struct ScopedIoGroup[
+    io_origin: MutOrigin,
+    //,
+    I: Io,
+](
+    not Deinitable else (
+        "ScopedIoGroup must be consumed via `with io.scope() as grp:` so"
+        " child tasks are always joined before enclosing stack captures unwind"
+    ),
+    not Movable,
+):
+    """Linear (`not Deinitable`) structured-concurrency nursery returned by `io.scope()`.
+
+    Guarantees on BOTH normal exit and `raise` unwind that:
+      1. On error unwind, the nursery's child `StopSource` fires immediately.
+      2. All spawned child tasks are unconditionally joined BEFORE `__exit__`
+         returns, preventing parent-unwind detachment UAF on stack captures.
+    """
+
+    var _inner: _ScopedIoGroupHandle[Self.I]
+    var _io: MutPointer[Self.I, Self.io_origin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        ref[Self.io_origin] io: Self.I,
+        max_concurrency: Int = 0,
+        fail_fast: Bool = True,
+    ):
+        self._inner = _ScopedIoGroupHandle[Self.I](max_concurrency, fail_fast)
+        self._io = Pointer(to=io)
+
+    @inline(.always)
+    def __enter__(
+        mut self,
+    ) -> MutPointer[
+        _ScopedIoGroupHandle[Self.I], origin_of(self._inner)
+    ] __accesses(none Self.io_origin):
+        if self._inner._fail_fast:
+            self._inner._group.set_fail_fast(self._inner._stop_src)
+        return Pointer(to=self._inner)
+
+    def __exit__(deinit self):
+        self._inner._group._drain_all_live(self._io[])
+        self._inner._group.clear_fail_fast()
+
+    def __exit__[E: AnyType](deinit self, error: E) -> Bool:
+        _ = self._inner._stop_src.request_stop(self._io[].worker())
+        self._inner._group._drain_all_live(self._io[])
+        self._inner._group.clear_fail_fast()
+        return False
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2666,3 +5410,473 @@ def io_select[
     """Races two senders on `io: I`, suspending or pumping until winner completes & loser drains.
     """
     return io.async_op(CoreIoSelect[S1, S2](s1^, s2^))
+
+
+# ===-----------------------------------------------------------------------===#
+# Absolute `Deadline` & Intrusive O(1) `IdleTracker` (`13.7`)
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct Deadline(
+    Comparable, Defaultable, Equatable, TrivialRegisterPassable, Writable
+):
+    """Zero-cost 8-byte absolute monotonic/virtual deadline (`13.7`).
+
+    Unlike per-call relative timeouts (`recv_timeout`), a single `Deadline`
+    bounds an entire multi-read or multi-write exchange against Slowloris
+    attacks (e.g. `stream.recv_until(io, buf, dl)` / `send_all_until`).
+    """
+
+    var at_ns: UInt64
+
+    comptime NEVER = Self(UInt64.max)
+
+    @inline(.always)
+    def __init__(out self):
+        self.at_ns = UInt64.max
+
+    @staticmethod
+    @inline(.always)
+    def never() -> Self:
+        return Self(UInt64.max)
+
+    @staticmethod
+    @inline(.always)
+    def at(timestamp_ns: UInt64) -> Self:
+        return Self(timestamp_ns)
+
+    @staticmethod
+    @inline(.always)
+    def after_ns(now_ns: UInt64, delta_ns: UInt64) -> Self:
+        if UInt64.max - now_ns <= delta_ns:
+            return Self(UInt64.max)
+        return Self(now_ns + delta_ns)
+
+    @staticmethod
+    @inline(.always)
+    def after[I: Io](mut io: I, duration: Duration) -> Self:
+        """Computes a deadline `duration` from `io`'s monotonic or virtual clock.
+        """
+        return Self.after_ns(io.worker().now_ns(), duration.as_ns())
+
+    @staticmethod
+    @inline(.always)
+    def after(mut worker: WorkerHandle, duration: Duration) -> Self:
+        return Self.after_ns(worker.now_ns(), duration.as_ns())
+
+    @inline(.always)
+    def is_never(self) -> Bool:
+        return self.at_ns == UInt64.max
+
+    @inline(.always)
+    def is_expired(self, now_ns: UInt64) -> Bool:
+        return not self.is_never() and now_ns >= self.at_ns
+
+    @inline(.always)
+    def is_expired[I: Io](self, mut io: I) -> Bool:
+        return self.is_expired(io.worker().now_ns())
+
+    @inline(.always)
+    def remaining_ns(self, now_ns: UInt64) -> UInt64:
+        if self.is_never():
+            return UInt64.max
+        if now_ns >= self.at_ns:
+            return UInt64(0)
+        return self.at_ns - now_ns
+
+    @inline(.always)
+    def remaining_ns[I: Io](self, mut io: I) -> UInt64:
+        return self.remaining_ns(io.worker().now_ns())
+
+    @inline(.always)
+    def remaining(self, now_ns: UInt64) -> Duration:
+        return Duration(self.remaining_ns(now_ns))
+
+    @inline(.always)
+    def remaining[I: Io](self, mut io: I) -> Duration:
+        return Duration(self.remaining_ns(io.worker().now_ns()))
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.at_ns == other.at_ns
+
+    @inline(.always)
+    def __lt__(self, other: Self) -> Bool:
+        return self.at_ns < other.at_ns
+
+    def write_to[W: Writer](self, mut writer: W):
+        if self.is_never():
+            writer.write("Deadline(never)")
+        else:
+            writer.write("Deadline(", self.at_ns, "ns)")
+
+
+comptime IdleEvictFn = def(
+    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+) thin -> None
+
+
+@inline(.always)
+def _clobber_idle_tracker(ref tracker: IdleTracker):
+    """Zero-instruction barrier preventing LLVM `noalias` forwarding across yields.
+    """
+    var p = (
+        Pointer(to=tracker)
+        .unsafe_mut_cast[True]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
+
+
+struct IdleEntry(Deinitable, not Movable):
+    """Stack-pinned intrusive LRU node tracked by `IdleTracker` (`13.7`, 0 allocs).
+    """
+
+    var prev: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var next: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var last_active_ns: UInt64
+    var stop_source: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+    var on_idle_fn: Optional[IdleEvictFn]
+    var on_idle_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var _tracker: Optional[MutPointer[IdleTracker, MutUntrackedOrigin]]
+    var _expired: Bool
+    var _linked: Bool
+
+    @inline(.always)
+    def __init__(out self):
+        self.prev = None
+        self.next = None
+        self.last_active_ns = 0
+        self.stop_source = None
+        self.on_idle_fn = None
+        self.on_idle_ctx = MutOpaquePointer[MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+        self._tracker = None
+        self._expired = False
+        self._linked = False
+
+    @inline(.always)
+    def __init__(out self, mut stop_source: StopSource):
+        self.prev = None
+        self.next = None
+        self.last_active_ns = 0
+        self.stop_source = Optional(
+            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        self.on_idle_fn = None
+        self.on_idle_ctx = MutOpaquePointer[MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+        self._tracker = None
+        self._expired = False
+        self._linked = False
+
+    @inline(.always)
+    def __init__(
+        out self,
+        on_idle_fn: IdleEvictFn,
+        on_idle_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ):
+        self.prev = None
+        self.next = None
+        self.last_active_ns = 0
+        self.stop_source = None
+        self.on_idle_fn = Optional(on_idle_fn)
+        self.on_idle_ctx = on_idle_ctx
+        self._tracker = None
+        self._expired = False
+        self._linked = False
+
+    @inline(.always)
+    def is_expired(self) -> Bool:
+        return self._expired
+
+    @inline(.always)
+    def is_linked(self) -> Bool:
+        return self._linked
+
+    @inline(.always)
+    def touch(mut self, now_ns: UInt64):
+        """Refreshes activity timestamp & moves this entry to MRU tail in O(1).
+        """
+        if self._linked:
+            if case .some(tr) = self._tracker:
+                tr[].touch(self, now_ns)
+
+    @inline(.always)
+    def touch[I: Io](mut self, mut io: I):
+        self.touch(io.worker().now_ns())
+
+    @inline(.always)
+    def unlink(mut self):
+        """Detaches this entry from its `IdleTracker` in O(1)."""
+        if self._linked:
+            if case .some(tr) = self._tracker:
+                tr[].unregister(self)
+
+    def __deinit__(deinit self):
+        self.unlink()
+
+
+struct IdleTracker(Deinitable, not Movable):
+    """Intrusive O(1) idle connection evictor backed by a single `TimingWheel` timer (`13.7`).
+
+    Maintains an intrusive doubly-linked LRU list sorted by `last_active_ns`
+    and schedules at most ONE `TimerNode` on the shard's `TimingWheel`,
+    regardless of how many connections are tracked (0 heap allocations, O(1)
+    `register`, `touch`, `unregister`, and amortized O(1) eviction).
+    """
+
+    var _timer_hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
+    var _timer_node: TimerNode
+    var _timer_armed: Bool
+    var _head: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var _tail: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var _count: Int
+    var _evicted_count: Int
+    var _idle_timeout_ns: UInt64
+    var _cancel_timer_fn: Optional[
+        def(
+            MutOpaquePointer[MutUntrackedOrigin],
+            MutPointer[TimerNode, MutUntrackedOrigin],
+        ) thin -> None
+    ]
+    var _cancel_shard_ptr: MutOpaquePointer[MutUntrackedOrigin]
+
+    def __init__(out self, idle_timeout: Duration):
+        self._timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
+        self._timer_node = TimerNode()
+        self._timer_armed = False
+        self._head = None
+        self._tail = None
+        self._count = 0
+        self._evicted_count = 0
+        var ns = idle_timeout.as_ns()
+        self._idle_timeout_ns = ns if ns > 0 else UInt64(1)
+        self._cancel_timer_fn = None
+        self._cancel_shard_ptr = MutOpaquePointer[MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+
+    @inline(.always)
+    def active_count(self) -> Int:
+        _clobber_idle_tracker(self)
+        return self._count
+
+    @inline(.always)
+    def evicted_count(self) -> Int:
+        _clobber_idle_tracker(self)
+        return self._evicted_count
+
+    @inline(.always)
+    def idle_timeout(self) -> Duration:
+        return Duration(self._idle_timeout_ns)
+
+    @inline(.always)
+    def is_timer_armed(self) -> Bool:
+        _clobber_idle_tracker(self)
+        return self._timer_armed
+
+    @inline(.always)
+    def _unlink_node(mut self, node: MutPointer[IdleEntry, MutUntrackedOrigin]):
+        var prev_opt = node[].prev
+        var next_opt = node[].next
+        if case .some(p) = prev_opt:
+            p[].next = next_opt
+        else:
+            self._head = next_opt
+        if case .some(n) = next_opt:
+            n[].prev = prev_opt
+        else:
+            self._tail = prev_opt
+        node[].prev = None
+        node[].next = None
+        node[]._linked = False
+        if self._count > 0:
+            self._count -= 1
+
+    @inline(.always)
+    def _push_back_node(
+        mut self, node: MutPointer[IdleEntry, MutUntrackedOrigin]
+    ):
+        node[].prev = self._tail
+        node[].next = None
+        if case .some(t) = self._tail:
+            t[].next = Optional(node)
+        else:
+            self._head = Optional(node)
+        self._tail = Optional(node)
+        node[]._linked = True
+        self._count += 1
+
+    @inline(.always)
+    def _arm_timer(mut self, mut worker: WorkerHandle, delay_ns: UInt64):
+        if self._timer_armed:
+            return
+        self._timer_hdr.next = None
+        self._timer_hdr.res = 0
+        self._timer_hdr.flags = 0
+        self._timer_hdr.op_kind = OpKind.TIMEOUT
+        self._timer_hdr.state = OpStateCode.SUBMITTED
+        self._timer_node.reset()
+        var hdr_ptr = Pointer(to=self._timer_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self._timer_node.header = Optional(hdr_ptr)
+        var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self._cancel_timer_fn = Optional(worker.cancel_timer_fn)
+        self._cancel_shard_ptr = worker.shard_ptr
+        self._timer_armed = True
+        _clobber_idle_tracker(self)
+        worker.schedule_timer(tn_ptr, delay_ns)
+        _clobber_idle_tracker(self)
+
+    @inline(.always)
+    def _cancel_timer_if_armed(mut self):
+        if not self._timer_armed:
+            return
+        self._timer_armed = False
+        if case .some(cancel_fn) = self._cancel_timer_fn:
+            var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            cancel_fn(self._cancel_shard_ptr, tn_ptr)
+        self._timer_node.header = None
+
+    @staticmethod
+    def _on_timer(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var tracker = op.unsafe_bitcast[Self]()
+        tracker[]._timer_armed = False
+        _ = tracker[].evict_expired(worker)
+
+    def register(mut self, mut entry: IdleEntry, mut worker: WorkerHandle):
+        """Inserts `entry` at MRU tail and arms the single shared timer if idle.
+        """
+        _clobber_idle_tracker(self)
+        if entry._linked:
+            entry.unlink()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        node[].last_active_ns = worker.now_ns()
+        node[]._expired = False
+        node[]._tracker = Optional(self_ptr)
+        self._push_back_node(node)
+        if not self._timer_armed:
+            self._arm_timer(worker, self._idle_timeout_ns)
+        _clobber_idle_tracker(self)
+
+    def register[I: Io](mut self, mut entry: IdleEntry, mut io: I):
+        self.register(entry, io.worker())
+
+    def register(
+        mut self,
+        mut entry: IdleEntry,
+        mut stop_source: StopSource,
+        mut worker: WorkerHandle,
+    ):
+        entry.stop_source = Optional(
+            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        self.register(entry, worker)
+
+    def register[
+        I: Io
+    ](mut self, mut entry: IdleEntry, mut stop_source: StopSource, mut io: I):
+        self.register(entry, stop_source, io.worker())
+
+    @inline(.always)
+    def touch(mut self, mut entry: IdleEntry, now_ns: UInt64):
+        """O(1) MRU refresh without touching `TimingWheel`."""
+        _clobber_idle_tracker(self)
+        if not entry._linked:
+            return
+        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        node[].last_active_ns = now_ns
+        if case .some(t) = self._tail:
+            if Int(t) == Int(node):
+                return
+        self._unlink_node(node)
+        self._push_back_node(node)
+        _clobber_idle_tracker(self)
+
+    @inline(.always)
+    def touch[I: Io](mut self, mut entry: IdleEntry, mut io: I):
+        self.touch(entry, io.worker().now_ns())
+
+    @inline(.always)
+    def unregister(mut self, mut entry: IdleEntry):
+        """O(1) detach; cancels the shared timer when the last entry leaves."""
+        _clobber_idle_tracker(self)
+        if not entry._linked:
+            return
+        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        self._unlink_node(node)
+        node[]._tracker = None
+        if self._count == 0 and self._timer_armed:
+            self._cancel_timer_if_armed()
+        _clobber_idle_tracker(self)
+
+    def evict_expired(mut self, mut worker: WorkerHandle) -> Int:
+        """Evicts all entries idle for `>= idle_timeout`, firing stop sources & callbacks.
+        """
+        _clobber_idle_tracker(self)
+        var now_ns = worker.now_ns()
+        var evicted = 0
+        while case .some(var head) = self._head:
+            var last_ns = head[].last_active_ns
+            var elapsed = now_ns - last_ns if now_ns >= last_ns else UInt64(0)
+            if elapsed < self._idle_timeout_ns:
+                break
+            self._unlink_node(head)
+            head[]._tracker = None
+            head[]._expired = True
+            self._evicted_count += 1
+            evicted += 1
+            var ss_opt = head[].stop_source
+            var cb_opt = head[].on_idle_fn
+            var cb_ctx = head[].on_idle_ctx
+            _clobber_idle_tracker(self)
+            if case .some(ss_ptr) = ss_opt:
+                _ = ss_ptr[].request_stop(worker)
+            if case .some(cb) = cb_opt:
+                cb(cb_ctx, worker)
+            _clobber_idle_tracker(self)
+
+        if case .some(next_head) = self._head:
+            if not self._timer_armed:
+                var last_ns = next_head[].last_active_ns
+                var elapsed = now_ns - last_ns if now_ns >= last_ns else UInt64(
+                    0
+                )
+                var rem = (
+                    self._idle_timeout_ns - elapsed if self._idle_timeout_ns
+                    > elapsed else UInt64(1)
+                )
+                self._arm_timer(worker, rem)
+        return evicted
+
+    def evict_expired[I: Io](mut self, mut io: I) -> Int:
+        return self.evict_expired(io.worker())
+
+    def __deinit__(deinit self):
+        _clobber_idle_tracker(self)
+        self._cancel_timer_if_armed()
+        var cur = self._head
+        while case .some(node) = cur:
+            var nxt = node[].next
+            node[].prev = None
+            node[].next = None
+            node[]._linked = False
+            node[]._tracker = None
+            cur = nxt

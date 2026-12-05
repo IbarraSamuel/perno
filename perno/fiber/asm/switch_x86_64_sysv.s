@@ -24,6 +24,8 @@
 .type perno_fiber_switch, @function
 perno_fiber_switch:
     .cfi_startproc
+    .cfi_def_cfa %rsp, 8
+    .cfi_offset %rip, -8
     movq %rbx, 0x00(%rdi)
     movq %rbp, 0x08(%rdi)
     movq %r12, 0x10(%rdi)
@@ -35,6 +37,16 @@ perno_fiber_switch:
     movq (%rsp), %rax
     movq %rax, 0x38(%rdi)
 
+    /* Saved caller registers live in (%rdi) while loading target context */
+    .cfi_def_cfa %rdi, 0
+    .cfi_offset %rbx, 0x00
+    .cfi_offset %rbp, 0x08
+    .cfi_offset %r12, 0x10
+    .cfi_offset %r13, 0x18
+    .cfi_offset %r14, 0x20
+    .cfi_offset %r15, 0x28
+    .cfi_offset %rip, 0x38
+
     movq 0x00(%rsi), %rbx
     movq 0x08(%rsi), %rbp
     movq 0x10(%rsi), %r12
@@ -42,8 +54,18 @@ perno_fiber_switch:
     movq 0x20(%rsi), %r14
     movq 0x28(%rsi), %r15
     movq 0x30(%rsi), %rsp
-    movq 0x38(%rsi), %rax
-    jmpq *%rax
+    .cfi_def_cfa %rsp, 0
+    .cfi_restore %rbx
+    .cfi_restore %rbp
+    .cfi_restore %r12
+    .cfi_restore %r13
+    .cfi_restore %r14
+    .cfi_restore %r15
+    /* RSB-predicted return instead of mispredicting indirect jmpq *%rax */
+    pushq 0x38(%rsi)
+    .cfi_def_cfa_offset 8
+    .cfi_offset %rip, -8
+    retq
     .cfi_endproc
 .size perno_fiber_switch, .-perno_fiber_switch
 
@@ -52,13 +74,14 @@ perno_fiber_switch:
 .type perno_fiber_trampoline, @function
 perno_fiber_trampoline:
     .cfi_startproc
-    .cfi_undefined rip
-    /* Entry invariant: rsp % 16 == 8; pushq %rbp aligns rsp % 16 == 0 before call */
+    .cfi_def_cfa %rsp, 8
+    .cfi_undefined %rip
+    /* Entry invariant: rsp % 16 == 8 and (%rsp) == 0; pushq %rbp aligns rsp % 16 == 0 before call */
     pushq %rbp
     .cfi_def_cfa_offset 16
-    .cfi_offset rbp, -16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
-    .cfi_def_cfa_register rbp
+    .cfi_def_cfa_register %rbp
     movq %r13, %rdi
     callq *%r12
     ud2

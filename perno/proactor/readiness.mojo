@@ -14,7 +14,7 @@ Perno's completion-based `Proactor` contract with:
 
 from std.atomic import Atomic, Ordering
 from std.collections import Array
-from std.ffi import c_int, c_uint, external_call
+from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     Allocation,
     ImmOpaquePointer,
@@ -47,17 +47,23 @@ from perno.sys.posix import errno_val
 from perno.sys.socket import (
     MSG_NOSIGNAL,
     SO_ERROR,
+    SOCK_CLOEXEC_LINUX,
+    SOCK_NONBLOCK_LINUX,
     SOL_SOCKET,
     accept,
+    accept4,
     close,
     connect,
     f_fullfsync,
     fsync,
     getsockopt,
+    msghdr,
     pread,
     pwrite,
     recv,
+    recvmsg,
     send,
+    sendmsg,
     set_nonblocking,
     set_nosigpipe,
     set_tcp_nodelay,
@@ -77,10 +83,46 @@ comptime FILE_POOL_DEFAULT_THREADS: Int = 4
 comptime FILE_POOL_MIN_THREADS: Int = 4
 comptime FILE_POOL_MAX_THREADS: Int = 8
 comptime FILE_POOL_QUEUE_CAP: Int = 256
+comptime FILE_POOL_MAX_OVERFLOW_CAP: Int = 4096
 
 comptime _SEND_FLAGS: c_int = (
     c_int(0) if CompilationTarget.is_macos() else MSG_NOSIGNAL
 )
+
+# Internal `PendingIo.op_kind` discriminants for POSIX pipe `read`/`write`
+# (preserves 32-byte `IntrusiveOpHeader` and 128-byte `FdSlot` layout).
+comptime _PIPE_READ_OP: UInt8 = 17
+comptime _PIPE_WRITE_OP: UInt8 = 18
+
+
+@inline(.always)
+def _posix_pipe_read(fd: c_int, buf: MutOpaquePointer[_], length: Int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["read", c_ssize_t](fd, buf, c_size_t(length)))
+    else:
+        return -1
+
+
+@inline(.always)
+def _posix_pipe_write(fd: c_int, buf: ImmOpaquePointer[_], length: Int) -> Int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return Int(external_call["write", c_ssize_t](fd, buf, c_size_t(length)))
+    else:
+        return -1
+
+
+@inline(.always)
+def _is_transient_accept_err(err: IoError) -> Bool:
+    """Returns `True` for transient `accept()` errors where kernel backlog may still hold peers.
+    """
+    return (
+        err == IoError.CONNABORTED
+        or err == IoError.CONNRESET
+        or err == IoError.MFILE
+        or err == IoError.NFILE
+        or err == IoError.NO_BUFS
+        or err == IoError.NOMEM
+    )
 
 
 @fieldwise_init
@@ -336,12 +378,15 @@ struct FdTable(not Movable):
     """
 
     var _slots: List[FdSlot]
+    var _fd_to_active_idx: List[Int32]
     var _active_fds: List[Int32]
 
     def __init__(out self, initial_capacity: Int = 256):
         self._slots = List[FdSlot](capacity=initial_capacity)
+        self._fd_to_active_idx = List[Int32](capacity=initial_capacity)
         for _ in range(initial_capacity):
             self._slots.append(FdSlot())
+            self._fd_to_active_idx.append(Int32(-1))
         self._active_fds = List[Int32](capacity=64)
 
     @inline(.never)
@@ -354,6 +399,7 @@ struct FdTable(not Movable):
             new_cap *= 2
         while len(self._slots) < new_cap:
             self._slots.append(FdSlot())
+            self._fd_to_active_idx.append(Int32(-1))
 
     @inline(.always)
     def ensure_slot(
@@ -369,6 +415,9 @@ struct FdTable(not Movable):
         )
         if not ptr[].active:
             ptr[].activate(is_listener)
+            self._fd_to_active_idx.unsafe_ptr().unsafe_offset(idx)[] = Int32(
+                len(self._active_fds)
+            )
             self._active_fds.append(fd)
         elif is_listener:
             ptr[].is_listener = True
@@ -389,6 +438,13 @@ struct FdTable(not Movable):
         if not ptr[].active:
             return None
         return ptr
+
+    @inline(.always)
+    def is_active(self, fd: Int32) -> Bool:
+        var idx = Int(fd)
+        if UInt(idx) >= UInt(len(self._slots)):
+            return False
+        return self._slots.unsafe_ptr().unsafe_offset(idx)[].active
 
     @inline(.always)
     def slot_gen(self, fd: Int32) -> UInt32:
@@ -415,22 +471,38 @@ struct FdTable(not Movable):
         var was_active = ptr[].active
         ptr[].reset()
         if was_active:
-            for i in range(len(self._active_fds)):
-                if self._active_fds[i] == fd:
-                    var last = len(self._active_fds) - 1
-                    if i != last:
-                        self._active_fds[i] = self._active_fds[last]
-                    _ = self._active_fds.pop()
-                    break
+            var idx_map = self._fd_to_active_idx.unsafe_ptr()
+            var pos = Int(idx_map.unsafe_offset(idx)[])
+            idx_map.unsafe_offset(idx)[] = Int32(-1)
+            var active_len = len(self._active_fds)
+            if pos >= 0 and pos < active_len:
+                var last = active_len - 1
+                if pos != last:
+                    var moved_fd = self._active_fds[last]
+                    self._active_fds[pos] = moved_fd
+                    var moved_idx = Int(moved_fd)
+                    if moved_idx >= 0 and moved_idx < len(
+                        self._fd_to_active_idx
+                    ):
+                        idx_map.unsafe_offset(moved_idx)[] = Int32(pos)
+                _ = self._active_fds.pop()
 
     def cancel_op(
         mut self,
         target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
         mut canceled_ops: IntrusiveOpQueue,
     ) -> Bool:
+        # O(1) direct lookup via IntrusiveOpHeader.user_tag (stores fd at submit time)
+        var hint_fd = Int(Int32(target_op[].user_tag))
+        if hint_fd >= 0 and hint_fd < len(self._slots):
+            var hint_ptr = self._slots.unsafe_ptr().unsafe_offset(hint_fd)
+            if hint_ptr[].active:
+                if hint_ptr[].cancel_op(target_op, canceled_ops):
+                    return True
+        # Cold fallback for synthetic/manual waiters without user_tag set
         for i in range(len(self._active_fds)):
             var idx = Int(self._active_fds[i])
-            if idx >= 0 and idx < len(self._slots):
+            if idx != hint_fd and idx >= 0 and idx < len(self._slots):
                 var ptr = self._slots.unsafe_ptr().unsafe_offset(idx)
                 if ptr[].active:
                     if ptr[].cancel_op(target_op, canceled_ops):
@@ -564,19 +636,37 @@ struct _BlockingPoolShared(not Movable):
     var _head: Int
     var _tail: Int
     var _count: Int
-    var _overflow: List[_FileJob]
+    var _ov_buf: List[_FileJob]
+    var _ov_head: Int
+    var _ov_tail: Int
+    var _ov_count: Int
+    var _ov_cap: Int
+    var _max_overflow_cap: Int
     var _stop: Bool
     var _sync_init: Bool
     var _waker: ShardWaker
 
-    def __init__(out self, waker: ShardWaker):
+    def __init__(
+        out self,
+        waker: ShardWaker,
+        max_overflow_cap: Int = FILE_POOL_MAX_OVERFLOW_CAP,
+    ):
         self._mutex = Array[UInt64, 8](fill=0)
         self._cond = Array[UInt64, 8](fill=0)
         self._queue = Array[_FileJob, FILE_POOL_QUEUE_CAP](fill=_FileJob())
         self._head = 0
         self._tail = 0
         self._count = 0
-        self._overflow = List[_FileJob]()
+        self._ov_buf = List[_FileJob]()
+        self._ov_head = 0
+        self._ov_tail = 0
+        self._ov_count = 0
+        self._ov_cap = 0
+        var cap_bound = (
+            max_overflow_cap if max_overflow_cap
+            >= 0 else FILE_POOL_MAX_OVERFLOW_CAP
+        )
+        self._max_overflow_cap = cap_bound
         self._stop = False
         self._sync_init = False
         self._waker = waker.copy()
@@ -616,15 +706,42 @@ struct _BlockingPoolShared(not Movable):
 
     @inline(.always)
     def _has_jobs(self) -> Bool:
-        return self._count > 0 or len(self._overflow) > 0
+        return self._count > 0 or self._ov_count > 0
 
-    def push_job(mut self, var job: _FileJob):
-        if self._count < FILE_POOL_QUEUE_CAP:
+    @inline(.never)
+    def _grow_overflow_ring(mut self) -> Bool:
+        if self._ov_count >= self._max_overflow_cap:
+            return False
+        var new_cap = self._ov_cap * 2 if self._ov_cap > 0 else 256
+        if new_cap > self._max_overflow_cap:
+            new_cap = self._max_overflow_cap
+        var new_buf = List[_FileJob](capacity=new_cap)
+        for i in range(self._ov_count):
+            var src_idx = (self._ov_head + i) % self._ov_cap
+            new_buf.append(self._ov_buf[src_idx].copy())
+        while len(new_buf) < new_cap:
+            new_buf.append(_FileJob())
+        self._ov_buf = new_buf^
+        self._ov_head = 0
+        self._ov_tail = self._ov_count % new_cap
+        self._ov_cap = new_cap
+        return True
+
+    def push_job(mut self, var job: _FileJob) -> Bool:
+        if self._ov_count == 0 and self._count < FILE_POOL_QUEUE_CAP:
             self._queue[self._tail] = job^
             self._tail = (self._tail + 1) % FILE_POOL_QUEUE_CAP
             self._count += 1
-        else:
-            self._overflow.append(job^)
+            return True
+        if self._ov_count >= self._max_overflow_cap:
+            return False
+        if self._ov_count >= self._ov_cap:
+            if not self._grow_overflow_ring():
+                return False
+        self._ov_buf[self._ov_tail] = job^
+        self._ov_tail = (self._ov_tail + 1) % self._ov_cap
+        self._ov_count += 1
+        return True
 
     def pop_job(mut self) -> _FileJob:
         if self._count > 0:
@@ -632,10 +749,9 @@ struct _BlockingPoolShared(not Movable):
             self._head = (self._head + 1) % FILE_POOL_QUEUE_CAP
             self._count -= 1
             return job^
-        var ov = self._overflow[0].copy()
-        for i in range(1, len(self._overflow)):
-            self._overflow[i - 1] = self._overflow[i].copy()
-        _ = self._overflow.pop()
+        var ov = self._ov_buf[self._ov_head].copy()
+        self._ov_head = (self._ov_head + 1) % self._ov_cap
+        self._ov_count -= 1
         return ov^
 
 
@@ -825,9 +941,12 @@ struct BlockingFilePool(Deinitable, not Movable):
             return
         if case .some(sh) = self._shared:
             _ = _pt_mutex_lock(sh[].mutex_ptr())
-            sh[].push_job(job^)
-            _ = _pt_cond_signal(sh[].cond_ptr())
+            var pushed = sh[].push_job(job^)
+            if pushed:
+                _ = _pt_cond_signal(sh[].cond_ptr())
             _ = _pt_mutex_unlock(sh[].mutex_ptr())
+            if not pushed:
+                run_or_defer(worker, op, IoError.AGAIN.code, 0)
 
     def submit_read(
         mut self,
@@ -963,20 +1082,36 @@ struct ReadinessAdapter(Deinitable, not Movable):
     var file_pool: BlockingFilePool
     var _canceled_ops: IntrusiveOpQueue
 
-    # Core-local BufLease pool emulation (256 x 4096 B)
+    # Core-local BufLease pool emulation (configurable via ProactorConfig)
+    var _buf_count: Int
+    var _buf_size: Int
     var _pool_mem: Allocation[UInt8]
-    var _free_bids: Array[UInt16, READINESS_BUF_COUNT]
+    var _free_bids_mem: Allocation[UInt16]
+    var _free_bids_ptr: MutPointer[UInt16, MutUntrackedOrigin]
     var _free_top: Int
-    var active_leases: Array[UInt16, READINESS_BUF_COUNT]
+    var _active_leases_mem: Allocation[UInt16]
+    var _active_leases_ptr: MutPointer[UInt16, MutUntrackedOrigin]
     var allocated_slabs: Int
     var freed_slabs: Int
+
+    # Low-water read backpressure (`13.7`): FDs whose buffered-recv waiters are
+    # parked because the lease pool is exhausted. They are resumed from
+    # `drain_canceled_and_file_completions` once `recycle_buf` frees buffers.
+    var _starved_fds: List[Int32]
+    var buf_starved_events: Int
+    var buf_starved_resumes: Int
 
     # Telemetry counters
     var inline_read_completions: Int
     var inline_write_completions: Int
     var inline_accept_completions: Int
 
-    def __init__(out self, file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS):
+    def __init__(
+        out self,
+        file_pool_threads: Int = FILE_POOL_DEFAULT_THREADS,
+        buf_count: Int = READINESS_BUF_COUNT,
+        buf_size: Int = READINESS_BUF_SIZE,
+    ):
         self.fd_table = FdTable()
         self.file_mpsc = VyukovMpscQueue()
         self._dummy_park = Atomic[UInt8](0)
@@ -996,21 +1131,58 @@ struct ReadinessAdapter(Deinitable, not Movable):
         self.file_pool = BlockingFilePool(init_waker, file_pool_threads)
         self._canceled_ops = IntrusiveOpQueue()
 
-        self._pool_mem = alloc(Layout[UInt8](length=READINESS_POOL_BYTES))
-        self._free_bids = Array[UInt16, READINESS_BUF_COUNT](fill=0)
-        for i in range(READINESS_BUF_COUNT):
-            self._free_bids[i] = UInt16(READINESS_BUF_COUNT - 1 - i)
-        self._free_top = READINESS_BUF_COUNT
-        self.active_leases = Array[UInt16, READINESS_BUF_COUNT](fill=0)
+        var cnt = buf_count if buf_count > 0 else READINESS_BUF_COUNT
+        if cnt > 65535:
+            cnt = 65535
+        var bsz = buf_size if buf_size > 0 else READINESS_BUF_SIZE
+        self._buf_count = cnt
+        self._buf_size = bsz
+        self._pool_mem = alloc(Layout[UInt8](length=cnt * bsz))
+        self._free_bids_mem = alloc(Layout[UInt16](length=cnt))
+        self._free_bids_ptr = (
+            self._free_bids_mem.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+        )
+        self._active_leases_mem = alloc(Layout[UInt16](length=cnt))
+        self._active_leases_ptr = (
+            self._active_leases_mem.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+        )
+        for i in range(cnt):
+            self._free_bids_ptr.unsafe_offset(i)[] = UInt16(cnt - 1 - i)
+            self._active_leases_ptr.unsafe_offset(i)[] = UInt16(0)
+        self._free_top = cnt
         self.allocated_slabs = 0
         self.freed_slabs = 0
+        self._starved_fds = List[Int32]()
+        self.buf_starved_events = 0
+        self.buf_starved_resumes = 0
 
         self.inline_read_completions = 0
         self.inline_write_completions = 0
         self.inline_accept_completions = 0
 
     def __deinit__(deinit self):
+        dealloc(self._active_leases_mem^)
+        dealloc(self._free_bids_mem^)
         dealloc(self._pool_mem^)
+
+    @inline(.always)
+    def buf_count(self) -> Int:
+        return self._buf_count
+
+    @inline(.always)
+    def buf_size(self) -> Int:
+        return self._buf_size
+
+    @inline(.always)
+    def _bid_index(self, bid: UInt16) -> Int:
+        var b = Int(bid)
+        if b >= self._buf_count:
+            b = b % self._buf_count
+        return b
 
     def set_file_doorbell(mut self, doorbell: DoorbellHandle):
         """Binds `BlockingFilePool` wakes to `self.file_mpsc` + `doorbell`."""
@@ -1031,14 +1203,71 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     @inline(.always)
     def has_pending_canceled(self) -> Bool:
-        return not self._canceled_ops.is_empty()
+        return (
+            not self._canceled_ops.is_empty() or self._has_resumable_starved()
+        )
+
+    @inline(.always)
+    def _has_resumable_starved(self) -> Bool:
+        return len(self._starved_fds) > 0 and self._free_top > 0
+
+    @inline(.always)
+    def starved_fd_count(self) -> Int:
+        """Number of FDs whose buffered-recv waiters await a free lease (`13.7`).
+        """
+        return len(self._starved_fds)
+
+    @inline(.always)
+    def free_buf_count(self) -> Int:
+        return self._free_top
+
+    @inline(.never)
+    def _mark_starved(mut self, fd: Int32):
+        """Records `fd` as buffer-starved (deduplicated, cold path)."""
+        self.buf_starved_events += 1
+        for i in range(len(self._starved_fds)):
+            if self._starved_fds[i] == fd:
+                return
+        self._starved_fds.append(fd)
+
+    @inline(.never)
+    def _forget_starved(mut self, fd: Int32):
+        var n = len(self._starved_fds)
+        for i in range(n):
+            if self._starved_fds[i] == fd:
+                self._starved_fds[i] = self._starved_fds[n - 1]
+                _ = self._starved_fds.pop()
+                return
+
+    @inline(.never)
+    def _resume_starved(mut self, mut worker: WorkerHandle) -> Int:
+        """Re-drives parked buffered-recv waiters on starved FDs (FIFO)."""
+        var pending = self._starved_fds^
+        self._starved_fds = List[Int32]()
+        var dispatched = 0
+        for i in range(len(pending)):
+            var fd = pending[i]
+            if self._free_top <= 0:
+                # Still exhausted: keep the remaining FDs parked.
+                self._mark_starved_no_count(fd)
+                continue
+            self.buf_starved_resumes += 1
+            dispatched += self.on_fd_event(fd, True, False, False, worker)
+        return dispatched
+
+    @inline(.never)
+    def _mark_starved_no_count(mut self, fd: Int32):
+        for i in range(len(self._starved_fds)):
+            if self._starved_fds[i] == fd:
+                return
+        self._starved_fds.append(fd)
 
     @inline(.always)
     def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
-        var b = Int(bid) % READINESS_BUF_COUNT
+        var b = self._bid_index(bid)
         return (
             self._pool_mem.unsafe_ptr()
-            .unsafe_offset(b * READINESS_BUF_SIZE)
+            .unsafe_offset(b * self._buf_size)
             .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
@@ -1048,21 +1277,32 @@ struct ReadinessAdapter(Deinitable, not Movable):
         if self._free_top <= 0:
             return None
         self._free_top -= 1
-        return self._free_bids[self._free_top]
+        return self._free_bids_ptr.unsafe_offset(self._free_top)[]
 
     @inline(.always)
     def _release_bid_to_free_stack(mut self, bid: UInt16):
-        if self._free_top < READINESS_BUF_COUNT:
-            self._free_bids[self._free_top] = bid
+        if self._free_top < self._buf_count:
+            self._free_bids_ptr.unsafe_offset(self._free_top)[] = bid
             self._free_top += 1
+
+    @inline(.always)
+    def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
+        """Increments `active_leases[bid]` if currently leased (`> 0`)."""
+        var b = self._bid_index(bid)
+        var ap = self._active_leases_ptr.unsafe_offset(b)
+        if ap[] == 0 or ap[] == UInt16.max:
+            return False
+        ap[] += 1
+        return True
 
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         """Decrements `active_leases[bid]` and returns buffer when count hits 0.
         """
-        var b = Int(bid) % READINESS_BUF_COUNT
-        if self.active_leases[b] > 0:
-            self.active_leases[b] -= 1
-            if self.active_leases[b] == 0:
+        var b = self._bid_index(bid)
+        var ap = self._active_leases_ptr.unsafe_offset(b)
+        if ap[] > 0:
+            ap[] -= 1
+            if ap[] == 0:
                 self._release_bid_to_free_stack(UInt16(b))
                 self.freed_slabs += 1
 
@@ -1090,8 +1330,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
     @inline(.always)
     def active_lease_total(self) -> Int:
         var total = 0
-        for i in range(READINESS_BUF_COUNT):
-            total += Int(self.active_leases[i])
+        for i in range(self._buf_count):
+            total += Int(self._active_leases_ptr.unsafe_offset(i)[])
         return total
 
     @inline(.always)
@@ -1103,9 +1343,13 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     @inline(.always)
     def _configure_accepted_fd(mut self, client_fd: Int32):
-        _ = set_nonblocking(client_fd)
-        _ = set_nosigpipe(client_fd, True)
-        _ = set_tcp_nodelay(client_fd, True)
+        comptime if CompilationTarget.is_linux():
+            # `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)` already sets non-blocking & cloexec atomically.
+            _ = set_tcp_nodelay(client_fd, True)
+        else:
+            _ = set_nonblocking(client_fd)
+            _ = set_nosigpipe(client_fd, True)
+            _ = set_tcp_nodelay(client_fd, True)
         _ = self.fd_table.ensure_slot(client_fd, is_listener=False)
 
     # ===-------------------------------------------------------------------===#
@@ -1120,13 +1364,23 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> UInt8:
         op[].op_kind = OpKind.ACCEPT
         op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(listen_fd)
         if listen_fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(listen_fd, is_listener=True)
         if slot[].read_ready and not slot[].has_read_waiter():
             while True:
-                var cfd = accept(listen_fd, None, None)
+                var cfd: c_int
+                comptime if CompilationTarget.is_linux():
+                    cfd = accept4(
+                        listen_fd,
+                        None,
+                        None,
+                        SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX,
+                    )
+                else:
+                    cfd = accept(listen_fd, None, None)
                 if cfd >= 0:
                     self.inline_accept_completions += 1
                     self._configure_accepted_fd(Int32(cfd))
@@ -1143,7 +1397,10 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 if err.is_would_block():
                     slot[].read_ready = False
                     break
-                slot[].read_ready = False
+                # Preserve read_ready=True on transient accept errors (EMFILE/ENFILE/ECONNABORTED)
+                # so edge-triggered listeners never stall with connections still in kernel backlog.
+                if not _is_transient_accept_err(err):
+                    slot[].read_ready = False
                 run_or_defer(worker, op, err.code, 0)
                 return ReadinessArmMask.NONE.bits
 
@@ -1163,6 +1420,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> UInt8:
         op[].op_kind = OpKind.RECV
         op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
         if fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
@@ -1230,63 +1488,68 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> UInt8:
         op[].op_kind = OpKind.RECV_BUFFERED
         op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
         if fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(fd, is_listener=False)
         if slot[].read_ready and not slot[].has_read_waiter():
             var bid_opt = self._alloc_bid()
-            guard case .some(bid) = bid_opt else:
-                run_or_defer(worker, op, IoError.NO_BUFS.code, 0)
-                return ReadinessArmMask.NONE.bits
-            var dst = self.buf_ptr(bid)
-            while True:
-                var n = recv(
-                    fd,
-                    dst.unsafe_bitcast[NoneType](),
-                    READINESS_BUF_SIZE,
-                    0,
-                )
-                if n > 0:
-                    self.inline_read_completions += 1
-                    if n < READINESS_BUF_SIZE:
-                        if not slot[].peer_eof:
-                            slot[].read_ready = False
-                            slot[].read_avail_hint = -1
-                    elif slot[].read_avail_hint >= 0:
-                        var rem = Int64(slot[].read_avail_hint) - Int64(n)
-                        if rem <= 0:
+            if case .some(bid) = bid_opt:
+                var dst = self.buf_ptr(bid)
+                var bsz = self._buf_size
+                while True:
+                    var n = recv(
+                        fd,
+                        dst.unsafe_bitcast[NoneType](),
+                        bsz,
+                        0,
+                    )
+                    if n > 0:
+                        self.inline_read_completions += 1
+                        if n < bsz:
                             if not slot[].peer_eof:
                                 slot[].read_ready = False
-                            slot[].read_avail_hint = -1
-                        else:
-                            slot[].read_avail_hint = Int32(rem)
-                    var b = Int(bid) % READINESS_BUF_COUNT
-                    self.active_leases[b] += 1
-                    self.allocated_slabs += 1
-                    var cqe_flags = IORING_CQE_F_BUFFER | (
-                        UInt32(bid) << IORING_CQE_BUFFER_SHIFT
-                    )
-                    run_or_defer(worker, op, Int32(n), cqe_flags)
-                    return ReadinessArmMask.NONE.bits
-                if n == 0:
+                                slot[].read_avail_hint = -1
+                        elif slot[].read_avail_hint >= 0:
+                            var rem = Int64(slot[].read_avail_hint) - Int64(n)
+                            if rem <= 0:
+                                if not slot[].peer_eof:
+                                    slot[].read_ready = False
+                                slot[].read_avail_hint = -1
+                            else:
+                                slot[].read_avail_hint = Int32(rem)
+                        var b = self._bid_index(bid)
+                        self._active_leases_ptr.unsafe_offset(b)[] += 1
+                        self.allocated_slabs += 1
+                        var cqe_flags = IORING_CQE_F_BUFFER | (
+                            UInt32(bid) << IORING_CQE_BUFFER_SHIFT
+                        )
+                        run_or_defer(worker, op, Int32(n), cqe_flags)
+                        return ReadinessArmMask.NONE.bits
+                    if n == 0:
+                        self._release_bid_to_free_stack(bid)
+                        slot[].peer_eof = True
+                        slot[].read_avail_hint = -1
+                        run_or_defer(worker, op, 0, 0)
+                        return ReadinessArmMask.NONE.bits
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
                     self._release_bid_to_free_stack(bid)
-                    slot[].peer_eof = True
-                    slot[].read_avail_hint = -1
-                    run_or_defer(worker, op, 0, 0)
-                    return ReadinessArmMask.NONE.bits
-                var err = IoError.from_errno(errno_val())
-                if err == IoError.INTR:
-                    continue
-                self._release_bid_to_free_stack(bid)
-                if err.is_would_block():
+                    if err.is_would_block():
+                        slot[].read_ready = False
+                        slot[].read_avail_hint = -1
+                        break
                     slot[].read_ready = False
                     slot[].read_avail_hint = -1
-                    break
-                slot[].read_ready = False
-                slot[].read_avail_hint = -1
-                run_or_defer(worker, op, err.code, 0)
-                return ReadinessArmMask.NONE.bits
+                    run_or_defer(worker, op, err.code, 0)
+                    return ReadinessArmMask.NONE.bits
+            else:
+                # Lease pool exhausted (`13.7` low-water backpressure): park the
+                # waiter instead of failing healthy peers with `NO_BUFS`; it is
+                # resumed once `recycle_buf` returns a buffer.
+                self._mark_starved(fd)
 
         slot[].push_read_waiter(
             PendingIo(op, None, 0, bgid, OpKind.RECV_BUFFERED)
@@ -1306,6 +1569,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> UInt8:
         op[].op_kind = OpKind.SEND
         op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
         if fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
@@ -1355,6 +1619,226 @@ struct ReadinessAdapter(Deinitable, not Movable):
             return ReadinessArmMask.ARM_WRITE.bits
         return ReadinessArmMask.NONE.bits
 
+    def submit_recv_from(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.RECV_FROM
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if slot[].read_ready and not slot[].has_read_waiter():
+            while True:
+                var n = recvmsg(fd, msg, 0)
+                if n >= 0:
+                    self.inline_read_completions += 1
+                    # Datagram sockets may hold additional packets on one ET edge:
+                    # keep read_ready=True until an actual EAGAIN is observed.
+                    slot[].read_avail_hint = -1
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    break
+                slot[].read_ready = False
+                slot[].read_avail_hint = -1
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_read_waiter(
+            PendingIo(
+                op,
+                msg.unsafe_bitcast[NoneType](),
+                0,
+                0,
+                OpKind.RECV_FROM,
+            )
+        )
+        if not slot[].read_armed:
+            slot[].read_armed = True
+            return ReadinessArmMask.ARM_READ.bits
+        return ReadinessArmMask.NONE.bits
+
+    def submit_send_to(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.SEND_TO
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if (
+            slot[].write_ready
+            and not slot[].has_write_waiter()
+            and not slot[].connect_pending
+        ):
+            while True:
+                var n = sendmsg(fd, msg, _SEND_FLAGS)
+                if n >= 0:
+                    self.inline_write_completions += 1
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].write_ready = False
+                    break
+                slot[].write_ready = False
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_write_waiter(
+            PendingIo(
+                op,
+                msg.unsafe_bitcast[NoneType](),
+                0,
+                0,
+                OpKind.SEND_TO,
+            )
+        )
+        if not slot[].write_armed:
+            slot[].write_armed = True
+            return ReadinessArmMask.ARM_WRITE.bits
+        return ReadinessArmMask.NONE.bits
+
+    def submit_pipe_read(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.RECV
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if slot[].read_ready and not slot[].has_read_waiter():
+            while True:
+                var n = _posix_pipe_read(
+                    fd, buf.unsafe_bitcast[NoneType](), length
+                )
+                if n > 0:
+                    self.inline_read_completions += 1
+                    if n < length and not slot[].peer_eof:
+                        slot[].read_ready = False
+                        slot[].read_avail_hint = -1
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                if n == 0:
+                    self.inline_read_completions += 1
+                    if length > 0:
+                        slot[].peer_eof = True
+                    elif not slot[].peer_eof:
+                        slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    run_or_defer(worker, op, Int32(0), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    break
+                slot[].read_ready = False
+                slot[].read_avail_hint = -1
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_read_waiter(
+            PendingIo(
+                op,
+                buf.unsafe_bitcast[NoneType](),
+                length,
+                0,
+                _PIPE_READ_OP,
+            )
+        )
+        if not slot[].read_armed:
+            slot[].read_armed = True
+            return ReadinessArmMask.ARM_READ.bits
+        return ReadinessArmMask.NONE.bits
+
+    def submit_pipe_write(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.SEND
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if length <= 0:
+            run_or_defer(worker, op, 0, 0)
+            return ReadinessArmMask.NONE.bits
+        if (
+            slot[].write_ready
+            and not slot[].has_write_waiter()
+            and not slot[].connect_pending
+        ):
+            while True:
+                var n = _posix_pipe_write(
+                    fd, buf.unsafe_bitcast[NoneType](), length
+                )
+                if n >= 0:
+                    self.inline_write_completions += 1
+                    if n < length:
+                        slot[].write_ready = False
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].write_ready = False
+                    break
+                slot[].write_ready = False
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_write_waiter(
+            PendingIo(
+                op,
+                buf.unsafe_mut_cast[True]()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                length,
+                0,
+                _PIPE_WRITE_OP,
+            )
+        )
+        if not slot[].write_armed:
+            slot[].write_armed = True
+            return ReadinessArmMask.ARM_WRITE.bits
+        return ReadinessArmMask.NONE.bits
+
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -1365,13 +1849,19 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> UInt8:
         op[].op_kind = OpKind.CONNECT
         op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
         if fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
-        _ = set_nonblocking(fd)
-        _ = set_nosigpipe(fd, True)
-        _ = set_tcp_nodelay(fd, True)
-        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        var slot: MutPointer[FdSlot, MutUntrackedOrigin]
+        if case .some(existing) = self.fd_table.get_slot(fd):
+            # Already configured by caller/configure_stream_socket: skip redundant setup syscalls.
+            slot = existing
+        else:
+            _ = set_nonblocking(fd)
+            _ = set_nosigpipe(fd, True)
+            _ = set_tcp_nodelay(fd, True)
+            slot = self.fd_table.ensure_slot(fd, is_listener=False)
 
         var rc = connect(fd, addr_ptr, c_uint(addr_len))
         if rc == 0:
@@ -1453,6 +1943,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     wop[].res = IoError.CANCELED.code
                     wop[].flags = 0
                     self._canceled_ops.push_back(wop)
+        if len(self._starved_fds) > 0:
+            self._forget_starved(fd)
         self.fd_table.reset_fd(fd)
         var rc = close(fd)
         var res_code = (
@@ -1480,9 +1972,12 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ) -> Int:
         var has_canceled = not self._canceled_ops.is_empty()
         var has_file_pool = self.file_pool.is_started()
-        if not has_canceled and not has_file_pool:
+        var has_starved = self._has_resumable_starved()
+        if not has_canceled and not has_file_pool and not has_starved:
             return 0
         var dispatched = 0
+        if has_starved:
+            dispatched += self._resume_starved(worker)
         if has_canceled:
             while dispatched < max_events:
                 if case .some(op) = self._canceled_ops.pop_front():
@@ -1615,20 +2110,24 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 elif item.op_kind == OpKind.RECV_BUFFERED:
                     var bid_opt = self._alloc_bid()
                     guard case .some(bid) = bid_opt else:
-                        run_or_defer(worker, op, IoError.NO_BUFS.code, 0)
-                        dispatched += 1
-                        continue
+                        # Lease pool exhausted: keep the waiter parked at the
+                        # front (low-water backpressure, `13.7`) and resume it
+                        # once `recycle_buf` frees a buffer.
+                        slot[].push_read_waiter_front(item^)
+                        self._mark_starved(fd)
+                        break
                     var dst = self.buf_ptr(bid)
+                    var bsz = self._buf_size
                     var keep_reading = True
                     while True:
                         var n = recv(
                             fd,
                             dst.unsafe_bitcast[NoneType](),
-                            READINESS_BUF_SIZE,
+                            bsz,
                             0,
                         )
                         if n > 0:
-                            if n < READINESS_BUF_SIZE:
+                            if n < bsz:
                                 if not slot[].peer_eof:
                                     slot[].read_ready = False
                                     slot[].read_avail_hint = -1
@@ -1644,8 +2143,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                                     slot[].read_avail_hint = -1
                                 else:
                                     slot[].read_avail_hint = Int32(rem)
-                            var b = Int(bid) % READINESS_BUF_COUNT
-                            self.active_leases[b] += 1
+                            var b = self._bid_index(bid)
+                            self._active_leases_ptr.unsafe_offset(b)[] += 1
                             self.allocated_slabs += 1
                             var cqe_flags = IORING_CQE_F_BUFFER | (
                                 UInt32(bid) << IORING_CQE_BUFFER_SHIFT
@@ -1681,7 +2180,16 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 elif item.op_kind == OpKind.ACCEPT:
                     var keep_accepting = True
                     while True:
-                        var cfd = accept(fd, None, None)
+                        var cfd: c_int
+                        comptime if CompilationTarget.is_linux():
+                            cfd = accept4(
+                                fd,
+                                None,
+                                None,
+                                SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX,
+                            )
+                        else:
+                            cfd = accept(fd, None, None)
                         if cfd >= 0:
                             self._configure_accepted_fd(Int32(cfd))
                             if case .some(lslot) = self.fd_table.get_slot(fd):
@@ -1698,13 +2206,90 @@ struct ReadinessAdapter(Deinitable, not Movable):
                             slot[].push_read_waiter_front(item^)
                             keep_accepting = False
                             break
-                        slot[].read_ready = False
+                        # Preserve read_ready=True on transient accept errors (EMFILE/ENFILE/ECONNABORTED)
+                        # while yielding out of this drain batch to avoid a 100% CPU loop.
+                        if not _is_transient_accept_err(err):
+                            slot[].read_ready = False
                         keep_accepting = False
                         run_or_defer(worker, op, err.code, 0)
                         dispatched += 1
                         break
                     if not keep_accepting:
                         break
+                elif item.op_kind == OpKind.RECV_FROM:
+                    if case .some(mbuf) = item.buf:
+                        var msg_ptr = mbuf.unsafe_bitcast[msghdr]()
+                        var keep_reading = True
+                        while True:
+                            var n = recvmsg(fd, msg_ptr, 0)
+                            if n >= 0:
+                                slot[].read_avail_hint = -1
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].read_ready = False
+                                slot[].read_avail_hint = -1
+                                slot[].push_read_waiter_front(item^)
+                                keep_reading = False
+                                break
+                            slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                            keep_reading = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_reading:
+                            break
+                    else:
+                        run_or_defer(worker, op, IoError.INVAL.code, 0)
+                        dispatched += 1
+                elif item.op_kind == _PIPE_READ_OP:
+                    if case .some(mbuf) = item.buf:
+                        var keep_reading = True
+                        while True:
+                            var n = _posix_pipe_read(fd, mbuf, item.length)
+                            if n > 0:
+                                if n < item.length and not slot[].peer_eof:
+                                    slot[].read_ready = False
+                                    slot[].read_avail_hint = -1
+                                    keep_reading = False
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            if n == 0:
+                                if item.length > 0:
+                                    slot[].peer_eof = True
+                                elif not slot[].peer_eof:
+                                    slot[].read_ready = False
+                                    keep_reading = False
+                                slot[].read_avail_hint = -1
+                                run_or_defer(worker, op, Int32(0), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].read_ready = False
+                                slot[].read_avail_hint = -1
+                                slot[].push_read_waiter_front(item^)
+                                keep_reading = False
+                                break
+                            slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                            keep_reading = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_reading:
+                            break
+                    else:
+                        run_or_defer(worker, op, IoError.INVAL.code, 0)
+                        dispatched += 1
 
         if can_write or has_error:
             if case .some(slot) = self.fd_table.get_slot(fd):
@@ -1779,36 +2364,94 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 guard case .some(op) = item.op else:
                     continue
                 if case .some(ibuf) = item.buf:
-                    var keep_writing = True
-                    while True:
-                        var n = send(
-                            fd,
-                            ibuf.unsafe_mut_cast[False](),
-                            item.length,
-                            _SEND_FLAGS,
-                        )
-                        if n >= 0:
-                            if n < item.length:
+                    if item.op_kind == OpKind.SEND:
+                        var keep_writing = True
+                        while True:
+                            var n = send(
+                                fd,
+                                ibuf.unsafe_mut_cast[False](),
+                                item.length,
+                                _SEND_FLAGS,
+                            )
+                            if n >= 0:
+                                if n < item.length:
+                                    slot[].write_ready = False
+                                    keep_writing = False
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
                                 slot[].write_ready = False
+                                slot[].push_write_waiter_front(item^)
                                 keep_writing = False
-                            run_or_defer(worker, op, Int32(n), 0)
+                                break
+                            slot[].write_ready = False
+                            keep_writing = False
+                            run_or_defer(worker, op, err.code, 0)
                             dispatched += 1
                             break
-                        var err = IoError.from_errno(errno_val())
-                        if err == IoError.INTR:
-                            continue
-                        if err.is_would_block():
-                            slot[].write_ready = False
-                            slot[].push_write_waiter_front(item^)
-                            keep_writing = False
+                        if not keep_writing:
                             break
-                        slot[].write_ready = False
-                        keep_writing = False
-                        run_or_defer(worker, op, err.code, 0)
+                    elif item.op_kind == OpKind.SEND_TO:
+                        var msg_ptr = ibuf.unsafe_bitcast[msghdr]()
+                        var keep_writing = True
+                        while True:
+                            var n = sendmsg(fd, msg_ptr, _SEND_FLAGS)
+                            if n >= 0:
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].write_ready = False
+                                slot[].push_write_waiter_front(item^)
+                                keep_writing = False
+                                break
+                            slot[].write_ready = False
+                            keep_writing = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_writing:
+                            break
+                    elif item.op_kind == _PIPE_WRITE_OP:
+                        var keep_writing = True
+                        while True:
+                            var n = _posix_pipe_write(
+                                fd,
+                                ibuf.unsafe_mut_cast[False](),
+                                item.length,
+                            )
+                            if n >= 0:
+                                if n < item.length:
+                                    slot[].write_ready = False
+                                    keep_writing = False
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].write_ready = False
+                                slot[].push_write_waiter_front(item^)
+                                keep_writing = False
+                                break
+                            slot[].write_ready = False
+                            keep_writing = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_writing:
+                            break
+                    else:
+                        run_or_defer(worker, op, IoError.INVAL.code, 0)
                         dispatched += 1
-                        break
-                    if not keep_writing:
-                        break
                 else:
                     run_or_defer(worker, op, IoError.INVAL.code, 0)
                     dispatched += 1

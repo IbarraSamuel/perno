@@ -4,26 +4,107 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+#define ALLOC_SPY_RING_CAP 16
+
+typedef struct {
+    _Atomic uint64_t seq;
+    uint64_t tid;
+    const char *op;
+    size_t size;
+} alloc_spy_event_t;
 
 static _Atomic uint64_t g_alloc_count = 0;
 static _Atomic int g_enabled = 1;
+static alloc_spy_event_t g_ring[ALLOC_SPY_RING_CAP];
+static _Atomic uint64_t g_ring_write_seq = 0;
 static __thread uint64_t t_alloc_count = 0;
 static __thread int t_in_hook = 0;
+
+static inline uint64_t spy_current_tid(void) {
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return tid;
+#elif defined(__linux__)
+    return (uint64_t)syscall(SYS_gettid);
+#else
+    return (uint64_t)(uintptr_t)pthread_self();
+#endif
+}
 
 __attribute__((visibility("default")))
 void perno_alloc_spy_reset(void) {
     atomic_store_explicit(&g_alloc_count, 0, memory_order_seq_cst);
+    atomic_store_explicit(&g_ring_write_seq, 0, memory_order_seq_cst);
+    for (int i = 0; i < ALLOC_SPY_RING_CAP; i++) {
+        atomic_store_explicit(&g_ring[i].seq, 0, memory_order_relaxed);
+    }
 }
 
 __attribute__((visibility("default")))
 uint64_t perno_alloc_spy_count(void) {
     return atomic_load_explicit(&g_alloc_count, memory_order_seq_cst);
+}
+
+__attribute__((visibility("default")))
+uint64_t perno_alloc_spy_recent_count(void) {
+    uint64_t written = atomic_load_explicit(&g_ring_write_seq, memory_order_acquire);
+    return written < (uint64_t)ALLOC_SPY_RING_CAP ? written : (uint64_t)ALLOC_SPY_RING_CAP;
+}
+
+__attribute__((visibility("default")))
+void perno_alloc_spy_dump_recent(void) {
+    char buf[192];
+    uint64_t total = atomic_load_explicit(&g_ring_write_seq, memory_order_acquire);
+    int n = snprintf(
+        buf,
+        sizeof(buf),
+        "[alloc_spy] recent allocations (total_recorded=%llu, showing up to %d):\n",
+        (unsigned long long)total,
+        ALLOC_SPY_RING_CAP
+    );
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        ssize_t ignored = write(STDERR_FILENO, buf, len);
+        (void)ignored;
+    }
+    uint64_t start = total > (uint64_t)ALLOC_SPY_RING_CAP
+        ? total - (uint64_t)ALLOC_SPY_RING_CAP
+        : 0;
+    for (uint64_t idx = start; idx < total; idx++) {
+        const alloc_spy_event_t *slot = &g_ring[idx & (ALLOC_SPY_RING_CAP - 1)];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        if (seq == idx + 1) {
+            const char *op = slot->op ? slot->op : "unknown";
+            int m = snprintf(
+                buf,
+                sizeof(buf),
+                "  #%llu tid=%llu op=%s size=%zu\n",
+                (unsigned long long)seq,
+                (unsigned long long)slot->tid,
+                op,
+                slot->size
+            );
+            if (m > 0) {
+                size_t len = (size_t)m < sizeof(buf) ? (size_t)m : sizeof(buf) - 1;
+                ssize_t ignored = write(STDERR_FILENO, buf, len);
+                (void)ignored;
+            }
+        }
+    }
 }
 
 __attribute__((visibility("default")))
@@ -41,10 +122,18 @@ void perno_alloc_spy_set_enabled(int enabled) {
     atomic_store_explicit(&g_enabled, enabled ? 1 : 0, memory_order_seq_cst);
 }
 
-static inline void spy_record_alloc(void) {
+static inline void spy_record_alloc(const char *op, size_t size) {
     if (atomic_load_explicit(&g_enabled, memory_order_relaxed) != 0) {
         atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
         t_alloc_count += 1;
+        uint64_t idx = atomic_fetch_add_explicit(
+            &g_ring_write_seq, 1, memory_order_relaxed
+        );
+        alloc_spy_event_t *slot = &g_ring[idx & (ALLOC_SPY_RING_CAP - 1)];
+        slot->tid = spy_current_tid();
+        slot->op = op;
+        slot->size = size;
+        atomic_store_explicit(&slot->seq, idx + 1, memory_order_release);
     }
 }
 
@@ -70,7 +159,7 @@ extern void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size);
 static void *spy_malloc(size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("malloc", size);
         void *res = malloc(size);
         t_in_hook = 0;
         return res;
@@ -81,7 +170,7 @@ static void *spy_malloc(size_t size) {
 static void *spy_calloc(size_t nmemb, size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("calloc", nmemb * size);
         void *res = calloc(nmemb, size);
         t_in_hook = 0;
         return res;
@@ -92,7 +181,7 @@ static void *spy_calloc(size_t nmemb, size_t size) {
 static void *spy_realloc(void *ptr, size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("realloc", size);
         void *res = realloc(ptr, size);
         t_in_hook = 0;
         return res;
@@ -103,7 +192,7 @@ static void *spy_realloc(void *ptr, size_t size) {
 static void *spy_reallocf(void *ptr, size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("reallocf", size);
         void *res = reallocf(ptr, size);
         t_in_hook = 0;
         return res;
@@ -114,7 +203,7 @@ static void *spy_reallocf(void *ptr, size_t size) {
 static int spy_posix_memalign(void **memptr, size_t alignment, size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("posix_memalign", size);
         int res = posix_memalign(memptr, alignment, size);
         t_in_hook = 0;
         return res;
@@ -125,7 +214,7 @@ static int spy_posix_memalign(void **memptr, size_t alignment, size_t size) {
 static void *spy_aligned_alloc(size_t alignment, size_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("aligned_alloc", size);
         void *res = aligned_alloc(alignment, size);
         t_in_hook = 0;
         return res;
@@ -136,7 +225,7 @@ static void *spy_aligned_alloc(size_t alignment, size_t size) {
 static void *spy_KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("KGEN_CompilerRT_AlignedAlloc", size > 0 ? (size_t)size : 0);
         void *res = KGEN_CompilerRT_AlignedAlloc(alignment, size);
         t_in_hook = 0;
         return res;
@@ -338,7 +427,7 @@ void *malloc(size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("malloc", size);
         void *res = fn(size);
         t_in_hook = 0;
         return res;
@@ -374,7 +463,7 @@ void *calloc(size_t nmemb, size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("calloc", nmemb * size);
         void *res = fn(nmemb, size);
         t_in_hook = 0;
         return res;
@@ -408,7 +497,7 @@ void *realloc(void *ptr, size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("realloc", size);
         void *res = fn(ptr, size);
         t_in_hook = 0;
         return res;
@@ -437,7 +526,7 @@ void *reallocarray(void *ptr, size_t nmemb, size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("reallocarray", nmemb * size);
         void *res = fn(ptr, nmemb, size);
         t_in_hook = 0;
         return res;
@@ -488,7 +577,7 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("posix_memalign", size);
         int res = fn(memptr, alignment, size);
         t_in_hook = 0;
         return res;
@@ -513,7 +602,7 @@ void *aligned_alloc(size_t alignment, size_t size) {
                 size_t align = alignment >= sizeof(void *) ? alignment : sizeof(void *);
                 if (t_in_hook == 0) {
                     t_in_hook = 1;
-                    spy_record_alloc();
+                    spy_record_alloc("aligned_alloc", size);
                     int rc = pma_fn(&res, align, size);
                     t_in_hook = 0;
                     return rc == 0 ? res : NULL;
@@ -525,7 +614,7 @@ void *aligned_alloc(size_t alignment, size_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("aligned_alloc", size);
         void *res = fn(alignment, size);
         t_in_hook = 0;
         return res;
@@ -540,7 +629,7 @@ void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
     }
     if (t_in_hook == 0) {
         t_in_hook = 1;
-        spy_record_alloc();
+        spy_record_alloc("KGEN_CompilerRT_AlignedAlloc", size > 0 ? (size_t)size : 0);
         void *res = call_real_kgen_aligned_alloc(alignment, size);
         t_in_hook = 0;
         return res;

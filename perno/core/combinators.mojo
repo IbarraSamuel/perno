@@ -25,7 +25,12 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import (
+    LinearCancelable,
+    OperationState,
+    Receiver,
+    Sender,
+)
 
 
 struct PinnedSlot[T: AnyType](
@@ -113,6 +118,48 @@ def _drop_if_deinitable[T: Movable](var val: T):
     forget_deinit(val^)
 
 
+@inline(.never)
+def _abort_linear_leak(msg: StaticString):
+    """Unconditionally aborts (even in `-O2`/`-O3` release builds) on a linear leak.
+    """
+    abort(msg)
+
+
+@inline(.always)
+def _dispose_value_on_cancel[T: Movable](var val: T, msg: StaticString):
+    """Disposes `val` on cancellation/error; fails fast via `abort` for uncancelable linear values.
+    """
+    comptime if conforms_to(T, Deinitable):
+        _drop_if_deinitable(val^)
+    elif conforms_to(T, LinearCancelable):
+        var c = (
+            Pointer(to=val)
+            .unsafe_bitcast[downcast[T, LinearCancelable]]()
+            .unsafe_take_pointee()
+        )
+        forget_deinit(val^)
+        c^.release_on_cancel()
+    else:
+        forget_deinit(val^)
+        _abort_linear_leak(msg)
+
+
+@inline(.always)
+def _dispose_uninit_slot_on_cancel[
+    T: Movable
+](ptr: MutPointer[T, _], msg: StaticString):
+    """Disposes an initialized `MaybeUninit[T]` slot; never silently leaks linear values in release.
+    """
+    comptime if conforms_to(T, Deinitable):
+        ptr.unsafe_bitcast[downcast[T, Deinitable]]().unsafe_deinit_pointee()
+    elif conforms_to(T, LinearCancelable):
+        ptr.unsafe_bitcast[
+            downcast[T, LinearCancelable]
+        ]().unsafe_take_pointee().release_on_cancel()
+    else:
+        _abort_linear_leak(msg)
+
+
 # ===-----------------------------------------------------------------------===#
 # Just / JustError
 # ===-----------------------------------------------------------------------===#
@@ -141,56 +188,65 @@ struct JustOp[T: Movable, R: Receiver](not Movable, OperationState):
 
     @inline(.always)
     def __deinit__(deinit self):
+        var linear_leak = False
         if not self._consumed:
             comptime if conforms_to(Self.T, Deinitable):
                 self._val.unsafe_ptr().unsafe_bitcast[
                     downcast[Self.T, Deinitable]
                 ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.T, LinearCancelable):
+                self._val.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.T, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
+            else:
+                linear_leak = True
             self._recv.unsafe_ptr().unsafe_deinit_pointee()
         self._val^.unsafe_forget()
         self._recv^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "JustOp dropped without start() while holding linear value"
+            )
 
 
-struct Just[T: Movable](ComposableSender):
-    """Completes immediately with `value: T` (supports linear non-`Deinitable` `T`).
+struct Just[T: Movable](
+    ComposableSender,
+    Deinitable where conforms_to(T, Deinitable) else (
+        "Just[T] holding a linear non-Deinitable value cannot be implicitly"
+        " dropped; consume via .connect(...) or compose with | / &"
+    ),
+    LinearCancelable where conforms_to(T, LinearCancelable),
+):
+    """Completes immediately with `value: T` (linear `not Deinitable` when `T` is linear).
     """
 
     comptime Value = Self.T
     comptime Error = IoError
     comptime OpState[R: Receiver] = JustOp[Self.T, R]
 
-    var _val: MaybeUninit[Self.T]
-    var _has_val: Bool
+    var _val: Self.T
 
     @inline(.always)
     def __init__(out self, var val: Self.T):
-        self._val = MaybeUninit[Self.T](val^)
-        self._has_val = True
+        self._val = val^
 
     @inline(.always)
     def __init__(out self, *, deinit move: Self):
-        self._val = MaybeUninit[Self.T]()
-        self._has_val = move._has_val
-        if move._has_val:
-            self._val.unsafe_write(move._val.unsafe_ptr().unsafe_take_pointee())
-        move._val^.unsafe_forget()
+        self._val = move._val^
 
     @inline(.always)
-    def __deinit__(deinit self):
-        if self._has_val:
-            comptime if conforms_to(Self.T, Deinitable):
-                self._val.unsafe_ptr().unsafe_bitcast[
-                    downcast[Self.T, Deinitable]
-                ]().unsafe_deinit_pointee()
-        self._val^.unsafe_forget()
+    def release_on_cancel(
+        deinit self,
+    ) where conforms_to(Self.T, LinearCancelable):
+        rebind_var[downcast[Self.T, LinearCancelable]](
+            self._val^
+        ).release_on_cancel()
 
     @inline(.always)
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
-        var v = self._val.unsafe_ptr().unsafe_take_pointee()
-        self._val^.unsafe_forget()
-        op = Self.OpState[R](v^, receiver^)
+        op = Self.OpState[R](self._val^, receiver^)
 
 
 struct JustErrorOp[E: Movable & Deinitable, R: Receiver](
@@ -223,7 +279,7 @@ struct JustErrorOp[E: Movable & Deinitable, R: Receiver](
 
 
 struct JustError[E: Movable & Deinitable, V: Movable = NoneType](
-    ComposableSender
+    ComposableSender, Deinitable
 ):
     """Completes immediately with `err: E`."""
 
@@ -363,6 +419,7 @@ struct Then[
     F: def(var S.Value) -> VOut,
 ](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Transforms `S.Value` with `f` (preserving linear non-`Deinitable` value flow).
@@ -548,6 +605,7 @@ struct LetValue[
     F: def(var S.Value) -> SOut,
 ](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender) and conforms_to(
         SOut, StopAwareSender
     ),
@@ -976,6 +1034,9 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
 
 struct WhenAll[S1: Sender, S2: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S1, Deinitable) and conforms_to(
+        S2, Deinitable
+    ),
     StopAwareSender where conforms_to(S1, StopAwareSender) and conforms_to(
         S2, StopAwareSender
     ),
@@ -1012,10 +1073,16 @@ struct WhenAll[S1: Sender, S2: Sender](
 # ===-----------------------------------------------------------------------===#
 
 
-__union SelectValue[A: Movable & Deinitable, B: Movable & Deinitable](
-    Deinitable, Movable
+__union SelectValue[A: Movable, B: Movable](
+    Deinitable where (
+        conforms_to(A, Deinitable) and conforms_to(B, Deinitable)
+    ) else (
+        "SelectValue holding a linear non-Deinitable value must be consumed"
+        " via take_first(), take_second(), into_value(), or match_with()"
+    ),
+    Movable,
 ):
-    """Tagged union result for `IoSelect[S1, S2]` (overlays arms; works when `A == B`).
+    """Tagged union result for `IoSelect[S1, S2]` (overlays arms; works when `A == B` and for linear types).
     """
 
     case first(Self.A)
@@ -1060,6 +1127,46 @@ __union SelectValue[A: Movable & Deinitable, B: Movable & Deinitable](
                 return out^
             case .first(_):
                 abort(t"SelectValue.take_second() called on .first")
+
+    @inline(.always)
+    def into_value(deinit self) -> Self.A where Self.A == Self.B:
+        """Unwraps the winning value directly when both arms share the same type (`A == B`).
+        """
+        match self:
+            case .first(ref a):
+                var out = (
+                    Pointer(to=a).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return out^
+            case .second(ref b):
+                var out = rebind_var[Self.A](
+                    Pointer(to=b).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return out^
+
+    @inline(.always)
+    def match_with[
+        Out: Movable,
+        F1: def(var Self.A) -> Out,
+        F2: def(var Self.B) -> Out,
+    ](deinit self, var on_first: F1, var on_second: F2) -> Out:
+        """Consumes `self` by dispatching the winning arm to `on_first` or `on_second`.
+        """
+        match self:
+            case .first(ref a):
+                var v = (
+                    Pointer(to=a).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return on_first(v^)
+            case .second(ref b):
+                var v = (
+                    Pointer(to=b).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return on_second(v^)
 
 
 struct _SelectBranch1Recv[S1: Sender, S2: Sender, R: Receiver](
@@ -1407,6 +1514,9 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
 
 struct IoSelect[S1: Sender, S2: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S1, Deinitable) and conforms_to(
+        S2, Deinitable
+    ),
     StopAwareSender where conforms_to(S1, StopAwareSender) and conforms_to(
         S2, StopAwareSender
     ),
@@ -1555,7 +1665,7 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
         self._recv^.unsafe_forget()
 
 
-struct SleepSender(ComposableSender, StopAwareSender):
+struct SleepSender(ComposableSender, Deinitable, StopAwareSender):
     """Zero-allocation `TimingWheel` delay sender completing with `None`."""
 
     comptime Value = NoneType
@@ -1819,17 +1929,10 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                     ]()
                 )
         else:
-            comptime if conforms_to(Self.S.Value, Deinitable):
-                _drop_if_deinitable(v^)
-            else:
-                debug_assert(
-                    False,
-                    (
-                        "StopAwareSender delivered linear value after"
-                        " stop_requested()"
-                    ),
-                )
-                forget_deinit(v^)
+            _dispose_value_on_cancel(
+                v^,
+                "StopAwareSender delivered linear value after stop_requested()",
+            )
         self._try_complete(worker)
 
     def on_inner_error(mut self, var e: Self.S.Error, mut worker: WorkerHandle):
@@ -1882,15 +1985,18 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
             self._parent_stop.unregister_if_registered()
+        var linear_leak = False
         if self._outcome == 1:
             comptime if conforms_to(Self.S.Value, Deinitable):
                 self._val.unsafe_ptr().unsafe_bitcast[
                     downcast[Self.S.Value, Deinitable]
                 ]().unsafe_deinit_pointee()
+            elif conforms_to(Self.S.Value, LinearCancelable):
+                self._val.unsafe_ptr().unsafe_bitcast[
+                    downcast[Self.S.Value, LinearCancelable]
+                ]().unsafe_take_pointee().release_on_cancel()
             else:
-                debug_assert(
-                    False, "WithTimeoutOp dropped with undelivered linear value"
-                )
+                linear_leak = True
         elif self._outcome == 2:
             self._err.unsafe_ptr().unsafe_deinit_pointee()
         if self._has_recv:
@@ -1902,10 +2008,15 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
             self._inner_op^.unsafe_deinit()
         else:
             self._inner_op^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "WithTimeoutOp dropped with undelivered linear value"
+            )
 
 
 struct WithTimeout[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Wraps `S` with a `TimingWheel` deadline (`IoError.TIMED_OUT` on expiry).
@@ -1963,84 +2074,241 @@ struct WithTimeout[S: Sender](
 
 
 # ===-----------------------------------------------------------------------===#
-# WithStopToken[S] (zero-allocation stop-token injection for StopAwareSenders)
+# WithStopToken[S] (zero-allocation stop-token injection + parent forwarding)
 # ===-----------------------------------------------------------------------===#
+
+
+struct _EmptyMergeStorage(Defaultable, not Movable):
+    """Zero-byte placeholder when `R` does not conform to `StopTokenProvider`.
+    """
+
+    @inline(.always)
+    def __init__(out self):
+        pass
+
+
+struct _WithStopTokenParentState(Defaultable, not Movable):
+    """Combines parent `R.get_stop_token()` and user `tok` without shadowing either.
+    """
+
+    var _parent_tok: StopToken
+    var _user_tok: StopToken
+    var _effective_tok: StopToken
+    var _merged_src: StopSource
+    var _parent_slot: OptionalStopSlot[True]
+    var _user_slot: OptionalStopSlot[True]
+
+    @inline(.always)
+    def __init__(out self):
+        self._parent_tok = StopToken()
+        self._user_tok = StopToken()
+        self._effective_tok = StopToken()
+        self._merged_src = StopSource()
+        self._parent_slot = OptionalStopSlot[True]()
+        self._user_slot = OptionalStopSlot[True]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        _ = ctx.unsafe_bitcast[Self]()[]._merged_src.request_stop(worker)
+
+    @inline(.always)
+    def arm_and_start(mut self, mut worker: WorkerHandle):
+        var p_poss = self._parent_tok.stop_possible()
+        var u_poss = self._user_tok.stop_possible()
+        if not p_poss:
+            self._effective_tok = self._user_tok.copy()
+        elif not u_poss:
+            self._effective_tok = self._parent_tok.copy()
+        else:
+            self._effective_tok = self._merged_src.token()
+            if (
+                self._parent_tok.stop_requested()
+                or self._user_tok.stop_requested()
+            ):
+                _ = self._merged_src.request_stop(worker)
+            else:
+                var self_ptr = Pointer(to=self).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                self._parent_slot.arm(
+                    self._parent_tok.copy(),
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+                self._user_slot.arm(
+                    self._user_tok.copy(),
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+                if self._parent_slot.register(worker):
+                    _ = self._user_slot.register(worker)
+
+    @inline(.always)
+    def unregister(mut self):
+        self._parent_slot.unregister_if_registered()
+        self._user_slot.unregister_if_registered()
 
 
 struct _WithStopTokenRecv[R: Receiver](Receiver, StopTokenProvider):
     var _r: Self.R
     var _tok: StopToken
+    var _merge: Optional[
+        MutPointer[_WithStopTokenParentState, MutUntrackedOrigin]
+    ]
 
     @inline(.always)
     def __init__(out self, var r: Self.R, tok: StopToken):
         self._r = r^
         self._tok = tok.copy()
+        self._merge = None
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var r: Self.R,
+        tok: StopToken,
+        merge: MutPointer[_WithStopTokenParentState, MutUntrackedOrigin],
+    ):
+        self._r = r^
+        self._tok = tok.copy()
+        self._merge = Optional(merge)
 
     @inline(.always)
     def set_value[
         T: Movable
     ](deinit self, mut worker: WorkerHandle, var value: T):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if case .some(mp) = self._merge:
+                mp[].unregister()
         self._r^.set_value(worker, value^)
 
     @inline(.always)
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if case .some(mp) = self._merge:
+                mp[].unregister()
         self._r^.set_error(worker, err^)
 
     @inline(.always)
     def set_stopped(deinit self, mut worker: WorkerHandle):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if case .some(mp) = self._merge:
+                mp[].unregister()
         self._r^.set_stopped(worker)
 
     @inline(.always)
     def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if case .some(mp) = self._merge:
+                return mp[]._effective_tok.copy()
         return self._tok.copy()
 
 
 struct WithStopTokenOp[S: Sender, R: Receiver](not Movable, OperationState):
-    """Pinned zero-allocation operation state for `WithStopToken[S]`."""
+    """Pinned zero-allocation operation state for `WithStopToken[S]`.
+
+    Forwards both parent `R.get_stop_token()` and user `tok` when `R` conforms
+    to `StopTokenProvider` (0 extra bytes when `R` is a plain `Receiver`).
+    """
+
+    comptime _HasParentStop = conforms_to(Self.R, StopTokenProvider)
+    comptime _MergeStorage: Defaultable = (
+        _WithStopTokenParentState if Self._HasParentStop else _EmptyMergeStorage
+    )
 
     var _inner: PinnedSlot[Self.S.OpState[_WithStopTokenRecv[Self.R]]]
+    var _merge: Self._MergeStorage
 
     @inline(.always)
-    def __init__(
-        out self, var sender: Self.S, tok: StopToken, var recv: Self.R
-    ):
+    def __init__(out self):
         self._inner = PinnedSlot[Self.S.OpState[_WithStopTokenRecv[Self.R]]]()
+        self._merge = Self._MergeStorage()
+
+    @inline(.always)
+    def init_inner(
+        mut self, var sender: Self.S, tok: StopToken, var recv: Self.R
+    ):
         var st_s = MaybeUninit[Self.S](sender^)
-        var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
-            _WithStopTokenRecv[Self.R](recv^, tok)
-        )
-        var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if Self._HasParentStop:
+            var mp = (
+                Pointer(to=self._merge)
+                .unsafe_bitcast[_WithStopTokenParentState]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var ptok = (
+                Pointer(to=recv)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+            mp[]._parent_tok = ptok^
+            mp[]._user_tok = tok.copy()
+            mp[]._effective_tok = tok.copy()
+            var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
+                _WithStopTokenRecv[Self.R](recv^, tok, mp)
+            )
+            var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
-        def _mk() {
-            imm sp, imm rp
-        } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+            def _mk_m() {
+                imm sp, imm rp
+            } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
+                return sp.unsafe_take_pointee().connect(
+                    rp.unsafe_take_pointee()
+                )
 
-        self._inner.unsafe_write(init_with=_mk)
-        st_s^.unsafe_forget()
-        st_r^.unsafe_forget()
+            self._inner.unsafe_write(init_with=_mk_m)
+            st_s^.unsafe_forget()
+            st_r^.unsafe_forget()
+        else:
+            var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
+                _WithStopTokenRecv[Self.R](recv^, tok)
+            )
+            var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+            def _mk() {
+                imm sp, imm rp
+            } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
+                return sp.unsafe_take_pointee().connect(
+                    rp.unsafe_take_pointee()
+                )
+
+            self._inner.unsafe_write(init_with=_mk)
+            st_s^.unsafe_forget()
+            st_r^.unsafe_forget()
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
+        comptime if Self._HasParentStop:
+            Pointer(to=self._merge).unsafe_bitcast[
+                _WithStopTokenParentState
+            ]()[].arm_and_start(worker)
         self._inner.unsafe_assume_init().start(worker)
 
     @inline(.always)
     def __deinit__(deinit self):
+        comptime if Self._HasParentStop:
+            Pointer(to=self._merge).unsafe_bitcast[
+                _WithStopTokenParentState
+            ]()[].unregister()
         self._inner^.unsafe_deinit()
 
 
 struct WithStopToken[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Zero-allocation combinator attaching a `StopToken` to any `Sender`.
 
     When wrapping a `StopAwareSender` (`SleepSender`, `AcceptSender`,
-    `RecvSender`, `RecvTimeoutSender`, etc.), requesting stop on the paired
-    `StopSource` cancels the in-flight operation with zero heap allocations.
+    `RecvSender`, `RecvTimeoutSender`, etc.), requesting stop on either the
+    paired `StopSource` or an enclosing receiver's `StopToken` cancels the
+    in-flight operation with zero heap allocations.
     """
 
     comptime Value = Self.S.Value
@@ -2059,7 +2327,8 @@ struct WithStopToken[S: Sender](
     def connect[
         R: Receiver
     ](deinit self, var receiver: R, out op: Self.OpState[R]):
-        op = Self.OpState[R](self._sender^, self._tok, receiver^)
+        op = Self.OpState[R]()
+        op.init_inner(self._sender^, self._tok, receiver^)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2073,9 +2342,11 @@ comptime _SenderErrorEq[E: Movable & Deinitable, S: Sender] = S.Error == E
 comptime _AllSameError[Ss: TypeList[Trait=Sender, _]] = Ss.all[
     _SenderErrorEq[Ss[0].Error, _]
 ]()
-comptime _SenderValIsDeinitable[S: Sender] = conforms_to(S.Value, Deinitable)
+comptime _SenderValIsCancelSafe[S: Sender] = conforms_to(
+    S.Value, Deinitable
+) or conforms_to(S.Value, LinearCancelable)
 comptime _AllValuesDeinitable[Ss: TypeList[Trait=Sender, _]] = Ss.all[
-    _SenderValIsDeinitable
+    _SenderValIsCancelSafe
 ]()
 comptime _SenderToVal[S: Sender]: Movable = S.Value
 
@@ -2123,7 +2394,7 @@ def _to_sender_tuple[S: Sender](var s: S, out result: Tuple[*_SendersOf[S]]):
         result = rebind_var[OutT](tup^)
 
 
-trait SenderAdaptor(Deinitable, Movable):
+trait SenderAdaptor(Movable):
     """Extensible pipe-stage protocol applied on the RHS of `sender | adaptor`.
 
     Implement this trait on custom or Option B stage structs (such as
@@ -2363,20 +2634,15 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
         comptime for i in range(Self.N):
             if sp[]._has_val[i]:
                 sp[]._has_val[i] = False
-                comptime if conforms_to(Self.Ss[i].Value, Deinitable):
-                    Pointer(to=sp[]._vals[i]).unsafe_bitcast[
-                        MaybeUninit[Self.Ss[i].Value]
-                    ]()[].unsafe_ptr().unsafe_bitcast[
-                        downcast[Self.Ss[i].Value, Deinitable]
-                    ]().unsafe_deinit_pointee()
-                else:
-                    debug_assert(
-                        False,
-                        (
-                            "WhenAllFlat dropped undelivered linear value after"
-                            " sibling error or stop"
-                        ),
-                    )
+                _dispose_uninit_slot_on_cancel(
+                    Pointer(to=sp[]._vals[i])
+                    .unsafe_bitcast[MaybeUninit[Self.Ss[i].Value]]()[]
+                    .unsafe_ptr(),
+                    (
+                        "WhenAllFlat dropped undelivered linear value after"
+                        " sibling error or stop"
+                    ),
+                )
 
     @staticmethod
     def on_value[
@@ -2392,17 +2658,13 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
             ]()[].unsafe_write(v^)
             sp[]._has_val[Idx] = True
         else:
-            comptime if conforms_to(Self.Ss[Idx].Value, Deinitable):
-                _drop_if_deinitable(v^)
-            else:
-                debug_assert(
-                    False,
-                    (
-                        "WhenAllFlat dropped late linear value after sibling"
-                        " error or stop"
-                    ),
-                )
-                forget_deinit(v^)
+            _dispose_value_on_cancel(
+                v^,
+                (
+                    "WhenAllFlat dropped late linear value after sibling"
+                    " error or stop"
+                ),
+            )
         sp[]._remaining -= 1
         if sp[]._remaining == 0:
             var f = sp[]._finish_fn
@@ -2447,6 +2709,7 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
             f(owner, worker)
 
     def __deinit__(deinit self):
+        var linear_leak = False
         comptime for i in range(Self.N):
             if self._has_val[i]:
                 comptime if conforms_to(Self.Ss[i].Value, Deinitable):
@@ -2455,15 +2718,22 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
                     ]()[].unsafe_ptr().unsafe_bitcast[
                         downcast[Self.Ss[i].Value, Deinitable]
                     ]().unsafe_deinit_pointee()
+                elif conforms_to(Self.Ss[i].Value, LinearCancelable):
+                    Pointer(to=self._vals[i]).unsafe_bitcast[
+                        MaybeUninit[Self.Ss[i].Value]
+                    ]()[].unsafe_ptr().unsafe_bitcast[
+                        downcast[Self.Ss[i].Value, LinearCancelable]
+                    ]().unsafe_take_pointee().release_on_cancel()
                 else:
-                    debug_assert(
-                        False,
-                        "WhenAllFlatOp dropped with undelivered linear value",
-                    )
+                    linear_leak = True
         forget_deinit(self._vals^)
         if self._has_err:
             self._err.unsafe_ptr().unsafe_deinit_pointee()
         self._err^.unsafe_forget()
+        if linear_leak:
+            _abort_linear_leak(
+                "WhenAllFlatOp dropped with undelivered linear value"
+            )
 
 
 struct _WhenAllFlatBranchRecv[sv: _SenderParamList, Idx: Int](
@@ -2701,6 +2971,7 @@ struct WhenAllFlatOp[sv: _SenderParamList, R: Receiver](
 
 struct WhenAllFlat[*Ss: Sender](
     ComposableSender,
+    Deinitable where Ss.all_conforms_to[Deinitable](),
     StopAwareSender where (
         Ss.all_conforms_to[StopAwareSender]() and _AllValuesDeinitable[Ss]
     ),
@@ -2778,6 +3049,7 @@ def when_all[
 
 struct GroupSender[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Opaque grouping wrapper preventing `&` from flattening an inner `WhenAllFlat`.
@@ -2812,6 +3084,7 @@ def group[S: Sender](var sender: S) -> GroupSender[S]:
 
 struct PipeSender[S: Sender](
     ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
     StopAwareSender where conforms_to(S, StopAwareSender),
 ):
     """Zero-cost adapter lifting any plain `Sender` into the `|` / `&` algebra.
@@ -2841,3 +3114,1059 @@ struct PipeSender[S: Sender](
 def pipe[S: Sender](var sender: S) -> PipeSender[S]:
     """Lifts any plain `Sender` into a `PipeSender` supporting `|` and `&`."""
     return PipeSender[S](sender^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Tuple-Unpacking Combinators (`then_spread` / `let_value_spread`, arities 2..5)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _ThenSpread2Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    VOut: Movable,
+    F: def(var A, var B) -> VOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F, var r: Self.R):
+        self._f = f^
+        self._r = r^
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B]](value^)
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var out_val = self._f(a^, b^)
+        self._r^.set_value(worker, out_val^)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            E == Self.S.Error
+        ), "ThenSpread2 error type mismatch with sender S.Error"
+        self._r^.set_error(worker, err^)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct ThenSpread2[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    VOut: Movable,
+    F: def(var A, var B) -> VOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender),
+):
+    """Unpacks a 2-tuple sender value (including linear `BufLease`) into `f(a^, b^)`.
+    """
+
+    comptime Value = Self.VOut
+    comptime Error = Self.S.Error
+    comptime OpState[R: Receiver] = Self.S.OpState[
+        _ThenSpread2Recv[Self.S, Self.A, Self.B, Self.VOut, Self.F, R]
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B]
+        ), "then_spread(2-arg) requires S.Value == Tuple[A, B]"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = self._sender^.connect(
+            _ThenSpread2Recv[Self.S, Self.A, Self.B, Self.VOut, Self.F, R](
+                self._f^, receiver^
+            )
+        )
+
+
+struct ThenSpread2Stage[
+    A: Movable, B: Movable, VOut: Movable, F: def(var A, var B) -> VOut
+](SenderAdaptor):
+    """Pipeable 2-arg `then_spread(f)` adaptor."""
+
+    comptime OutSender[S: Sender] = ThenSpread2[
+        S, Self.A, Self.B, Self.VOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return ThenSpread2[S, Self.A, Self.B, Self.VOut, Self.F](
+            sender^, self._f^
+        )
+
+
+struct _ThenSpread3Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C) -> VOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F, var r: Self.R):
+        self._f = f^
+        self._r = r^
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B, Self.C]](value^)
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        var c = Pointer(to=tup[2]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var out_val = self._f(a^, b^, c^)
+        self._r^.set_value(worker, out_val^)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            E == Self.S.Error
+        ), "ThenSpread3 error type mismatch with sender S.Error"
+        self._r^.set_error(worker, err^)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct ThenSpread3[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C) -> VOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender),
+):
+    """Unpacks a 3-tuple sender value (including linear `BufLease`) into `f(a^, b^, c^)`.
+    """
+
+    comptime Value = Self.VOut
+    comptime Error = Self.S.Error
+    comptime OpState[R: Receiver] = Self.S.OpState[
+        _ThenSpread3Recv[Self.S, Self.A, Self.B, Self.C, Self.VOut, Self.F, R]
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B, Self.C]
+        ), "then_spread(3-arg) requires S.Value == Tuple[A, B, C]"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = self._sender^.connect(
+            _ThenSpread3Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.VOut, Self.F, R
+            ](self._f^, receiver^)
+        )
+
+
+struct ThenSpread3Stage[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C) -> VOut,
+](SenderAdaptor):
+    """Pipeable 3-arg `then_spread(f)` adaptor."""
+
+    comptime OutSender[S: Sender] = ThenSpread3[
+        S, Self.A, Self.B, Self.C, Self.VOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return ThenSpread3[S, Self.A, Self.B, Self.C, Self.VOut, Self.F](
+            sender^, self._f^
+        )
+
+
+struct _ThenSpread4Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D) -> VOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F, var r: Self.R):
+        self._f = f^
+        self._r = r^
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B, Self.C, Self.D]](value^)
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        var c = Pointer(to=tup[2]).unsafe_take_pointee()
+        var d = Pointer(to=tup[3]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var out_val = self._f(a^, b^, c^, d^)
+        self._r^.set_value(worker, out_val^)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            E == Self.S.Error
+        ), "ThenSpread4 error type mismatch with sender S.Error"
+        self._r^.set_error(worker, err^)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct ThenSpread4[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D) -> VOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender),
+):
+    """Unpacks a 4-tuple sender value (including linear `BufLease`) into `f(a^, b^, c^, d^)`.
+    """
+
+    comptime Value = Self.VOut
+    comptime Error = Self.S.Error
+    comptime OpState[R: Receiver] = Self.S.OpState[
+        _ThenSpread4Recv[
+            Self.S, Self.A, Self.B, Self.C, Self.D, Self.VOut, Self.F, R
+        ]
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B, Self.C, Self.D]
+        ), "then_spread(4-arg) requires S.Value == Tuple[A, B, C, D]"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = self._sender^.connect(
+            _ThenSpread4Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.D, Self.VOut, Self.F, R
+            ](self._f^, receiver^)
+        )
+
+
+struct ThenSpread4Stage[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D) -> VOut,
+](SenderAdaptor):
+    """Pipeable 4-arg `then_spread(f)` adaptor."""
+
+    comptime OutSender[S: Sender] = ThenSpread4[
+        S, Self.A, Self.B, Self.C, Self.D, Self.VOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return ThenSpread4[
+            S, Self.A, Self.B, Self.C, Self.D, Self.VOut, Self.F
+        ](sender^, self._f^)
+
+
+struct _ThenSpread5Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    E0: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D, var E0) -> VOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F, var r: Self.R):
+        self._f = f^
+        self._r = r^
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B, Self.C, Self.D, Self.E0]](
+            value^
+        )
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        var c = Pointer(to=tup[2]).unsafe_take_pointee()
+        var d = Pointer(to=tup[3]).unsafe_take_pointee()
+        var e0 = Pointer(to=tup[4]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var out_val = self._f(a^, b^, c^, d^, e0^)
+        self._r^.set_value(worker, out_val^)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            E == Self.S.Error
+        ), "ThenSpread5 error type mismatch with sender S.Error"
+        self._r^.set_error(worker, err^)
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct ThenSpread5[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    E0: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D, var E0) -> VOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender),
+):
+    """Unpacks a 5-tuple sender value (including linear `BufLease`) into `f(a^, b^, c^, d^, e^)`.
+    """
+
+    comptime Value = Self.VOut
+    comptime Error = Self.S.Error
+    comptime OpState[R: Receiver] = Self.S.OpState[
+        _ThenSpread5Recv[
+            Self.S,
+            Self.A,
+            Self.B,
+            Self.C,
+            Self.D,
+            Self.E0,
+            Self.VOut,
+            Self.F,
+            R,
+        ]
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B, Self.C, Self.D, Self.E0]
+        ), "then_spread(5-arg) requires S.Value == Tuple[A, B, C, D, E]"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = self._sender^.connect(
+            _ThenSpread5Recv[
+                Self.S,
+                Self.A,
+                Self.B,
+                Self.C,
+                Self.D,
+                Self.E0,
+                Self.VOut,
+                Self.F,
+                R,
+            ](self._f^, receiver^)
+        )
+
+
+struct ThenSpread5Stage[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    E0: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D, var E0) -> VOut,
+](SenderAdaptor):
+    """Pipeable 5-arg `then_spread(f)` adaptor."""
+
+    comptime OutSender[S: Sender] = ThenSpread5[
+        S, Self.A, Self.B, Self.C, Self.D, Self.E0, Self.VOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return ThenSpread5[
+            S, Self.A, Self.B, Self.C, Self.D, Self.E0, Self.VOut, Self.F
+        ](sender^, self._f^)
+
+
+@inline(.always)
+def then_spread[
+    A: Movable, B: Movable, VOut: Movable, F: def(var A, var B) -> VOut
+](var f: F) -> ThenSpread2Stage[A, B, VOut, F]:
+    """Lifts a 2-arg function/closure into a pipeable tuple-unpacking `SenderAdaptor`.
+    """
+    return ThenSpread2Stage[A, B, VOut, F](f^)
+
+
+@inline(.always)
+def then_spread[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C) -> VOut,
+](var f: F) -> ThenSpread3Stage[A, B, C, VOut, F]:
+    """Lifts a 3-arg function/closure into a pipeable tuple-unpacking `SenderAdaptor`.
+    """
+    return ThenSpread3Stage[A, B, C, VOut, F](f^)
+
+
+@inline(.always)
+def then_spread[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D) -> VOut,
+](var f: F) -> ThenSpread4Stage[A, B, C, D, VOut, F]:
+    """Lifts a 4-arg function/closure into a pipeable tuple-unpacking `SenderAdaptor`.
+    """
+    return ThenSpread4Stage[A, B, C, D, VOut, F](f^)
+
+
+@inline(.always)
+def then_spread[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    D: Movable,
+    E0: Movable,
+    VOut: Movable,
+    F: def(var A, var B, var C, var D, var E0) -> VOut,
+](var f: F) -> ThenSpread5Stage[A, B, C, D, E0, VOut, F]:
+    """Lifts a 5-arg function/closure into a pipeable tuple-unpacking `SenderAdaptor`.
+    """
+    return ThenSpread5Stage[A, B, C, D, E0, VOut, F](f^)
+
+
+# --- Monadic `let_value_spread` (arities 2..4) ---
+
+
+struct _LetValueSpread2Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    SOut: Sender,
+    F: def(var A, var B) -> SOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+    var _state_ptr: MutPointer[
+        LetValueSpread2Op[Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R],
+        MutUntrackedOrigin,
+    ]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var f: Self.F,
+        var r: Self.R,
+        state_ptr: MutPointer[
+            LetValueSpread2Op[
+                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+            ],
+            MutUntrackedOrigin,
+        ],
+    ):
+        self._f = f^
+        self._r = r^
+        self._state_ptr = state_ptr
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B]](value^)
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var next_sender = self._f(a^, b^)
+        self._state_ptr[].start_second(next_sender^, self._r^, worker)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValueSpread2 requires S.Error == SOut.Error"
+        comptime assert (
+            E == Self.SOut.Error
+        ), "LetValueSpread2 error type mismatch with SOut.Error"
+        self._r^.set_error(worker, rebind_var[Self.SOut.Error](err^))
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct LetValueSpread2Op[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    SOut: Sender,
+    F: def(var A, var B) -> SOut,
+    R: Receiver,
+](not Movable, OperationState):
+    var _op1: PinnedSlot[
+        Self.S.OpState[
+            _LetValueSpread2Recv[
+                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+            ]
+        ]
+    ]
+    var _op2: PinnedSlot[Self.SOut.OpState[Self.R]]
+    var _has_op2: Bool
+
+    @inline(.always)
+    def __init__(out self):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValueSpread2 requires S.Error == SOut.Error"
+        self._op1 = PinnedSlot[
+            Self.S.OpState[
+                _LetValueSpread2Recv[
+                    Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+                ]
+            ]
+        ]()
+        self._op2 = PinnedSlot[Self.SOut.OpState[Self.R]]()
+        self._has_op2 = False
+
+    @inline(.always)
+    def init_first(
+        mut self, var sender: Self.S, var f: Self.F, var recv: Self.R
+    ):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var staged_s = MaybeUninit[Self.S](sender^)
+        var staged_r = MaybeUninit[
+            _LetValueSpread2Recv[
+                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+            ]
+        ](
+            _LetValueSpread2Recv[
+                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+            ](f^, recv^, self_ptr)
+        )
+        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk1() {
+            imm sp, imm rp
+        } -> Self.S.OpState[
+            _LetValueSpread2Recv[
+                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
+            ]
+        ]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self._op1.unsafe_write(init_with=_mk1)
+        staged_s^.unsafe_forget()
+        staged_r^.unsafe_forget()
+
+    @inline(.always)
+    def start_second(
+        mut self,
+        var next_sender: Self.SOut,
+        var recv: Self.R,
+        mut worker: WorkerHandle,
+    ):
+        var staged_s2 = MaybeUninit[Self.SOut](next_sender^)
+        var staged_r2 = MaybeUninit[Self.R](recv^)
+        var sp = staged_s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk2() {imm sp, imm rp} -> Self.SOut.OpState[Self.R]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self._op2.unsafe_write(init_with=_mk2)
+        self._has_op2 = True
+        staged_s2^.unsafe_forget()
+        staged_r2^.unsafe_forget()
+        self._op2.unsafe_assume_init().start(worker)
+
+    @inline(.always)
+    def start(mut self, mut worker: WorkerHandle):
+        self._op1.unsafe_assume_init().start(worker)
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._has_op2:
+            self._op2^.unsafe_deinit()
+        else:
+            self._op2^.unsafe_forget()
+        self._op1^.unsafe_deinit()
+
+
+struct LetValueSpread2[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    SOut: Sender,
+    F: def(var A, var B) -> SOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender) and conforms_to(
+        SOut, StopAwareSender
+    ),
+):
+    comptime Value = Self.SOut.Value
+    comptime Error = Self.SOut.Error
+    comptime OpState[R: Receiver] = LetValueSpread2Op[
+        Self.S, Self.A, Self.B, Self.SOut, Self.F, R
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B]
+        ), "let_value_spread(2-arg) requires S.Value == Tuple[A, B]"
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "let_value_spread requires S.Error == SOut.Error"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R]()
+        op.init_first(self._sender^, self._f^, receiver^)
+
+
+struct LetValueSpread2Stage[
+    A: Movable, B: Movable, SOut: Sender, F: def(var A, var B) -> SOut
+](SenderAdaptor):
+    comptime OutSender[S: Sender] = LetValueSpread2[
+        S, Self.A, Self.B, Self.SOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return LetValueSpread2[S, Self.A, Self.B, Self.SOut, Self.F](
+            sender^, self._f^
+        )
+
+
+struct _LetValueSpread3Recv[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    SOut: Sender,
+    F: def(var A, var B, var C) -> SOut,
+    R: Receiver,
+](Receiver, StopTokenProvider):
+    var _f: Self.F
+    var _r: Self.R
+    var _state_ptr: MutPointer[
+        LetValueSpread3Op[
+            Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+        ],
+        MutUntrackedOrigin,
+    ]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var f: Self.F,
+        var r: Self.R,
+        state_ptr: MutPointer[
+            LetValueSpread3Op[
+                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+            ],
+            MutUntrackedOrigin,
+        ],
+    ):
+        self._f = f^
+        self._r = r^
+        self._state_ptr = state_ptr
+
+    @inline(.always)
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var tup = _take_typed[Tuple[Self.A, Self.B, Self.C]](value^)
+        var a = Pointer(to=tup[0]).unsafe_take_pointee()
+        var b = Pointer(to=tup[1]).unsafe_take_pointee()
+        var c = Pointer(to=tup[2]).unsafe_take_pointee()
+        forget_deinit(tup^)
+        var next_sender = self._f(a^, b^, c^)
+        self._state_ptr[].start_second(next_sender^, self._r^, worker)
+
+    @inline(.always)
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValueSpread3 requires S.Error == SOut.Error"
+        comptime assert (
+            E == Self.SOut.Error
+        ), "LetValueSpread3 error type mismatch with SOut.Error"
+        self._r^.set_error(worker, rebind_var[Self.SOut.Error](err^))
+
+    @inline(.always)
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        self._r^.set_stopped(worker)
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            return (
+                Pointer(to=self._r)
+                .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                .get_stop_token()
+            )
+        return StopToken()
+
+
+struct LetValueSpread3Op[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    SOut: Sender,
+    F: def(var A, var B, var C) -> SOut,
+    R: Receiver,
+](not Movable, OperationState):
+    var _op1: PinnedSlot[
+        Self.S.OpState[
+            _LetValueSpread3Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+            ]
+        ]
+    ]
+    var _op2: PinnedSlot[Self.SOut.OpState[Self.R]]
+    var _has_op2: Bool
+
+    @inline(.always)
+    def __init__(out self):
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "LetValueSpread3 requires S.Error == SOut.Error"
+        self._op1 = PinnedSlot[
+            Self.S.OpState[
+                _LetValueSpread3Recv[
+                    Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+                ]
+            ]
+        ]()
+        self._op2 = PinnedSlot[Self.SOut.OpState[Self.R]]()
+        self._has_op2 = False
+
+    @inline(.always)
+    def init_first(
+        mut self, var sender: Self.S, var f: Self.F, var recv: Self.R
+    ):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var staged_s = MaybeUninit[Self.S](sender^)
+        var staged_r = MaybeUninit[
+            _LetValueSpread3Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+            ]
+        ](
+            _LetValueSpread3Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+            ](f^, recv^, self_ptr)
+        )
+        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk1() {
+            imm sp, imm rp
+        } -> Self.S.OpState[
+            _LetValueSpread3Recv[
+                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
+            ]
+        ]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self._op1.unsafe_write(init_with=_mk1)
+        staged_s^.unsafe_forget()
+        staged_r^.unsafe_forget()
+
+    @inline(.always)
+    def start_second(
+        mut self,
+        var next_sender: Self.SOut,
+        var recv: Self.R,
+        mut worker: WorkerHandle,
+    ):
+        var staged_s2 = MaybeUninit[Self.SOut](next_sender^)
+        var staged_r2 = MaybeUninit[Self.R](recv^)
+        var sp = staged_s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk2() {imm sp, imm rp} -> Self.SOut.OpState[Self.R]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self._op2.unsafe_write(init_with=_mk2)
+        self._has_op2 = True
+        staged_s2^.unsafe_forget()
+        staged_r2^.unsafe_forget()
+        self._op2.unsafe_assume_init().start(worker)
+
+    @inline(.always)
+    def start(mut self, mut worker: WorkerHandle):
+        self._op1.unsafe_assume_init().start(worker)
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._has_op2:
+            self._op2^.unsafe_deinit()
+        else:
+            self._op2^.unsafe_forget()
+        self._op1^.unsafe_deinit()
+
+
+struct LetValueSpread3[
+    S: Sender,
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    SOut: Sender,
+    F: def(var A, var B, var C) -> SOut,
+](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    StopAwareSender where conforms_to(S, StopAwareSender) and conforms_to(
+        SOut, StopAwareSender
+    ),
+):
+    comptime Value = Self.SOut.Value
+    comptime Error = Self.SOut.Error
+    comptime OpState[R: Receiver] = LetValueSpread3Op[
+        Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, R
+    ]
+
+    var _sender: Self.S
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var sender: Self.S, var f: Self.F):
+        comptime assert (
+            Self.S.Value == Tuple[Self.A, Self.B, Self.C]
+        ), "let_value_spread(3-arg) requires S.Value == Tuple[A, B, C]"
+        comptime assert (
+            Self.S.Error == Self.SOut.Error
+        ), "let_value_spread requires S.Error == SOut.Error"
+        self._sender = sender^
+        self._f = f^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R]()
+        op.init_first(self._sender^, self._f^, receiver^)
+
+
+struct LetValueSpread3Stage[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    SOut: Sender,
+    F: def(var A, var B, var C) -> SOut,
+](SenderAdaptor):
+    comptime OutSender[S: Sender] = LetValueSpread3[
+        S, Self.A, Self.B, Self.C, Self.SOut, Self.F
+    ]
+    var _f: Self.F
+
+    @inline(.always)
+    def __init__(out self, var f: Self.F):
+        self._f = f^
+
+    @inline(.always)
+    def apply[S: Sender](deinit self, var sender: S) -> Self.OutSender[S]:
+        return LetValueSpread3[S, Self.A, Self.B, Self.C, Self.SOut, Self.F](
+            sender^, self._f^
+        )
+
+
+@inline(.always)
+def let_value_spread[
+    A: Movable, B: Movable, SOut: Sender, F: def(var A, var B) -> SOut
+](var f: F) -> LetValueSpread2Stage[A, B, SOut, F]:
+    """Lifts a 2-arg sender-returning function/closure into a tuple-unpacking `SenderAdaptor`.
+    """
+    return LetValueSpread2Stage[A, B, SOut, F](f^)
+
+
+@inline(.always)
+def let_value_spread[
+    A: Movable,
+    B: Movable,
+    C: Movable,
+    SOut: Sender,
+    F: def(var A, var B, var C) -> SOut,
+](var f: F) -> LetValueSpread3Stage[A, B, C, SOut, F]:
+    """Lifts a 3-arg sender-returning function/closure into a tuple-unpacking `SenderAdaptor`.
+    """
+    return LetValueSpread3Stage[A, B, C, SOut, F](f^)

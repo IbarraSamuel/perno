@@ -43,7 +43,7 @@ from perno.core.header import (
     TimerNode,
     WorkerHandle,
 )
-from perno.core.stop import StopCallbackNode, StopSource
+from perno.core.stop import StopCallbackNode, StopSource, StopToken
 from perno.core.traits import (
     OperationState,
     Receiver,
@@ -65,13 +65,21 @@ from perno.core.waker import (
     WaitNode,
 )
 from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.introspect.metrics import (
+    HdrLatencyHistogram,
+    snapshot_proactor,
+    snapshot_runtime,
+    snapshot_shard,
+)
+from perno.io.tcp import SockAddr, TcpStream
 from perno.io.traits import IoGroup
 from perno.mem.clock import CalibratedClock
 from perno.mem.slab import SlabAllocator
-from perno.proactor import DefaultProactor
+from perno.proactor import DefaultProactor, NoopProactor
+from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor, Xoshiro256StarStar
-from perno.proactor.traits import ProactorConfig, SimFaultConfig
+from perno.proactor.traits import Proactor, ProactorConfig, SimFaultConfig
 from perno.sched.heartbeat import (
     ComputeCtx,
     ComputeWorkerSlot,
@@ -86,14 +94,39 @@ from perno.sched.heartbeat import (
     split_disjoint_mut,
     verify_heartbeat_abi,
 )
-from perno.sched.ops import ScheduleOn, block_on
-from perno.sched.runtime import Runtime, RuntimeConfig
+from perno.sched.ops import (
+    AsyncComputePureSender,
+    AsyncComputeSender,
+    MultiShardStopSource,
+    ScheduleOn,
+    SpawnBlockingPureSender,
+    SpawnBlockingSender,
+    SpawnBlockingStoppableSender,
+    block_on,
+)
+from perno.sched.runtime import (
+    MAX_RUNTIME_SHARDS,
+    ComputePool,
+    Runtime,
+    RuntimeApp,
+    RuntimeConfig,
+    RuntimePhase,
+    StopSourceGuard,
+    compute_pool_config,
+    run_with_linux_proactor,
+    with_default_runtime,
+)
 from perno.sched.worker import (
     COOP_BUDGET,
     LIFO_STREAK_CAP,
     CoreShard,
     ParkState,
+    RuntimeLimits,
+    StallWatchdogHook,
+    verify_worker_abi,
 )
+from perno.sys.arch import CpuTopology
+from perno.sys.signal import SIGTERM, SIGUSR1, SignalSet, getpid, kill
 from perno.sync.channels import (
     CoreMpscChannel,
     CoreSpscChannel,
@@ -104,7 +137,18 @@ from perno.sync.channels import (
 )
 from perno.sync.mpsc import VyukovMpscQueue
 from perno.sys.arch import cpu_relax
-from perno.sys.posix import sysctlbyname
+from perno.sys.posix import (
+    RUSAGE_SELF,
+    SIGSTKSZ_BYTES,
+    SS_DISABLE,
+    getrusage,
+    rusage_t,
+    sigaltstack,
+    stack_linux_t,
+    stack_macos_t,
+    stack_t,
+    sysctlbyname,
+)
 from perno.sys.thread import (
     QOS_CLASS_USER_INITIATED,
     Thread,
@@ -2883,13 +2927,19 @@ def test_runtime_block_on_and_run_fiber_started_and_unstarted() raises:
 
 
 def test_park_state_enum_like_and_doorbell_guard() raises:
-    """Verifies BL-42 (`ParkState` `EnumLike` + reflection `Equatable` + `match`)
+    """Verifies 11.1 (`ParkState` native Mojo 1.3 `__enum` + `match` + `Writable`)
     and BL-43 (`CoreShard.doorbell()` `guard case .some`)."""
-    assert_equal(ParkState.RUNNING.value, PARK_RUNNING)
-    assert_equal(ParkState.PARKED.value, PARK_PARKED)
-    assert_equal(ParkState.WAKING.value, PARK_WAKING)
+    verify_worker_abi()
+    assert_equal(size_of[ParkState](), 1)
+    assert_equal(ParkState.RUNNING.raw_value(), PARK_RUNNING)
+    assert_equal(ParkState.PARKED.raw_value(), PARK_PARKED)
+    assert_equal(ParkState.WAKING.raw_value(), PARK_WAKING)
+    assert_equal(ParkState.from_raw(PARK_RUNNING), ParkState.RUNNING)
+    assert_equal(ParkState.from_raw(PARK_PARKED), ParkState.PARKED)
+    assert_equal(ParkState.from_raw(PARK_WAKING), ParkState.WAKING)
     assert_true(ParkState.RUNNING == .RUNNING)
     assert_true(ParkState.PARKED != .WAKING)
+    assert_true("RUNNING" in String(ParkState.RUNNING))
 
     def _classify(s: ParkState) -> Int:
         match s:
@@ -3572,6 +3622,1010 @@ def test_r3_ux09_disjoint_span_parallel_quicksort_and_join_recurse_raises() rais
 
     for k in range(1, len(arr)):
         assert_true(arr[k] >= arr[k - 1])
+
+
+# ===-----------------------------------------------------------------------===#
+# 10. Wave 1 Regressions: 10.7 HeartbeatMonitor, 1.7 E-Core Park, 9.7 Runtime
+# ===-----------------------------------------------------------------------===#
+
+
+def test_heartbeat_monitor_partial_idle_gating_and_zero_idle_storm() raises:
+    """10.7 regression: `HeartbeatMonitor` must NOT emit heartbeats or spin at
+    6,667/s when all workers are idle (`idle == num_p`) or all busy (`idle == 0`),
+    and must immediately emit when `0 < idle < num_p`."""
+    var hbs = Array[_PaddedAtomicU8, 4]()
+    var idle = Atomic[Int](4)  # All 4 shards idle!
+    var mon = HeartbeatMonitor(
+        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        interval_us=150,
+        total_workers=4,
+        park_when_idle=True,
+    )
+    for i in range(4):
+        mon.register_shard(
+            Pointer(to=hbs[i].val).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    mon.start()
+    try:
+        # 1. All-idle (idle == 4): zero heartbeat emissions, monitor enters OS park.
+        sleep(0.04)
+        assert_equal(
+            mon.emitted_ticks(),
+            UInt64(0),
+            "all-idle monitor must not dirty shard heartbeat cache lines",
+        )
+        for i in range(4):
+            assert_equal(hbs[i].val.load[ordering=.acquire](), UInt8(0))
+        var idle_wakes = mon.loop_wakeups()
+        assert_true(
+            idle_wakes < UInt64(40),
+            String(
+                t"all-idle monitor thrashed with {idle_wakes} wakeups in 40ms"
+            ),
+        )
+
+        # 2. All-busy (idle == 0): still zero heartbeat emissions.
+        idle.store[ordering=.release](0)
+        mon.notify_activity()
+        sleep(0.02)
+        assert_equal(mon.emitted_ticks(), UInt64(0))
+        for i in range(4):
+            assert_equal(hbs[i].val.load[ordering=.acquire](), UInt8(0))
+
+        # 3. Partially idle (0 < idle < 4): monitor wakes and emits heartbeats!
+        idle.store[ordering=.release](2)
+        mon.notify_activity()
+        var clock = CalibratedClock()
+        var t0 = clock.now_ns()
+        while mon.emitted_ticks() < UInt64(5) and (
+            clock.now_ns() - t0
+        ) < UInt64(100_000_000):
+            sleep(0.001)
+        assert_true(
+            mon.emitted_ticks() >= UInt64(5),
+            String(
+                t"partially-idle monitor emitted only {mon.emitted_ticks()}"
+            ),
+        )
+        for i in range(4):
+            assert_equal(hbs[i].val.load[ordering=.acquire](), UInt8(1))
+    finally:
+        mon.stop()
+    _ = hbs
+    _ = idle
+
+    # 4. Full Runtime with 2 Kqueue/Sim shards completely idle burns 0 heartbeat emissions.
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    var cfg = RuntimeConfig(num_p_shards=2, enable_heartbeat=True)
+    with Runtime[P](cfg) as rt:
+        # Wait briefly for both worker threads to finish OS startup and settle idle.
+        var settle = 0
+        while rt[].global_idle_workers() < 2 and settle < 500:
+            sleep(0.0005)
+            settle += 1
+        sleep(0.005)
+        var before_ticks = rt[]._hb_monitor[].emitted_ticks()
+        sleep(0.03)
+        assert_equal(rt[]._hb_monitor[].emitted_ticks(), before_ticks)
+
+
+def test_ecore_worker_os_park_wake_and_low_idle_cpu() raises:
+    """1.7 regression: idle E-core offload workers park via OS condvar (~0% CPU)
+    and wake reliably across repeated idle/burst cycles + shutdown."""
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    var cfg = RuntimeConfig(
+        num_p_shards=1, num_e_workers=2, enable_heartbeat=False
+    )
+    var rt = Runtime[P](cfg)
+    rt.start()
+    try:
+        # Let both E-core workers enter OS condvar park while idle.
+        sleep(0.03)
+        var p0 = rt._e_states[0][].park_count()
+        var p1 = rt._e_states[1][].park_count()
+        assert_true(
+            p0 > UInt64(0), "E-core worker 0 failed to OS-park when idle"
+        )
+        assert_true(
+            p1 > UInt64(0), "E-core worker 1 failed to OS-park when idle"
+        )
+
+        # Measure process CPU time over 40 ms idle with 1 parked P-shard + 2
+        # parked E-core workers (2 spinning workers burn ~80 ms CPU in 40 ms).
+        var ru0 = rusage_t()
+        var ru1 = rusage_t()
+        var have_ru = getrusage(RUSAGE_SELF, Pointer(to=ru0)) == 0
+        sleep(0.04)
+        if have_ru and getrusage(RUSAGE_SELF, Pointer(to=ru1)) == 0:
+            var u0 = ru0.ru_utime.tv_sec * 1_000_000 + ru0.ru_utime.tv_usec
+            var u1 = ru1.ru_utime.tv_sec * 1_000_000 + ru1.ru_utime.tv_usec
+            var cpu_us = u1 - u0
+            assert_true(
+                cpu_us < Int64(15_000),
+                String(
+                    t"idle E-core workers burned {cpu_us} us user CPU in 40ms"
+                ),
+            )
+
+        # Repeated park -> wake -> drain bursts (4 waves x 16 = 64 tasks).
+        comptime WAVES: Int = 4
+        comptime PER_WAVE: Int = 16
+        comptime TOTAL: Int = WAVES * PER_WAVE
+        var done_cnt = Atomic[Int64](0)
+        var done_ptr = Pointer(to=done_cnt).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var tasks_a = alloc(Layout[_StealTrackTask](length=TOTAL))
+        var tasks_p = tasks_a.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        try:
+            for i in range(TOTAL):
+
+                def _mk_et() {imm done_ptr} -> _StealTrackTask:
+                    return _StealTrackTask(done_ptr)
+
+                tasks_p.unsafe_offset(i).unsafe_write(init_with=_mk_et)
+
+            for w in range(WAVES):
+                for j in range(PER_WAVE):
+                    var idx = w * PER_WAVE + j
+                    rt.submit_ecore_offload(
+                        Pointer(
+                            to=tasks_p.unsafe_offset(idx)[].header
+                        ).unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+                var target = Int64((w + 1) * PER_WAVE)
+                var spins = 0
+                while done_cnt.load[ordering=.acquire]() < target:
+                    spins += 1
+                    if spins > 20_000:
+                        raise Error("E-core offload wave timed out (lost wake)")
+                    sleep(0.0001)
+                # Pause between waves so E-core workers re-park cleanly.
+                sleep(0.005)
+            assert_equal(done_cnt.load[ordering=.acquire](), Int64(TOTAL))
+        finally:
+            dealloc(tasks_a^)
+    finally:
+        rt.shutdown()
+    _ = rt^
+
+
+struct _AltStackProbe(Defaultable, not Movable):
+    var op: IntrusiveOpHeader
+    var active: Atomic[UInt8]
+    var size_bytes: Atomic[Int]
+    var done: Atomic[UInt8]
+
+    def __init__(out self):
+        self.op = IntrusiveOpHeader(OpKind.TASK, _altstack_probe_cb)
+        self.active = Atomic[UInt8](0)
+        self.size_bytes = Atomic[Int](0)
+        self.done = Atomic[UInt8](0)
+
+
+def _altstack_probe_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut wh: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var p = hdr.unsafe_bitcast[_AltStackProbe]()
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var cur = stack_t()
+        if (
+            sigaltstack(
+                None,
+                Optional(
+                    Pointer(to=cur).unsafe_origin_cast[MutUntrackedOrigin]()
+                ),
+            )
+            == 0
+        ):
+            comptime if CompilationTarget.is_macos():
+                var cm = Pointer(to=cur).unsafe_bitcast[stack_macos_t]()
+                if (cm[].ss_flags & SS_DISABLE) == 0:
+                    p[].active.store[ordering=.release](UInt8(1))
+                p[].size_bytes.store[ordering=.release](Int(cm[].ss_size))
+            else:
+                var cl = Pointer(to=cur).unsafe_bitcast[stack_linux_t]()
+                if (cl[].ss_flags & SS_DISABLE) == 0:
+                    p[].active.store[ordering=.release](UInt8(1))
+                p[].size_bytes.store[ordering=.release](Int(cl[].ss_size))
+        _ = cur
+    p[].done.store[ordering=.release](UInt8(1))
+
+
+def test_runtime_partial_start_stop_guard_and_worker_sigaltstack() raises:
+    """9.7 regression: partial-start thread join cleanup, RAII `StopSourceGuard`
+    + Runtime-owned `stop_token()`, and automatic P-core `sigaltstack`."""
+    # 1. Partial-start failure joins already-spawned threads cleanly (no UAF/leak).
+    var rt_partial = Runtime[SimProactor](
+        RuntimeConfig(num_p_shards=4, num_e_workers=0, enable_heartbeat=False)
+    )
+    var saw_partial_err = False
+    try:
+        rt_partial._start_impl(fail_after_p=2)
+    except e:
+        saw_partial_err = "injected partial-start failure" in String(e)
+    assert_true(saw_partial_err)
+    assert_equal(len(rt_partial._p_threads), 0)
+    assert_equal(rt_partial.global_idle_workers(), 0)
+    _ = rt_partial^
+
+    # 2. RAII `StopSourceGuard` auto-unregisters stack-local `StopSource` inside
+    #    `with Runtime()` before `local_stop` is destroyed (no ASAP stack-UAF!).
+    with Runtime[SimProactor](
+        RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+    ) as rt:
+        var local_stop = StopSource()
+        var reg = rt[].register_stop_guard(local_stop)
+        assert_equal(len(rt[]._stop_sources), 1)
+        assert_false(local_stop.stop_requested())
+        reg.release()
+        assert_equal(len(rt[]._stop_sources), 0)
+        # Re-test implicit `__deinit__` unregister via `with`.
+        with rt[].register_stop_guard(local_stop):
+            assert_equal(len(rt[]._stop_sources), 1)
+        assert_equal(len(rt[]._stop_sources), 0)
+
+    # 3. Runtime-owned `stop_token()` triggers automatically on Shard 0 during shutdown.
+    var rt_owned = Runtime[SimProactor](
+        RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+    )
+    rt_owned.start()
+    var owned_tok = rt_owned.stop_token()
+    assert_true(owned_tok.stop_possible())
+    assert_false(owned_tok.stop_requested())
+    assert_false(rt_owned.stop_requested())
+    rt_owned.shutdown()
+    assert_true(rt_owned.stop_requested())
+    assert_true(owned_tok.stop_requested())
+    _ = rt_owned^
+
+    # 4. P-core worker threads automatically install a SIGSTKSZ_BYTES sigaltstack.
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        with Runtime[SimProactor](
+            RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+        ) as rt_sig:
+            var probe = _AltStackProbe()
+            var p_ptr = Pointer(to=probe).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _pin_mut_keep_alive(p_ptr.unsafe_bitcast[NoneType]())
+            rt_sig[].submit_local_task(
+                0, Pointer(to=probe.op).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var spins = 0
+            while probe.done.load[ordering=.acquire]() == UInt8(0):
+                spins += 1
+                if spins > 20_000:
+                    raise Error("sigaltstack probe timed out")
+                sleep(0.0001)
+            assert_equal(
+                probe.active.load[ordering=.acquire](),
+                UInt8(1),
+                "P-core worker thread must have active sigaltstack",
+            )
+            assert_equal(
+                probe.size_bytes.load[ordering=.acquire](),
+                SIGSTKSZ_BYTES,
+                "P-core worker sigaltstack size mismatch",
+            )
+            _pin_mut_keep_alive(p_ptr.unsafe_bitcast[NoneType]())
+
+
+def _dispatch_app_fn[P: Proactor](mut rt: Runtime[P]) raises -> Int:
+    def _add(mut ctx: ComputeCtx) -> Int:
+        var r = join_pure(
+            ctx,
+            lambda (mut c: ComputeCtx) -> Int: 19,
+            lambda (mut c: ComputeCtx) -> Int: 23,
+        )
+        return r[0] + r[1]
+
+    return rt.compute(_add)
+
+
+struct _Wave2RuntimeApp(RuntimeApp):
+    comptime Result = Int
+    var bonus: Int
+
+    def __init__(out self, bonus: Int):
+        self.bonus = bonus
+
+    def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Int:
+        var base = _dispatch_app_fn[P](rt)
+        return base + self.bonus
+
+
+struct _ShardStopProbe(Defaultable, not Movable):
+    var cb: StopCallbackNode
+    var fired_shard: Atomic[Int]
+    var fired_count: Atomic[Int]
+
+    def __init__(out self):
+        self.cb = StopCallbackNode()
+        self.fired_shard = Atomic[Int](-1)
+        self.fired_count = Atomic[Int](0)
+
+
+def _shard_stop_probe_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    var p = ctx.unsafe_bitcast[_ShardStopProbe]()
+    p[].fired_shard.store[ordering=Ordering.release](Int(worker.shard_id))
+    _ = p[].fired_count.fetch_add[ordering=Ordering.release](1)
+
+
+def test_wave2_spawn_blocking_and_async_compute_senders() raises:
+    """1.1: Zero-alloc `SpawnBlockingSender` & `AsyncComputeSender` on live parked E-core + P-core pools.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(
+            num_p_shards=2,
+            num_e_workers=2,
+            enable_ecore_offload=True,
+            enable_heartbeat=True,
+        )
+    ) as rt:
+        var sh0 = rt[].shard(0)
+        var sibling_ticks = Atomic[Int](0)
+        var sib_ptr = Pointer(to=sibling_ticks).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _fiber_offload_test(
+            mut io: FiberIo[P],
+        ) raises {imm sh0, imm sib_ptr} -> Int:
+            var grp = IoGroup.for_io(io)
+            var blocking_out = 0
+            var compute_out = 0
+            var pure_out = 0
+            var saw_err = False
+            var saw_stopped = False
+
+            def _blocking_worker(
+                mut fio: FiberIo[P],
+            ) raises {
+                imm sh0,
+                mut blocking_out,
+                mut pure_out,
+                mut saw_err,
+                mut saw_stopped,
+            }:
+                # 1. Blocking offload sleeps 15ms on E-core pool without stalling Shard 0.
+                def _slow_io() raises -> Int:
+                    sleep(0.015)
+                    return 1234
+
+                blocking_out = fio.async_op(
+                    SpawnBlockingSender[P, Int, type_of(_slow_io)](
+                        _slow_io, sh0
+                    )
+                )
+
+                # 2. Pure blocking offload
+                def _pure_work() -> Int:
+                    return 77
+
+                pure_out = fio.async_op(
+                    SpawnBlockingPureSender[P, Int, type_of(_pure_work)](
+                        _pure_work, sh0
+                    )
+                )
+
+                # 3. Error mapping from raising blocking closure -> IoError.IO
+                def _fail_work() raises -> Int:
+                    raise Error("boom")
+
+                try:
+                    _ = fio.async_op(
+                        SpawnBlockingSender[P, Int, type_of(_fail_work)](
+                            _fail_work, sh0
+                        )
+                    )
+                except err:
+                    saw_err = err == IoError.IO
+
+                # 4. Pre-stopped StopToken short-circuits SpawnBlockingStoppableSender
+                var pre_src = StopSource()
+                _ = pre_src.request_stop(fio.worker())
+                var ran_cancelled = False
+                var rc_ptr = Pointer(to=ran_cancelled).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+
+                def _never_runs(tok: StopToken) raises {imm rc_ptr} -> Int:
+                    rc_ptr[] = True
+                    return 1
+
+                try:
+                    _ = fio.async_op(
+                        SpawnBlockingStoppableSender[
+                            P, Int, type_of(_never_runs)
+                        ](_never_runs, sh0, pre_src.token())
+                    )
+                except err:
+                    saw_stopped = (err == IoError.STOPPED) and not ran_cancelled
+
+            def _sibling_reactor(mut fio: FiberIo[P]) raises {imm sib_ptr}:
+                # Proves Shard 0 stays responsive while _blocking_worker sleeps 15ms on E-core!
+                for _ in range(5):
+                    fio.io_sleep_ns(UInt64(1_000_000))
+                    _ = sib_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+
+            def _compute_worker(
+                mut fio: FiberIo[P],
+            ) raises {imm sh0, mut compute_out}:
+                def _par_sum(mut ctx: ComputeCtx) raises -> Int:
+                    var pair = join_pure(
+                        ctx,
+                        lambda (mut c: ComputeCtx) -> Int: 300,
+                        lambda (mut c: ComputeCtx) -> Int: 120,
+                    )
+                    return pair[0] + pair[1]
+
+                var a = fio.async_op(
+                    AsyncComputeSender[P, Int, type_of(_par_sum)](_par_sum, sh0)
+                )
+
+                def _pure_compute(mut ctx: ComputeCtx) -> Int:
+                    return 80
+
+                var b = fio.async_op(
+                    AsyncComputePureSender[P, Int, type_of(_pure_compute)](
+                        _pure_compute, sh0
+                    )
+                )
+                compute_out = a + b
+
+            grp.spawn(io, _blocking_worker)
+            grp.spawn(io, _sibling_reactor)
+            grp.spawn(io, _compute_worker)
+            grp^.wait_all_raising(io)
+            assert_true(saw_err)
+            assert_true(saw_stopped)
+            assert_equal(pure_out, 77)
+            assert_equal(compute_out, 500)
+            return blocking_out + compute_out + pure_out
+
+        var total = rt[].run_fiber(_fiber_offload_test)
+        assert_equal(total, 1234 + 500 + 77)
+        assert_equal(sibling_ticks.load[ordering=Ordering.acquire](), 5)
+
+
+def test_wave2_multi_shard_stop_source_and_async_signal_shutdown() raises:
+    """1.4 + 3.5: Per-shard `MultiShardStopSource` callback affinity + real OS `SIGUSR1` shutdown.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+
+    # 1. Standalone MultiShardStopSource: callbacks fire strictly on their owning shard!
+    with Runtime[P](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt:
+        var ms = MultiShardStopSource()
+        _ = ms.attach_shard(rt[].shard_ref(0))
+        _ = ms.attach_shard(rt[].shard_ref(1))
+        var p0 = _ShardStopProbe()
+        var p1 = _ShardStopProbe()
+        var p0_ptr = Pointer(to=p0).unsafe_origin_cast[MutUntrackedOrigin]()
+        var p1_ptr = Pointer(to=p1).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ms_ptr = Pointer(to=ms).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        # Register callbacks on each shard's own thread, then trigger from main thread.
+        var ready = Atomic[Int](0)
+        var rdy_ptr = Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        # Spawn on both shards concurrently via spawn_fiber_on_shard
+        def _reg0(
+            mut io: FiberIo[P],
+        ) raises {imm p0_ptr, imm ms_ptr, imm rdy_ptr}:
+            var my_tok = ms_ptr[].token_for_shard(0)
+            p0_ptr[].cb.reset(
+                _shard_stop_probe_cb, p0_ptr.unsafe_bitcast[NoneType]()
+            )
+            var cb_ptr = Pointer(to=p0_ptr[].cb).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            assert_true(my_tok.register_callback(cb_ptr, io.worker()))
+            _ = rdy_ptr[].fetch_add[ordering=Ordering.release](1)
+            while not my_tok.stop_requested():
+                io.io_sleep_ns(UInt64(500_000))
+            my_tok.unregister_callback(cb_ptr)
+
+        def _reg1(
+            mut io: FiberIo[P],
+        ) raises {imm p1_ptr, imm ms_ptr, imm rdy_ptr}:
+            var my_tok = ms_ptr[].token_for_shard(1)
+            p1_ptr[].cb.reset(
+                _shard_stop_probe_cb, p1_ptr.unsafe_bitcast[NoneType]()
+            )
+            var cb_ptr = Pointer(to=p1_ptr[].cb).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            assert_true(my_tok.register_callback(cb_ptr, io.worker()))
+            _ = rdy_ptr[].fetch_add[ordering=Ordering.release](1)
+            while not my_tok.stop_requested():
+                io.io_sleep_ns(UInt64(500_000))
+            my_tok.unregister_callback(cb_ptr)
+
+        var h0 = rt[].spawn_fiber_on_shard(0, _reg0)
+        var h1 = rt[].spawn_fiber_on_shard(1, _reg1)
+        while ready.load[ordering=Ordering.acquire]() < 2:
+            sleep(0.0005)
+
+        assert_true(ms.request_stop())
+        assert_false(ms.request_stop())  # idempotent
+        assert_true(ms.wait_quiesced(UInt64(2_000_000_000)))
+        h0^.join()
+        h1^.join()
+        assert_equal(p0.fired_shard.load[ordering=Ordering.acquire](), 0)
+        assert_equal(p1.fired_shard.load[ordering=Ordering.acquire](), 1)
+        assert_equal(p0.fired_count.load[ordering=Ordering.acquire](), 1)
+        assert_equal(p1.fired_count.load[ordering=Ordering.acquire](), 1)
+        _ = ms
+
+    # 2. Live OS SignalWatcher (`SIGUSR1`) -> Runtime DRAINING + MultiShardStopSource broadcast!
+    var sigs = SignalSet()
+    sigs.add(SIGUSR1)
+    with Runtime[P](
+        RuntimeConfig(
+            num_p_shards=2,
+            enable_heartbeat=False,
+            enable_signal_handler=True,
+            shutdown_signals=sigs,
+        )
+    ) as rt_sig:
+        assert_equal(rt_sig[].phase(), RuntimePhase.READY)
+        assert_true(rt_sig[].is_ready())
+
+        var tok0 = rt_sig[].stop_token(0)
+        var tok1 = rt_sig[].stop_token(1)
+        assert_false(tok0.stop_requested())
+        assert_false(tok1.stop_requested())
+
+        # Send process-directed SIGUSR1; async SignalWatcher wakes and broadcasts stop.
+        assert_equal(kill(getpid(), SIGUSR1), 0)
+        var waited = 0
+        while not (tok0.stop_requested() and tok1.stop_requested()):
+            waited += 1
+            if waited > 5000:
+                raise Error("SIGUSR1 did not trigger MultiShardStopSource")
+            sleep(0.0005)
+
+        assert_equal(rt_sig[].last_signal(), Int32(SIGUSR1))
+        assert_equal(rt_sig[].phase(), RuntimePhase.DRAINING)
+        assert_false(rt_sig[].is_ready())
+        assert_true(rt_sig[].stop_requested())
+
+    # 3. Deterministic SimProactor `inject_signal` check
+    with Runtime[SimProactor](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt_sim:
+        var t0 = rt_sim[].stop_token(0)
+        var t1 = rt_sim[].stop_token(1)
+        rt_sim[].inject_signal(Int32(SIGTERM))
+        assert_equal(rt_sim[].last_signal(), Int32(SIGTERM))
+        assert_true(rt_sim[].is_draining())
+        assert_true(rt_sim[].stop_requested())
+        assert_true(rt_sim[]._multi_stop.wait_quiesced(UInt64(2_000_000_000)))
+        assert_true(t0.stop_requested())
+        assert_true(t1.stop_requested())
+
+
+def test_wave2_serve_all_shards_and_spawn_fiber_on_shard() raises:
+    """1.3: `spawn_fiber_on_shard`, `run_on_all_shards`, and multi-shard `start_serving_all_shards`.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(num_p_shards=2, enable_heartbeat=False)
+    ) as rt:
+        # 1. run_on_all_shards executes concurrently on Shard 0 and Shard 1.
+        var shard_hits = Atomic[Int](0)
+        var hits_ptr = Pointer(to=shard_hits).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _visit_shard(
+            mut io: FiberIo[P], sid: Int, tok: StopToken
+        ) raises {imm hits_ptr}:
+            assert_true(sid == 0 or sid == 1)
+            assert_true(tok.stop_possible())
+            _ = hits_ptr[].fetch_add[ordering=Ordering.relaxed](1 + sid)
+
+        rt[].run_on_all_shards(_visit_shard)
+        assert_equal(shard_hits.load[ordering=Ordering.acquire](), 3)
+
+        # 2. start_serving_all_shards distributes 6 TCP clients across 2 P-shards!
+        var s0_conns = Atomic[Int](0)
+        var s1_conns = Atomic[Int](0)
+        var s0_ptr = Pointer(to=s0_conns).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var s1_ptr = Pointer(to=s1_conns).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _echo_handler(
+            mut cio: FiberIo[P],
+            var conn: TcpStream[P.Fd],
+            sid: Int,
+            tok: StopToken,
+        ) raises {imm s0_ptr, imm s1_ptr}:
+            if sid == 0:
+                _ = s0_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+            else:
+                _ = s1_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+            with conn^.closing(cio) as c:
+                var rstream = c[].recv_stream()
+                while case .some(var chunk) = rstream.next_scoped(cio):
+                    with chunk^ as data:
+                        _ = c[].send_all(cio, data)
+
+        var srv = rt[].start_serving_all_shards(
+            SockAddr.localhost(0), _echo_handler
+        )
+        var addr = srv.local_addr()
+
+        var cli_shard = CoreShard[P]()
+        var cli_exec = FiberExecutor(cli_shard)
+
+        def _run_clients(mut io: FiberIo[P]) raises {imm addr}:
+            var grp = IoGroup.for_io(io)
+            for idx in range(6):
+
+                def _cli(mut cio: FiberIo[P], var cid: Int) raises {imm addr}:
+                    with TcpStream.connect(cio, addr).closing(cio) as c:
+                        var msg = String(t"shard-ping-{cid}")
+                        _ = c[].send_all(cio, msg)
+                        var buf = List[UInt8](
+                            length=msg.byte_length(), fill=UInt8(0)
+                        )
+                        c[].recv_exact(cio, Span(buf))
+                        assert_equal(
+                            StringSpan(unsafe_from_utf8=Span(buf)), msg
+                        )
+
+                grp.spawn(io, idx, _cli)
+            grp^.wait_all_raising(io)
+
+        cli_exec.run_fiber(_run_clients)
+        assert_equal(srv.total_accepted(), UInt64(6))
+        rt[].request_stop()
+        srv^.wait()
+
+        var c0 = s0_conns.load[ordering=Ordering.acquire]()
+        var c1 = s1_conns.load[ordering=Ordering.acquire]()
+        assert_equal(c0 + c1, 6)
+        comptime if CompilationTarget.is_macos():
+            # macOS round-robin FD handoff guarantees exact 3 + 3 balance across both shards.
+            assert_equal(c0, 3)
+            assert_equal(c1, 3)
+
+
+def test_wave2_with_default_runtime_single_binary_dispatch() raises:
+    """6.2: Startup monomorphizing `with_default_runtime` & `run_with_linux_proactor`.
+    """
+    var cfg = RuntimeConfig(num_p_shards=2, enable_heartbeat=True)
+    var r1 = with_default_runtime[Int, _dispatch_app_fn](cfg)
+    assert_equal(r1, 42)
+
+    var app = _Wave2RuntimeApp(bonus=8)
+    var r2 = run_with_linux_proactor(app, cfg)
+    assert_equal(r2, 50)
+
+
+def test_wave2_runtime_limits_liveness_and_two_phase_drain() raises:
+    """12.9 + 13.7: `RuntimeLimits`, `RuntimePhase`, lock-free `liveness_check`, and two-phase `drain`.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+
+    # 1. RuntimeLimits unit check + connection admission cap
+    var lim = RuntimeLimits(
+        max_fibers_per_shard=4,
+        max_slab_bytes=1024 * 1024,
+        max_file_pool_depth=2,
+        max_fd_slots=3,
+    )
+    assert_false(lim.is_unbounded())
+    assert_equal(lim.connection_cap(), 3)
+
+    var sh = CoreShard[SimProactor](limits=lim)
+    assert_true(sh.within_slab_limit())
+    assert_true(sh.try_admit_connection())
+    assert_true(sh.try_admit_connection())
+    assert_true(sh.try_admit_connection())
+    assert_false(sh.try_admit_connection())  # capped at 3
+    sh.release_connection()
+    assert_true(sh.try_admit_connection())
+    _ = sh^
+
+    # 2. RuntimePhase lifecycle + liveness probe + stalled shard detection + two-phase drain
+    var rt = Runtime[P](
+        RuntimeConfig(
+            num_p_shards=2,
+            num_e_workers=1,
+            enable_ecore_offload=True,
+            enable_heartbeat=False,
+            limits=lim,
+        )
+    )
+    assert_equal(rt.phase(), RuntimePhase.STARTING)
+    assert_false(rt.is_ready())
+
+    rt.start()
+    assert_equal(rt.phase(), RuntimePhase.READY)
+    assert_true(rt.is_ready())
+
+    # Allow at least one tick, then verify healthy liveness even while idle/parked.
+    sleep(0.015)
+    var rep_ok = rt.liveness_report(Duration.ms(200))
+    assert_true(rep_ok.healthy)
+    assert_equal(rep_ok.stalled_shard_id, -1)
+    assert_true(rep_ok.min_tick_seq >= UInt64(1))
+    assert_true(rt.liveness_check(Duration.ms(200)))
+
+    # Deliberately stall Shard 0 for 35ms (unparked) and verify liveness_report catches it!
+    var release_stall = Atomic[UInt8](0)
+    var rel_ptr = Pointer(to=release_stall).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stall_entered = Atomic[UInt8](0)
+    var ent_ptr = Pointer(to=stall_entered).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var stall_handle = rt.spawn_fiber_on_shard(
+        0,
+        lambda (mut io: FiberIo[P]) raises {
+            imm rel_ptr, imm ent_ptr
+        }: _busy_stall_helper(rel_ptr, ent_ptr),
+    )
+    while stall_entered.load[ordering=Ordering.acquire]() == UInt8(0):
+        sleep(0.0005)
+    sleep(0.030)
+    var rep_stalled = rt.liveness_report(Duration.ms(15))
+    assert_false(rep_stalled.healthy)
+    assert_equal(rep_stalled.stalled_shard_id, 0)
+    release_stall.store[ordering=Ordering.release](UInt8(1))
+    stall_handle^.join()
+
+    # Two-phase drain: readiness_delay = 10ms, drain_timeout = 500ms -> graceful == True, STOPPED!
+    var outcome = rt.drain(Duration.ms(10), Duration.ms(500))
+    assert_true(outcome.graceful)
+    assert_true(outcome.elapsed_ns >= UInt64(9_000_000))
+    assert_equal(outcome.remaining_pending_offloads, 0)
+    assert_equal(rt.phase(), RuntimePhase.STOPPED)
+    assert_false(rt.is_ready())
+    assert_false(rt.liveness_check(Duration.ms(100)))
+    _ = rt^
+
+
+def _busy_stall_helper(
+    rel_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ent_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+) raises:
+    ent_ptr[].store[ordering=Ordering.release](UInt8(1))
+    while rel_ptr[].load[ordering=Ordering.acquire]() == UInt8(0):
+        sleep(0.001)
+
+
+def _noop_io_op_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    hdr[].res = res
+
+
+def test_wave3_noop_proactor_and_compute_pool() raises:
+    """1.2: Zero-buffer, zero-FD `NoopProactor` & lightweight `ComputePool`."""
+    # 1. I/O ops on NoopProactor synchronously complete with IoError.NOT_SUPPORTED
+    var np = NoopProactor()
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var op = IntrusiveOpHeader(OpKind.CLOSE, _noop_io_op_cb)
+    np.submit_close(
+        Pointer(to=op).unsafe_origin_cast[MutUntrackedOrigin](), Int32(0), wh
+    )
+    assert_equal(op.res, IoError.NOT_SUPPORTED.code)
+    _ = np^
+
+    # 2. ComputePool (Runtime[NoopProactor]) OS-parks idle workers & runs parallel compute
+    with ComputePool(compute_pool_config(num_threads=2)) as pool:
+        sleep(0.025)
+        var p0 = pool[].shard_ref(0).proactor_ref().park_count()
+        var p1 = pool[].shard_ref(1).proactor_ref().park_count()
+        assert_true(p0 > UInt64(0) or p1 > UInt64(0))
+
+        def _sum_range(lo: Int, hi: Int) -> Int:
+            var acc = 0
+            for i in range(lo, hi):
+                acc += i
+            return acc
+
+        def _combine(a: Int, b: Int) -> Int:
+            return a + b
+
+        var total = pool[].parallel_reduce(
+            0, 10_000, 512, 0, _sum_range, _combine
+        )
+        assert_equal(total, 10_000 * 9_999 // 2)
+
+        var snap = snapshot_runtime(pool[])
+        assert_equal(snap.num_p_shards, 2)
+        assert_equal(snap.shards[0].proactor.backend, "noop")
+        assert_true(snap.total_poll_syscalls > UInt64(0))
+
+
+def _w3_stall_hook_sink(shard_id: UInt16, stall_ns: UInt64, warnings: UInt64):
+    # Stateless cold-path hook verified via non-crashing invocation + shard counter.
+    _ = shard_id
+    _ = stall_ns
+    _ = warnings
+
+
+def test_wave3_telemetry_snapshots_stall_hook_and_hdr_histogram() raises:
+    """7.1 + 10.9: Pull-only telemetry snapshots, `StallWatchdogHook`, and open-loop HDR histogram.
+    """
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
+    with Runtime[P](
+        RuntimeConfig(
+            num_p_shards=2,
+            enable_heartbeat=False,
+            stall_watchdog_ns=UInt64(1_000_000),  # 1 ms threshold
+            stall_watchdog_hook=Optional[StallWatchdogHook](
+                _w3_stall_hook_sink
+            ),
+        )
+    ) as rt:
+        # Trigger one 5 ms tick on Shard 0 to trip StallWatchdogHook cleanly
+        def _slow_tick(mut ctx: ComputeCtx) -> Int:
+            sleep(0.005)
+            return 1
+
+        assert_equal(rt[].compute(_slow_tick, shard_idx=0), 1)
+        var rsnap = snapshot_runtime(rt[])
+        assert_equal(rsnap.num_p_shards, 2)
+        assert_equal(len(rsnap.shards), 2)
+        assert_true(rsnap.total_stall_warnings >= UInt64(1))
+        assert_true(rsnap.shards[0].stall_warnings >= UInt64(1))
+        assert_true(rsnap.shards[0].tick_seq >= UInt64(1))
+        var sh_snap = snapshot_shard(rt[].shard_ref(0))
+        assert_equal(sh_snap.shard_id, UInt16(0))
+        var psnap = snapshot_proactor(rt[].shard_ref(0).proactor_ref())
+        assert_true(psnap.backend == "kqueue" or psnap.backend == "epoll")
+
+    # Open-loop HDR latency histogram verification (`10.9`)
+    var h1 = HdrLatencyHistogram()
+    var h2 = HdrLatencyHistogram()
+    for i in range(1, 1001):
+        var sched = UInt64(i * 1000)
+        var done = sched + UInt64(i * 100)  # 100 ns .. 100,000 ns
+        if (i & 1) == 0:
+            h1.record_open_loop(sched, done)
+        else:
+            h2.record_open_loop(sched, done)
+    h1.merge(h2)
+    assert_equal(h1.count(), UInt64(1000))
+    assert_equal(h1.min_ns(), UInt64(100))
+    assert_equal(h1.max_ns(), UInt64(100_000))
+    var p50 = h1.percentile_ns(50.0)
+    var p99 = h1.percentile_ns(99.0)
+    assert_true(p50 >= UInt64(45_000) and p50 <= UInt64(56_000))
+    assert_true(p99 >= UInt64(90_000) and p99 <= UInt64(100_000))
+
+
+struct _ChaseLevStressShared(Defaultable, not Movable):
+    var slot: ComputeWorkerSlot
+    var stop: Atomic[UInt8]
+    var stolen_count: Atomic[Int]
+    var stolen_sum: Atomic[UInt64]
+
+    def __init__(out self):
+        self.slot = ComputeWorkerSlot()
+        self.stop = Atomic[UInt8](0)
+        self.stolen_count = Atomic[Int](0)
+        self.stolen_sum = Atomic[UInt64](0)
+
+
+def _chase_lev_thief_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var st = arg.unsafe_bitcast[_ChaseLevStressShared]()
+    while True:
+        var v = st[].slot.try_steal_head()
+        if v != UInt(0):
+            _ = st[].stolen_count.fetch_add[ordering=Ordering.relaxed](1)
+            _ = st[].stolen_sum.fetch_add[ordering=Ordering.relaxed](UInt64(v))
+        elif st[].stop.load[ordering=Ordering.acquire]() != UInt8(0):
+            if not st[].slot.has_work():
+                break
+        else:
+            cpu_relax()
+    return arg
+
+
+def test_wave3_chase_lev_deque_topology_and_off_diagonal_spsc_mesh() raises:
+    """10.6: Lock-free Chase-Lev stress (1 owner + 3 thieves), `CpuTopology`, 256-shard ceiling, 0 diagonal rings.
+    """
+    assert_equal(MAX_RUNTIME_SHARDS, 256)
+    var topo = CpuTopology.detect()
+    assert_true(topo.logical_core_count() >= 1)
+    assert_true(topo.physical_core_count >= 1)
+    assert_true(topo.numa_node_count >= 1)
+
+    # Off-diagonal SPSC mesh allocates exactly N * (N - 1) rings (0 diagonal waste)
+    var rt3 = Runtime[NoopProactor](
+        RuntimeConfig(num_p_shards=3, enable_heartbeat=False)
+    )
+    assert_equal(len(rt3._spsc_mesh), 6)  # 3 * 2, not 9!
+    _ = rt3^
+    var rt1 = Runtime[NoopProactor](
+        RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+    )
+    assert_equal(len(rt1._spsc_mesh), 0)  # 1 * 0, not 1!
+    _ = rt1^
+
+    # Lock-free Chase-Lev correctness under 3 concurrent thieves: exact sum & count!
+    var shared = _ChaseLevStressShared()
+    var sp = (
+        Pointer(to=shared)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var thieves = List[Thread](capacity=3)
+    for _ in range(3):
+        thieves.append(Thread.spawn(_chase_lev_thief_entry, sp))
+
+    var owner_count = 0
+    var owner_sum = UInt64(0)
+    var expected_sum = UInt64(0)
+    var pushed_count = 0
+
+    for i in range(1, 2001):
+        var tok = UInt(i)
+        if shared.slot.push_tail(tok):
+            pushed_count += 1
+            expected_sum += UInt64(tok)
+            if (i & 3) == 0:
+                if shared.slot.try_pop_tail(tok):
+                    owner_count += 1
+                    owner_sum += UInt64(tok)
+        else:
+            # Deque temporarily full; pop locally until space frees
+            cpu_relax()
+
+    # Drain remaining items from owner side
+    while shared.slot.has_work():
+        var b = shared.slot.bottom.load[ordering=Ordering.relaxed]()
+        var peek = shared.slot.q_buf[Int(b - 1) & 31].v.load[
+            ordering=Ordering.relaxed
+        ]()
+        if shared.slot.try_pop_tail(peek):
+            owner_count += 1
+            owner_sum += UInt64(peek)
+        else:
+            cpu_relax()
+
+    shared.stop.store[ordering=Ordering.release](UInt8(1))
+    for i in range(len(thieves)):
+        _ = thieves[i].join()
+
+    var total_count = (
+        owner_count + shared.stolen_count.load[ordering=Ordering.acquire]()
+    )
+    var total_sum = (
+        owner_sum + shared.stolen_sum.load[ordering=Ordering.acquire]()
+    )
+    assert_equal(total_count, pushed_count)
+    assert_equal(total_sum, expected_sum)
+    _ = shared
 
 
 def main() raises:

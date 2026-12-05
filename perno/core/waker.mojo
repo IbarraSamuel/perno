@@ -19,6 +19,7 @@ comptime ResumeWaitFn = def(
 comptime TickPollFn = def(
     MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
 ) thin -> Int
+comptime TickPendingFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
 
 
 def _noop_wake_fn(ctx: MutOpaquePointer[MutUntrackedOrigin]):
@@ -148,21 +149,60 @@ struct WaitNode(Defaultable, not Movable):
 comptime SuspensionHook = WaitNode
 
 
-@fieldwise_init
 struct TickPollHook(Copyable, Defaultable, Movable):
     """Optional non-blocking poll hook invoked during `CoreShard` Step C / I.3.
+
+    Supports an optional `pending_poll_interval_ns` (+ `has_pending_fn` guard)
+    so parked reactors clamp `poll_and_wait` deadlines while poll-only GPU ops
+    are in flight (`Gap 13.1`), while remaining zero-overhead when idle.
     """
 
     var poll_fn: TickPollFn
     var ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var pending_poll_interval_ns: UInt64
+    var has_pending_fn: Optional[TickPendingFn]
 
     def __init__(out self):
         self.poll_fn = _noop_tick_poll_fn
         self.ctx = None
+        self.pending_poll_interval_ns = UInt64(0)
+        self.has_pending_fn = None
+
+    def __init__(
+        out self,
+        poll_fn: TickPollFn,
+        ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        pending_poll_interval_ns: UInt64 = UInt64(0),
+        has_pending_fn: Optional[TickPendingFn] = None,
+    ):
+        self.poll_fn = poll_fn
+        self.ctx = ctx
+        self.pending_poll_interval_ns = pending_poll_interval_ns
+        self.has_pending_fn = has_pending_fn
 
     @inline(.always)
     def is_active(self) -> Bool:
         return Bool(self.ctx)
+
+    @inline(.always)
+    def has_pending_work(self) -> Bool:
+        """Returns `True` iff this hook is active and currently has in-flight poll work.
+        """
+        if case .some(ctx_ptr) = self.ctx:
+            if case .some(pfn) = self.has_pending_fn:
+                return pfn(ctx_ptr)
+            return True
+        return False
+
+    @inline(.always)
+    def pending_poll_deadline_ns(self) -> Optional[UInt64]:
+        """Returns the max sleep interval while poll-only work is pending, or `None`.
+        """
+        if self.pending_poll_interval_ns == UInt64(0):
+            return None
+        if self.has_pending_work():
+            return Optional(self.pending_poll_interval_ns)
+        return None
 
     @inline(.always)
     def poll(self, mut worker: WorkerHandle) -> Int:

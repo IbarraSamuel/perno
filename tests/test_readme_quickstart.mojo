@@ -60,8 +60,27 @@ from perno import (
     WithStopToken,
     group,
     join_recurse_raises,
+    run,
     run_fiber,
+    sim_run,
     then,
+)
+from perno._compat import (
+    PERNO_VERSION,
+    TESTED_MOJO_MIN_VERSION,
+    TESTED_MOJO_SNAPSHOT,
+)
+from perno.experimental import (
+    FiberSnapshot as ExpFiberSnapshot,
+    LinuxProactorKind as ExpLinuxProactorKind,
+    UringTier as ExpUringTier,
+)
+from perno.spi import (
+    CoreShard as SpiCoreShard,
+    IntrusiveOpHeader as SpiIntrusiveOpHeader,
+    IoBufferDomain as SpiIoBufferDomain,
+    NoopProactor as SpiNoopProactor,
+    TickPollHook as SpiTickPollHook,
 )
 from perno.core import (
     BufLeaseScope as CoreBufLeaseScope,
@@ -520,6 +539,46 @@ def test_public_subpackage_exports() raises:
         return 11
 
     assert_equal(fiber_run_fiber(shard, _noop), 11)
+
+
+def test_wave3_perno_run_and_sim_run() raises:
+    """Verifies Gap 11.8 one-line `perno.run` & `perno.sim_run` + auto leak check.
+    """
+
+    def _live_entry(mut io: FiberIo[DefaultProactor]) raises -> Int:
+        io.sleep(Duration.us(100))
+        return 42
+
+    assert_equal(run(_live_entry, config=RuntimeConfig(num_p_shards=1)), 42)
+
+    def _sim_entry(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.sleep(Duration.ms(25))
+        return 99
+
+    var r1 = sim_run(_sim_entry, seed=UInt64(1337))
+    assert_equal(r1.value, 99)
+    assert_equal(r1.seed, UInt64(1337))
+    assert_true(r1.virtual_now_ns >= Duration.ms(25).as_ns())
+    assert_equal(r1.open_fds, 0)
+    assert_true(r1.zero_leaks)
+
+    var r2 = sim_run(UInt64(2026), SimFaultConfig(), _sim_entry)
+    assert_equal(r2^.into_value(), 99)
+
+
+def test_wave3_three_tier_api_and_compat_exports() raises:
+    """Verifies Gap 13.8 `perno.spi`, `perno.experimental`, and `perno._compat` exports.
+    """
+    assert_equal(String(PERNO_VERSION), "0.1.0")
+    assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
+    assert_true(TESTED_MOJO_SNAPSHOT.byte_length() > 0)
+    assert_equal(SpiIoBufferDomain.GPU_PINNED, UInt8(3))
+    var hook = SpiTickPollHook()
+    assert_false(hook.is_active())
+    var noop_shard = SpiCoreShard[SpiNoopProactor](shard_id=UInt16(0))
+    _ = noop_shard
+    assert_equal(ExpUringTier.TIER0_6_12, ExpUringTier.TIER0_6_12)
+    assert_equal(ExpLinuxProactorKind.IO_URING, ExpLinuxProactorKind.IO_URING)
 
 
 def main() raises:

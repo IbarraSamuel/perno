@@ -41,12 +41,15 @@ struct ClosureStage[
 def stage[
     In: AnyType,
     Out: Movable & Deinitable,
+    F: def(In) -> Out,
     o: ImmOrigin,
-](ref[o] func: Some[def(In) -> Out]) -> ClosureStage[
-    o=o, In, Out, type_of(func)
-]:
-    """Lifts a capturing Mojo closure into a zero-alloc `ComposableStage`."""
-    return ClosureStage[o=o, In, Out, type_of(func)](func)
+](ref[o] func: F) -> ClosureStage[o=o, In, Out, F]:
+    """Lifts any capturing closure, thin `def`, or `lambda` into a zero-alloc `ComposableStage`.
+
+    Infers `In` and `Out` automatically (`stage(f)`), while remaining
+    backwards-compatible with explicit `stage[In, Out](f)` (`11.7`).
+    """
+    return ClosureStage[o=o, In, Out, F](func)
 
 
 struct OwnedClosureStage[

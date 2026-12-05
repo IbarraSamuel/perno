@@ -466,18 +466,19 @@ mojo build -O3 -I /path/to/package app.mojo -o app
 # Run isolated user-perspective `.mojoc` consumer tests (copies ONLY `.mojoc` into /tmp)
 pixi run test-mojoc
 
-# Build a conda package via rattler-build (installs ${PREFIX}/lib/mojo/perno.mojoc,
-# pins mojo-compiler via pin_compatible('mojo-compiler'), runs consumer smoke test)
-rattler-build build --recipe conda.recipe/recipe.yaml
+# Build conda packages via rattler-build (installs ${PREFIX}/lib/mojo/*.mojoc,
+# pins mojo-compiler via pin_compatible('mojo-compiler', exact=true))
+pixi exec rattler-build build --recipe conda.recipe/recipe.yaml
+pixi exec rattler-build build --recipe perno_gpu/conda.recipe/recipe.yaml
 ```
 
-Because `.mojoc` preserves non-elaborated Mojo IR, downstream consumers get full access to the top-level `perno` prelude, all opt-in Option B submodules (`perno.pipeline`, `perno.introspect`, `perno.simd`, `perno.resilience`), and per-instance hybrid `SlabAllocator()` (`STATS=False`) alongside `StatsSlabAllocator()` / `SlabAllocator[STATS=True]()` without passing `-D PERNO_SLAB_STATS=1`.
+Because `.mojoc` preserves non-elaborated Mojo IR, downstream consumers get full access to the three-tier API (`perno`, `perno.spi`, `perno.experimental` — see [`COMPATIBILITY.md`](COMPATIBILITY.md)), one-line `perno.run` / `perno.sim_run` entry points, all opt-in Option B submodules (`perno.pipeline`, `perno.introspect`, `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`), per-instance hybrid `SlabAllocator()` (`STATS=False`) alongside `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, plus standalone Option-A packages `perno_gpu/` (non-blocking MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) and `perno_py/` (GIL-releasing Python interop).
 
 ---
 
 ## Build & Verification
 
-Requires Mojo 1.3+ (`mojo`) and `pixi` (offline-capable `pixi.toml` uses `mojo` from `PATH`):
+Requires Mojo 1.3+ (`mojo >= 1.3.0.dev0`) managed via `pixi` (using Modular's `max-nightly` channel + `conda-forge`) or a `uv` nightly wheel environment (see [`COMPATIBILITY.md`](COMPATIBILITY.md) for full `pixi`, `uv`, and `rattler-build` guides):
 
 ```bash
 # Run full unit, integration, example, DST, compile-fail, cross-compile & `.mojoc` suites
@@ -558,5 +559,5 @@ All timings below are 100% raw wall-clock measurements (`0` loop-overhead subtra
 
 ## License & Notices
 
-- **Core `perno`**: Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
-- **Optional `perno_gpu/`**: The Perno integration code under `perno_gpu/` is Apache-2.0, while optional use combined with Modular's **MAX SDK** (`max` package / GPU runtime) remains subject to the **MAX License** for Modular MAX components. Core `perno/` has zero `max` imports (`LD-6`).
+- **Core `perno`**: Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`COMPATIBILITY.md`](COMPATIBILITY.md)).
+- **Optional `perno_gpu/` & `perno_py/`**: The Perno integration code under `perno_gpu/` and `perno_py/` is Apache-2.0, while optional use combined with Modular's **MAX SDK** (`max` package / GPU runtime) remains subject to the **MAX License** for Modular MAX components. Core `perno/` retains zero `max` and zero `std.python` imports (`LD-6`).

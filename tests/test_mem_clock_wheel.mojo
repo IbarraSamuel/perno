@@ -11,6 +11,7 @@ from std.sys.info import CompilationTarget, align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import sleep
 
+from perno.core.duration import Duration
 from perno.core.header import (
     IntrusiveOpHeader,
     OpKind,
@@ -24,7 +25,12 @@ from perno.mem.arena import (
     HugeArena,
     SEGMENT_64K_SIZE,
 )
-from perno.mem.clock import CalibratedClock
+from perno.mem.clock import (
+    CalibratedClock,
+    SystemTime,
+    WallClock,
+    verify_clock_abi,
+)
 from perno.mem.slab import (
     ENABLE_SLAB_STATS,
     SLAB_NUM_CLASSES,
@@ -1211,6 +1217,148 @@ def test_r2_perf09_slab_hot_free_class_and_typed() raises:
             slab0.local_allocs(),
             slab0.local_frees() + slab0.remote_reclaimed(),
         )
+
+
+def test_wall_clock_and_system_time() raises:
+    """5.1 regression: zero-TLS `WallClock` / `SystemTime` over `CLOCK_REALTIME`.
+    """
+    verify_clock_abi()
+    assert_equal(size_of[SystemTime](), 8)
+
+    var ns1 = WallClock.now_unix_ns()
+    var ms1 = WallClock.now_unix_ms()
+    var s1 = WallClock.now_unix_secs()
+    var t1 = WallClock.now()
+
+    # Plausible Unix timestamp (post-2023: >= 1_700_000_000 s).
+    assert_true(s1 >= UInt64(1_700_000_000), String(t"bad unix_secs={s1}"))
+    assert_true(ms1 >= s1 * UInt64(1_000) - UInt64(1_000))
+    assert_true(ns1 >= UInt64(1_700_000_000) * UInt64(1_000_000_000))
+    assert_true(t1.as_unix_secs() >= s1)
+
+    sleep(0.01)
+    var t2 = SystemTime.now()
+    assert_true(t2 >= t1)
+    guard case .some(dt) = t2.duration_since(t1) else:
+        raise Error("expected non-negative duration_since across 10 ms sleep")
+    assert_true(dt >= Duration.ms(5), String(t"dt too small: {dt}"))
+    assert_true(dt < Duration.secs(5), String(t"dt too large: {dt}"))
+    assert_true(t1.duration_since(t2) is None)
+    assert_equal(t1.saturating_duration_since(t2), Duration.ZERO)
+
+    # Duration arithmetic & saturation.
+    var base = SystemTime.from_unix_secs(UInt64(1_700_000_000))
+    assert_equal(base.as_unix_secs(), UInt64(1_700_000_000))
+    assert_equal(base.as_unix_ms(), UInt64(1_700_000_000_000))
+    assert_equal(base.subsec_nanos(), UInt32(0))
+    var plus = base + Duration.ms(1_500)
+    assert_equal(plus.as_unix_secs(), UInt64(1_700_000_001))
+    assert_equal(plus.subsec_nanos(), UInt32(500_000_000))
+    assert_equal(plus - Duration.ms(1_500), base)
+    assert_equal(
+        SystemTime.UNIX_EPOCH - Duration.secs(10), SystemTime.UNIX_EPOCH
+    )
+    assert_equal(
+        SystemTime(UInt64.max) + Duration.secs(1), SystemTime(UInt64.max)
+    )
+    assert_true("SystemTime(" in String(plus))
+
+
+def test_timing_wheel_o1_next_deadline_10k_timers() raises:
+    """10.3 regression: `TimingWheel.next_deadline_ns()` is strictly O(1) even with
+    10,000 timers sharing one L2 bucket and cached `_overflow_min_tick`."""
+    comptime N: Int = 10_000
+    var now: UInt64 = 0
+    var wheel = TimingWheel(now)
+    var hits = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now))
+    wh.shard_ptr = (
+        Pointer(to=hits)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    var ops_alloc = alloc(Layout[IntrusiveOpHeader](length=N + 3))
+    var nodes_alloc = alloc(Layout[TimerNode](length=N + 3))
+    var ops_ptr = ops_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var nodes_ptr = nodes_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        # Insert 10,000 timers all landing in L2 slot 5 (ticks [20480..24575]).
+        for i in range(N):
+            var op_p = ops_ptr.unsafe_offset(i)
+            op_p.unsafe_write(init_with=_init_hdr)
+            op_p[].complete_fn = _wheel_fire_cb
+            op_p[].user_tag = UInt32(0)
+            var node_p = nodes_ptr.unsafe_offset(i)
+            node_p.unsafe_write(init_with=_init_timer_node)
+            var ticks = UInt64(20480 + (i % 4096))
+            wheel.insert(node_p, op_p, ticks * TICK_NS, now)
+
+        # Measure 2,000 consecutive `next_deadline_ns()` calls — O(1) takes < 5 ms!
+        var clk = CalibratedClock()
+        var t0 = clk.now_ns()
+        var last_d: UInt64 = 0
+        for _ in range(2_000):
+            guard case .some(d) = wheel.next_deadline_ns(now) else:
+                raise Error("expected next_deadline_ns for 10k L2 timers")
+            last_d = d
+        var dt_ms = (clk.now_ns() - t0) // UInt64(1_000_000)
+        assert_equal(last_d, UInt64(20480) * TICK_NS)
+        assert_true(
+            dt_ms < UInt64(20),
+            String(
+                t"2000x next_deadline_ns(10k timers) took {dt_ms} ms (expected"
+                t" O(1))"
+            ),
+        )
+
+        # Verify L0 exactness overrides later L2 bucket.
+        var op_l0 = ops_ptr.unsafe_offset(N)
+        var n_l0 = nodes_ptr.unsafe_offset(N)
+        op_l0.unsafe_write(init_with=_init_hdr)
+        op_l0[].complete_fn = _wheel_fire_cb
+        n_l0.unsafe_write(init_with=_init_timer_node)
+        wheel.insert(n_l0, op_l0, UInt64(7) * TICK_NS, now)
+        assert_equal(wheel.next_deadline_ns(now).value(), UInt64(7) * TICK_NS)
+        wheel.cancel(n_l0)
+
+        # Advance past all 10,000 L2 timers -> every single one fires cleanly!
+        now = UInt64(25000) * TICK_NS
+        assert_equal(wheel.advance(now, wh), N)
+        assert_equal(hits, N)
+        assert_true(wheel.next_deadline_ns(now) is None)
+
+        # Verify O(1) `_overflow_min_tick` across insert, cancel-min, and cascade.
+        var op_ov1 = ops_ptr.unsafe_offset(N + 1)
+        var n_ov1 = nodes_ptr.unsafe_offset(N + 1)
+        var op_ov2 = ops_ptr.unsafe_offset(N + 2)
+        var n_ov2 = nodes_ptr.unsafe_offset(N + 2)
+        op_ov1.unsafe_write(init_with=_init_hdr)
+        op_ov1[].complete_fn = _wheel_fire_cb
+        n_ov1.unsafe_write(init_with=_init_timer_node)
+        op_ov2.unsafe_write(init_with=_init_hdr)
+        op_ov2[].complete_fn = _wheel_fire_cb
+        n_ov2.unsafe_write(init_with=_init_timer_node)
+
+        var d_far = (OVERFLOW_SPAN_TICKS + UInt64(500)) * TICK_NS
+        var d_near = (OVERFLOW_SPAN_TICKS + UInt64(100)) * TICK_NS
+        wheel.insert(n_ov1, op_ov1, d_far, now)
+        wheel.insert(n_ov2, op_ov2, d_near, now)
+        assert_equal(wheel.next_deadline_ns(now).value(), d_near)
+        # Canceling the minimum overflow timer recomputes min to d_far.
+        wheel.cancel(n_ov2)
+        assert_equal(wheel.next_deadline_ns(now).value(), d_far)
+        wheel.cancel(n_ov1)
+        assert_true(wheel.next_deadline_ns(now) is None)
+    finally:
+        dealloc(ops_alloc^)
+        dealloc(nodes_alloc^)
+    _ = hits
 
 
 def main() raises:

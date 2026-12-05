@@ -7,7 +7,7 @@ Locked Decision 5 (LD-5):
   live `DefaultProactor`) without ever blocking OS threads.
 """
 
-from std.builtin.rebind import downcast
+from std.builtin.rebind import downcast, rebind_var
 from std.memory import (
     MaybeUninit,
     MutOpaquePointer,
@@ -33,15 +33,25 @@ from perno.core.stop import (
     StopSource,
     StopToken,
 )
-from perno.core.traits import Sender
-from perno.core.waker import WaitNode
+from perno.core.traits import LinearCancelable, Sender, Sync
+from perno.core.waker import ShardWaker, WaitNode
 from perno.io.traits import Io, io_select
 from perno.resilience.senders import (
     AfterDelay,
+    BackoffPolicy,
+    CircuitBreaker,
     Race,
     RetryPolicy,
     Timeout,
+    _MAX_BACKOFF_NS,
     _drop_if_deinitable,
+    every_error,
+)
+from perno.sync.primitives import (
+    AsyncSemaphore,
+    SemaphoreAcquireSender,
+    SemaphorePermit,
+    SemaphorePermitSender,
 )
 
 
@@ -75,7 +85,7 @@ def sleep_stoppable[
 
 
 # ===-----------------------------------------------------------------------===#
-# Layer-1 `retry`
+# Layer-1 `retry` (BackoffPolicy + Optional Jitter + `should_retry` Predicate)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -83,21 +93,27 @@ def retry[
     I: Io,
     V: Movable,
     F: def(mut I, Int, StopToken) raises IoError -> V,
+    P: BackoffPolicy = RetryPolicy,
+    should_retry: def(IoError) thin -> Bool = every_error[IoError],
 ](
     mut io: I,
-    policy: RetryPolicy,
+    var policy: P,
     var op: F,
     stop_token: StopToken = StopToken(),
 ) raises IoError -> V:
-    """Retries `op(io, attempt, stop_token)` up to `policy.max_attempts` with backoff.
+    """Retries `op(io, attempt, stop_token)` up to `policy.attempt_limit()` with backoff.
 
-    Backoff sleeps use `sleep_stoppable` on Perno's `TimingWheel` (virtual clock
-    under `SimProactor` DST) and abort immediately with `IoError.STOPPED` if
-    `stop_token` is triggered or `op` raises `IoError.STOPPED`.
+    Accepts `RetryPolicy` (zero jitter, bit-identical fast path) or
+    `JitteredRetryPolicy` (seeded `Xoshiro256StarStar`). Backoff sleeps use
+    `sleep_stoppable` on Perno's `TimingWheel` (virtual clock under
+    `SimProactor` DST) and abort immediately with `IoError.STOPPED` if
+    `stop_token` is triggered or `op` raises `IoError.STOPPED` (never masked by
+    `should_retry`).
     """
-    var delay = policy.initial_delay()
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
     var last_err = IoError.IO
-    for attempt in range(policy.max_attempts):
+    for attempt in range(limit):
         if stop_token.stop_requested():
             raise IoError.STOPPED
         try:
@@ -105,10 +121,53 @@ def retry[
         except err:
             if stop_token.stop_requested() or err == IoError.STOPPED:
                 raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
             last_err = err
-            if attempt + 1 < policy.max_attempts and not delay.is_zero():
-                sleep_stoppable(io, delay, stop_token)
-                delay = policy.next_delay(delay)
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
+    raise last_err
+
+
+def retry[
+    I: Io,
+    V: Movable,
+    F: def(mut I, Int, StopToken) raises IoError -> V,
+    Pred: def(IoError) -> Bool,
+    P: BackoffPolicy = RetryPolicy,
+](
+    mut io: I,
+    var policy: P,
+    var op: F,
+    var should_retry: Pred,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Retries `op(io, attempt, stop_token)` while `should_retry(err)` returns `True`.
+
+    Never masks `IoError.STOPPED` or active `stop_token.stop_requested()`.
+    """
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
+    var last_err = IoError.IO
+    for attempt in range(limit):
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        try:
+            return op(io, attempt, stop_token)
+        except err:
+            if stop_token.stop_requested() or err == IoError.STOPPED:
+                raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
+            last_err = err
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
     raise last_err
 
 
@@ -116,16 +175,20 @@ def retry[
     I: Io,
     V: Movable,
     F: def(mut I, StopToken) raises IoError -> V,
+    P: BackoffPolicy = RetryPolicy,
+    should_retry: def(IoError) thin -> Bool = every_error[IoError],
 ](
     mut io: I,
-    policy: RetryPolicy,
+    var policy: P,
     var op: F,
     stop_token: StopToken = StopToken(),
 ) raises IoError -> V:
-    """Retries `op(io, stop_token)` up to `policy.max_attempts` with backoff."""
-    var delay = policy.initial_delay()
+    """Retries `op(io, stop_token)` up to `policy.attempt_limit()` with backoff.
+    """
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
     var last_err = IoError.IO
-    for attempt in range(policy.max_attempts):
+    for attempt in range(limit):
         if stop_token.stop_requested():
             raise IoError.STOPPED
         try:
@@ -133,10 +196,50 @@ def retry[
         except err:
             if stop_token.stop_requested() or err == IoError.STOPPED:
                 raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
             last_err = err
-            if attempt + 1 < policy.max_attempts and not delay.is_zero():
-                sleep_stoppable(io, delay, stop_token)
-                delay = policy.next_delay(delay)
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
+    raise last_err
+
+
+def retry[
+    I: Io,
+    V: Movable,
+    F: def(mut I, StopToken) raises IoError -> V,
+    Pred: def(IoError) -> Bool,
+    P: BackoffPolicy = RetryPolicy,
+](
+    mut io: I,
+    var policy: P,
+    var op: F,
+    var should_retry: Pred,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Retries `op(io, stop_token)` while `should_retry(err)` returns `True`."""
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
+    var last_err = IoError.IO
+    for attempt in range(limit):
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        try:
+            return op(io, stop_token)
+        except err:
+            if stop_token.stop_requested() or err == IoError.STOPPED:
+                raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
+            last_err = err
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
     raise last_err
 
 
@@ -144,16 +247,19 @@ def retry[
     I: Io,
     V: Movable,
     F: def(mut I) raises IoError -> V,
+    P: BackoffPolicy = RetryPolicy,
+    should_retry: def(IoError) thin -> Bool = every_error[IoError],
 ](
     mut io: I,
-    policy: RetryPolicy,
+    var policy: P,
     var op: F,
     stop_token: StopToken = StopToken(),
 ) raises IoError -> V:
-    """Retries `op(io)` up to `policy.max_attempts` with backoff."""
-    var delay = policy.initial_delay()
+    """Retries `op(io)` up to `policy.attempt_limit()` with backoff."""
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
     var last_err = IoError.IO
-    for attempt in range(policy.max_attempts):
+    for attempt in range(limit):
         if stop_token.stop_requested():
             raise IoError.STOPPED
         try:
@@ -161,10 +267,50 @@ def retry[
         except err:
             if stop_token.stop_requested() or err == IoError.STOPPED:
                 raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
             last_err = err
-            if attempt + 1 < policy.max_attempts and not delay.is_zero():
-                sleep_stoppable(io, delay, stop_token)
-                delay = policy.next_delay(delay)
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
+    raise last_err
+
+
+def retry[
+    I: Io,
+    V: Movable,
+    F: def(mut I) raises IoError -> V,
+    Pred: def(IoError) -> Bool,
+    P: BackoffPolicy = RetryPolicy,
+](
+    mut io: I,
+    var policy: P,
+    var op: F,
+    var should_retry: Pred,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Retries `op(io)` while `should_retry(err)` returns `True`."""
+    var limit = policy.attempt_limit()
+    var base_delay = policy.initial_delay()
+    var last_err = IoError.IO
+    for attempt in range(limit):
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        try:
+            return op(io)
+        except err:
+            if stop_token.stop_requested() or err == IoError.STOPPED:
+                raise IoError.STOPPED
+            if not should_retry(err):
+                raise err
+            last_err = err
+            if attempt + 1 < limit:
+                var sleep_delay = policy.jitter(base_delay)
+                base_delay = policy.next_delay(base_delay)
+                if not sleep_delay.is_zero():
+                    sleep_stoppable(io, sleep_delay, stop_token)
     raise last_err
 
 
@@ -453,8 +599,16 @@ def timeout_sender_io[
 ) or conforms_to(S, StopAwareSender):
     """Awaits a Layer-0 `Sender` on `io` bounded by `Timeout` and optional `StopToken`.
     """
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
+    comptime if conforms_to(S, Deinitable):
+        if stop_token.stop_requested():
+            _drop_if_deinitable(sender^)
+            raise IoError.STOPPED
+    elif conforms_to(S, LinearCancelable):
+        if stop_token.stop_requested():
+            rebind_var[downcast[S, LinearCancelable]](
+                sender^
+            ).release_on_cancel()
+            raise IoError.STOPPED
     if stop_token.stop_possible():
         return io.async_op(
             WithStopToken(Timeout[S](sender^, duration), stop_token)
@@ -771,8 +925,11 @@ def race_senders[
 ) and conforms_to(S2.Value, Deinitable):
     """Races two same-typed Layer-0 senders on `io` with immediate `StopToken` cancellation.
     """
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
+    comptime if conforms_to(S1, Deinitable) and conforms_to(S2, Deinitable):
+        if stop_token.stop_requested():
+            _drop_if_deinitable(first^)
+            _drop_if_deinitable(second^)
+            raise IoError.STOPPED
     if stop_token.stop_possible():
         return io.async_op(
             WithStopToken(
@@ -795,8 +952,11 @@ def hedged_race_senders[
 ) and conforms_to(S2.Value, Deinitable):
     """Runs a hedged race between two Layer-0 senders on `io` via `Race` + `TimingWheel`.
     """
-    if stop_token.stop_requested():
-        raise IoError.STOPPED
+    comptime if conforms_to(S1, Deinitable) and conforms_to(S2, Deinitable):
+        if stop_token.stop_requested():
+            _drop_if_deinitable(primary^)
+            _drop_if_deinitable(backup^)
+            raise IoError.STOPPED
     if stop_token.stop_possible():
         return io.async_op(
             WithStopToken(
@@ -820,3 +980,711 @@ def hedged_select[
     """Heterogeneous hedged race built directly on `io_select` + `AfterDelay`.
     """
     return io_select(io, primary^, AfterDelay[S2](backup^, hedge_delay))
+
+
+# ===-----------------------------------------------------------------------===#
+# Layer-1 `circuit_breaker_call` (Clock-Injected via `io.worker().now_ns()`)
+# ===-----------------------------------------------------------------------===#
+
+
+def circuit_breaker_call[
+    I: Io,
+    V: Movable,
+    F: def(mut I, StopToken) raises IoError -> V,
+    is_failure: def(IoError) thin -> Bool = every_error[IoError],
+](
+    mut io: I,
+    mut breaker: CircuitBreaker,
+    var op: F,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Invokes `op(io, stop_token)` guarded by `breaker` using `io.worker().now_ns()`.
+
+    Raises `CircuitBreaker.OPEN_ERROR` (`IoError.AGAIN`) immediately when the
+    circuit is `OPEN` (or `HALF_OPEN` probe slots are full) without invoking
+    `op`. Cancellation (`IoError.STOPPED` or active `stop_token`) never trips
+    the breaker and always releases any `HALF_OPEN` probe slot.
+    """
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    if not ticket.allowed:
+        raise CircuitBreaker.OPEN_ERROR
+    try:
+        var res = op(io, stop_token)
+        breaker.record_success_ticket(ticket)
+        return res^
+    except err:
+        if stop_token.stop_requested() or err == IoError.STOPPED:
+            breaker.record_cancelled_ticket(ticket)
+            raise IoError.STOPPED
+        if is_failure(err):
+            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+        else:
+            breaker.record_cancelled_ticket(ticket)
+        raise err
+
+
+def circuit_breaker_call[
+    I: Io,
+    V: Movable,
+    F: def(mut I, StopToken) raises IoError -> V,
+    Pred: def(IoError) -> Bool,
+](
+    mut io: I,
+    mut breaker: CircuitBreaker,
+    var op: F,
+    var is_failure: Pred,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Invokes `op(io, stop_token)` guarded by `breaker` with a closure `is_failure` predicate.
+    """
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    if not ticket.allowed:
+        raise CircuitBreaker.OPEN_ERROR
+    try:
+        var res = op(io, stop_token)
+        breaker.record_success_ticket(ticket)
+        return res^
+    except err:
+        if stop_token.stop_requested() or err == IoError.STOPPED:
+            breaker.record_cancelled_ticket(ticket)
+            raise IoError.STOPPED
+        if is_failure(err):
+            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+        else:
+            breaker.record_cancelled_ticket(ticket)
+        raise err
+
+
+def circuit_breaker_call[
+    I: Io,
+    V: Movable,
+    F: def(mut I) raises IoError -> V,
+    is_failure: def(IoError) thin -> Bool = every_error[IoError],
+](
+    mut io: I,
+    mut breaker: CircuitBreaker,
+    var op: F,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Invokes `op(io)` guarded by `breaker` using `io.worker().now_ns()`."""
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    if not ticket.allowed:
+        raise CircuitBreaker.OPEN_ERROR
+    try:
+        var res = op(io)
+        breaker.record_success_ticket(ticket)
+        return res^
+    except err:
+        if stop_token.stop_requested() or err == IoError.STOPPED:
+            breaker.record_cancelled_ticket(ticket)
+            raise IoError.STOPPED
+        if is_failure(err):
+            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+        else:
+            breaker.record_cancelled_ticket(ticket)
+        raise err
+
+
+def circuit_breaker_call[
+    I: Io,
+    V: Movable,
+    F: def(mut I) raises IoError -> V,
+    Pred: def(IoError) -> Bool,
+](
+    mut io: I,
+    mut breaker: CircuitBreaker,
+    var op: F,
+    var is_failure: Pred,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> V:
+    """Invokes `op(io)` guarded by `breaker` with a closure `is_failure` predicate.
+    """
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    if not ticket.allowed:
+        raise CircuitBreaker.OPEN_ERROR
+    try:
+        var res = op(io)
+        breaker.record_success_ticket(ticket)
+        return res^
+    except err:
+        if stop_token.stop_requested() or err == IoError.STOPPED:
+            breaker.record_cancelled_ticket(ticket)
+            raise IoError.STOPPED
+        if is_failure(err):
+            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+        else:
+            breaker.record_cancelled_ticket(ticket)
+        raise err
+
+
+# ===-----------------------------------------------------------------------===#
+# Rate Limiters: `TokenBucket` and `GcraRateLimiter` (Clock-Injected, Zero-Alloc)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _sat_add_u64(a: UInt64, b: UInt64) -> UInt64:
+    if a > UInt64.max - b:
+        return UInt64.max
+    return a + b
+
+
+@inline(.always)
+def _sat_mul_u64(a: UInt64, b: UInt64) -> UInt64:
+    if a == 0 or b == 0:
+        return 0
+    if a > UInt64.max // b:
+        return UInt64.max
+    return a * b
+
+
+struct TokenBucket(Copyable, Movable, Writable):
+    """Zero-allocation, clock-injected continuous-refill token bucket limiter.
+
+    Supports both pure non-blocking `try_acquire(now_ns)` (driven by any clock
+    including `SimProactor` virtual time) and cooperative fiber-awaitable
+    `acquire(io, stop_token)` backed by `sleep_stoppable` on `TimingWheel`.
+    """
+
+    var capacity: Float64
+    var refill_rate_per_sec: Float64
+    var _tokens: Float64
+    var _last_refill_ns: UInt64
+    var _initialized: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        refill_rate_per_sec: Float64,
+        capacity: Float64 = 1.0,
+        start_ns: Optional[UInt64] = None,
+    ):
+        var cap = capacity if (capacity == capacity and capacity > 0.0) else 1.0
+        var rate = refill_rate_per_sec if (
+            refill_rate_per_sec == refill_rate_per_sec
+            and refill_rate_per_sec >= 0.0
+        ) else 0.0
+        self.capacity = cap
+        self.refill_rate_per_sec = rate
+        self._tokens = cap
+        if case .some(t0) = start_ns:
+            self._last_refill_ns = t0
+            self._initialized = True
+        else:
+            self._last_refill_ns = 0
+            self._initialized = False
+
+    @staticmethod
+    @inline(.always)
+    def with_initial_tokens(
+        refill_rate_per_sec: Float64,
+        capacity: Float64,
+        initial_tokens: Float64,
+        start_ns: Optional[UInt64] = None,
+    ) -> Self:
+        """Creates a `TokenBucket` starting with `initial_tokens` (clamped to `[0, capacity]`).
+        """
+        var tb = Self(refill_rate_per_sec, capacity, start_ns)
+        if initial_tokens != initial_tokens or initial_tokens <= 0.0:
+            tb._tokens = 0.0
+        elif initial_tokens >= tb.capacity:
+            tb._tokens = tb.capacity
+        else:
+            tb._tokens = initial_tokens
+        return tb^
+
+    @inline(.always)
+    def _refill(mut self, now_ns: UInt64):
+        if not self._initialized:
+            self._last_refill_ns = now_ns
+            self._initialized = True
+            return
+        if now_ns <= self._last_refill_ns:
+            return
+        var elapsed_ns = now_ns - self._last_refill_ns
+        self._last_refill_ns = now_ns
+        if self.refill_rate_per_sec <= 0.0:
+            return
+        var added = (
+            Float64(elapsed_ns) * self.refill_rate_per_sec
+        ) / 1_000_000_000.0
+        var next_tokens = self._tokens + added
+        self._tokens = (
+            self.capacity if next_tokens >= self.capacity else next_tokens
+        )
+
+    @inline(.always)
+    def available(mut self, now_ns: UInt64) -> Float64:
+        """Refills up to `now_ns` and returns currently available tokens."""
+        self._refill(now_ns)
+        return self._tokens
+
+    @inline(.always)
+    def try_acquire(mut self, now_ns: UInt64, cost: Float64 = 1.0) -> Bool:
+        """Attempts to consume `cost` tokens at `now_ns` without blocking."""
+        if cost != cost or cost <= 0.0:
+            return True
+        if cost > self.capacity:
+            return False
+        self._refill(now_ns)
+        if self._tokens >= cost:
+            self._tokens -= cost
+            return True
+        return False
+
+    @inline(.always)
+    def wait_time(mut self, now_ns: UInt64, cost: Float64 = 1.0) -> Duration:
+        """Returns the delay required at `now_ns` until `cost` tokens are available.
+        """
+        if cost != cost or cost <= 0.0:
+            return Duration.zero()
+        self._refill(now_ns)
+        if self._tokens >= cost:
+            return Duration.zero()
+        if self.refill_rate_per_sec <= 0.0 or cost > self.capacity:
+            return Duration.ns(_MAX_BACKOFF_NS)
+        var deficit = cost - self._tokens
+        var wait_ns_f = (deficit * 1_000_000_000.0) / self.refill_rate_per_sec
+        if wait_ns_f != wait_ns_f or wait_ns_f >= Float64(_MAX_BACKOFF_NS):
+            return Duration.ns(_MAX_BACKOFF_NS)
+        if wait_ns_f <= 0.0:
+            return Duration.zero()
+        var whole = UInt64(wait_ns_f)
+        if Float64(whole) < wait_ns_f:
+            whole += 1
+        return Duration.ns(whole if whole > 0 else UInt64(1))
+
+    def acquire[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        cost: Float64 = 1.0,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Cooperatively waits via `sleep_stoppable` until `cost` tokens are acquired.
+
+        Raises `IoError.STOPPED` on cancellation and `IoError.INVAL` if `cost`
+        exceeds `capacity` or cannot be satisfied with `refill_rate_per_sec == 0`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if cost != cost or cost <= 0.0:
+            return
+        if cost > self.capacity:
+            raise IoError.INVAL
+        while True:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            var now = io.worker().now_ns()
+            if self.try_acquire(now, cost):
+                return
+            if self.refill_rate_per_sec <= 0.0:
+                raise IoError.INVAL
+            var delay = self.wait_time(now, cost)
+            if delay.is_zero():
+                delay = Duration.ns(1)
+            sleep_stoppable(io, delay, stop_token)
+
+    @inline(.always)
+    def reset(mut self, start_ns: Optional[UInt64] = None):
+        """Refills the bucket to full `capacity` and resets its clock anchor."""
+        self._tokens = self.capacity
+        if case .some(t0) = start_ns:
+            self._last_refill_ns = t0
+            self._initialized = True
+        else:
+            self._last_refill_ns = 0
+            self._initialized = False
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "TokenBucket(rate_per_sec=",
+            self.refill_rate_per_sec,
+            ", capacity=",
+            self.capacity,
+            ", tokens=",
+            self._tokens,
+            ")",
+        )
+
+
+struct GcraRateLimiter(Copyable, Movable, TrivialRegisterPassable, Writable):
+    """Zero-allocation, exact-integer-ns GCRA (Generic Cell Rate Algorithm) limiter.
+
+    Uses pure `UInt64` nanosecond Theoretical Arrival Time (TAT) arithmetic
+    with saturating bounds (zero floating-point drift on the hot path, zero
+    heap allocations, 100% deterministic under `SimProactor` virtual time).
+    """
+
+    var _emission_interval_ns: UInt64
+    var _burst: Int
+    var _tat_ns: UInt64
+
+    @inline(.always)
+    def __init__(out self, rate_per_sec: Float64, burst: Int = 1):
+        var b = burst if burst > 0 else 1
+        var interval_ns: UInt64
+        if rate_per_sec != rate_per_sec or rate_per_sec <= 0.0:
+            interval_ns = UInt64(1_000_000_000)
+        else:
+            var raw = 1_000_000_000.0 / rate_per_sec
+            if raw != raw or raw >= Float64(_MAX_BACKOFF_NS):
+                interval_ns = _MAX_BACKOFF_NS
+            elif raw <= 1.0:
+                interval_ns = 1
+            else:
+                interval_ns = UInt64(raw)
+        self._emission_interval_ns = interval_ns
+        self._burst = b
+        self._tat_ns = 0
+
+    @staticmethod
+    @inline(.always)
+    def from_interval(emission_interval: Duration, burst: Int = 1) -> Self:
+        """Creates a `GcraRateLimiter` from an exact per-cell `emission_interval` and `burst`.
+        """
+        var out = Self(1.0, burst)
+        var ns = emission_interval.as_ns()
+        if ns == 0:
+            ns = 1
+        elif ns > _MAX_BACKOFF_NS:
+            ns = _MAX_BACKOFF_NS
+        out._emission_interval_ns = ns
+        return out
+
+    @inline(.always)
+    def emission_interval(self) -> Duration:
+        return Duration.ns(self._emission_interval_ns)
+
+    @inline(.always)
+    def burst(self) -> Int:
+        return self._burst
+
+    @inline(.always)
+    def tat_ns(self) -> UInt64:
+        return self._tat_ns
+
+    @inline(.always)
+    def try_acquire_or_wait_ns(
+        mut self, now_ns: UInt64, count: Int = 1
+    ) -> UInt64:
+        """Admits `count` cells at `now_ns` returning `0`, or returns exact wait ns without mutating TAT.
+
+        Returns `UInt64.max` when `count > burst` (impossible to satisfy).
+        """
+        if count <= 0:
+            return 0
+        if count > self._burst:
+            return UInt64.max
+        var base = self._tat_ns if self._tat_ns > now_ns else now_ns
+        var ahead = base - now_ns
+        var max_ahead = _sat_mul_u64(
+            UInt64(self._burst - count), self._emission_interval_ns
+        )
+        if ahead <= max_ahead:
+            self._tat_ns = _sat_add_u64(
+                base, _sat_mul_u64(UInt64(count), self._emission_interval_ns)
+            )
+            return 0
+        return ahead - max_ahead
+
+    @inline(.always)
+    def try_acquire(mut self, now_ns: UInt64) -> Bool:
+        """Attempts to acquire 1 cell at `now_ns` without blocking."""
+        return self.try_acquire_or_wait_ns(now_ns, 1) == 0
+
+    @inline(.always)
+    def try_acquire_n(mut self, now_ns: UInt64, count: Int) -> Bool:
+        """Attempts to acquire `count` cells at `now_ns` without blocking."""
+        return self.try_acquire_or_wait_ns(now_ns, count) == 0
+
+    @inline(.always)
+    def wait_time(self, now_ns: UInt64, count: Int = 1) -> Duration:
+        """Pure query returning how long to wait at `now_ns` for `count` cells (does not consume).
+        """
+        if count <= 0:
+            return Duration.zero()
+        if count > self._burst:
+            return Duration.ns(_MAX_BACKOFF_NS)
+        var base = self._tat_ns if self._tat_ns > now_ns else now_ns
+        var ahead = base - now_ns
+        var max_ahead = _sat_mul_u64(
+            UInt64(self._burst - count), self._emission_interval_ns
+        )
+        if ahead <= max_ahead:
+            return Duration.zero()
+        return Duration.ns(ahead - max_ahead)
+
+    def acquire_n[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        count: Int,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        """Cooperatively waits via `sleep_stoppable` until `count` cells are admitted.
+
+        Raises `IoError.STOPPED` on cancellation and `IoError.INVAL` if `count > burst`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if count <= 0:
+            return
+        if count > self._burst:
+            raise IoError.INVAL
+        while True:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            var wait_ns = self.try_acquire_or_wait_ns(
+                io.worker().now_ns(), count
+            )
+            if wait_ns == 0:
+                return
+            sleep_stoppable(io, Duration.ns(wait_ns), stop_token)
+
+    def acquire[
+        I: Io
+    ](mut self, mut io: I, stop_token: StopToken = StopToken()) raises IoError:
+        """Cooperatively waits via `sleep_stoppable` until 1 cell is admitted.
+        """
+        self.acquire_n(io, 1, stop_token)
+
+    @inline(.always)
+    def reset(mut self):
+        """Resets the limiter to idle (full burst immediately available)."""
+        self._tat_ns = 0
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "GcraRateLimiter(emission_interval_ns=",
+            self._emission_interval_ns,
+            ", burst=",
+            self._burst,
+            ", tat_ns=",
+            self._tat_ns,
+            ")",
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# `Bulkhead` (Max Concurrent Calls over `AsyncSemaphore`, Zero-Alloc)
+# ===-----------------------------------------------------------------------===#
+
+
+struct Bulkhead(Deinitable, not Movable, Sync):
+    """Zero-allocation concurrency bulkhead (`max_concurrent` calls) over `AsyncSemaphore`.
+
+    Caps in-flight execution to at most `max_concurrent` concurrent calls:
+    - `call(io, op, stop_token)` waits cooperatively in FIFO order via
+      `AsyncSemaphore` (zero heap allocations, `StopToken`-cancellable) and
+      always releases the permit via RAII `SemaphorePermit` on both normal
+      return and raised error.
+    - `try_call(io, op, stop_token)` rejects immediately with `Bulkhead.FULL_ERROR`
+      (`IoError.AGAIN`) when all slots are busy.
+    - `acquire(io, stop_token)` / `try_acquire()` return an RAII `SemaphorePermit`.
+    - `acquire_sender()` exposes the Layer-0 `SemaphorePermitSender` directly.
+    """
+
+    comptime FULL_ERROR: IoError = IoError.AGAIN
+
+    var _max_concurrent: Int
+    var _sem: AsyncSemaphore
+
+    @inline(.always)
+    def __init__(out self, max_concurrent: Int):
+        var cap = max_concurrent if max_concurrent > 0 else 1
+        self._max_concurrent = cap
+        self._sem = AsyncSemaphore(cap)
+
+    @inline(.always)
+    def max_concurrent(self) -> Int:
+        """Returns the configured maximum concurrency limit (`>= 1`)."""
+        return self._max_concurrent
+
+    @inline(.always)
+    def available(self) -> Int:
+        """Returns currently available concurrency slots."""
+        return self._sem.permits()
+
+    @inline(.always)
+    def in_flight(self) -> Int:
+        """Returns the approximate number of currently occupied slots."""
+        var avail = self._sem.permits()
+        if avail >= self._max_concurrent:
+            return 0
+        return self._max_concurrent - avail
+
+    @inline(.always)
+    def waiter_count(mut self) -> Int:
+        """Returns the number of queued callers waiting for a slot."""
+        return self._sem.waiter_count()
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        """Returns `True` if `close()` has been called."""
+        return self._sem.is_closed()
+
+    @inline(.always)
+    def close(mut self):
+        """Closes the bulkhead, failing pending and future acquires with `IoError.CANCELED`.
+        """
+        self._sem.close()
+
+    @inline(.always)
+    def try_acquire(mut self, n: Int = 1) -> Optional[SemaphorePermit]:
+        """Non-blocking acquisition returning an RAII `SemaphorePermit` if available.
+        """
+        return self._sem.try_acquire_permit(n)
+
+    @inline(.always)
+    def acquire_sender(
+        mut self, n: Int = 1, var waker: Optional[ShardWaker] = None
+    ) -> SemaphorePermitSender:
+        """Returns a Layer-0 P2300 `Sender` yielding an RAII `SemaphorePermit`.
+        """
+        return self._sem.acquire_permit(n, waker^)
+
+    @inline(.always)
+    def acquire_raw_sender(
+        mut self, n: Int = 1, var waker: Optional[ShardWaker] = None
+    ) -> SemaphoreAcquireSender:
+        """Returns a Layer-0 P2300 `Sender` acquiring `n` raw permits (`release(n)` manually).
+        """
+        return self._sem.acquire(n, waker^)
+
+    @inline(.always)
+    def release(mut self, n: Int = 1):
+        """Releases `n` permits manually (paired with `acquire_raw_sender`)."""
+        self._sem.release(n)
+
+    def acquire[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+        var waker: Optional[ShardWaker] = None,
+    ) raises IoError -> SemaphorePermit:
+        """Cooperatively acquires 1 bulkhead slot as an RAII `SemaphorePermit`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if self._sem.is_closed():
+            raise IoError.CANCELED
+        var fast = self._sem.try_acquire_permit(1)
+        if fast:
+            return fast.unsafe_take()
+        if stop_token.stop_possible():
+            return io.async_op(
+                WithStopToken(self._sem.acquire_permit(1, waker^), stop_token)
+            )
+        return io.async_op(self._sem.acquire_permit(1, waker^))
+
+    def call[
+        I: Io,
+        V: Movable,
+        F: def(mut I, StopToken) raises IoError -> V,
+    ](
+        mut self,
+        mut io: I,
+        var op: F,
+        stop_token: StopToken = StopToken(),
+        var waker: Optional[ShardWaker] = None,
+    ) raises IoError -> V:
+        """Acquires a bulkhead slot, invokes `op(io, stop_token)`, and releases on exit.
+        """
+        var permit = self.acquire(io, stop_token, waker^)
+        try:
+            var res = op(io, stop_token)
+            permit^.release()
+            return res^
+        except err:
+            permit^.release()
+            raise err
+
+    def call[
+        I: Io,
+        V: Movable,
+        F: def(mut I) raises IoError -> V,
+    ](
+        mut self,
+        mut io: I,
+        var op: F,
+        stop_token: StopToken = StopToken(),
+        var waker: Optional[ShardWaker] = None,
+    ) raises IoError -> V:
+        """Acquires a bulkhead slot, invokes `op(io)`, and releases on exit."""
+        var permit = self.acquire(io, stop_token, waker^)
+        try:
+            var res = op(io)
+            permit^.release()
+            return res^
+        except err:
+            permit^.release()
+            raise err
+
+    def try_call[
+        I: Io,
+        V: Movable,
+        F: def(mut I, StopToken) raises IoError -> V,
+    ](
+        mut self,
+        mut io: I,
+        var op: F,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> V:
+        """Runs `op(io, stop_token)` immediately if a slot is free, else raises `Bulkhead.FULL_ERROR`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if self._sem.is_closed():
+            raise IoError.CANCELED
+        var opt = self._sem.try_acquire_permit(1)
+        if not opt:
+            raise Self.FULL_ERROR
+        var permit = opt.unsafe_take()
+        try:
+            var res = op(io, stop_token)
+            permit^.release()
+            return res^
+        except err:
+            permit^.release()
+            raise err
+
+    def try_call[
+        I: Io,
+        V: Movable,
+        F: def(mut I) raises IoError -> V,
+    ](
+        mut self,
+        mut io: I,
+        var op: F,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> V:
+        """Runs `op(io)` immediately if a slot is free, else raises `Bulkhead.FULL_ERROR`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if self._sem.is_closed():
+            raise IoError.CANCELED
+        var opt = self._sem.try_acquire_permit(1)
+        if not opt:
+            raise Self.FULL_ERROR
+        var permit = opt.unsafe_take()
+        try:
+            var res = op(io)
+            permit^.release()
+            return res^
+        except err:
+            permit^.release()
+            raise err

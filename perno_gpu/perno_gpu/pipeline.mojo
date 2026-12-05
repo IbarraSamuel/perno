@@ -29,9 +29,7 @@ installed) while exposing a `DevicePassable` `GpuOpTable`, GPU-callable
 from std.algorithm import vectorize
 from std.atomic import Atomic, Ordering
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
-from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
-from std.builtin.variadics import ParameterList, TypeList
 from std.collections import Array, List, Span
 from std.math import ceildiv, exp, max, min
 from std.memory import (
@@ -52,6 +50,7 @@ from std.sys import (
 from std.sys.info import simd_width_of
 from std.time import sleep
 
+from perno.core.combinators import ComposableSender
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -66,7 +65,8 @@ from perno.core.stop import (
     StopTokenProvider,
 )
 from perno.core.traits import OperationState, Receiver, Sender
-from perno.core.waker import DoorbellHandle
+from perno.core.waker import DoorbellHandle, ShardWaker
+from perno.io.traits import Io
 from perno.sys.arch import cpu_relax
 from perno.sys.thread import (
     QOS_CLASS_USER_INITIATED,
@@ -118,59 +118,27 @@ def max_device_backend_enabled() -> Bool:
 
 
 # ===-----------------------------------------------------------------------===#
-# `GpuOpKind` & `GpuBackendKind` Enums
+# `GpuOpKind` & `GpuBackendKind` Native Mojo 1.3 `__enum`s (Gap 11.1)
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct GpuOpKind(EnumLike, Equatable, TrivialRegisterPassable, Writable):
+__enum GpuOpKind(Equatable, TrivialRegisterPassable, Writable):
     """Compact 1-byte elementwise opcode stored inside `GpuOpEntry`."""
 
-    var value: UInt8
-
-    comptime NOP = Self(0)
-    comptime SCALE = Self(1)
-    comptime BIAS = Self(2)
-    comptime LINEAR = Self(3)
-    comptime CLAMP = Self(4)
-    comptime RELU = Self(5)
-    comptime LEAKY_RELU = Self(6)
-    comptime ABS = Self(7)
-    comptime NEG = Self(8)
-    comptime SQUARE = Self(9)
-    comptime MIN_SCALAR = Self(10)
-    comptime MAX_SCALAR = Self(11)
-    comptime SIGMOID = Self(12)
-    comptime SILU = Self(13)
-
-    comptime _enum_case_names = ParameterList.of[
-        "NOP".value,
-        "SCALE".value,
-        "BIAS".value,
-        "LINEAR".value,
-        "CLAMP".value,
-        "RELU".value,
-        "LEAKY_RELU".value,
-        "ABS".value,
-        "NEG".value,
-        "SQUARE".value,
-        "MIN_SCALAR".value,
-        "MAX_SCALAR".value,
-        "SIGMOID".value,
-        "SILU".value,
-    ].values
-    comptime _enum_case_types = TypeList.splat[14, Tuple[]].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 13 else 0
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "GpuOpKind has no payload"
+    case NOP
+    case SCALE
+    case BIAS
+    case LINEAR
+    case CLAMP
+    case RELU
+    case LEAKY_RELU
+    case ABS
+    case NEG
+    case SQUARE
+    case MIN_SCALAR
+    case MAX_SCALAR
+    case SIGMOID
+    case SILU
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -204,39 +172,17 @@ struct GpuOpKind(EnumLike, Equatable, TrivialRegisterPassable, Writable):
                 writer.write("SILU")
 
 
-@fieldwise_init
-struct GpuBackendKind(EnumLike, Equatable, TrivialRegisterPassable, Writable):
+__enum GpuBackendKind(Equatable, TrivialRegisterPassable, Writable):
     """Execution backend strategy for `GpuPipelineExecutor`."""
 
-    var value: UInt8
-
-    comptime HOST_DMA_INLINE = Self(0)
+    case HOST_DMA_INLINE
     """Deterministic single-pass SIMD execution over 4096B DMA `MaxHostBuffer`."""
-    comptime HOST_DMA_DEFERRED = Self(1)
+    case HOST_DMA_DEFERRED
     """Deferred single-pass execution with manual completion for `SimProactor` DST."""
-    comptime HOST_DMA_ASYNC_WORKER = Self(2)
-    """Off-reactor background worker thread signaling `MaxCompletionFlag` + doorbell."""
-    comptime MAX_DEVICE_HOOK = Self(3)
-    """Non-blocking MAX GPU stream dispatch hook polling `CompletionFlag` via `TickPollHook`."""
-
-    comptime _enum_case_names = ParameterList.of[
-        "HOST_DMA_INLINE".value,
-        "HOST_DMA_DEFERRED".value,
-        "HOST_DMA_ASYNC_WORKER".value,
-        "MAX_DEVICE_HOOK".value,
-    ].values
-    comptime _enum_case_types = TypeList.splat[4, Tuple[]].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self.value) if self.value <= 3 else 0
-
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[origin_of(self)._subtree] TypeList[
-        Trait=AnyType, Self._enum_case_types
-    ]()[id]:
-        comptime assert False, "GpuBackendKind has no payload"
+    case HOST_DMA_ASYNC_WORKER
+    """Off-reactor background worker thread signaling completion + doorbell."""
+    case MAX_DEVICE_HOOK
+    """Non-blocking MAX GPU stream dispatch hook (CUDA `enqueue_host_func` / HAL `Event.is_ready()`)."""
 
     def write_to(self, mut writer: Some[Writer]):
         match self:
@@ -1086,16 +1032,16 @@ def gpu_silu[
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
 struct GpuDispatchDesc[
     dtype: DType = DType.float32, MAX_OPS: Int = DEFAULT_GPU_MAX_OPS
 ](Copyable, Movable):
     """Non-blocking fused GPU dispatch descriptor passed to MAX or host-DMA backends.
 
     Carries 4096B DMA-aligned host buffer pointers, the `DevicePassable`
-    `GpuOpTable`, 1D launch geometry (`grid_dim`, `block_dim`), and the
-    `MaxCompletionFlag` + `target_signal` polled by `GpuCompletionBridge` —
-    requiring zero blocking `DeviceEvent.synchronize()` calls on reactor threads.
+    `GpuOpTable`, 1D launch geometry (`grid_dim`, `block_dim`), the
+    `MaxCompletionFlag` + `target_signal`, and optional `ShardWaker` /
+    `DoorbellHandle` (`Gap 13.1`) so real async GPU backends wake parked shards
+    immediately without blocking `DeviceEvent.synchronize()`.
     """
 
     var src_ptr: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin]
@@ -1107,6 +1053,34 @@ struct GpuDispatchDesc[
     var grid_dim: Int
     var block_dim: Int
     var abi_version: UInt32
+    var waker: Optional[ShardWaker]
+    var doorbell: Optional[DoorbellHandle]
+
+    def __init__(
+        out self,
+        src_ptr: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin],
+        dst_ptr: MutPointer[Scalar[Self.dtype], MutUntrackedOrigin],
+        elem_count: Int,
+        table: GpuOpTable[Self.dtype, Self.MAX_OPS],
+        completion_flag: MaxCompletionFlag,
+        target_signal: UInt64,
+        grid_dim: Int,
+        block_dim: Int,
+        abi_version: UInt32,
+        waker: Optional[ShardWaker] = None,
+        doorbell: Optional[DoorbellHandle] = None,
+    ):
+        self.src_ptr = src_ptr
+        self.dst_ptr = dst_ptr
+        self.elem_count = elem_count
+        self.table = table.copy()
+        self.completion_flag = completion_flag.copy()
+        self.target_signal = target_signal
+        self.grid_dim = grid_dim
+        self.block_dim = block_dim
+        self.abi_version = abi_version
+        self.waker = waker.copy()
+        self.doorbell = doorbell.copy()
 
     @inline(.always)
     def is_dma_aligned(self) -> Bool:
@@ -1117,6 +1091,19 @@ struct GpuDispatchDesc[
         return (s_addr & UInt(4095)) == UInt(0) and (
             d_addr & UInt(4095)
         ) == UInt(0)
+
+    @inline(.always)
+    def ring_doorbell(self):
+        """Wakes a parked reactor shard after async GPU completion (`Gap 13.1`).
+        """
+        if case .some(ref db) = self.doorbell:
+            db.ring_if_parked()
+
+    @inline(.always)
+    def wake_op(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
+        """Injects `op` onto the owning shard via `ShardWaker` (`Gap 13.1`)."""
+        if case .some(ref w) = self.waker:
+            w.wake_header(op)
 
 
 comptime GpuDispatchFn[dtype: DType, MAX_OPS: Int] = def(
@@ -1733,6 +1720,8 @@ struct GpuPipelineExecutor[
                 grid_dim=grid_dim,
                 block_dim=block_dim,
                 abi_version=MAX_KERNEL_ABI_VERSION,
+                waker=Optional(bridge.waker.copy()),
+                doorbell=Optional(bridge.waker.doorbell.copy()),
             )
             var desc_ptr = (
                 Pointer(to=desc)
@@ -2117,7 +2106,7 @@ struct GpuPipelineSender[
     Q: EventQueryProvider = MaxGpuEventPoller,
     exec_origin: MutOrigin = MutUntrackedOrigin,
     bridge_origin: MutOrigin = MutUntrackedOrigin,
-](Sender, StopAwareSender):
+](ComposableSender, StopAwareSender):
     """Layer-0 P2300 `Sender` & `StopAwareSender` for non-blocking fused GPU pipelines.
 
     Tracks `exec_origin` and `bridge_origin` at compile time (`BL-07`) and
@@ -2179,3 +2168,26 @@ struct GpuPipelineSender[
             self._completion_flag,
             receiver^,
         )
+
+
+def await_gpu_pipeline[
+    I: Io,
+    dtype: DType = DType.float32,
+    MAX_OPS: Int = DEFAULT_GPU_MAX_OPS,
+    Q: EventQueryProvider = MaxGpuEventPoller,
+](
+    mut io: I,
+    mut executor: GpuPipelineExecutor[dtype, MAX_OPS],
+    mut bridge: GpuCompletionBridge[Q],
+    stage: FusedGpuStage[dtype, MAX_OPS],
+    src: MaxHostBuffer[dtype],
+    dst: MaxHostBuffer[dtype],
+    ring_doorbell: Bool = True,
+) raises IoError -> GpuDispatchReceipt:
+    """Cooperatively awaits a fused GPU pipeline stage on `io` (`FiberIo` / `ProactorIo`, Gap 13.1).
+    """
+    return io.async_op(
+        executor.submit_sender(
+            stage, src, dst, bridge, ring_doorbell=ring_doorbell
+        )
+    )

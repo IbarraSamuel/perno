@@ -409,6 +409,7 @@ struct BufLease(
         " lease^.scope(io) as data:` (required on all `raise` paths too)"
     ),
     Movable,
+    Sized,
 ):
     """Linear zero-copy buffer lease obtained from a kernel/sim buffer ring."""
 
@@ -442,12 +443,72 @@ struct BufLease(
         self.flags = move.flags
 
     @inline(.always)
+    def __len__(self) -> Int:
+        return self.len
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return self.len == 0
+
+    @inline(.always)
     def as_span(ref self) -> Span[UInt8, origin_of(self)]:
         return Span[UInt8, origin_of(self)](
             unsafe_ptr=self.ptr.unsafe_mut_cast[
                 origin_of(self).mut
             ]().unsafe_origin_cast[origin_of(self)](),
             length=self.len,
+        )
+
+    @inline(.always)
+    def advance(mut self, n: Int):
+        """Advances the readable view forward by `n` bytes in place (zero-copy, clamped).
+        """
+        if n <= 0:
+            return
+        var step = n if n <= self.len else self.len
+        self.ptr = self.ptr.unsafe_offset(step)
+        self.len -= step
+
+    @inline(.always)
+    def slice(deinit self, lo: Int, hi: Int) -> Self:
+        """Consumes `self` and returns a narrowed zero-copy view `[lo, hi)` (clamped).
+        """
+        var start = lo if lo > 0 else 0
+        if start > self.len:
+            start = self.len
+        var end = hi if hi <= self.len else self.len
+        if end < start:
+            end = start
+        return Self(
+            self.bgid,
+            self.bid,
+            self.ptr.unsafe_offset(start),
+            end - start,
+            self.flags,
+        )
+
+    @inline(.always)
+    def try_clone[P: BufferRecycler](self, mut proactor: P) -> Optional[Self]:
+        """Ref-clones this lease via `proactor.retain_buf` (`active_leases[bid]++`).
+
+        Returns `None` if the backend does not support ref-cloning or the buffer
+        refcount cannot be incremented. Both the original and cloned `BufLease`
+        must be independently released via `.release(proactor)`.
+        """
+        if not proactor.retain_buf(self.bgid, self.bid, self.flags):
+            return None
+        return Self(self.bgid, self.bid, self.ptr, self.len, self.flags)
+
+    @inline(.always)
+    def try_slice[
+        P: BufferRecycler
+    ](self, mut proactor: P, lo: Int, hi: Int) -> Optional[Self]:
+        """Ref-clones this lease and narrows the clone to `[lo, hi)` (zero-copy).
+        """
+        if not proactor.retain_buf(self.bgid, self.bid, self.flags):
+            return None
+        return Self(self.bgid, self.bid, self.ptr, self.len, self.flags).slice(
+            lo, hi
         )
 
     @inline(.always)

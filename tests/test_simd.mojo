@@ -27,18 +27,37 @@ from perno.sched.heartbeat import ComputeCtx, DisjointSpan
 from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.simd import (
     DEFAULT_SIMD_TILE_SIZE,
+    AddSimd,
+    AxpySimd,
     BiasSimd,
+    BinarySimdFn,
     CastSimd,
     ClampSimd,
     FusedSimd,
     LinearSimd,
+    MaxSimd,
+    MinSimd,
+    MulSimd,
     ParSpanStage,
     ScaleSimd,
     SimdFn,
     SimdKernel,
+    SubSimd,
+    ascii_to_lower_inplace,
+    axpy,
+    find_crlf,
+    find_crlf_crlf,
     fused_simd,
+    memchr,
     par_span,
+    simd_dot,
     simd_kernel_width,
+    simd_max,
+    simd_min,
+    simd_prefix_sum,
+    simd_prefix_sum_inplace,
+    simd_sum,
+    zip_with,
 )
 
 
@@ -71,16 +90,20 @@ def _assert_close_f64(
     )
 
 
-def _relu_f32[w: Int](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+def _relu_f32[
+    w: SIMDLength
+](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
     return max(v, SIMD[DType.float32, w](0.0))
 
 
-def _square_f32[w: Int](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+def _square_f32[
+    w: SIMDLength
+](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
     return v * v
 
 
 def _i32_to_f64_shifted[
-    w: Int
+    w: SIMDLength
 ](v: SIMD[DType.int32, w]) -> SIMD[DType.float64, w]:
     return v.cast[DType.float64]() * 0.5 + 1.25
 
@@ -99,7 +122,7 @@ struct _UserAffineShiftF32(
 
     @inline(.always)
     def apply[
-        width: Int
+        width: SIMDLength
     ](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]:
         return v + self.offset
 
@@ -642,6 +665,163 @@ def test_zero_alloc_span_paths() raises:
         out[n - 1], _ref_deep_chain_f32_to_f64(inp[n - 1]), tol=Float64(1e-4)
     )
     assert_true(ip_buf[0] != inp[0])
+
+
+def _bin_weighted_sum[
+    w: SIMDLength
+](a: SIMD[DType.float32, w], b: SIMD[DType.float32, w]) -> SIMD[
+    DType.float32, w
+]:
+    return a * Float32(0.75) + b * Float32(0.25)
+
+
+def test_wave3_simd_fma_fluent_binary_reduce_scan_and_bytes_4_3_10_8_11_3_11_7() raises:
+    """Wave 3 tests: `ScaleSimd | BiasSimd -> LinearSimd` FMA fusion (`10.8`),
+    fluent chaining (`11.7`), `SIMDLength` width inference (`11.3`),
+    `BinarySimdKernel` + `zip_with`/`axpy`, reductions (`sum`/`min`/`max`/`dot`),
+    prefix scan, and SIMD byte scanners (`memchr`/`find_crlf`/`find_crlf_crlf`/`ascii_to_lower_inplace`, `4.3`).
+    """
+    # 1. ScaleSimd | BiasSimd fuses directly into LinearSimd (not FusedSimd!)
+    var fused_fma = ScaleSimd[DType.float32](2.5) | BiasSimd[DType.float32](
+        -3.0
+    )
+    comptime assert type_of(fused_fma) == LinearSimd[DType.float32]
+    assert_equal(fused_fma.scale, Float32(2.5))
+    assert_equal(fused_fma.bias, Float32(-3.0))
+
+    # 2. Fluent chaining + SIMDLength automatic width inference on `.apply(v)`
+    var fluent_k = (
+        ScaleSimd[DType.float32](2.5)
+        .bias(-3.0)
+        .clamp(-5.0, 20.0)
+        .cast[DType.float64]()
+    )
+    var v4 = SIMD[DType.float32, 4](-4.0, 0.0, 4.0, 20.0)
+    var res4 = fluent_k.apply(v4)  # width=4 inferred via SIMDLength!
+    _assert_close_f64(res4[0], -5.0)
+    _assert_close_f64(res4[1], -3.0)
+    _assert_close_f64(res4[2], 7.0)
+    _assert_close_f64(res4[3], 20.0)
+
+    # 3. BinarySimdKernel + zip_with + axpy (sequential & ComputeCtx parallel)
+    var n = 1003
+    var a = List[Float32](capacity=n)
+    var b = List[Float32](capacity=n)
+    var out = List[Float32](capacity=n)
+    for i in range(n):
+        a.append(Float32(i) * 0.5)
+        b.append(Float32(n - i) * 0.25)
+        out.append(0.0)
+
+    axpy(Float32(2.0), Span(a), Span(b), MutSpan(out))
+    for i in range(n):
+        _assert_close_f32(out[i], Float32(2.0) * a[i] + b[i], tol=Float32(1e-3))
+
+    var hb = Atomic[UInt8](0)
+    var steal = Atomic[UInt](0)
+    var ctx = _make_standalone_ctx(hb, steal)
+    zip_with(AddSimd[DType.float32](), tile_size=128).run_spans(
+        ctx, Span(a), Span(b), MutSpan(out)
+    )
+    for i in range(n):
+        _assert_close_f32(out[i], a[i] + b[i], tol=Float32(1e-3))
+
+    zip_with(BinarySimdFn[_bin_weighted_sum]()).apply_spans(
+        Span(a), Span(b), MutSpan(out)
+    )
+    _assert_close_f32(
+        out[17],
+        a[17] * Float32(0.75) + b[17] * Float32(0.25),
+        tol=Float32(1e-3),
+    )
+
+    # 4. Reductions (sum, min, max, dot) & prefix scan
+    var ints = List[Int32](capacity=257)
+    var expected_sum = Int32(0)
+    for i in range(257):
+        var val = Int32(i - 50)
+        ints.append(val)
+        expected_sum += val
+    assert_equal(simd_sum(Span(ints)), expected_sum)
+    assert_equal(simd_sum(ctx, Span(ints), tile_size=64), expected_sum)
+    assert_equal(simd_min(Span(ints)), Int32(-50))
+    assert_equal(simd_max(Span(ints)), Int32(206))
+
+    var d1 = List[Float64](capacity=129)
+    var d2 = List[Float64](capacity=129)
+    var expected_dot = Float64(0.0)
+    for i in range(129):
+        var x = Float64(i + 1) * 0.5
+        var y = Float64(130 - i) * 0.25
+        d1.append(x)
+        d2.append(y)
+        expected_dot += x * y
+    _assert_close_f64(
+        simd_dot(Span(d1), Span(d2)), expected_dot, tol=Float64(1e-8)
+    )
+    _assert_close_f64(
+        simd_dot(ctx, Span(d1), Span(d2), tile_size=32),
+        expected_dot,
+        tol=Float64(1e-8),
+    )
+
+    var p_out = List[Int32](length=257, fill=0)
+    simd_prefix_sum(Span(ints), MutSpan(p_out))
+    var run_s = Int32(0)
+    for i in range(257):
+        run_s += ints[i]
+        assert_equal(p_out[i], run_s)
+    var p_ip = ints.copy()
+    simd_prefix_sum_inplace(MutSpan(p_ip))
+    assert_equal(p_ip[256], expected_sum)
+
+    # 5. SIMD byte scanners (memchr, find_crlf, find_crlf_crlf, ascii_to_lower_inplace)
+    var req = String(
+        "GET /index.html HTTP/1.1\r\nHost: Example.COM\r\nUser-Agent:"
+        " Perno/1.0\r\n\r\nBODY"
+    )
+    var req_bytes = req.as_bytes()
+    assert_equal(memchr(req_bytes, UInt8(ord("/"))), 4)
+    assert_equal(memchr(req_bytes, UInt8(ord("Z"))), -1)
+    assert_equal(find_crlf(req_bytes), 24)
+    assert_equal(find_crlf_crlf(req_bytes), 66)
+    assert_equal(find_crlf_crlf(String("no header end\r\n").as_bytes()), -1)
+
+    var mixed = List[UInt8]()
+    var mixed_s = String("Content-Type: Application/JSON; X-Test-123! ABCxyz")
+    for b_val in mixed_s.as_bytes():
+        mixed.append(b_val)
+    ascii_to_lower_inplace(MutSpan(mixed))
+    var expected_lower = String(
+        "content-type: application/json; x-test-123! abcxyz"
+    )
+    var exp_b = expected_lower.as_bytes()
+    assert_equal(len(mixed), len(exp_b))
+    for i in range(len(mixed)):
+        assert_equal(mixed[i], exp_b[i])
+
+    # 6. Zero heap allocations (`alloc_spy == 0`) across binary/reduce/scan/byte-scan!
+    var dl = OwnedDLHandle()
+    var spy_active = dl.check_symbol(
+        "perno_alloc_spy_count"
+    ) and dl.check_symbol("perno_alloc_spy_reset")
+    if spy_active:
+        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        axpy(Float32(2.0), Span(a), Span(b), MutSpan(out))
+        var s = simd_sum(Span(ints))
+        var dt = simd_dot(Span(d1), Span(d2))
+        simd_prefix_sum(Span(ints), MutSpan(p_out))
+        var idx = find_crlf_crlf(req_bytes)
+        ascii_to_lower_inplace(MutSpan(mixed))
+        keep(s)
+        keep(dt)
+        keep(idx)
+        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"Wave 3 perno.simd ops allocated {allocs} times!"),
+        )
 
 
 def main() raises:
