@@ -1,19 +1,36 @@
 """Perno Level 2 Layer 0 execution core public re-exports."""
 
 from perno.core.combinators import (
+    ComposableSender,
+    GroupSender,
     IoSelect,
     Just,
     JustError,
     LetValue,
+    LetValueStage,
     PinnedSlot,
+    PipeSender,
     SelectValue,
+    SenderAdaptor,
     SleepOp,
     SleepSender,
     Then,
+    ThenStage,
     WhenAll,
+    WhenAllFlat,
+    WhenAllFlatOp,
     WithStopToken,
     WithStopTokenOp,
+    WithStopTokenStage,
     WithTimeout,
+    WithTimeoutStage,
+    group,
+    let_value,
+    pipe,
+    then,
+    when_all,
+    with_stop_token,
+    with_timeout,
 )
 from perno.core.duration import Duration, verify_duration_abi
 from perno.core.error import IoError
