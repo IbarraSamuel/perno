@@ -49,8 +49,13 @@ jobs:
           slice=""
           trap 'rm -f "$log" "$clean" "$slice"' EXIT
 
-          "$@" 2>&1 | tee "$log"
-          rc=${PIPESTATUS[0]}
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
 
           if [ "$rc" -ne 0 ]; then
             esc="$(printf '\033')"
@@ -64,8 +69,8 @@ jobs:
               END { printf "%s", buf }
             ' "$clean" > "$slice"
 
-            if grep -qE '(^|[[:space:]])FAIL[[:space:]]*\[' "$slice"; then
-              summary="$(grep -Ev '^[[:space:]]*PASS[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
             else
               summary="$(tail -n 25 "$slice" || true)"
             fi
@@ -86,6 +91,10 @@ jobs:
             fi
             if [ "$rc" -eq 124 ]; then
               suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
             else
               suffix="exit $rc"
             fi
@@ -194,6 +203,7 @@ jobs:
           failed=""
           for task in test-linux-policy test-challenger test-resilience test-quickstart test-examples test-mojoc-core; do
             echo "::group::pixi run $task"
+            rc=0
             if bash "$RUNNER_TEMP/ci-run.sh" warning "${{ matrix.os }}/$task" timeout -k 10 120 pixi run "$task"; then
               passed="${passed:+$passed, }$task"
             else
@@ -202,6 +212,63 @@ jobs:
               status=1
             fi
             echo "::endgroup::"
+
+            if [ "$rc" -ge 128 ]; then
+              dbg_cmd=()
+              case "$task" in
+                test-linux-policy) dbg_cmd=(-I . tests/test_proactor_linux_policy.mojo) ;;
+                test-challenger)   dbg_cmd=(-I . -I perno_gpu tests/test_challenger_concurrency.mojo) ;;
+                test-resilience)   dbg_cmd=(-I . tests/test_resilience.mojo) ;;
+                test-quickstart)   dbg_cmd=(-I . tests/test_readme_quickstart.mojo) ;;
+                test-mojoc-core)   dbg_cmd=(-I package tests/test_mojoc_consumer.mojo) ;;
+              esac
+              if [ "${#dbg_cmd[@]}" -gt 0 ]; then
+                echo "::group::Crash backtrace fallback ($task, exit $rc)"
+                dbg_log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-crash-dbg.XXXXXX")"
+                rm -f /tmp/perno_crash_dbg
+                set +e
+                timeout -k 10 60 pixi run mojo build -debug-level=line-tables "${dbg_cmd[@]}" -o /tmp/perno_crash_dbg >"$dbg_log" 2>&1
+                build_rc=$?
+                if [ "$build_rc" -eq 0 ]; then
+                  if command -v stdbuf >/dev/null 2>&1; then
+                    timeout -k 10 60 stdbuf -oL -eL /tmp/perno_crash_dbg >>"$dbg_log" 2>&1
+                  else
+                    timeout -k 10 60 /tmp/perno_crash_dbg >>"$dbg_log" 2>&1
+                  fi
+                  dbg_rc=$?
+                  if [ "$dbg_rc" -ge 128 ] && ! grep -q '\.mojo:' "$dbg_log" && command -v gdb >/dev/null 2>&1; then
+                    printf '\n--- gdb backtrace (exit %s) ---\n' "$dbg_rc" >>"$dbg_log"
+                    timeout -k 10 30 gdb -batch \
+                      -ex "set pagination off" \
+                      -ex "handle SIGPIPE nostop noprint pass" \
+                      -ex "run" \
+                      -ex "bt 20" \
+                      --args /tmp/perno_crash_dbg >>"$dbg_log" 2>&1
+                  fi
+                fi
+                set -e
+                cat "$dbg_log"
+                esc="$(printf '\033')"
+                bt_summary="$(tr -d '\r' < "$dbg_log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" | tail -n 30 || true)"
+                if [ -n "$bt_summary" ]; then
+                  bt_msg="$(printf '%s\n' "$bt_summary" | awk '
+                    BEGIN { ORS = "" }
+                    {
+                      line = $0
+                      if (length(line) > 260) line = substr(line, 1, 257) "..."
+                      gsub(/%/, "%25", line)
+                      if (NR > 1) printf "%%0A"
+                      printf "%s", line
+                    }
+                  ')"
+                else
+                  bt_msg="(no crash backtrace output captured)"
+                fi
+                printf '::warning title=%s/%s-backtrace (exit %s)::%s\n' "${{ matrix.os }}" "$task" "$rc" "$bt_msg"
+                rm -f "$dbg_log" /tmp/perno_crash_dbg
+                echo "::endgroup::"
+              fi
+            fi
           done
           echo "::notice title=${{ matrix.os }}/io_uring-summary::passed=[${passed:-none}] failed=[${failed:-none}]"
           exit "$status"
@@ -236,8 +303,13 @@ jobs:
           slice=""
           trap 'rm -f "$log" "$clean" "$slice"' EXIT
 
-          "$@" 2>&1 | tee "$log"
-          rc=${PIPESTATUS[0]}
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
 
           if [ "$rc" -ne 0 ]; then
             esc="$(printf '\033')"
@@ -251,8 +323,8 @@ jobs:
               END { printf "%s", buf }
             ' "$clean" > "$slice"
 
-            if grep -qE '(^|[[:space:]])FAIL[[:space:]]*\[' "$slice"; then
-              summary="$(grep -Ev '^[[:space:]]*PASS[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
             else
               summary="$(tail -n 25 "$slice" || true)"
             fi
@@ -273,6 +345,10 @@ jobs:
             fi
             if [ "$rc" -eq 124 ]; then
               suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
             else
               suffix="exit $rc"
             fi
@@ -353,8 +429,13 @@ jobs:
           slice=""
           trap 'rm -f "$log" "$clean" "$slice"' EXIT
 
-          "$@" 2>&1 | tee "$log"
-          rc=${PIPESTATUS[0]}
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
 
           if [ "$rc" -ne 0 ]; then
             esc="$(printf '\033')"
@@ -368,8 +449,8 @@ jobs:
               END { printf "%s", buf }
             ' "$clean" > "$slice"
 
-            if grep -qE '(^|[[:space:]])FAIL[[:space:]]*\[' "$slice"; then
-              summary="$(grep -Ev '^[[:space:]]*PASS[[:space:]]*\[' "$slice" | tail -n 25 || true)"
+            if grep -qiE '(^|[[:space:]])fail[[:space:]]*\[' "$slice"; then
+              summary="$(grep -Eiv '^[[:space:]]*pass[[:space:]]*\[' "$slice" | tail -n 25 || true)"
             else
               summary="$(tail -n 25 "$slice" || true)"
             fi
@@ -390,6 +471,10 @@ jobs:
             fi
             if [ "$rc" -eq 124 ]; then
               suffix="timeout, exit 124"
+            elif [ "$rc" -eq 139 ]; then
+              suffix="SIGSEGV, exit 139"
+            elif [ "$rc" -eq 134 ]; then
+              suffix="SIGABRT, exit 134"
             else
               suffix="exit $rc"
             fi

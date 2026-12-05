@@ -11,8 +11,8 @@ from std.memory import (
     MutPointer,
     Pointer,
 )
-from std.os.path import exists
-from std.subprocess import run
+from std.os import listdir
+from std.os.path import exists, isdir
 from std.sys import CompilationTarget, inlined_assembly
 from std.testing import (
     TestSuite,
@@ -1011,16 +1011,28 @@ def _has_blocking_device_sync_call(src: String) -> Bool:
     return False
 
 
+def _collect_mojo_files(root: String) raises -> List[String]:
+    var out = List[String]()
+    var stack = List[String]()
+    stack.append(root)
+    while len(stack) > 0:
+        var dir_path = stack.pop()
+        for entry in listdir(dir_path):
+            var full = String(t"{dir_path}/{entry}")
+            if isdir(full):
+                stack.append(full^)
+            elif entry.endswith(".mojo"):
+                out.append(full^)
+    return out^
+
+
 def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
     var perno_root = String("perno") if exists("perno") else String(
         "/Users/samuel/coding/mojo/perno/perno"
     )
-    var perno_files = run(String(t"find {perno_root} -name '*.mojo' | sort"))
+    var perno_files = _collect_mojo_files(perno_root)
     var checked_core = 0
-    for raw_path in perno_files.split("\n"):
-        var p = String(raw_path).strip()
-        if p.byte_length() == 0:
-            continue
+    for p in perno_files:
         var src: String
         with open(p, "r") as f:
             src = f.read()
@@ -1034,12 +1046,9 @@ def test_ld6_zero_max_imports_and_zero_blocking_sync() raises:
     var gpu_root = String("perno_gpu/perno_gpu") if exists(
         "perno_gpu/perno_gpu"
     ) else String("/Users/samuel/coding/mojo/perno/perno_gpu/perno_gpu")
-    var gpu_files = run(String(t"find {gpu_root} -name '*.mojo' | sort"))
+    var gpu_files = _collect_mojo_files(gpu_root)
     var checked_gpu = 0
-    for raw_path in gpu_files.split("\n"):
-        var p = String(raw_path).strip()
-        if p.byte_length() == 0:
-            continue
+    for p in gpu_files:
         var src: String
         with open(p, "r") as f:
             src = f.read()

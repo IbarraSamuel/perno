@@ -1149,6 +1149,12 @@ struct UringBufRingState(Deinitable, not Movable):
                 _uring_pin_ptr(reg_ptr)
                 _ = reg
                 self.registered_on_kernel = False
+            if self.kernel_mmap_ring:
+                if case .some(rp) = self._ring_ptr:
+                    _ = munmap(rp, self._ring_mmap_len)
+                self._ring_ptr = None
+                self._ring_mmap_len = 0
+                self.kernel_mmap_ring = False
 
     @inline(.always)
     def on_cqe_buffer_offset(
@@ -1595,6 +1601,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             if self.ring_fd >= 0:
                 if self._inflight_ops > 0:
                     _ = self._submit_cancel_any_and_drain()
+                if self._fixed_files_registered:
+                    _ = io_uring_register(
+                        self.ring_fd, IORING_UNREGISTER_FILES, None, 0
+                    )
+                    self._fixed_files_registered = False
                 self.pbuf_pool.unregister_from_ring(self.ring_fd)
                 if self._napi_registered:
                     var napi = io_uring_napi()

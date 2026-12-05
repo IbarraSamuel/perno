@@ -152,6 +152,16 @@ DYLD_INTERPOSE(spy_posix_memalign, posix_memalign)
 DYLD_INTERPOSE(spy_aligned_alloc, aligned_alloc)
 DYLD_INTERPOSE(spy_KGEN_CompilerRT_AlignedAlloc, KGEN_CompilerRT_AlignedAlloc)
 
+__attribute__((constructor))
+static void perno_alloc_spy_darwin_ctor(void) {
+    /*
+     * Prevent arm64 libperno_alloc_spy.dylib from propagating into child
+     * subprocesses (e.g., Apple-signed arm64e /bin/sh on SIP-disabled CI VMs).
+     * The interposer is already bound in this process by dyld.
+     */
+    unsetenv("DYLD_INSERT_LIBRARIES");
+}
+
 #else /* Linux / ELF LD_PRELOAD */
 
 typedef void *(*malloc_fn_t)(size_t);

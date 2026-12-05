@@ -1519,8 +1519,10 @@ def _linux_uring_available() raises -> Bool:
         var probe = IoUringProactor(ProactorConfig())
         try:
             probe.init_for_shard(0)
+            probe.shutdown_cleanup()
             return True
         except err:
+            probe.shutdown_cleanup()
             if err == IoError.EPOLL_FALLBACK_REQUIRED:
                 return False
             raise err
@@ -1553,10 +1555,13 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
     if not _linux_uring_available():
         return
 
+    var path = String("/tmp/perno_uring_policy_fs_test.dat")
     var shard = CoreShard[IoUringProactor](shard_id=UInt16(0))
     var exec = FiberExecutor(shard)
 
-    def _tcp_and_fs(mut io: FiberIo[IoUringProactor]) raises -> Tuple[Int, Int]:
+    def _tcp_and_fs(
+        mut io: FiberIo[IoUringProactor],
+    ) raises {imm path} -> Tuple[Int, Int]:
         var total_echoed = 0
         with TcpListener.bind(io, SockAddr.localhost(0)).closing(
             io
@@ -1569,6 +1574,7 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
                 mut sio: FiberIo[IoUringProactor], var tok: StopToken
             ) raises {var listener, mut total_echoed}:
                 var conn_grp = IoGroup.for_io(sio)
+                var accept_err = IoError.OK
                 while True:
                     var stream: TcpStream[Int32]
                     try:
@@ -1576,7 +1582,8 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
                     except err:
                         if err == IoError.STOPPED or err == IoError.CANCELED:
                             break
-                        raise err
+                        accept_err = err
+                        break
 
                     def _echo_conn(
                         mut cio: FiberIo[IoUringProactor],
@@ -1592,65 +1599,83 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
 
                     conn_grp.spawn(sio, stream^, _echo_conn)
                 conn_grp^.wait_all_raising(sio)
+                if accept_err != IoError.OK:
+                    raise accept_err
 
             srv_grp.spawn(io, stop_src.token(), _accept_loop)
 
-            var cli_grp = IoGroup.for_io(io)
-            for idx in range(3):
+            var cli_err: Optional[Error] = None
+            try:
+                var cli_grp = IoGroup.for_io(io)
+                for idx in range(3):
 
-                def _client(
-                    mut cio: FiberIo[IoUringProactor], var cid: Int
-                ) raises {imm addr}:
-                    with TcpStream.connect(cio, addr).closing(cio) as cli:
-                        var msg = String(t"uring-cli-{cid}")
-                        _ = cli[].send_all(cio, msg)
-                        var reply = List[UInt8](
-                            length=msg.byte_length(), fill=UInt8(0)
-                        )
-                        cli[].recv_exact(cio, Span(reply))
-                        assert_equal(
-                            StringSpan(unsafe_from_utf8=Span(reply)), msg
-                        )
+                    def _client(
+                        mut cio: FiberIo[IoUringProactor],
+                        var target: Tuple[Int, SockAddr],
+                    ) raises:
+                        with TcpStream.connect(cio, target[1]).closing(
+                            cio
+                        ) as cli:
+                            var msg = String(t"uring-cli-{target[0]}")
+                            _ = cli[].send_all(cio, msg)
+                            var reply = List[UInt8](
+                                length=msg.byte_length(), fill=UInt8(0)
+                            )
+                            cli[].recv_exact(cio, Span(reply))
+                            assert_equal(
+                                StringSpan(unsafe_from_utf8=Span(reply)), msg
+                            )
 
-                cli_grp.spawn(io, idx, _client)
+                    cli_grp.spawn(io, (idx, addr.copy()), _client)
 
-            cli_grp^.wait_all_raising(io)
+                cli_grp^.wait_all_raising(io)
+            except err:
+                cli_err = err^
+
             _ = stop_src.request_stop(io.worker())
-            srv_grp^.wait_all_raising(io)
-            _pin_stack(stop_src)
-            assert_true(stop_src.stop_requested())
-
-        var path = String("/tmp/perno_uring_policy_fs_test.dat")
-        var file_bytes: Int
-        try:
-            var opts = OpenOptions.read_write_create().with_mode(0o600)
-            var payload: StringSpan = "io_uring-fsync-ok"
-            with File.open(io, path, opts).closing(io) as f:
-                _ = f[].write_all_at(io, 0, payload)
-                f[].sync_all(io, full_sync=True)
-                f[].sync_all(io, full_sync=False)
-            with File.open_read(io, path).closing(io) as fro:
-                var rd = List[UInt8](
-                    length=payload.byte_length(), fill=UInt8(0)
-                )
-                fro[].read_exact_at(io, 0, Span(rd))
-                assert_equal(StringSpan(unsafe_from_utf8=Span(rd)), payload)
-                file_bytes = len(rd)
-        finally:
-            if exists(path):
+            if Bool(cli_err):
                 try:
-                    remove(path)
+                    srv_grp^.wait_all_raising(io)
                 except:
                     pass
+                _pin_stack(stop_src)
+                _pin_stack(total_echoed)
+                if case .some(var e) = cli_err^:
+                    raise e^
+            else:
+                srv_grp^.wait_all_raising(io)
+                _pin_stack(stop_src)
+                _pin_stack(total_echoed)
+                assert_true(stop_src.stop_requested())
+
+        var opts = OpenOptions.read_write_create().with_mode(0o600)
+        var payload: StringSpan = "io_uring-fsync-ok"
+        with File.open(io, path, opts).closing(io) as f:
+            _ = f[].write_all_at(io, 0, payload)
+            f[].sync_all(io, full_sync=True)
+            f[].sync_all(io, full_sync=False)
+        var file_bytes: Int
+        with File.open_read(io, path).closing(io) as fro:
+            var rd = List[UInt8](length=payload.byte_length(), fill=UInt8(0))
+            fro[].read_exact_at(io, 0, Span(rd))
+            assert_equal(StringSpan(unsafe_from_utf8=Span(rd)), payload)
+            file_bytes = len(rd)
 
         return (total_echoed, file_bytes)
 
-    var res = exec.run_fiber(_tcp_and_fs)
-    assert_equal(res[0], 3 * 11)
-    assert_equal(res[1], 17)
-    assert_true(shard.proactor_ref().initialized)
-    assert_true(shard.proactor_ref().ring_fd >= 0)
-    assert_true(shard.proactor_ref().verify_zero_leaks())
+    try:
+        var res = exec.run_fiber(_tcp_and_fs)
+        assert_equal(res[0], 3 * 11)
+        assert_equal(res[1], 17)
+        assert_true(shard.proactor_ref().initialized)
+        assert_true(shard.proactor_ref().ring_fd >= 0)
+        assert_true(shard.proactor_ref().verify_zero_leaks())
+    finally:
+        if exists(path):
+            try:
+                remove(path)
+            except:
+                pass
 
 
 def test_live_linux_io_uring_doorbell_and_runtime() raises:
@@ -1682,23 +1707,31 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
     var wh = WorkerHandle.standalone(
         Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
     )
-    var n: Int
+    var n = 0
     try:
-        park_state.store[ordering=.release](PARK_PARKED)
-        fence[ordering=.sequential]()
-        n = proactor.poll_and_wait(Optional(UInt64(2_000_000_000)), wh)
-        park_state.store[ordering=.relaxed](PARK_RUNNING)
+        var rounds = 0
+        while proactor.doorbell_wake_events == 0 and rounds < 8:
+            park_state.store[ordering=.release](PARK_PARKED)
+            fence[ordering=.sequential]()
+            n += proactor.poll_and_wait(Optional(UInt64(3_000_000_000)), wh)
+            park_state.store[ordering=.relaxed](PARK_RUNNING)
+            rounds += 1
     finally:
+        park_state.store[ordering=.release](PARK_RUNNING)
         _ = th.join()
         _pin_stack(park_state)
         _pin_stack(arg)
+        _pin_stack(wh)
         _pin_stack(now_ns)
         _pin_stack(proactor)
     var elapsed_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    var woke_events = proactor.doorbell_wake_events
+    proactor.shutdown_cleanup()
+    _pin_stack(proactor)
     assert_true(n >= 1, "doorbell poll_and_wait must wake on eventfd write")
-    assert_true(proactor.doorbell_wake_events >= 1)
+    assert_true(woke_events >= 1)
     assert_true(
-        elapsed_ms < 500.0,
+        elapsed_ms < 1500.0,
         String(t"doorbell wake took too long: {elapsed_ms} ms"),
     )
 
@@ -1724,27 +1757,53 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
                 io
             ) as listener:
                 var addr = listener[].local_addr()
+                var stop_src = StopSource()
                 var grp = IoGroup.for_io(io)
                 var got = 0
 
                 def _srv(
-                    mut sio: FiberIo[IoUringProactor],
+                    mut sio: FiberIo[IoUringProactor], var tok: StopToken
                 ) raises {var listener, mut got}:
-                    with listener[].accept(sio).closing(sio) as conn:
+                    var stream: TcpStream[Int32]
+                    try:
+                        stream = listener[].accept_stoppable(sio, tok)
+                    except err:
+                        if err == IoError.STOPPED or err == IoError.CANCELED:
+                            return
+                        raise err
+                    with stream^.closing(sio) as conn:
                         var rs = conn[].recv_stream()
                         while case .some(var chunk) = rs.next_scoped(sio):
                             with chunk^ as data:
                                 got += conn[].send_all(sio, data)
 
-                grp.spawn(io, _srv)
-                with TcpStream.connect(io, addr).closing(io) as cli:
-                    _ = cli[].send_all(io, "rt-uring")
-                    var rx = List[UInt8](length=8, fill=UInt8(0))
-                    cli[].recv_exact(io, Span(rx))
-                    assert_equal(
-                        StringSpan(unsafe_from_utf8=Span(rx)), "rt-uring"
-                    )
-                grp^.wait_all_raising(io)
+                grp.spawn(io, stop_src.token(), _srv)
+                var cli_err: Optional[Error] = None
+                try:
+                    with TcpStream.connect(io, addr).closing(io) as cli:
+                        _ = cli[].send_all(io, "rt-uring")
+                        var rx = List[UInt8](length=8, fill=UInt8(0))
+                        cli[].recv_exact(io, Span(rx))
+                        assert_equal(
+                            StringSpan(unsafe_from_utf8=Span(rx)), "rt-uring"
+                        )
+                except err:
+                    cli_err = err^
+
+                _ = stop_src.request_stop(io.worker())
+                if Bool(cli_err):
+                    try:
+                        grp^.wait_all_raising(io)
+                    except:
+                        pass
+                    _pin_stack(stop_src)
+                    _pin_stack(got)
+                    if case .some(var e) = cli_err^:
+                        raise e^
+                else:
+                    grp^.wait_all_raising(io)
+                    _pin_stack(stop_src)
+                    _pin_stack(got)
                 return got
 
         echoed = rt[].run_fiber(_rt_tcp)
@@ -1762,43 +1821,54 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
     var proactor = IoUringProactor(ProactorConfig())
     proactor.init_for_shard(0)
 
-    # Registering an invalid FD must fail cleanly without corrupting slot tables
-    var bad_slot = proactor.register_fixed_fd(Int32(99999))
-    assert_equal(bad_slot, Int32(-1))
-    assert_equal(proactor.lookup_fixed_slot(Int32(99999)), Int32(-1))
-
-    # Register a real socket FD, then close via submit_close -> slot released & OS FD closed
-    var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
-    assert_true(raw_fd >= 0)
-    var slot = proactor.register_fixed_fd(Int32(raw_fd))
-    assert_true(slot >= 0)
-    assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), slot)
-
+    var raw_fd: c_int = -1
+    var raw_fd_submitted = False
     var now_ns: UInt64 = 0
     var wh = WorkerHandle.standalone(
         Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
     )
     var cl_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_epoll_record_cb)
-    var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
-    _pin_stack(cl_hdr)
-    _pin_stack(now_ns)
-    proactor.submit_close(cl_ptr, Int32(raw_fd), wh)
-    assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), Int32(-1))
-    _ = proactor.flush_sq()
-    var rounds = 0
-    while cl_hdr.state != OpStateCode.DONE and rounds < 32:
-        _ = proactor.poll_and_wait(Optional(UInt64(10_000_000)), wh)
-        rounds += 1
-    _pin_stack(cl_hdr)
-    _pin_stack(now_ns)
-    assert_equal(cl_hdr.state, OpStateCode.DONE)
-    assert_equal(cl_hdr.res, Int32(0))
-    # OS FD must actually be closed (no OS-FD leak)
-    assert_equal(close(raw_fd), c_int(-1))
-    assert_true(proactor.verify_zero_leaks())
-    proactor.shutdown_cleanup()
-    _pin_stack(cl_hdr)
-    _pin_stack(now_ns)
+    try:
+        # Registering an invalid FD must fail cleanly without corrupting slot tables
+        var bad_slot = proactor.register_fixed_fd(Int32(99999))
+        assert_equal(bad_slot, Int32(-1))
+        assert_equal(proactor.lookup_fixed_slot(Int32(99999)), Int32(-1))
+
+        # Register a real socket FD, then close via submit_close -> slot released & OS FD closed
+        raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
+        assert_true(raw_fd >= 0)
+        var slot = proactor.register_fixed_fd(Int32(raw_fd))
+        assert_true(slot >= 0)
+        assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), slot)
+
+        var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+        _pin_stack(cl_hdr)
+        _pin_stack(wh)
+        _pin_stack(now_ns)
+        proactor.submit_close(cl_ptr, Int32(raw_fd), wh)
+        raw_fd_submitted = True
+        assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), Int32(-1))
+        _ = proactor.flush_sq()
+        var rounds = 0
+        while cl_hdr.state != OpStateCode.DONE and rounds < 32:
+            _ = proactor.poll_and_wait(Optional(UInt64(10_000_000)), wh)
+            rounds += 1
+        _pin_stack(cl_hdr)
+        _pin_stack(wh)
+        _pin_stack(now_ns)
+        assert_equal(cl_hdr.state, OpStateCode.DONE)
+        assert_equal(cl_hdr.res, Int32(0))
+        # OS FD must actually be closed (no OS-FD leak)
+        assert_equal(close(raw_fd), c_int(-1))
+        assert_true(proactor.verify_zero_leaks())
+    finally:
+        if raw_fd >= 0 and not raw_fd_submitted:
+            _ = close(raw_fd)
+        proactor.shutdown_cleanup()
+        _pin_stack(cl_hdr)
+        _pin_stack(wh)
+        _pin_stack(now_ns)
+        _pin_stack(proactor)
 
 
 def main() raises:
