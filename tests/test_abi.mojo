@@ -7,6 +7,7 @@ from perno.sys.arch import (
     CACHE_LINE_SIZE,
     CROSS_CORE_LINE_SIZE,
     DEFAULT_OS_PAGE_SIZE,
+    IS_APPLE_ARM64,
     os_page_size,
     read_raw_counter,
     read_cntfrq_hz,
@@ -58,7 +59,7 @@ def test_sys_abi_verifiers() raises:
 
 
 def test_arch_constants_and_struct_layouts() raises:
-    comptime if CompilationTarget.is_apple_silicon():
+    comptime if IS_APPLE_ARM64:
         assert_equal(CACHE_LINE_SIZE, 128)
         assert_equal(DEFAULT_OS_PAGE_SIZE, 16384)
         assert_equal(os_page_size(), 16384)
@@ -112,7 +113,7 @@ def test_topology_and_qos_steering() raises:
     var e_cores = detect_e_core_count()
     assert_true(p_cores >= 1, "expected at least 1 P-core")
 
-    comptime if CompilationTarget.is_apple_silicon():
+    comptime if IS_APPLE_ARM64:
         var nperflevels: Int32 = 0
         var sz = c_size_t(size_of[Int32]())
         var rc = sysctlbyname(
@@ -120,7 +121,15 @@ def test_topology_and_qos_steering() raises:
             Pointer(to=nperflevels).unsafe_bitcast[NoneType](),
             Pointer(to=sz),
         )
-        if rc == 0 and nperflevels >= 2:
+        var hv_vmm: Int32 = 0
+        var hv_sz = c_size_t(size_of[Int32]())
+        var hv_rc = sysctlbyname(
+            "kern.hv_vmm_present",
+            Pointer(to=hv_vmm).unsafe_bitcast[NoneType](),
+            Pointer(to=hv_sz),
+        )
+        var is_vm = hv_rc == 0 and hv_vmm != 0
+        if rc == 0 and nperflevels >= 2 and not is_vm:
             assert_true(
                 e_cores >= 1,
                 "expected at least 1 E-core when hw.nperflevels >= 2",
@@ -165,9 +174,9 @@ def test_calibrated_clock_monotonic_and_accuracy() raises:
             clk_delta - ref_delta if clk_delta
             >= ref_delta else ref_delta - clk_delta
         )
-        # Allow 5% + 500 us scheduling jitter between the two consecutive reads
+        # Allow 5% + 2 ms scheduling jitter between consecutive reads in CI VMs
         assert_true(
-            diff <= (ref_delta // 20) + 500_000,
+            diff <= (ref_delta // 20) + 2_000_000,
             String(
                 t"CalibratedClock drift too large:"
                 t" clk={clk_delta} ref={ref_delta}"

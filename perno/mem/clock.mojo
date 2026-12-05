@@ -1,20 +1,135 @@
 """Overflow-free `UInt128` widening-multiply calibrated monotonic clock."""
 
+from std.ffi import external_call
+from std.memory import MutOpaquePointer
 from std.sys import CompilationTarget
 
-from perno.sys.arch import read_cntfrq_hz, read_raw_counter
+from perno.sys.arch import cpu_relax, read_cntfrq_hz, read_raw_counter
 from perno.sys.posix import (
     CLOCK_MONOTONIC,
     CLOCK_UPTIME_RAW,
+    MAP_ANON,
+    MAP_PRIVATE,
+    PROT_READ,
+    PROT_WRITE,
     clock_gettime,
     clock_gettime_nsec_np,
     mach_timebase_info,
     mach_timebase_info_t,
+    mmap,
+    munmap,
     timespec_t,
 )
 
 
 comptime DEFAULT_CLOCK_SHIFT: UInt8 = 32
+# 13-byte key fits inside C++ std::string SSO (15B libstdc++ / 22B libc++) so
+# CompilerRT global lookup never triggers a heap allocation under alloc_spy.
+comptime _X86_TSC_CACHE_KEY: StaticString = "perno_x86_tsc"
+
+
+@fieldwise_init
+struct _X86TscCalibration(Defaultable, TrivialRegisterPassable):
+    var mult: UInt64
+    var freq_hz: UInt64
+    var use_os_fallback: Bool
+
+    def __init__(out self):
+        self.mult = UInt64(1) << UInt64(DEFAULT_CLOCK_SHIFT)
+        self.freq_hz = 1_000_000_000
+        self.use_os_fallback = True
+
+
+def _calibrate_x86_tsc_uncached() -> _X86TscCalibration:
+    """Calibrates Linux x86_64 TSC against `CLOCK_MONOTONIC` over ~2 ms with
+    bracketed reads to reject hypervisor preemption skew."""
+    var best = _X86TscCalibration()
+    var best_overhead = UInt64.max
+
+    comptime if CompilationTarget.is_linux() and CompilationTarget.is_x86():
+        var ts0 = timespec_t()
+        var ts1 = timespec_t()
+        for _ in range(3):
+            var r0a = read_raw_counter()
+            if clock_gettime(CLOCK_MONOTONIC, Pointer(to=ts0)) != 0:
+                return _X86TscCalibration()
+            var r0b = read_raw_counter()
+            var ns0 = UInt64(ts0.tv_sec) * 1_000_000_000 + UInt64(ts0.tv_nsec)
+            var ns1 = ns0
+            var r1a = r0b
+            var r1b = r0b
+            var ok = True
+            while ns1 - ns0 < 2_000_000:
+                cpu_relax()
+                r1a = read_raw_counter()
+                if clock_gettime(CLOCK_MONOTONIC, Pointer(to=ts1)) != 0:
+                    ok = False
+                    break
+                r1b = read_raw_counter()
+                ns1 = UInt64(ts1.tv_sec) * 1_000_000_000 + UInt64(ts1.tv_nsec)
+            if not ok or ns1 <= ns0 or r0b < r0a or r1b < r1a or r1a <= r0b:
+                continue
+            var r0 = r0a + ((r0b - r0a) >> UInt64(1))
+            var r1 = r1a + ((r1b - r1a) >> UInt64(1))
+            var dt_ns = ns1 - ns0
+            var dt_raw = r1 - r0
+            var overhead = (r0b - r0a) + (r1b - r1a)
+            if dt_ns == 0 or dt_raw == 0:
+                continue
+            var freq = UInt64(
+                (UInt128(dt_raw) * UInt128(1_000_000_000)) // UInt128(dt_ns)
+            )
+            # Reject bogus VM/preemption measurements outside [100 MHz, 20 GHz].
+            if freq < UInt64(100_000_000) or freq > UInt64(20_000_000_000):
+                continue
+            if overhead < best_overhead:
+                best_overhead = overhead
+                best = _X86TscCalibration(
+                    mult=_compute_mult_from_ratio(
+                        dt_ns, dt_raw, DEFAULT_CLOCK_SHIFT
+                    ),
+                    freq_hz=freq,
+                    use_os_fallback=False,
+                )
+            # Accept immediately if bracket jitter is < 5% of total ticks.
+            if overhead * UInt64(20) < dt_raw:
+                return best
+    return best
+
+
+def _init_x86_tsc_cache() -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    var page = mmap(
+        None,
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANON,
+        -1,
+        0,
+    )
+    if case .some(raw) = page:
+        raw.unsafe_bitcast[
+            _X86TscCalibration
+        ]()[] = _calibrate_x86_tsc_uncached()
+        return raw
+    return None
+
+
+def _destroy_x86_tsc_cache(
+    ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+):
+    if case .some(raw) = ptr:
+        _ = munmap(raw, 4096)
+
+
+@inline(.always)
+def _get_cached_x86_tsc_calibration() -> _X86TscCalibration:
+    var p = external_call[
+        "KGEN_CompilerRT_GetOrCreateGlobal",
+        Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    ](_X86_TSC_CACHE_KEY, _init_x86_tsc_cache, _destroy_x86_tsc_cache)
+    if case .some(raw) = p:
+        return raw.unsafe_bitcast[_X86TscCalibration]()[]
+    return _calibrate_x86_tsc_uncached()
 
 
 @inline(.always)
@@ -54,31 +169,34 @@ struct CalibratedClock(TrivialRegisterPassable):
         self._use_os_fallback = False
 
         comptime if CompilationTarget.is_macos():
-            var tb = mach_timebase_info_t()
-            var tb_rc = mach_timebase_info(Pointer(to=tb))
             var cnt_freq = read_cntfrq_hz()
-            if tb_rc == 0 and tb.denom != 0 and tb.numer != 0:
-                self.mult = _compute_mult_from_ratio(
-                    UInt64(tb.numer), UInt64(tb.denom), Self.shift
-                )
-                if cnt_freq > 0:
-                    self.freq_hz = cnt_freq
-                else:
+            if cnt_freq > 0:
+                # On ARM64 macOS (bare-metal M1..M6 and Virtualization.framework
+                # VMs), `read_raw_counter()` reads `cntvct_el0`, whose exact
+                # architectural frequency is `cntfrq_el0`. Computing `mult`
+                # directly from `cntfrq_el0` guarantees consistency across both
+                # 24 MHz and 1 GHz counters even if `mach_timebase_info` differs.
+                self.freq_hz = cnt_freq
+                self.mult = _compute_mult_from_hz(cnt_freq, Self.shift)
+                if read_raw_counter() == 0:
+                    self._use_os_fallback = True
+            else:
+                var tb = mach_timebase_info_t()
+                var tb_rc = mach_timebase_info(Pointer(to=tb))
+                if tb_rc == 0 and tb.denom != 0 and tb.numer != 0:
+                    self.mult = _compute_mult_from_ratio(
+                        UInt64(tb.numer), UInt64(tb.denom), Self.shift
+                    )
                     self.freq_hz = UInt64(
                         (UInt128(1_000_000_000) * UInt128(tb.denom))
                         // UInt128(tb.numer)
                     )
-                # Sanity-verify against clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                # when cntfrq_el0 is present on Apple Silicon.
-                var t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-                var r0 = read_raw_counter()
-                if t0 == 0 or r0 == 0:
-                    self._use_os_fallback = cnt_freq == 0
-            elif cnt_freq > 0:
-                self.freq_hz = cnt_freq
-                self.mult = _compute_mult_from_hz(cnt_freq, Self.shift)
-            else:
-                self._use_os_fallback = True
+                    var t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                    var r0 = read_raw_counter()
+                    if t0 == 0 or r0 == 0:
+                        self._use_os_fallback = True
+                else:
+                    self._use_os_fallback = True
         elif CompilationTarget.is_linux():
             comptime if CompilationTarget.is_arm():
                 var cnt_freq = read_cntfrq_hz()
@@ -88,37 +206,12 @@ struct CalibratedClock(TrivialRegisterPassable):
                 else:
                     self._use_os_fallback = True
             elif CompilationTarget.is_x86():
-                # Calibrate TSC against CLOCK_MONOTONIC over ~2 ms.
-                var ts0 = timespec_t()
-                var ts1 = timespec_t()
-                if clock_gettime(CLOCK_MONOTONIC, Pointer(to=ts0)) == 0:
-                    var r0 = read_raw_counter()
-                    var ns0 = UInt64(ts0.tv_sec) * 1_000_000_000 + UInt64(
-                        ts0.tv_nsec
-                    )
-                    var ns1 = ns0
-                    var r1 = r0
-                    while ns1 - ns0 < 2_000_000:
-                        if clock_gettime(CLOCK_MONOTONIC, Pointer(to=ts1)) != 0:
-                            break
-                        r1 = read_raw_counter()
-                        ns1 = UInt64(ts1.tv_sec) * 1_000_000_000 + UInt64(
-                            ts1.tv_nsec
-                        )
-                    var dt_ns = ns1 - ns0
-                    var dt_raw = r1 - r0
-                    if dt_ns > 0 and dt_raw > 0:
-                        self.mult = _compute_mult_from_ratio(
-                            dt_ns, dt_raw, Self.shift
-                        )
-                        self.freq_hz = UInt64(
-                            (UInt128(dt_raw) * UInt128(1_000_000_000))
-                            // UInt128(dt_ns)
-                        )
-                    else:
-                        self._use_os_fallback = True
-                else:
-                    self._use_os_fallback = True
+                # Process-wide cached TSC calibration (runs ~2 ms spin once per
+                # process; ~15 ns and 0 heap allocations on subsequent calls).
+                var cal = _get_cached_x86_tsc_calibration()
+                self.mult = cal.mult
+                self.freq_hz = cal.freq_hz
+                self._use_os_fallback = cal.use_os_fallback
             else:
                 self._use_os_fallback = True
         else:

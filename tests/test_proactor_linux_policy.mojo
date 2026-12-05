@@ -1,3 +1,4 @@
+from std.atomic import Atomic, fence
 from std.ffi import c_int, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -10,6 +11,8 @@ from std.memory import (
     alloc,
     dealloc,
 )
+from std.os import remove
+from std.os.path import exists
 from std.sys import CompilationTarget, align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import sleep
@@ -23,6 +26,13 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.linear import BufLease, InFlightOp
+from perno.core.stop import StopSource, StopToken
+from perno.core.waker import DoorbellHandle, PARK_PARKED, PARK_RUNNING
+from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.io.fs import File, OpenOptions
+from perno.io.tcp import SockAddr, TcpListener, TcpStream
+from perno.io.traits import IoGroup
+from perno.mem.clock import CalibratedClock
 from perno.proactor.traits import KernelCaps, ProactorConfig, RingProfile
 from perno.proactor.readiness import PendingIo, ReadinessArmMask
 from perno.proactor.linux_epoll import (
@@ -34,6 +44,7 @@ from perno.proactor.linux_epoll import (
 from perno.proactor.linux_uring import (
     IoUringProactor,
     LinuxKernelVersion,
+    URING_DOORBELL_USER_DATA,
     UringBufRingState,
     UringRingProfile,
     UringTier,
@@ -46,8 +57,13 @@ from perno.proactor.linux_uring import (
     refine_plan_with_probe,
     should_allow_epoll_fallback,
     step_down_tier,
+    uring_fsync_op_flags,
     verify_linux_uring_proactor_abi,
 )
+from perno.sched.heartbeat import ComputeCtx
+from perno.sched.runtime import Runtime, RuntimeConfig
+from perno.sched.worker import CoreShard
+from perno.sys.thread import Thread
 from perno.sys.linux_epoll import (
     EPOLLERR,
     EPOLLHUP,
@@ -89,6 +105,7 @@ from perno.sys.linux_uring import (
     IORING_FEAT_NODROP,
     IORING_FEAT_RECVSEND_BUNDLE,
     IORING_FEAT_SINGLE_MMAP,
+    IORING_FSYNC_DATASYNC,
     IORING_OP_ACCEPT,
     IORING_OP_ASYNC_CANCEL,
     IORING_OP_CONNECT,
@@ -352,7 +369,7 @@ def _make_policy_wh(
 
 def test_io_uring_pbuf_ring_inc_uaf_refcount_guard() raises:
     var proactor = IoUringProactor(ProactorConfig())
-    proactor.init_for_shard(0)
+    proactor.init_synthetic_plan()
     var bgid: UInt16 = 0
     var bid_a: UInt16 = 5
 
@@ -524,7 +541,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     var cfg = ProactorConfig()
     cfg.send_zc_threshold = 3072
     var proactor = IoUringProactor(cfg)
-    proactor.init_for_shard(0)
+    proactor.init_synthetic_plan()
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
@@ -805,7 +822,7 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     """
     # 1. BL-25: IoUringProactor submit_cancel guards INIT and DONE
     var uring = IoUringProactor(ProactorConfig())
-    uring.init_for_shard(0)
+    uring.init_synthetic_plan()
     var init_hdr = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
     var init_ptr = Pointer(to=init_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
     uring.submit_cancel(init_ptr)
@@ -896,7 +913,7 @@ def test_r2_perf_01_fixed_fd_o1_lookup_and_release() raises:
     """R2-PERF-01 regression: O(1) fixed-FD table lookup, bounds safety, and slot release.
     """
     var proactor = IoUringProactor(ProactorConfig())
-    proactor.init_for_shard(0)
+    proactor.init_synthetic_plan()
     assert_equal(proactor.lookup_fixed_slot(Int32(5)), Int32(-1))
     assert_equal(proactor.lookup_fixed_slot(Int32(-1)), Int32(-1))
 
@@ -933,7 +950,7 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
     cfg.pbuf_ring_entries = 4
     cfg.pbuf_size = 256
     var proactor = IoUringProactor(cfg)
-    proactor.init_for_shard(0)
+    proactor.init_synthetic_plan()
 
     var now_ns: UInt64 = 0
     var hits = 0
@@ -1015,7 +1032,7 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
     cfg_small.pbuf_ring_entries = 4
     cfg_small.pbuf_size = 64
     var p_small = IoUringProactor(cfg_small)
-    p_small.init_for_shard(0)
+    p_small.init_synthetic_plan()
     var b0 = p_small.pbuf_pool.buf_ptr(UInt16(0))
     var b1 = p_small.pbuf_pool.buf_ptr(UInt16(1))
     for i in range(64):
@@ -1088,7 +1105,7 @@ def test_r2_edge_16_empty_cqe_buf_more_no_premature_recycle() raises:
 
     # Also verify via IoUringProactor.process_cqe(res=0, F_BUFFER | F_BUF_MORE)
     var proactor = IoUringProactor(ProactorConfig())
-    proactor.init_for_shard(0)
+    proactor.init_synthetic_plan()
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
@@ -1386,6 +1403,371 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     _ = ctx
     _ = r1
     _ = r2
+    _ = now_ns
+
+
+# ===-----------------------------------------------------------------------===#
+# 5. Live-Linux P0 Fix Verification (Synthetic Unit + Live Kernel Integration)
+# ===-----------------------------------------------------------------------===#
+
+
+def test_io_uring_p0_fixes_synthetic() raises:
+    """Verifies fsync flag polarity, negative-len rejection, doorbell CQE state, and shard prep.
+    """
+    # 1. Inverted IORING_FSYNC_DATASYNC fix: full_sync=True -> 0, full_sync=False -> 1
+    assert_equal(uring_fsync_op_flags(True), UInt32(0))
+    assert_equal(uring_fsync_op_flags(False), IORING_FSYNC_DATASYNC)
+
+    # 2. Negative lengths reject synchronously with IoError.INVAL without leaking _inflight_ops
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_synthetic_plan()
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var buf = _TestBuf[UInt8](16)
+    var bp = buf.ptr()
+    var ibp = bp.unsafe_mut_cast[False]().unsafe_origin_cast[
+        ImmUntrackedOrigin
+    ]()
+
+    var h_recv = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
+    proactor.submit_recv(
+        Pointer(to=h_recv).unsafe_origin_cast[MutUntrackedOrigin](),
+        Int32(5),
+        bp,
+        -1,
+        wh,
+    )
+    assert_equal(h_recv.res, IoError.INVAL.code)
+    assert_equal(proactor._inflight_ops, 0)
+
+    var h_send = IntrusiveOpHeader(OpKind.SEND, _std_policy_cb)
+    proactor.submit_send(
+        Pointer(to=h_send).unsafe_origin_cast[MutUntrackedOrigin](),
+        Int32(5),
+        ibp,
+        -16,
+        wh,
+    )
+    assert_equal(h_send.res, IoError.INVAL.code)
+    assert_equal(proactor._inflight_ops, 0)
+
+    var h_fr = IntrusiveOpHeader(OpKind.READ_AT, _std_policy_cb)
+    proactor.submit_file_read(
+        Pointer(to=h_fr).unsafe_origin_cast[MutUntrackedOrigin](),
+        Int32(5),
+        bp,
+        -8,
+        Int64(0),
+        wh,
+    )
+    assert_equal(h_fr.res, IoError.INVAL.code)
+    assert_equal(proactor._inflight_ops, 0)
+
+    var h_fw = IntrusiveOpHeader(OpKind.WRITE_AT, _std_policy_cb)
+    proactor.submit_file_write(
+        Pointer(to=h_fw).unsafe_origin_cast[MutUntrackedOrigin](),
+        Int32(5),
+        ibp,
+        -4,
+        Int64(0),
+        wh,
+    )
+    assert_equal(h_fw.res, IoError.INVAL.code)
+    assert_equal(proactor._inflight_ops, 0)
+    assert_equal(hits, 4)
+
+    # 3. Doorbell CQE clears _doorbell_armed and increments doorbell_wake_events
+    proactor._doorbell_armed = True
+    var db_user = proactor.process_cqe(
+        URING_DOORBELL_USER_DATA, Int32(1), UInt32(0), wh
+    )
+    assert_false(db_user)
+    assert_false(proactor._doorbell_armed)
+    assert_equal(proactor.doorbell_wake_events, 1)
+
+    # 4. CoreShard[IoUringProactor] prepares shard auto-init & idempotent init_for_shard
+    var shard = CoreShard[IoUringProactor](shard_id=UInt16(0))
+    assert_true(shard.proactor_ref()._auto_init_shard)
+    assert_true(proactor.verify_zero_leaks())
+    _ = h_recv.state
+    _ = h_send.state
+    _ = h_fr.state
+    _ = h_fw.state
+    _ = hits
+    _ = now_ns
+
+
+def _linux_uring_available() raises -> Bool:
+    """Probes whether live `io_uring_setup` is allowed on this Linux kernel (False under seccomp EPERM).
+    """
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        var probe = IoUringProactor(ProactorConfig())
+        try:
+            probe.init_for_shard(0)
+            return True
+        except err:
+            if err == IoError.EPOLL_FALLBACK_REQUIRED:
+                return False
+            raise err
+
+
+@fieldwise_init
+struct _UringDoorbellThreadArg(Copyable, Movable):
+    var doorbell: DoorbellHandle
+
+
+def _uring_doorbell_waker_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_UringDoorbellThreadArg]()
+    sleep(0.01)
+    a[].doorbell.ring_if_parked()
+    return arg
+
+
+def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
+    """Live Linux integration test: CoreShard auto-init, single-shot accept/recv_buffered, fsync, zero leaks.
+    """
+    if not _linux_uring_available():
+        return
+
+    var shard = CoreShard[IoUringProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _tcp_and_fs(mut io: FiberIo[IoUringProactor]) raises -> Tuple[Int, Int]:
+        var total_echoed = 0
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+            io
+        ) as listener:
+            var addr = listener[].local_addr()
+            var stop_src = StopSource()
+            var srv_grp = IoGroup.for_io(io)
+
+            def _accept_loop(
+                mut sio: FiberIo[IoUringProactor], var tok: StopToken
+            ) raises {var listener, mut total_echoed}:
+                var conn_grp = IoGroup.for_io(sio)
+                while True:
+                    var stream: TcpStream[Int32]
+                    try:
+                        stream = listener[].accept_stoppable(sio, tok)
+                    except err:
+                        if err == IoError.STOPPED or err == IoError.CANCELED:
+                            break
+                        raise err
+
+                    def _echo_conn(
+                        mut cio: FiberIo[IoUringProactor],
+                        var conn: TcpStream[Int32],
+                    ) raises {mut total_echoed}:
+                        with conn^.closing(cio) as c:
+                            var rstream = c[].recv_stream()
+                            while case .some(var chunk) = rstream.next_scoped(
+                                cio
+                            ):
+                                with chunk^ as data:
+                                    total_echoed += c[].send_all(cio, data)
+
+                    conn_grp.spawn(sio, stream^, _echo_conn)
+                conn_grp^.wait_all_raising(sio)
+
+            srv_grp.spawn(io, stop_src.token(), _accept_loop)
+
+            var cli_grp = IoGroup.for_io(io)
+            for idx in range(3):
+
+                def _client(
+                    mut cio: FiberIo[IoUringProactor], var cid: Int
+                ) raises {imm addr}:
+                    with TcpStream.connect(cio, addr).closing(cio) as cli:
+                        var msg = String(t"uring-cli-{cid}")
+                        _ = cli[].send_all(cio, msg)
+                        var reply = List[UInt8](
+                            length=msg.byte_length(), fill=UInt8(0)
+                        )
+                        cli[].recv_exact(cio, Span(reply))
+                        assert_equal(
+                            StringSpan(unsafe_from_utf8=Span(reply)), msg
+                        )
+
+                cli_grp.spawn(io, idx, _client)
+
+            cli_grp^.wait_all_raising(io)
+            _ = stop_src.request_stop(io.worker())
+            srv_grp^.wait_all_raising(io)
+
+        var path = String("/tmp/perno_uring_policy_fs_test.dat")
+        var file_bytes: Int
+        try:
+            var opts = OpenOptions.read_write_create().with_mode(0o600)
+            var payload: StringSpan = "io_uring-fsync-ok"
+            with File.open(io, path, opts).closing(io) as f:
+                _ = f[].write_all_at(io, 0, payload)
+                f[].sync_all(io, full_sync=True)
+                f[].sync_all(io, full_sync=False)
+            with File.open_read(io, path).closing(io) as fro:
+                var rd = List[UInt8](
+                    length=payload.byte_length(), fill=UInt8(0)
+                )
+                fro[].read_exact_at(io, 0, Span(rd))
+                assert_equal(StringSpan(unsafe_from_utf8=Span(rd)), payload)
+                file_bytes = len(rd)
+        finally:
+            if exists(path):
+                try:
+                    remove(path)
+                except:
+                    pass
+
+        return (total_echoed, file_bytes)
+
+    var res = exec.run_fiber(_tcp_and_fs)
+    assert_equal(res[0], 3 * 11)
+    assert_equal(res[1], 17)
+    assert_true(shard.proactor_ref().initialized)
+    assert_true(shard.proactor_ref().ring_fd >= 0)
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+
+
+def test_live_linux_io_uring_doorbell_and_runtime() raises:
+    """Live Linux integration test: cross-thread POLL_ADD doorbell wake & multi-shard Runtime.
+    """
+    if not _linux_uring_available():
+        return
+
+    # 1. Cross-thread doorbell wake on parked IoUringProactor.poll_and_wait
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_for_shard(0)
+    var park_state = Atomic[UInt8](PARK_RUNNING)
+    var db = proactor.make_doorbell(
+        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var arg = _UringDoorbellThreadArg(db.copy())
+    var clock = CalibratedClock()
+    var t0 = clock.now_ns()
+    var th = Thread.spawn(
+        _uring_doorbell_waker_thread,
+        Pointer(to=arg)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    park_state.store[ordering=.release](PARK_PARKED)
+    fence[ordering=.sequential]()
+    var n = proactor.poll_and_wait(Optional(UInt64(2_000_000_000)), wh)
+    park_state.store[ordering=.relaxed](PARK_RUNNING)
+    _ = th.join()
+    var elapsed_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+    assert_true(n >= 1, "doorbell poll_and_wait must wake on eventfd write")
+    assert_true(proactor.doorbell_wake_events >= 1)
+    assert_true(
+        elapsed_ms < 500.0,
+        String(t"doorbell wake took too long: {elapsed_ms} ms"),
+    )
+    _ = arg
+    _ = now_ns
+
+    # 2. Multi-shard Runtime[IoUringProactor] compute + run_fiber TCP echo
+    var computed: Int
+    var echoed: Int
+    with Runtime[IoUringProactor](RuntimeConfig(num_p_shards=2)) as rt:
+
+        def _compute_fn(mut ctx: ComputeCtx) -> Int:
+            def _l(mut c: ComputeCtx) -> Int:
+                return 20
+
+            def _r(mut c: ComputeCtx) -> Int:
+                return 22
+
+            var p = ctx.join_pure(_l, _r)
+            return p[0] + p[1]
+
+        computed = rt[].compute(_compute_fn)
+
+        def _rt_tcp(mut io: FiberIo[IoUringProactor]) raises -> Int:
+            with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+                io
+            ) as listener:
+                var addr = listener[].local_addr()
+                var grp = IoGroup.for_io(io)
+                var got = 0
+
+                def _srv(
+                    mut sio: FiberIo[IoUringProactor],
+                ) raises {var listener, mut got}:
+                    with listener[].accept(sio).closing(sio) as conn:
+                        var rs = conn[].recv_stream()
+                        while case .some(var chunk) = rs.next_scoped(sio):
+                            with chunk^ as data:
+                                got += conn[].send_all(sio, data)
+
+                grp.spawn(io, _srv)
+                with TcpStream.connect(io, addr).closing(io) as cli:
+                    _ = cli[].send_all(io, "rt-uring")
+                    var rx = List[UInt8](length=8, fill=UInt8(0))
+                    cli[].recv_exact(io, Span(rx))
+                    assert_equal(
+                        StringSpan(unsafe_from_utf8=Span(rx)), "rt-uring"
+                    )
+                grp^.wait_all_raising(io)
+                return got
+
+        echoed = rt[].run_fiber(_rt_tcp)
+
+    assert_equal(computed, 42)
+    assert_equal(echoed, 8)
+
+
+def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
+    """Live Linux integration test: invalid fixed FD rejected & submit_close closes OS FD cleanly.
+    """
+    if not _linux_uring_available():
+        return
+
+    var proactor = IoUringProactor(ProactorConfig())
+    proactor.init_for_shard(0)
+
+    # Registering an invalid FD must fail cleanly without corrupting slot tables
+    var bad_slot = proactor.register_fixed_fd(Int32(99999))
+    assert_equal(bad_slot, Int32(-1))
+    assert_equal(proactor.lookup_fixed_slot(Int32(99999)), Int32(-1))
+
+    # Register a real socket FD, then close via submit_close -> slot released & OS FD closed
+    var raw_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
+    assert_true(raw_fd >= 0)
+    var slot = proactor.register_fixed_fd(Int32(raw_fd))
+    assert_true(slot >= 0)
+    assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), slot)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var cl_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_epoll_record_cb)
+    var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    proactor.submit_close(cl_ptr, Int32(raw_fd), wh)
+    assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), Int32(-1))
+    _ = proactor.flush_sq()
+    var rounds = 0
+    while cl_hdr.state != OpStateCode.DONE and rounds < 32:
+        _ = proactor.poll_and_wait(Optional(UInt64(10_000_000)), wh)
+        rounds += 1
+    assert_equal(cl_hdr.state, OpStateCode.DONE)
+    assert_equal(cl_hdr.res, Int32(0))
+    # OS FD must actually be closed (no OS-FD leak)
+    assert_equal(close(raw_fd), c_int(-1))
+    assert_true(proactor.verify_zero_leaks())
+    _ = cl_hdr.state
     _ = now_ns
 
 

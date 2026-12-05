@@ -248,7 +248,13 @@ def _probe_switch_x86_64(
     comptime if CompilationTarget.is_x86():
         inlined_assembly[
             (
-                "subq $$64, %rsp\n"
+                # Skip the entire 128-byte SysV x86_64 red zone (where LLVM
+                # places local `args` in leaf functions) and dynamically
+                # enforce 16-byte stack alignment before `callq *%r11`.
+                "movq %rsp, %rax\n"
+                "subq $$192, %rsp\n"
+                "andq $$-16, %rsp\n"
+                "movq %rax, 56(%rsp)\n"
                 "movq %rbx, 0(%rsp)\n"
                 "movq %rbp, 8(%rsp)\n"
                 "movq %r12, 16(%rsp)\n"
@@ -281,7 +287,7 @@ def _probe_switch_x86_64(
                 "movq 24(%rsp), %r13\n"
                 "movq 32(%rsp), %r14\n"
                 "movq 40(%rsp), %r15\n"
-                "addq $$64, %rsp\n"
+                "movq 56(%rsp), %rsp\n"
             ),
             NoneType,
             constraints="r,~{rax},~{rcx},~{rdx},~{rdi},~{rsi},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{flags},~{memory}",

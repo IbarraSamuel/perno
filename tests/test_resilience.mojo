@@ -1303,30 +1303,40 @@ def test_layer0_resilience_zero_alloc_spy() raises:
     var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
 
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1":
         assert_true(
             spy_active, "PERNO_REQUIRE_ALLOC_SPY=1 but alloc_spy missing"
         )
 
     if spy_active:
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
         # Prove alloc_spy is genuinely intercepting heap allocations before resetting!
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        reset_fn()
         var probe = List[Int](capacity=16)
         probe.append(1)
         # Escape pointer so LLVM -O3 cannot dead-eliminate the probe malloc.
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](probe.unsafe_ptr())
-        var probe_allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var probe_allocs = count_fn()
         assert_true(
             probe_allocs > UInt64(0),
             "alloc_spy probe failed to observe heap allocation",
         )
         _ = probe^
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        reset_fn()
 
     def _retry_f(attempt: Int) -> _CondOutcomeSender:
         return _CondOutcomeSender(ok=(attempt >= 2), val=42, err=IoError.AGAIN)
@@ -1431,7 +1441,11 @@ def test_layer0_resilience_zero_alloc_spy() raises:
         _ = stop_s
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),

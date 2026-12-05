@@ -372,9 +372,11 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 def _mk_ur() {imm cfg_ptr} -> IoUringProactor:
                     return IoUringProactor(config=cfg_ptr[].copy())
 
-                self._proactor.unsafe_ptr().unsafe_bitcast[
+                var ur_ptr = self._proactor.unsafe_ptr().unsafe_bitcast[
                     IoUringProactor
-                ]().unsafe_write(init_with=_mk_ur)
+                ]()
+                ur_ptr.unsafe_write(init_with=_mk_ur)
+                ur_ptr[].prepare_for_shard(Int(shard_id))
             case == EpollProactor:
 
                 def _mk_ep() {imm cfg_ptr} -> EpollProactor:
@@ -887,6 +889,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def run_one_tick(mut self) -> Int:
         """Executes Steps A-F of the `CoreShard` 9-step reactor loop."""
+        comptime if Self.P == IoUringProactor:
+            self._proactor.unsafe_ptr().unsafe_bitcast[
+                IoUringProactor
+            ]()[].ensure_shard_initialized()
         var tick_start: UInt64
         comptime if Self.P == SimProactor:
             self.now_ns = (
@@ -1057,6 +1063,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         """Runs the full 9-step `CoreShard` loop until `stop_flag != 0` and queues drain.
         """
         self._ensure_pinned()
+        comptime if Self.P == IoUringProactor:
+            self._proactor.unsafe_ptr().unsafe_bitcast[
+                IoUringProactor
+            ]()[].ensure_shard_initialized()
         _ = self.doorbell()
         var idle_registered = False
 
@@ -1152,6 +1162,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         self._unregister_idle(idle_registered)
         self._park_state.value.store[ordering=.relaxed](ParkState.RUNNING.value)
+        comptime if Self.P == IoUringProactor:
+            self._proactor.unsafe_ptr().unsafe_bitcast[
+                IoUringProactor
+            ]()[].unregister_ring_fd_for_thread()
 
     # ===-------------------------------------------------------------------===#
     # Non-Reentrant block_on Pump Loop
@@ -1163,6 +1177,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         if self.in_block_on:
             raise Error("reentrant block_on on active CoreShard is forbidden")
         self._ensure_pinned()
+        comptime if Self.P == IoUringProactor:
+            self._proactor.unsafe_ptr().unsafe_bitcast[
+                IoUringProactor
+            ]()[].ensure_shard_initialized()
         self.in_block_on = True
         var state = _ShardBlockOnState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[

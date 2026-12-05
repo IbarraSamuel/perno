@@ -12,9 +12,12 @@ from std.sys import (
 )
 
 
-comptime CACHE_LINE_SIZE: Int = 128 if CompilationTarget.is_apple_silicon() else 64
+comptime IS_APPLE_ARM64: Bool = (
+    CompilationTarget.is_macos() and CompilationTarget.is_arm()
+)
+comptime CACHE_LINE_SIZE: Int = 128 if IS_APPLE_ARM64 else 64
 comptime CROSS_CORE_LINE_SIZE: Int = 128
-comptime DEFAULT_OS_PAGE_SIZE: Int = 16384 if CompilationTarget.is_apple_silicon() else 4096
+comptime DEFAULT_OS_PAGE_SIZE: Int = 16384 if IS_APPLE_ARM64 else 4096
 
 comptime _SC_PAGESIZE_OS: c_int = 29 if CompilationTarget.is_macos() else 30
 
@@ -130,7 +133,7 @@ def verify_arch_abi():
     comptime assert CROSS_CORE_LINE_SIZE == 128
     comptime assert size_of[CacheLineAligned[UInt64]]() == 128
     comptime assert align_of[CacheLineAligned[UInt64]]() == 128
-    comptime if CompilationTarget.is_apple_silicon():
+    comptime if IS_APPLE_ARM64:
         comptime assert CACHE_LINE_SIZE == 128
         comptime assert DEFAULT_OS_PAGE_SIZE == 16384
     else:

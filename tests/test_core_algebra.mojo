@@ -1550,9 +1550,13 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
 
     # 2. Zero heap allocations (`alloc_spy == 0`) across ALL Layer-0 algebra pipelines
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
 
     var env = _LocalEnv(UInt64(1_000_000))
     var wh = _make_worker(env)
@@ -1588,8 +1592,12 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
 
     if spy_active:
         # Sanity-check that alloc_spy is genuinely intercepting heap allocations.
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
         reset_fn()
         var probe_alloc = alloc(Layout[UInt64](length=8))
         probe_alloc.unsafe_ptr().unsafe_write(UInt64(0xCAFE))
@@ -1661,7 +1669,11 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
         _ = op_f
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),

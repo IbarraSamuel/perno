@@ -291,8 +291,12 @@ def test_single_dispatch_4096b_dma_buffers_odd_lengths_and_zero_alloc() raises:
     var expected_elems = 0
 
     var dl = OwnedDLHandle()
-    var spy = dl.check_symbol("perno_alloc_spy_count") and dl.check_symbol(
-        "perno_alloc_spy_reset"
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
     )
 
     for li in range(len(lengths)):
@@ -311,14 +315,22 @@ def test_single_dispatch_4096b_dma_buffers_odd_lengths_and_zero_alloc() raises:
             inplace[i] = v
 
         if spy:
-            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var reset_fn = dl.get_function[NoneType](
+                "perno_alloc_spy_thread_reset"
+            ) if thread_spy else dl.get_function[NoneType](
+                "perno_alloc_spy_reset"
+            )
             reset_fn()
 
         var receipt = exec.execute_host_buffers(stage, src, dst)
         stage.apply_host_buffer_in_place(inplace)
 
         if spy:
-            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            var count_fn = dl.get_function[UInt64](
+                "perno_alloc_spy_thread_count"
+            ) if thread_spy else dl.get_function[UInt64](
+                "perno_alloc_spy_count"
+            )
             assert_equal(
                 count_fn(),
                 UInt64(0),

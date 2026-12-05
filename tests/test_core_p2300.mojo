@@ -11,6 +11,7 @@ from std.memory import (
     dealloc,
     forget_deinit,
 )
+from std.sys import inlined_assembly
 from std.sys.info import align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -922,9 +923,13 @@ def test_waker_doorbell_wait_node_tick_poll_and_iobuffer() raises:
 
 def test_zero_heap_allocations_via_alloc_spy() raises:
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
 
     var env = _LocalWorkerEnv()
     var worker = _make_worker(env)
@@ -945,8 +950,28 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
         return _PinnedChildSender(x)
 
     if spy_active:
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
+
+        # Live positive probe: verify alloc_spy genuinely intercepts heap allocs
+        # on this thread before asserting 0 on the Layer 0 hot path.
+        reset_fn()
+        var probe = List[Int](capacity=32)
+        probe.append(1)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](probe.unsafe_ptr())
+        var probe_allocs = count_fn()
+        _ = probe^
+        assert_true(
+            probe_allocs > UInt64(0),
+            "alloc_spy probe failed to observe heap allocation",
+        )
+
         reset_fn()
 
         for _ in range(1000):
@@ -1365,12 +1390,20 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
     var op_ptr = Pointer(to=op).unsafe_origin_cast[MutUntrackedOrigin]()
     var hdr_ptr = op_ptr.unsafe_bitcast[IntrusiveOpHeader]()
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     if spy_active:
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
         reset_fn()
         run_or_defer(wh, hdr_ptr, Int32(0), UInt32(0))
         assert_equal(count_fn(), UInt64(0))
@@ -1785,11 +1818,18 @@ def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
 
     # 3c. WithStopToken cancels in-flight 10s SleepSender(Duration) AND pre-stopped token with 0 allocs!
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     if spy_active:
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
 
     for _ in range(200):
         var src_cancel = StopSource()
@@ -1810,7 +1850,11 @@ def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
         _ = op_pre
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),

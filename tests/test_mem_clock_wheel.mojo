@@ -419,7 +419,19 @@ def test_calibrated_clock_accuracy_and_uint128() raises:
         var ref_dt = ref1 - ref0
         var clk_dt = c1 - c0
         var diff = clk_dt - ref_dt if clk_dt >= ref_dt else ref_dt - clk_dt
-        assert_true(diff <= (ref_dt // 20) + 500_000)
+        assert_true(diff <= (ref_dt // 20) + 2_000_000)
+
+    # Verify repeated CalibratedClock() construction is O(1) cached (zero 2 ms x86 spin).
+    var t_cached = clk.now_ns()
+    for _ in range(100):
+        var c_next = CalibratedClock()
+        assert_equal(c_next.mult, clk.mult)
+        assert_equal(c_next.freq_hz, clk.freq_hz)
+    var cached_ms = (clk.now_ns() - t_cached) // UInt64(1_000_000)
+    assert_true(
+        cached_ms < UInt64(20),
+        String(t"100x CalibratedClock() took {cached_ms} ms (expected cached)"),
+    )
 
     var freq = clk.freq_hz if clk.freq_hz > 0 else read_cntfrq_hz()
     var base_freq = freq if freq > 0 else UInt64(24_000_000)

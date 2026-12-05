@@ -49,12 +49,14 @@ from perno.sys.linux_uring import (
     IORING_ENTER_EXT_ARG,
     IORING_ENTER_GETEVENTS,
     IORING_ENTER_REGISTERED_RING,
+    IORING_ENTER_SQ_WAIT,
     IORING_ENTER_SQ_WAKEUP,
     IORING_FEAT_EXT_ARG,
     IORING_FEAT_NODROP,
     IORING_FEAT_RECVSEND_BUNDLE,
     IORING_FEAT_REG_REG_RING,
     IORING_FEAT_SINGLE_MMAP,
+    IORING_FSYNC_DATASYNC,
     IORING_NAPI_REGISTER_OP_ADD,
     IORING_NAPI_REGISTER_OP_REMOVE,
     IORING_OFF_CQ_RING,
@@ -75,8 +77,8 @@ from perno.sys.linux_uring import (
     IORING_OP_SEND_ZC,
     IORING_OP_SENDMSG_ZC,
     IORING_OP_WRITE,
+    IORING_POLLIN,
     IORING_RECV_MULTISHOT,
-    IORING_REGISTER_EVENTFD,
     IORING_REGISTER_NAPI,
     IORING_REGISTER_PBUF_RING,
     IORING_REGISTER_PROBE,
@@ -95,7 +97,12 @@ from perno.sys.linux_uring import (
     IORING_SETUP_SQPOLL,
     IORING_SETUP_SUBMIT_ALL,
     IORING_SETUP_TASKRUN_FLAG,
+    IORING_SOCK_CLOEXEC,
+    IORING_SOCK_NONBLOCK,
+    IORING_SQ_CQ_OVERFLOW,
     IORING_SQ_NEED_WAKEUP,
+    IORING_SQ_TASKRUN,
+    IORING_UNREGISTER_FILES,
     IORING_UNREGISTER_NAPI,
     IORING_UNREGISTER_PBUF_RING,
     IORING_UNREGISTER_RING_FDS,
@@ -152,6 +159,30 @@ comptime URING_MAX_FIXED_FILES: Int = 4096
 comptime URING_MAX_PBUF_ENTRIES: Int = 1024
 comptime URING_MIN_KERNEL_MAJOR: UInt16 = 5
 comptime URING_MIN_KERNEL_MINOR: UInt16 = 15
+comptime _URING_MAX_RW_LEN: Int = 0x7FFF_F000  # Linux MAX_RW_COUNT (2 GiB - 4 KiB)
+comptime _URING_HARVEST_BATCH_CAP: Int = 64
+comptime _SIGPIPE_LINUX_URING: c_int = 13
+
+
+@inline(.always)
+def _clamp_uring_io_len(length: Int) -> Int:
+    """Clamps a non-negative `Int` I/O length to Linux `MAX_RW_COUNT` (prevents `UInt32` truncation).
+    """
+    if length > _URING_MAX_RW_LEN:
+        return _URING_MAX_RW_LEN
+    return length
+
+
+@inline(.always)
+def uring_fsync_op_flags(full_sync: Bool) -> UInt32:
+    """Returns Linux `IORING_OP_FSYNC` `op_flags`: `0` for full `fsync`, `IORING_FSYNC_DATASYNC` (`1`) for `fdatasync`.
+    """
+    return UInt32(0) if full_sync else IORING_FSYNC_DATASYNC
+
+
+def _ignore_sigpipe_uring_once():
+    comptime if CompilationTarget.is_linux():
+        _ = external_call["signal", UInt](_SIGPIPE_LINUX_URING, UInt(1))
 
 
 @fieldwise_init
@@ -297,14 +328,48 @@ struct LinuxKernelVersion(Equatable, TrivialRegisterPassable, Writable):
         return Self(parts[0], parts[1], parts[2])
 
     @staticmethod
+    def parse_release_bytes(release: Array[UInt8, 65]) -> Self:
+        """Zero-allocation parser for Linux `utsname.release` byte arrays."""
+        var parts = Array[UInt16, 3](fill=0)
+        var part_idx = 0
+        var cur: UInt32 = 0
+        var saw_digit = False
+
+        for i in range(65):
+            var b = Int(release[i])
+            if b == 0:
+                break
+            if b >= 48 and b <= 57:
+                cur = cur * 10 + UInt32(b - 48)
+                if cur > 65535:
+                    cur = 65535
+                saw_digit = True
+            elif b == 46:  # '.'
+                if not saw_digit:
+                    break
+                parts[part_idx] = UInt16(cur)
+                part_idx += 1
+                if part_idx >= 3:
+                    break
+                cur = 0
+                saw_digit = False
+            else:
+                break
+
+        if part_idx < 3 and saw_digit:
+            parts[part_idx] = UInt16(cur)
+
+        return Self(parts[0], parts[1], parts[2])
+
+    @staticmethod
     def detect() -> Self:
-        """Detects running Linux kernel version via `uname(2)` (0.0.0 off-Linux).
+        """Detects running Linux kernel version via `uname(2)` with zero heap allocations.
         """
         comptime if CompilationTarget.is_linux():
             var u = utsname_linux()
             var rc = external_call["uname", c_int](Pointer(to=u))
             if rc == 0:
-                return Self.parse(u.release_string())
+                return Self.parse_release_bytes(u.release)
         return Self(0, 0, 0)
 
     def write_to(self, mut writer: Some[Writer]):
@@ -1020,15 +1085,16 @@ struct UringBufRingState(Deinitable, not Movable):
                     1,
                 )
             if rc < 0:
+                var err = IoError.from_errno(errno_val())
                 _ = munmap(ring_raw, ring_bytes)
-                return IoError.from_errno(-rc)
+                return err
 
             self._ring_ptr = ring_raw
             self._ring_mmap_len = ring_bytes
             self.kernel_mmap_ring = True
             self.registered_on_kernel = True
 
-            # Populate all initial buffer entries into the ring
+            # Populate all initial buffer entries into the ring (do not clobber bufs[0].resv == br->tail)
             var bufs = ring_raw.unsafe_bitcast[io_uring_buf]()
             for i in range(self.ring_entries):
                 bufs[unsafe_offset=i].addr = UInt64(
@@ -1036,7 +1102,6 @@ struct UringBufRingState(Deinitable, not Movable):
                 )
                 bufs[unsafe_offset=i].len = UInt32(self.buf_size)
                 bufs[unsafe_offset=i].bid = UInt16(i)
-                bufs[unsafe_offset=i].resv = 0
             var br = ring_raw.unsafe_bitcast[io_uring_buf_ring]()
             var tail_ptr = (
                 Pointer(to=br[].tail)
@@ -1224,7 +1289,6 @@ struct UringBufRingState(Deinitable, not Movable):
                 )
                 bufs[unsafe_offset=slot].len = UInt32(self.buf_size)
                 bufs[unsafe_offset=slot].bid = bid
-                bufs[unsafe_offset=slot].resv = 0
                 self._local_tail += 1
                 var br = ring_raw.unsafe_bitcast[io_uring_buf_ring]()
                 var tail_ptr = (
@@ -1331,6 +1395,18 @@ def _uring_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
             _ = one
 
 
+def _drain_uring_eventfd(efd: c_int):
+    comptime if CompilationTarget.is_linux():
+        if efd >= 0:
+            var buf: UInt64 = 0
+            _ = external_call["read", c_ssize_t](
+                efd,
+                Pointer(to=buf).unsafe_bitcast[NoneType](),
+                c_size_t(8),
+            )
+            _ = buf
+
+
 # ===-----------------------------------------------------------------------===#
 # IoUringProactor
 # ===-----------------------------------------------------------------------===#
@@ -1345,6 +1421,10 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     var ring_profile: UringRingProfile
     var plan: UringProbePlan
     var initialized: Bool
+    var _auto_init_shard: Bool
+    var _init_attempted: Bool
+    var _synthetic_mode: Bool
+    var _last_init_err: IoError
     var shard_id: Int
     var cpu_id: Int
 
@@ -1399,6 +1479,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     var _multishot_rearms: Int
     var _send_zc_count: Int
     var _send_copy_count: Int
+    var doorbell_wake_events: Int
     var _napi_registered: Bool
     var _zcrx_registered: Bool
 
@@ -1411,6 +1492,10 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self.ring_profile = ring_profile
         self.plan = UringProbePlan()
         self.initialized = False
+        self._auto_init_shard = False
+        self._init_attempted = False
+        self._synthetic_mode = False
+        self._last_init_err = IoError.OK
         self.shard_id = 0
         self.cpu_id = -1
 
@@ -1466,6 +1551,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self._multishot_rearms = 0
         self._send_zc_count = 0
         self._send_copy_count = 0
+        self.doorbell_wake_events = 0
         self._napi_registered = False
         self._zcrx_registered = False
 
@@ -1519,20 +1605,103 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             if self.wakeup_efd >= 0:
                 _ = close(self.wakeup_efd)
                 self.wakeup_efd = -1
+                self._doorbell_ctx.wakeup_efd = -1
+        self._doorbell_armed = False
+        self._fixed_files_registered = False
+        self._fixed_active_count = 0
+        self._synthetic_mode = False
         self.initialized = False
+
+    def prepare_for_shard(mut self, shard_id: Int):
+        """Non-raising shard preparation called by `CoreShard.__init__`.
+
+        Creates the cross-thread `wakeup_efd` eagerly so `DoorbellHandle`s wired
+        before worker threads spawn never lose wakes, while deferring
+        `io_uring_setup` (`SINGLE_ISSUER` / `DEFER_TASKRUN` / `REGISTER_RING_FDS`)
+        to the OS thread that executes the shard loop.
+        """
+        self.shard_id = shard_id
+        self._auto_init_shard = True
+        comptime if CompilationTarget.is_linux():
+            _ignore_sigpipe_uring_once()
+            if len(self._fixed_file_slots) != URING_MAX_FIXED_FILES:
+                self._fixed_file_slots.resize(URING_MAX_FIXED_FILES, Int32(-1))
+            if self.wakeup_efd < 0:
+                self.wakeup_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)
+                if self.wakeup_efd >= 0:
+                    self._doorbell_ctx.wakeup_efd = self.wakeup_efd
+
+    def init_synthetic_plan(
+        mut self, version: LinuxKernelVersion = LinuxKernelVersion(6, 12, 0)
+    ) raises IoError:
+        """Initializes offline probe plan and synthetic submission mode without `io_uring_setup`.
+
+        Intended for pure state-machine unit tests that must run identically on
+        macOS, Linux bare metal, and Linux seccomp containers where `io_uring_setup`
+        returns `EPERM`.
+        """
+        self.plan = build_uring_probe_plan(
+            version, self.config, self.ring_profile
+        )
+        self._synthetic_mode = True
+        self._init_attempted = True
+        self._last_init_err = IoError.OK
+        self.initialized = True
+
+    @inline(.always)
+    def ensure_shard_initialized(mut self):
+        """Lazily initializes the kernel `io_uring` on the executing shard thread.
+        """
+        if (
+            not self.initialized
+            and self._auto_init_shard
+            and not self._init_attempted
+        ):
+            self._ensure_shard_initialized_slow()
+
+    @inline(.never)
+    def _ensure_shard_initialized_slow(mut self):
+        self._init_attempted = True
+        try:
+            self.init_for_shard(self.shard_id, self.cpu_id)
+        except err:
+            self._last_init_err = err
+
+    def unregister_ring_fd_for_thread(mut self):
+        """Unregisters per-thread `IORING_REGISTER_RING_FDS` slot before worker exit.
+        """
+        comptime if CompilationTarget.is_linux():
+            if self.registered_ring_idx >= 0 and self.ring_fd >= 0:
+                var upd = io_uring_rsrc_update(
+                    UInt32(self.registered_ring_idx), 0, 0
+                )
+                _ = io_uring_register(
+                    self.ring_fd,
+                    IORING_UNREGISTER_RING_FDS,
+                    Pointer(to=upd)
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_bitcast[NoneType](),
+                    1,
+                )
+                _ = upd
+                self.registered_ring_idx = -1
 
     def init_for_shard(
         mut self, shard_id: Int, cpu_id: Int = -1
     ) raises IoError:
         """Pins thread affinity and initializes thread-local `io_uring` on Linux.
 
-        Enforces the Linux 5.15 floor (`IoError.NOT_SUPPORTED`) and LD-3 loud-fail
-        gate (`IoError.EPOLL_FALLBACK_REQUIRED` unless explicit opt-in).
+        Idempotent if already initialized. Enforces the Linux 5.15 floor
+        (`IoError.NOT_SUPPORTED`) and LD-3 loud-fail gate
+        (`IoError.EPOLL_FALLBACK_REQUIRED` unless explicit opt-in).
         """
         self.shard_id = shard_id
         self.cpu_id = cpu_id
+        if self.initialized:
+            return
 
         comptime if CompilationTarget.is_linux():
+            _ignore_sigpipe_uring_once()
             if cpu_id >= 0:
                 _ = set_current_thread_affinity(cpu_id)
 
@@ -1568,7 +1737,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     or err == IoError.NOSYS
                     or err == IoError.OPNOTSUPP
                 ):
+                    self._last_init_err = IoError.EPOLL_FALLBACK_REQUIRED
                     raise IoError.EPOLL_FALLBACK_REQUIRED
+                self._last_init_err = err
                 raise err
 
             self.ring_fd = fd
@@ -1591,6 +1762,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             # Map SQ / CQ rings and SQEs
             var map_err = self._mmap_rings(params)
             if map_err != IoError.OK:
+                self._last_init_err = map_err
                 self.shutdown_cleanup()
                 raise map_err
 
@@ -1641,27 +1813,26 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     self._napi_registered = True
                 _ = napi
 
-            # Wakeup eventfd registered with ring for cross-thread DoorbellHandle
-            self.wakeup_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)
+            # Wakeup eventfd for inbound cross-thread DoorbellHandle via IORING_OP_POLL_ADD
+            # (never IORING_REGISTER_EVENTFD, which is outbound-only and causes feedback loops).
+            if self.wakeup_efd < 0:
+                self.wakeup_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)
             if self.wakeup_efd >= 0:
                 self._doorbell_ctx.wakeup_efd = self.wakeup_efd
-                var efd_val = self.wakeup_efd
-                _ = io_uring_register(
-                    self.ring_fd,
-                    IORING_REGISTER_EVENTFD,
-                    Pointer(to=efd_val)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                    .unsafe_bitcast[NoneType](),
-                    1,
-                )
-                _ = efd_val
+            self._doorbell_armed = False
 
+            self._synthetic_mode = False
+            self._init_attempted = True
+            self._last_init_err = IoError.OK
             self.initialized = True
         else:
             # Non-Linux host: initialize probe plan using simulated 6.12 version for policy checks
             self.plan = build_uring_probe_plan(
                 LinuxKernelVersion(6, 12, 0), self.config, self.ring_profile
             )
+            self._synthetic_mode = True
+            self._init_attempted = True
+            self._last_init_err = IoError.OK
             self.initialized = True
 
     def _mmap_rings(mut self, params: io_uring_params) -> IoError:
@@ -1672,7 +1843,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var cqe_stride = size_of[
                 io_uring_cqe32
             ]() if self.plan.use_cqe32 else size_of[io_uring_cqe]()
-            var sq_sz = Int(params.sq_off.array) + Int(params.sq_entries) * 4
+            var use_sq_array = (params.flags & IORING_SETUP_NO_SQARRAY) == 0
+            var sq_sz = (
+                Int(params.sq_off.array)
+                + Int(params.sq_entries) * 4 if use_sq_array else 4096
+            )
             var cq_sz = (
                 Int(params.cq_off.cqes) + Int(params.cq_entries) * cqe_stride
             )
@@ -1738,9 +1913,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             self._cached_sq_head = self._read_u32(sq_ptr, params.sq_off.head)
             self._sq_unsubmitted = 0
             self._sqe_stride = UInt(sqe_stride)
-            self._use_sq_array = (
-                self.plan.setup_flags & IORING_SETUP_NO_SQARRAY
-            ) == 0
+            self._use_sq_array = use_sq_array
 
             if case .some(cq_ptr) = self._cq_ring_ptr:
                 self._cq_head_off = params.cq_off.head
@@ -1783,15 +1956,26 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         var cap = Int(capacity) if capacity > 0 else 64
         if cap > URING_MAX_FIXED_FILES:
             cap = URING_MAX_FIXED_FILES
-        self._fixed_file_slots = List[Int32]()
-        self._fixed_file_slots.resize(cap, Int32(-1))
+        if len(self._fixed_file_slots) != cap:
+            self._fixed_file_slots.resize(cap, Int32(-1))
+        for i in range(cap):
+            self._fixed_file_slots[i] = Int32(-1)
         self._fd_to_fixed_slot.clear()
         self._fixed_active_count = 0
         self._next_fixed_slot = 0
 
         comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode and self.ring_fd < 0:
+                self._fixed_files_registered = True
+                return IoError.OK
             if self.ring_fd < 0:
+                self._fixed_files_registered = False
                 return IoError.BADF
+            if self._fixed_files_registered:
+                _ = io_uring_register(
+                    self.ring_fd, IORING_UNREGISTER_FILES, None, 0
+                )
+                self._fixed_files_registered = False
             var reg = io_uring_rsrc_register()
             reg.nr = UInt32(cap)
             reg.flags = IORING_RSRC_REGISTER_SPARSE
@@ -1807,7 +1991,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             )
             _ = reg
             if rc < 0:
-                return IoError.from_errno(-rc)
+                return IoError.from_errno(errno_val())
             self._fixed_files_registered = True
             return IoError.OK
         else:
@@ -1816,13 +2000,38 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def register_fixed_fd(mut self, raw_fd: Int32) -> Int32:
         """Inserts `raw_fd` into the sparse fixed-file table, returning its slot index.
+
+        Verifies `IORING_REGISTER_FILES_UPDATE2` succeeds on Linux before updating
+        userspace slot tables so failed registrations never corrupt state.
         """
-        if raw_fd < 0:
+        if raw_fd < 0 or not self._fixed_files_registered:
             return -1
+        var existing = self.lookup_fixed_slot(raw_fd)
+        if existing >= 0:
+            return existing
         var n = len(self._fixed_file_slots)
         for step in range(n):
             var idx = (self._next_fixed_slot + step) % n
             if self._fixed_file_slots[idx] < 0:
+                comptime if CompilationTarget.is_linux():
+                    if self.ring_fd >= 0:
+                        var fd_val = raw_fd
+                        var upd = io_uring_rsrc_update2()
+                        upd.offset = UInt32(idx)
+                        upd.data = UInt64(Int(Pointer(to=fd_val)))
+                        upd.nr = 1
+                        var rc = io_uring_register(
+                            self.ring_fd,
+                            IORING_REGISTER_FILES_UPDATE2,
+                            Pointer(to=upd)
+                            .unsafe_origin_cast[MutUntrackedOrigin]()
+                            .unsafe_bitcast[NoneType](),
+                            UInt32(size_of[io_uring_rsrc_update2]()),
+                        )
+                        _ = upd
+                        _ = fd_val
+                        if rc < 0:
+                            return -1
                 self._fixed_file_slots[idx] = raw_fd
                 self._next_fixed_slot = (idx + 1) % n
                 var fidx = Int(raw_fd)
@@ -1836,12 +2045,20 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 if self._fd_to_fixed_slot[fidx] < 0:
                     self._fixed_active_count += 1
                 self._fd_to_fixed_slot[fidx] = Int32(idx)
+                return Int32(idx)
+        return -1
+
+    def release_fixed_slot(mut self, slot: Int32):
+        var idx = Int(slot)
+        if idx >= 0 and idx < len(self._fixed_file_slots):
+            var old_fd = self._fixed_file_slots[idx]
+            if old_fd >= 0:
                 comptime if CompilationTarget.is_linux():
                     if self._fixed_files_registered and self.ring_fd >= 0:
-                        var fd_val = raw_fd
+                        var empty_fd: Int32 = -1
                         var upd = io_uring_rsrc_update2()
                         upd.offset = UInt32(idx)
-                        upd.data = UInt64(Int(Pointer(to=fd_val)))
+                        upd.data = UInt64(Int(Pointer(to=empty_fd)))
                         upd.nr = 1
                         _ = io_uring_register(
                             self.ring_fd,
@@ -1852,14 +2069,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                             UInt32(size_of[io_uring_rsrc_update2]()),
                         )
                         _ = upd
-                        _ = fd_val
-                return Int32(idx)
-        return -1
-
-    def release_fixed_slot(mut self, slot: Int32):
-        var idx = Int(slot)
-        if idx >= 0 and idx < len(self._fixed_file_slots):
-            var old_fd = self._fixed_file_slots[idx]
+                        _ = empty_fd
             self._fixed_file_slots[idx] = -1
             if old_fd >= 0:
                 var fidx = Int(old_fd)
@@ -1894,12 +2104,16 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         return self._sq_unsubmitted > 0
 
     def flush_sq(mut self) -> Int:
+        self.ensure_shard_initialized()
         var n = Int(self._sq_unsubmitted)
         if n == 0:
             return 0
 
         comptime if CompilationTarget.is_linux():
-            if case .some(sq_ptr) = self._sq_ring_ptr:
+            if case .some(sq_ref) = self._sq_ring_ptr:
+                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                    unsafe_from_address=Int(sq_ref)
+                )
                 self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
                     ordering=Ordering.release
                 ](self._local_sq_tail)
@@ -1912,17 +2126,25 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     IORING_ENTER_REGISTERED_RING if self.registered_ring_idx
                     >= 0 else 0
                 )
+                var sq_flags = self._atomic_u32(
+                    sq_ptr, self._sq_flags_off
+                )[].load[ordering=Ordering.acquire]()
+                if (
+                    sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)
+                ) != 0:
+                    enter_flags |= IORING_ENTER_GETEVENTS
 
                 if self.plan.use_sqpoll:
-                    var sq_flags = self._atomic_u32(
-                        sq_ptr, self._sq_flags_off
-                    )[].load[ordering=Ordering.acquire]()
-                    if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0:
+                    if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0 or (
+                        enter_flags & IORING_ENTER_GETEVENTS
+                    ) != 0:
+                        if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0:
+                            enter_flags |= IORING_ENTER_SQ_WAKEUP
                         _ = io_uring_enter(
                             enter_fd,
                             UInt32(n),
                             0,
-                            enter_flags | IORING_ENTER_SQ_WAKEUP,
+                            enter_flags,
                             None,
                             0,
                         )
@@ -1936,6 +2158,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     def make_doorbell(
         mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
     ) -> DoorbellHandle:
+        comptime if CompilationTarget.is_linux():
+            if self.wakeup_efd < 0:
+                self.wakeup_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)
+                if self.wakeup_efd >= 0:
+                    self._doorbell_ctx.wakeup_efd = self.wakeup_efd
         return DoorbellHandle(
             park_state,
             _uring_doorbell_wake,
@@ -1943,6 +2170,20 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             .unsafe_origin_cast[MutUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
         )
+
+    def _ensure_doorbell_armed(mut self):
+        """Arms a single-shot `IORING_OP_POLL_ADD(POLLIN)` SQE on `wakeup_efd`.
+        """
+        comptime if CompilationTarget.is_linux():
+            if self._doorbell_armed or self.ring_fd < 0 or self.wakeup_efd < 0:
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                sqe[].opcode = IORING_OP_POLL_ADD
+                sqe[].fd = self.wakeup_efd
+                sqe[].op_flags = IORING_POLLIN
+                sqe[].len = UInt32(0)
+                sqe[].user_data = URING_DOORBELL_USER_DATA
+                self._doorbell_armed = True
 
     # ===-------------------------------------------------------------------===#
     # SQE Acquisition & MSG_RING Cross-Ring Doorbell
@@ -1966,14 +2207,50 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 ordering=Ordering.acquire
             ]()
             self._cached_sq_head = head
-            return (self._local_sq_tail - head) < self._sq_entries
+            if (self._local_sq_tail - head) < self._sq_entries:
+                return True
+            if self.plan.use_sqpoll and self.ring_fd >= 0:
+                var enter_fd = (
+                    self.registered_ring_idx if self.registered_ring_idx
+                    >= 0 else self.ring_fd
+                )
+                var enter_flags: UInt32 = (
+                    IORING_ENTER_SQ_WAIT | IORING_ENTER_SQ_WAKEUP
+                )
+                if self.registered_ring_idx >= 0:
+                    enter_flags |= IORING_ENTER_REGISTERED_RING
+                _ = io_uring_enter(enter_fd, 0, 0, enter_flags, None, 0)
+                head = self._atomic_u32(sq_ptr, self._sq_head_off)[].load[
+                    ordering=Ordering.acquire
+                ]()
+                self._cached_sq_head = head
+                return (self._local_sq_tail - head) < self._sq_entries
+            return False
         else:
             return False
+
+    @inline(.never)
+    def _fail_submit_sq_full(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Fails a submission cleanly without leaking `_inflight_ops` or hanging.
+        """
+        var err_code: Int32
+        if self._last_init_err != IoError.OK:
+            err_code = self._last_init_err.code
+        elif self.ring_fd >= 0:
+            err_code = IoError.RING_FULL.code
+        else:
+            err_code = IoError.BADF.code
+        run_or_defer(worker, op, err_code, UInt32(0))
 
     @inline(.always)
     def _acquire_sqe(
         mut self,
     ) -> Optional[MutPointer[io_uring_sqe, MutUntrackedOrigin]]:
+        self.ensure_shard_initialized()
         comptime if CompilationTarget.is_linux():
             guard case .some(sq_ref) = self._sq_ring_ptr else:
                 return None
@@ -2047,28 +2324,77 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
+        """Submits a single-shot `IORING_OP_ACCEPT` returning a normal non-blocking OS FD.
+
+        Single-shot `AcceptOp` / `WaitNode` callers destroy `op` on the first CQE,
+        so `Proactor.submit_accept_multi` MUST NOT arm `IORING_ACCEPT_MULTISHOT`
+        or `ACCEPT_DIRECT` (`IORING_FILE_INDEX_ALLOC`) against stack-pinned ops.
+        Persistent multishot callers should use `submit_accept_multishot_persistent`.
+        """
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.ACCEPT
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_ACCEPT
-            var fixed_slot = self.lookup_fixed_slot(listen_fd)
-            if fixed_slot >= 0:
-                sqe[].fd = fixed_slot
-                sqe[].flags |= IOSQE_FIXED_FILE
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_ACCEPT
+                var fixed_slot = self.lookup_fixed_slot(listen_fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = listen_fd
+                sqe[].op_flags = IORING_SOCK_NONBLOCK | IORING_SOCK_CLOEXEC
+                sqe[].user_data = UInt64(Int(op))
             else:
-                sqe[].fd = listen_fd
-            sqe[].ioprio = UInt16(
-                IORING_ACCEPT_MULTISHOT
-            ) if self.plan.use_multishot_accept else UInt16(0)
-            if (
-                self.plan.use_fixed_files_sparse
-                and self._fixed_files_registered
-            ):
-                # ACCEPT_DIRECT: kernel allocates directly into sparse fixed-file table
-                sqe[].splice_fd_in = Int32(IORING_FILE_INDEX_ALLOC)
-            sqe[].user_data = UInt64(Int(op))
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    def submit_accept_multishot_persistent(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        listen_fd: Int32,
+        mut worker: WorkerHandle,
+        direct_fixed: Bool = False,
+    ):
+        """Opt-in multishot `IORING_OP_ACCEPT` strictly for persistent (non-stack-shot) ops.
+        """
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.ACCEPT
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_ACCEPT
+                var fixed_slot = self.lookup_fixed_slot(listen_fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = listen_fd
+                sqe[].op_flags = IORING_SOCK_NONBLOCK | IORING_SOCK_CLOEXEC
+                if self.plan.use_multishot_accept:
+                    sqe[].ioprio = UInt16(IORING_ACCEPT_MULTISHOT)
+                if (
+                    direct_fixed
+                    and self.plan.use_fixed_files_sparse
+                    and self._fixed_files_registered
+                ):
+                    sqe[].splice_fd_in = Int32(IORING_FILE_INDEX_ALLOC)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_recv(
         mut self,
@@ -2078,21 +2404,34 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         len: Int,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.RECV
+        if len < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_RECV
-            var fixed_slot = self.lookup_fixed_slot(fd)
-            if fixed_slot >= 0:
-                sqe[].fd = fixed_slot
-                sqe[].flags |= IOSQE_FIXED_FILE
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_RECV
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].user_data = UInt64(Int(op))
             else:
-                sqe[].fd = fd
-            sqe[].addr = UInt64(Int(buf))
-            sqe[].len = UInt32(len)
-            sqe[].user_data = UInt64(Int(op))
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_recv_buffered(
         mut self,
@@ -2101,23 +2440,81 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         bgid: UInt16,
         mut worker: WorkerHandle,
     ):
+        """Submits a single-shot `IORING_OP_RECV` with `IOSQE_BUFFER_SELECT`.
+
+        Single-shot `RecvBufferedOp` / `WaitNode` callers destroy `op` on the
+        first CQE, so `Proactor.submit_recv_buffered` MUST NOT arm
+        `IORING_RECV_MULTISHOT` against stack-pinned ops. Persistent multishot
+        callers should use `submit_recv_multishot_persistent`.
+        """
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.RECV_BUFFERED
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_RECV
-            var fixed_slot = self.lookup_fixed_slot(fd)
-            if fixed_slot >= 0:
-                sqe[].fd = fixed_slot
-                sqe[].flags |= IOSQE_FIXED_FILE
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_RECV
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].flags |= IOSQE_BUFFER_SELECT
+                sqe[].buf_index = bgid
+                sqe[].addr = UInt64(0)
+                sqe[].len = UInt32(_clamp_uring_io_len(self.pbuf_pool.buf_size))
+                sqe[].user_data = UInt64(Int(op))
             else:
-                sqe[].fd = fd
-            sqe[].flags |= IOSQE_BUFFER_SELECT
-            sqe[].buf_index = bgid
-            if self.plan.use_multishot_recv:
-                sqe[].ioprio = UInt16(IORING_RECV_MULTISHOT)
-            sqe[].user_data = UInt64(Int(op))
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    def submit_recv_multishot_persistent(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        bgid: UInt16,
+        mut worker: WorkerHandle,
+    ):
+        """Opt-in multishot `IORING_OP_RECV` strictly for persistent (non-stack-shot) ops.
+        """
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.RECV_BUFFERED
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_RECV
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].flags |= IOSQE_BUFFER_SELECT
+                sqe[].buf_index = bgid
+                sqe[].addr = UInt64(0)
+                if self.plan.use_multishot_recv:
+                    sqe[].ioprio = UInt16(IORING_RECV_MULTISHOT)
+                    sqe[].len = UInt32(0)
+                else:
+                    sqe[].len = UInt32(
+                        _clamp_uring_io_len(self.pbuf_pool.buf_size)
+                    )
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def should_use_send_zc(self, length: Int) -> Bool:
         """Adaptive zero-copy threshold policy (`>= 3072` B by default)."""
@@ -2131,30 +2528,51 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         len: Int,
         mut worker: WorkerHandle,
     ):
-        var use_zc = self.should_use_send_zc(len)
-        if use_zc:
-            op[].op_kind = OpKind.SEND_ZC
-            self._send_zc_count += 1
-        else:
+        self.ensure_shard_initialized()
+        if len < 0:
             op[].op_kind = OpKind.SEND
-            self._send_copy_count += 1
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
+        var use_zc = self.should_use_send_zc(clamped_len)
+        op[].op_kind = OpKind.SEND_ZC if use_zc else OpKind.SEND
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_SEND_ZC if use_zc else IORING_OP_SEND
-            var fixed_slot = self.lookup_fixed_slot(fd)
-            if fixed_slot >= 0:
-                sqe[].fd = fixed_slot
-                sqe[].flags |= IOSQE_FIXED_FILE
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                if use_zc:
+                    self._send_zc_count += 1
+                else:
+                    self._send_copy_count += 1
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                if use_zc:
+                    self._send_zc_count += 1
+                else:
+                    self._send_copy_count += 1
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_SEND_ZC if use_zc else IORING_OP_SEND
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].op_flags = UInt32(MSG_NOSIGNAL)
+                if use_zc and self.plan.kernel_version.is_at_least(6, 2):
+                    sqe[].ioprio = UInt16(IORING_SEND_ZC_REPORT_USAGE)
+                sqe[].user_data = UInt64(Int(op))
             else:
-                sqe[].fd = fd
-            sqe[].addr = UInt64(Int(buf))
-            sqe[].len = UInt32(len)
-            sqe[].op_flags = UInt32(MSG_NOSIGNAL)
+                self._fail_submit_sq_full(op, worker)
+        else:
             if use_zc:
-                sqe[].ioprio = UInt16(IORING_SEND_ZC_REPORT_USAGE)
-            sqe[].user_data = UInt64(Int(op))
+                self._send_zc_count += 1
+            else:
+                self._send_copy_count += 1
+            self._inflight_ops += 1
 
     def submit_connect(
         mut self,
@@ -2164,16 +2582,30 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.CONNECT
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_CONNECT
-            sqe[].fd = fd
-            sqe[].addr = UInt64(Int(addr_ptr))
-            sqe[].off = UInt64(addr_len)
-            sqe[].user_data = UInt64(Int(op))
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_CONNECT
+                var fixed_slot = self.lookup_fixed_slot(fd)
+                if fixed_slot >= 0:
+                    sqe[].fd = fixed_slot
+                    sqe[].flags |= IOSQE_FIXED_FILE
+                else:
+                    sqe[].fd = fd
+                sqe[].addr = UInt64(Int(addr_ptr))
+                sqe[].off = UInt64(addr_len)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_file_read(
         mut self,
@@ -2184,17 +2616,30 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         offset: Int64,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.READ_AT
+        if len < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_READ
-            sqe[].fd = fd
-            sqe[].addr = UInt64(Int(buf))
-            sqe[].len = UInt32(len)
-            sqe[].off = UInt64(offset)
-            sqe[].user_data = UInt64(Int(op))
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_READ
+                sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].off = UInt64(offset)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_file_write(
         mut self,
@@ -2205,17 +2650,30 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         offset: Int64,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.WRITE_AT
+        if len < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, UInt32(0))
+            return
+        var clamped_len = _clamp_uring_io_len(len)
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_WRITE
-            sqe[].fd = fd
-            sqe[].addr = UInt64(Int(buf))
-            sqe[].len = UInt32(len)
-            sqe[].off = UInt64(offset)
-            sqe[].user_data = UInt64(Int(op))
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_WRITE
+                sqe[].fd = fd
+                sqe[].addr = UInt64(Int(buf))
+                sqe[].len = UInt32(clamped_len)
+                sqe[].off = UInt64(offset)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_fsync(
         mut self,
@@ -2224,15 +2682,24 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         full_sync: Bool,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.FSYNC
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_FSYNC
-            sqe[].fd = fd
-            sqe[].op_flags = 1 if full_sync else 0  # IORING_FSYNC_DATASYNC = 1
-            sqe[].user_data = UInt64(Int(op))
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_FSYNC
+                sqe[].fd = fd
+                sqe[].op_flags = uring_fsync_op_flags(full_sync)
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     def submit_close(
         mut self,
@@ -2240,20 +2707,28 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         fd: Int32,
         mut worker: WorkerHandle,
     ):
+        self.ensure_shard_initialized()
         op[].op_kind = OpKind.CLOSE
         op[].state = OpStateCode.SUBMITTED
-        self._inflight_ops += 1
+        var fixed_slot = self.lookup_fixed_slot(fd)
+        if fixed_slot >= 0:
+            # Synchronously clear kernel fixed slot via FILES_UPDATE2(-1) before
+            # releasing the userspace slot (prevents ABA) and close the real OS fd.
+            self.release_fixed_slot(fixed_slot)
 
-        if case .some(sqe) = self._acquire_sqe():
-            sqe[].opcode = IORING_OP_CLOSE
-            var fixed_slot = self.lookup_fixed_slot(fd)
-            if fixed_slot >= 0:
-                sqe[].fd = 0
-                sqe[].splice_fd_in = fixed_slot + 1
-                self.release_fixed_slot(fixed_slot)
-            else:
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_CLOSE
                 sqe[].fd = fd
-            sqe[].user_data = UInt64(Int(op))
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
 
     # ===-------------------------------------------------------------------===#
     # AsyncCancelSink, BufferRecycler & Completion Harvesting
@@ -2350,16 +2825,24 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 1,
             )
             if rc < 0:
-                return IoError.from_errno(-rc)
+                return IoError.from_errno(errno_val())
             self._zcrx_registered = True
             return IoError.OK
         else:
             return IoError.NOT_SUPPORTED
 
     @inline(.never)
-    def _process_control_cqe_slow(mut self, user_data: UInt64) -> Bool:
+    def _process_control_cqe_slow(
+        mut self, user_data: UInt64, res: Int32, flags: UInt32
+    ) -> Bool:
         if is_cancel_cqe_user_data(user_data):
             self._cancel_cqes_ignored += 1
+        elif user_data == URING_DOORBELL_USER_DATA:
+            if (flags & IORING_CQE_F_MORE) == 0:
+                self._doorbell_armed = False
+            _drain_uring_eventfd(self.wakeup_efd)
+            if res >= 0:
+                self.doorbell_wake_events += 1
         return False
 
     @inline(.never)
@@ -2404,7 +2887,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             or user_data == 0
             or user_data >= URING_CANCEL_ANY_USER_DATA
         ):
-            return self._process_control_cqe_slow(user_data)
+            return self._process_control_cqe_slow(user_data, res, flags)
 
         var op = MutPointer[IntrusiveOpHeader, MutUntrackedOrigin](
             unsafe_from_address=Int(user_data)
@@ -2455,6 +2938,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     def harvest_completions(
         mut self, max_events: Int, mut worker: WorkerHandle
     ) -> Int:
+        self.ensure_shard_initialized()
+        if max_events <= 0:
+            return 0
         comptime if CompilationTarget.is_linux():
             guard case .some(cq_ref) = self._cq_ring_ptr else:
                 return 0
@@ -2462,38 +2948,98 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 unsafe_from_address=Int(cq_ref)
             )
 
-            var head = self._atomic_u32(cq_ptr, self._cq_head_off)[].load[
-                ordering=Ordering.relaxed
-            ]()
-            var tail = self._atomic_u32(cq_ptr, self._cq_tail_off)[].load[
-                ordering=Ordering.acquire
-            ]()
+            # Linux 6.1+ DEFER_TASKRUN / 5.19+ COOP_TASKRUN & CQ overflow:
+            # Flush deferred task_work / CQ overflow into CQ ring before reading cq_tail.
+            if case .some(sq_ref) = self._sq_ring_ptr:
+                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                    unsafe_from_address=Int(sq_ref)
+                )
+                var sq_flags = self._atomic_u32(
+                    sq_ptr, self._sq_flags_off
+                )[].load[ordering=Ordering.acquire]()
+                if (
+                    sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)
+                ) != 0 and self.ring_fd >= 0:
+                    var to_submit = self._sq_unsubmitted
+                    if to_submit > 0:
+                        self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
+                            ordering=Ordering.release
+                        ](self._local_sq_tail)
+                        self._sq_unsubmitted = 0
+                    var enter_fd = (
+                        self.registered_ring_idx if self.registered_ring_idx
+                        >= 0 else self.ring_fd
+                    )
+                    var enter_flags: UInt32 = IORING_ENTER_GETEVENTS
+                    if self.registered_ring_idx >= 0:
+                        enter_flags |= IORING_ENTER_REGISTERED_RING
+                    if (
+                        self.plan.use_sqpoll
+                        and (sq_flags & IORING_SQ_NEED_WAKEUP) != 0
+                    ):
+                        enter_flags |= IORING_ENTER_SQ_WAKEUP
+                    _ = io_uring_enter(
+                        enter_fd, to_submit, 0, enter_flags, None, 0
+                    )
 
             var cqe_stride = self._cqe_stride
             var cq_mask = self._cq_mask
             var cqes_base = UInt(Int(cq_ptr)) + UInt(self._cq_cqes_off)
-            var count = 0
-            while head != tail and count < max_events:
-                var idx = head & cq_mask
-                var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
-                var cqe = MutPointer[io_uring_cqe, MutUntrackedOrigin](
-                    unsafe_from_address=cqe_addr
-                )[]
-                _ = self.process_cqe(cqe.user_data, cqe.res, cqe.flags, worker)
-                head += 1
-                count += 1
+            var batch = Array[io_uring_cqe, _URING_HARVEST_BATCH_CAP](
+                fill=io_uring_cqe()
+            )
+            var batch_ptr = batch.unsafe_ptr()
+            var total = 0
 
-            if count > 0:
+            while total < max_events:
+                var head = self._atomic_u32(cq_ptr, self._cq_head_off)[].load[
+                    ordering=Ordering.relaxed
+                ]()
+                var tail = self._atomic_u32(cq_ptr, self._cq_tail_off)[].load[
+                    ordering=Ordering.acquire
+                ]()
+                if head == tail:
+                    break
+
+                var rem = max_events - total
+                var chunk_cap = (
+                    rem if rem
+                    < _URING_HARVEST_BATCH_CAP else _URING_HARVEST_BATCH_CAP
+                )
+                var n = 0
+                while head != tail and n < chunk_cap:
+                    var idx = head & cq_mask
+                    var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
+                    batch_ptr[unsafe_offset=n] = MutPointer[
+                        io_uring_cqe, MutUntrackedOrigin
+                    ](unsafe_from_address=cqe_addr)[]
+                    head += 1
+                    n += 1
+
+                # Advance cq_head BEFORE invoking any user callback (re-entrancy safe).
                 self._atomic_u32(cq_ptr, self._cq_head_off)[].store[
                     ordering=Ordering.release
                 ](head)
-            return count
+
+                for i in range(n):
+                    var cqe = batch_ptr[unsafe_offset=i]
+                    _ = self.process_cqe(
+                        cqe.user_data, cqe.res, cqe.flags, worker
+                    )
+                total += n
+                if n < chunk_cap:
+                    break
+            return total
         else:
             return 0
 
-    def poll_and_wait(
-        mut self, timeout_ns: Optional[UInt64], mut worker: WorkerHandle
+    def _poll_and_wait_impl(
+        mut self,
+        timeout_ns: Optional[UInt64],
+        mut worker: WorkerHandle,
+        arm_doorbell: Bool,
     ) -> Int:
+        self.ensure_shard_initialized()
         var harvested = self.harvest_completions(256, worker)
         if harvested > 0:
             return harvested
@@ -2502,14 +3048,37 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             if self.ring_fd < 0:
                 return 0
 
+            var is_nonblocking = False
+            if case .some(tmo_ns) = timeout_ns:
+                if tmo_ns == UInt64(0):
+                    is_nonblocking = True
+
+            if arm_doorbell and not is_nonblocking:
+                self._ensure_doorbell_armed()
+
             # Flush any pending SQEs together with GETEVENTS wait in one syscall
             var to_submit = self._sq_unsubmitted
-            if to_submit > 0:
-                if case .some(sq_ptr) = self._sq_ring_ptr:
+            var sq_flags: UInt32 = 0
+            if case .some(sq_ref) = self._sq_ring_ptr:
+                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                    unsafe_from_address=Int(sq_ref)
+                )
+                if to_submit > 0:
                     self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
                         ordering=Ordering.release
                     ](self._local_sq_tail)
-                self._sq_unsubmitted = 0
+                    self._sq_unsubmitted = 0
+                sq_flags = self._atomic_u32(sq_ptr, self._sq_flags_off)[].load[
+                    ordering=Ordering.acquire
+                ]()
+
+            if (
+                is_nonblocking
+                and to_submit == 0
+                and (sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))
+                == 0
+            ):
+                return 0
 
             var enter_fd = (
                 self.registered_ring_idx if self.registered_ring_idx
@@ -2518,8 +3087,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var enter_flags: UInt32 = IORING_ENTER_GETEVENTS
             if self.registered_ring_idx >= 0:
                 enter_flags |= IORING_ENTER_REGISTERED_RING
+            if self.plan.use_sqpoll and (sq_flags & IORING_SQ_NEED_WAKEUP) != 0:
+                enter_flags |= IORING_ENTER_SQ_WAKEUP
 
-            if case .some(tmo_ns) = timeout_ns:
+            if is_nonblocking:
+                _ = io_uring_enter(enter_fd, to_submit, 0, enter_flags, None, 0)
+            elif case .some(tmo_ns) = timeout_ns:
                 var ts = timespec_t(
                     Int64(tmo_ns // 1_000_000_000),
                     Int64(tmo_ns % 1_000_000_000),
@@ -2546,6 +3119,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         else:
             return 0
 
+    def poll_and_wait(
+        mut self, timeout_ns: Optional[UInt64], mut worker: WorkerHandle
+    ) -> Int:
+        return self._poll_and_wait_impl(timeout_ns, worker, arm_doorbell=True)
+
     def _submit_cancel_any_and_drain(mut self) -> Int:
         """Submits `IORING_ASYNC_CANCEL_ANY` and drains remaining CQEs on shutdown.
         """
@@ -2565,11 +3143,17 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var drained = 0
             var rounds = 0
             while self._inflight_ops > 0 and rounds < 64:
-                var n = self.poll_and_wait(
-                    Optional(UInt64(1_000_000)), dummy_worker
+                var n = self._poll_and_wait_impl(
+                    Optional(UInt64(1_000_000)),
+                    dummy_worker,
+                    arm_doorbell=False,
                 )
                 drained += n
                 rounds += 1
+                if n == 0:
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.EXIST or err == IoError.BADF:
+                        break
             _ = now_val
             return drained
         else:

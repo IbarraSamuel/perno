@@ -27,7 +27,7 @@ from std.memory import (
 from std.sys import CompilationTarget
 
 from perno.core.error import IoError
-from perno.sys.arch import os_page_size
+from perno.sys.arch import DEFAULT_OS_PAGE_SIZE, os_page_size
 from perno.sys.posix import (
     MADV_DONTNEED,
     MADV_FREE,
@@ -434,7 +434,7 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
             return
         var page_sz = os_page_size()
         if page_sz <= 0:
-            page_sz = 16384 if CompilationTarget.is_apple_silicon() else 4096
+            page_sz = DEFAULT_OS_PAGE_SIZE
         var guard_sz = page_sz * FIBER_GUARD_PAGE_COUNT
         var req = usable_bytes if usable_bytes > 0 else FIBER_STACK_USABLE_BYTES
         var usable_sz = align_up(req, page_sz)

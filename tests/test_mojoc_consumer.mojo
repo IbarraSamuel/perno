@@ -260,9 +260,13 @@ def test_mojoc_zero_alloc_hot_paths() raises:
     """Verify `alloc_spy == 0` across Layer-0, `SlabAllocator`, and `FiberExecutor` via `.mojoc`.
     """
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
     if require_spy:
         assert_true(
@@ -299,8 +303,12 @@ def test_mojoc_zero_alloc_hot_paths() raises:
     assert_true(cancel_src.stop_requested())
 
     if spy_active:
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
 
         # Live probe: verify alloc_spy genuinely intercepts heap allocations.
         reset_fn()
@@ -491,9 +499,13 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
     """Verify Layer-0 `|`/`&`/`group` operator algebra + linear `BufLease` via `.mojoc` with `alloc_spy == 0`.
     """
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
     if require_spy:
         assert_true(spy_active, "alloc_spy required for Layer-0 algebra check")
@@ -570,7 +582,10 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
     assert_equal(w, 84)
 
     if spy_active:
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
 
     for _ in range(128):
         # Flat `&` + `|` + `let_value` + `with_stop_token`.
@@ -613,7 +628,11 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
         assert_equal(r_lin_grp, 45)
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),
@@ -794,9 +813,13 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
 
     # 2. Layer-0 resilience senders composed with `|` / `&` under `SimProactor` with `alloc_spy == 0`.
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
     if require_spy:
         assert_true(spy_active, "alloc_spy required for resilience L0 check")
@@ -817,7 +840,10 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
     assert_equal(w, 42)
 
     if spy_active:
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
 
     for _ in range(64):
         var r_fan = l0_sim.block_on(
@@ -847,7 +873,11 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
         assert_equal(r_hedge, 202)
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),

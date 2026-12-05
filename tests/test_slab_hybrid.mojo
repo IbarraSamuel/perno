@@ -370,11 +370,18 @@ def test_hot_alloc_free_zero_heap_allocs_via_alloc_spy() raises:
         stats_slab.free_class(2, p)
 
     var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
     if spy_active:
-        dl.get_function[NoneType]("perno_alloc_spy_reset")()
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
 
     comptime ITERS = 4096
     var acc: UInt64 = 0
@@ -422,7 +429,11 @@ def test_hot_alloc_free_zero_heap_allocs_via_alloc_spy() raises:
             ops += 1
 
     if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
         assert_equal(
             allocs,
             UInt64(0),
