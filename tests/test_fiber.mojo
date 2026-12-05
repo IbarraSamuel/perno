@@ -2600,7 +2600,10 @@ def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
             _ = io.spawn_blocking_stoppable(_blk_stop, ss.token())
         except err:
             saw_stopped = err == IoError.STOPPED
-        if not saw_stopped:
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](Pointer(to=ss).unsafe_bitcast[NoneType]())
+        if not saw_stopped or not ss.stop_requested():
             raise IoError.INVAL
 
         var d = io.async_compute(_cmp_pure)

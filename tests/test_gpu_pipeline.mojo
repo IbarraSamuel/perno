@@ -92,6 +92,15 @@ def _pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
     ](p)
 
 
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / `__deinit__`
+    before untracked-pointer or async uses complete."""
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
 # ===-----------------------------------------------------------------------===#
 # 1. `GpuOpEntry` / `GpuOpTable` `DevicePassable` & All Elementwise Ops
 # ===-----------------------------------------------------------------------===#
@@ -1371,6 +1380,8 @@ def test_wave3_dynamic_batcher_coalesce_budget_and_stop_eviction() raises:
 
             grp[].spawn(io, evicted_stop_src.token(), _canceled_client)
 
+        _pin_stack(evicted_stop_src)
+        assert_true(evicted_stop_src.stop_requested())
         assert_equal(canceled_seen, 1)
         assert_true(batcher.evicted_count() >= 1)
         # Every client got (idx + 1) * 10 + batch_size (batch_size in 1..3)

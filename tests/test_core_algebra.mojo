@@ -14,6 +14,7 @@ from std.memory import (
     dealloc,
     forget_deinit,
 )
+from std.sys import inlined_assembly
 from std.sys.info import size_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -1423,6 +1424,10 @@ def test_stop_token_propagation_across_flat_when_all_pipe_and_group() raises:
     op3.start(wh)
     _drain(wh)
     _ = op3
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=src2).unsafe_bitcast[NoneType]())
+    assert_true(src2.stop_requested())
     assert_equal(o3.stopped, 1)
     assert_true(env.wheel.is_empty())
 

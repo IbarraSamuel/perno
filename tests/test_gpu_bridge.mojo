@@ -118,6 +118,15 @@ def _pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
     ](p)
 
 
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / `__deinit__`
+    before untracked-pointer or async uses complete."""
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
 def _unlink_file(path: String):
     if exists(path):
         try:
@@ -1068,6 +1077,7 @@ def test_gpu_completion_bridge_concurrent_notify_external_vs_poll_pending() rais
 
             _ = t0.join()
             _ = t1.join()
+            _pin_stack(start_barrier)
 
             var wait_iters = 0
             while (

@@ -177,7 +177,7 @@ def _read_sysfs_int(path: String, default_val: Int) -> Int:
     """
     comptime if CompilationTarget.is_linux():
         var p = path
-        var fd = external_call["open", c_int](
+        var fd = external_call["open", c_int, num_fixed_args=2](
             p.as_c_string_span(), c_int(0), c_int(0)
         )
         if fd < 0:
@@ -185,7 +185,9 @@ def _read_sysfs_int(path: String, default_val: Int) -> Int:
         var buf = Array[UInt8, 32](fill=UInt8(0))
         var n = external_call["read", c_ssize_t](
             fd,
-            buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
             c_size_t(31),
         )
         _ = external_call["close", c_int](fd)

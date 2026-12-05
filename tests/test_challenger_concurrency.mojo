@@ -11,7 +11,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.sys import CompilationTarget, size_of
+from std.sys import CompilationTarget, inlined_assembly, size_of
 from std.memory import OwnedPointer
 from std.testing import (
     TestSuite,
@@ -779,6 +779,12 @@ def test_heartbeat_right_raise_and_pfor_boundaries() raises:
         sum.load[ordering=Ordering.acquire](), (19 * 20 // 2) - (2 * 3 // 2)
     )
     assert_equal(count.load[ordering=Ordering.acquire](), 17)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=hb).unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=ss).unsafe_bitcast[NoneType]())
 
 
 # ===-----------------------------------------------------------------------===#

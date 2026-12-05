@@ -83,6 +83,15 @@ from perno.sync.mpsc import (
 )
 
 
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / `__deinit__`
+    before untracked-pointer or async uses complete."""
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
 struct SpscMessage(Copyable, Movable):
     var seq: UInt64
     var tag: UInt64
@@ -1922,6 +1931,7 @@ def test_sync_prim_bounded_channel() raises:
     )
     r_eof.start(wh)
     assert_equal(st.last_err, IoError.EOF.code)
+    _pin_stack(got_s)
     _ = blocked_send
     _ = r_str1
     _ = r_str2
@@ -2158,6 +2168,16 @@ def test_sync_prim_core_shard_block_on_and_cross_thread_wake() raises:
     assert_true(got_stopped)
 
     _ = th.join()
+    _pin_stack(stop_src)
+    _pin_stack(args)
+    _pin_stack(step)
+    _pin_stack(sem)
+    _pin_stack(mtx)
+    _pin_stack(ntf)
+    _pin_stack(watch)
+    _pin_stack(ch)
+    _pin_stack(done)
+    assert_true(stop_src.stop_requested())
     assert_equal(done.load[ordering=Ordering.acquire](), UInt8(1))
 
     # 2. Composable `with_timeout` on blocked semaphore using SimProactor virtual clock!
@@ -2213,9 +2233,11 @@ def test_sync_prim_core_shard_block_on_and_cross_thread_wake() raises:
         "off-thread semaphore release mutated foreign fifo_queue!",
     )
     _ = op_nw
-    _ = sem_nw
-    _ = rel_args
-    _ = go_nw
+    _pin_stack(st)
+    _pin_stack(now_ns)
+    _pin_stack(sem_nw)
+    _pin_stack(rel_args)
+    _pin_stack(go_nw)
 
     # 4. Multi-fiber FiberIo.async_op backpressure + mutex + stoppable cancel!
     var exec = FiberExecutor(sim_shard)
