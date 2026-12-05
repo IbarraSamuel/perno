@@ -147,8 +147,7 @@ struct SimFaultConfig(Copyable, Movable):
 
 
 struct ProactorConfig(Copyable, Movable):
-    """Configuration for `Proactor` construction across Linux/macOS/Windows/Sim.
-    """
+    """Configuration for `Proactor` construction across Linux/macOS/Sim."""
 
     var sq_entries: UInt32
     var cq_entries: UInt32

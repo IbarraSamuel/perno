@@ -421,15 +421,24 @@ def test_calibrated_clock_accuracy_and_uint128() raises:
         var diff = clk_dt - ref_dt if clk_dt >= ref_dt else ref_dt - clk_dt
         assert_true(diff <= (ref_dt // 20) + 500_000)
 
-    var freq = read_cntfrq_hz()
+    var freq = clk.freq_hz if clk.freq_hz > 0 else read_cntfrq_hz()
     var base_freq = freq if freq > 0 else UInt64(24_000_000)
     var one_hour = UInt64(3600) * base_freq
     var ns_1h = clk.raw_to_ns(one_hour)
     assert_true(
         ns_1h > UInt64(3_000_000_000_000) and ns_1h < UInt64(4_200_000_000_000)
     )
+    var ns_100h = clk.raw_to_ns(one_hour * UInt64(100))
+    assert_true(ns_100h > ns_1h * UInt64(99) and ns_100h < ns_1h * UInt64(101))
     var ns_2_48 = clk.raw_to_ns(UInt64(1) << 48)
-    assert_true(ns_2_48 > ns_1h * UInt64(100))
+    var expected_2_48 = UInt64(
+        ((UInt128(1) << UInt128(48)) * UInt128(1_000_000_000))
+        // UInt128(base_freq)
+    )
+    assert_true(
+        ns_2_48 > (expected_2_48 // UInt64(10)) * UInt64(9)
+        and ns_2_48 < (expected_2_48 // UInt64(10)) * UInt64(11)
+    )
     assert_true(read_raw_counter() >= 0)
 
 

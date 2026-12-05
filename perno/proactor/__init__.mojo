@@ -14,9 +14,5 @@ from perno.proactor.traits import (
     RingProfile,
     SimFaultConfig,
 )
-from perno.proactor.windows_iocp import WindowsIocpProactor
 
-comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else (
-    WindowsIocpProactor if CompilationTarget._os()
-    == "windows" else IoUringProactor
-)
+comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else IoUringProactor

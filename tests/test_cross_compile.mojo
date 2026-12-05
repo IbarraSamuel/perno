@@ -43,13 +43,11 @@ def _verify_driver_cross_compile(triple: String) raises:
         "from perno.sys.linux_uring import verify_linux_uring_abi\n"
         "from perno.sys.linux_epoll import verify_linux_epoll_abi\n"
         "from perno.sys.macos_kqueue import verify_macos_kqueue_abi\n"
-        "from perno.sys.windows_iocp import verify_windows_iocp_abi\n"
         "\n"
         "def main():\n"
         "    verify_linux_uring_abi()\n"
         "    verify_linux_epoll_abi()\n"
         "    verify_macos_kqueue_abi()\n"
-        "    verify_windows_iocp_abi()\n"
         "    verify_thread_abi()\n"
         "    _ = CACHE_LINE_SIZE\n"
         "    _ = CROSS_CORE_LINE_SIZE\n"
@@ -191,41 +189,6 @@ def _verify_linux_proactor_and_fiber_driver(
         _cleanup_file(out_asm)
 
 
-def _verify_windows_iocp_proactor_driver() raises:
-    var triple = "x86_64-pc-windows-msvc"
-    var driver_path = "/tmp/perno_cross_win_iocp_driver.mojo"
-    var out_ll = "/tmp/perno_cross_win_iocp.ll"
-    var driver_src = String(
-        "from perno.proactor.windows_iocp import WindowsIocpProactor,"
-        " verify_windows_iocp_proactor_abi\n"
-        "\n"
-        "def main():\n"
-        "    verify_windows_iocp_proactor_abi()\n"
-        "    var p = WindowsIocpProactor()\n"
-        "    _ = p.shard_id\n"
-    )
-
-    try:
-        with open(driver_path, "w") as f:
-            f.write(driver_src)
-
-        _ = _run_checked(
-            String(
-                t"mojo build -I . --target-triple {triple} --emit=llvm"
-                t" {driver_path} -o {out_ll}"
-            )
-        )
-        assert_true(exists(out_ll), "missing LLVM IR for windows IOCP driver")
-        var ir = _read_text(out_ll)
-        assert_true(
-            triple in ir,
-            "expected x86_64-pc-windows-msvc triple in windows IOCP LLVM IR",
-        )
-    finally:
-        _cleanup_file(driver_path)
-        _cleanup_file(out_ll)
-
-
 def _verify_clang_assemble(
     cmd_prefix: String, asm_path: String, out_obj: String
 ) raises:
@@ -252,10 +215,6 @@ def test_cross_compile_sys_driver_aarch64_linux() raises:
     _verify_driver_cross_compile("aarch64-unknown-linux-gnu")
 
 
-def test_cross_compile_sys_driver_x86_64_windows() raises:
-    _verify_driver_cross_compile("x86_64-pc-windows-msvc")
-
-
 def test_cross_compile_individual_sys_modules() raises:
     var modules: List[String] = [
         "perno/sys/arch.mojo",
@@ -264,12 +223,10 @@ def test_cross_compile_individual_sys_modules() raises:
         "perno/sys/linux_uring.mojo",
         "perno/sys/linux_epoll.mojo",
         "perno/sys/macos_kqueue.mojo",
-        "perno/sys/windows_iocp.mojo",
     ]
     var triples: List[String] = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "x86_64-pc-windows-msvc",
     ]
     for mod in modules:
         for triple in triples:
@@ -300,13 +257,6 @@ def test_cross_compile_proactor_and_fiber_aarch64_linux() raises:
         _verify_module_cross_compile(mod, triple, "llvm")
         _verify_module_cross_compile(mod, triple, "asm")
     _verify_linux_proactor_and_fiber_driver(triple, "x19")
-
-
-def test_cross_compile_windows_iocp_proactor() raises:
-    _verify_module_cross_compile(
-        "perno/proactor/windows_iocp.mojo", "x86_64-pc-windows-msvc", "llvm"
-    )
-    _verify_windows_iocp_proactor_driver()
 
 
 def _verify_default_proactor_prelude(triple: String) raises:
@@ -405,12 +355,11 @@ def _verify_default_proactor_prelude(triple: String) raises:
 def test_cross_compile_default_proactor_prelude() raises:
     _verify_default_proactor_prelude("x86_64-unknown-linux-gnu")
     _verify_default_proactor_prelude("aarch64-unknown-linux-gnu")
-    _verify_default_proactor_prelude("x86_64-pc-windows-msvc")
 
 
 def test_clang_assemble_fiber_s_routines() raises:
     _verify_clang_assemble(
-        "clang",
+        "clang --target=arm64-apple-darwin",
         "perno/fiber/asm/switch_aarch64_darwin.s",
         "/tmp/perno_cc_switch_aarch64_darwin.o",
     )

@@ -2,7 +2,7 @@
 
 Demonstrates:
 - ONE unmodified `def run_protocol[I: Io](mut io: I, ...)` generic over `Io`
-- Live execution on `DefaultProactor` (native `kqueue` / `io_uring` / IOCP)
+- Live execution on `DefaultProactor` (native `kqueue` / `io_uring`)
 - Fault-injected execution on `SimProactor` (`ProactorConfig(seed=..., sim_faults=...)`)
   running 20 seeds x 5 simulated seconds = 100 simulated seconds in milliseconds
   under 60% short-I/O and 30% completion reordering with zero virtual leaks

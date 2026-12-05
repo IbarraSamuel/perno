@@ -61,7 +61,6 @@ from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
-from perno.proactor.windows_iocp import WindowsIocpProactor
 from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot
 from perno.sync.channels import (
     CoreSpscChannel,
@@ -384,14 +383,6 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 self._proactor.unsafe_ptr().unsafe_bitcast[
                     EpollProactor
                 ]().unsafe_write(init_with=_mk_ep)
-            case == WindowsIocpProactor:
-
-                def _mk_win() {imm cfg_ptr} -> WindowsIocpProactor:
-                    return WindowsIocpProactor(config=cfg_ptr[].copy())
-
-                self._proactor.unsafe_ptr().unsafe_bitcast[
-                    WindowsIocpProactor
-                ]().unsafe_write(init_with=_mk_win)
             case _:
                 comptime if conforms_to(Self.P, Defaultable):
 

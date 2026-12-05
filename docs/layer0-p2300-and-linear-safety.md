@@ -34,7 +34,7 @@ flowchart LR
 | `PinnedSlot[T: AnyType]` | `not Movable`, `Deinitable where IsTriviallyDeinitable[T]`, `unsafe_write(init_with=...)`, `unsafe_deinit()` / `unsafe_forget()` | Inline `!pop.array<1, T>` storage enabling in-place construction of `not Movable` child `OperationState`s while preventing silent leaks of non-trivial `T` at compile time. |
 | `BufferRecycler` / `AsyncCancelSink` / `ProactorDrainer` | `recycle_buf(...)`, `submit_cancel(...)`, `harvest_completions(...)`, `poll_and_wait(...)` | Leaf traits in Level 2 (`perno.core`) refined by Level 4 `Proactor` and Level 7 `Io`, keeping the import DAG strictly acyclic. |
 | `Send` / `Sync` + Whitelisted `Send*` | `SendInt`, `SendScalar[dt]`, `SendString`, `SendBytes` | Explicit cross-shard transfer markers (`SendInt` is `2 vs 2` insns vs `Int`, with no blanket `TrivialRegisterPassable` pointer-smuggling loophole). |
-| `Duration` / `IoError` | `Duration` (8 B `TrivialRegisterPassable`, `ns`/`us`/`ms`/`secs`/`zero`); `IoError` (4 B `TrivialRegisterPassable`, normalized negative errnos + synthetic codes `<= -1000`) | Zero-cost time (`4 vs 4` insns vs `UInt64`) and error representation across macOS, Linux, and Windows. |
+| `Duration` / `IoError` | `Duration` (8 B `TrivialRegisterPassable`, `ns`/`us`/`ms`/`secs`/`zero`); `IoError` (4 B `TrivialRegisterPassable`, normalized negative errnos + synthetic codes `<= -1000`) | Zero-cost time (`4 vs 4` insns vs `UInt64`) and error representation across macOS and Linux. |
 
 ---
 
@@ -53,7 +53,7 @@ Every asynchronous I/O request, timer callback, cross-shard wake, and fiber resu
 | `24` | `1` | `op_kind` | `UInt8` | `OpKind` discriminant (`NOP`, `ACCEPT`, `RECV`, `RECV_BUFFERED`, `SEND`, `SEND_ZC`, `CONNECT`, `READ_AT`, `WRITE_AT`, `FSYNC`, `TIMEOUT`, `CANCEL`, `TASK`, `CLOSE`, `RECV_FROM`, `SEND_TO`, `POLL`). |
 | `25` | `1` | `state` | `UInt8` | `OpStateCode` discriminant (`INIT=0`, `SUBMITTED=1`, `CANCEL_PENDING=2`, `DONE=3`, `WAIT_NOTIF=4`, `DRAINING=5`). |
 | `26` | `2` | `_pad` | `UInt16` | Explicit alignment padding. |
-| `28` | `4` | `user_tag` | `UInt32` | Caller / backend metadata tag (e.g., `IOCP` slot index or custom tag). |
+| `28` | `4` | `user_tag` | `UInt32` | Caller / backend metadata tag (e.g., proactor slot index or custom tag). |
 
 Because `IntrusiveOpHeader` sits at offset 0 of every concrete `OperationState` (such as `SleepOp`, `RecvOp`, or `GpuPipelineOp`), completion callbacks recover the concrete state in one zero-cost bitcast (`op.unsafe_bitcast[Self]()`) with no vtable and no secondary heap allocation.
 
@@ -284,7 +284,7 @@ def main() raises:
 
 ## 4. Linear `not Deinitable` Safety (`perno/core/linear.mojo`)
 
-In asynchronous I/O runtimes (`io_uring`, `kqueue`, `IOCP`), the two nastiest memory-safety bugs are:
+In asynchronous I/O runtimes (`io_uring`, `kqueue`), the two nastiest memory-safety bugs are:
 1. **Stack/buffer use-after-free while the kernel holds a DMA pointer** (e.g., an error raises out of a function while an async read or zero-copy `SEND_ZC` is still in flight).
 2. **Leaked or use-after-release kernel buffer-ring leases** (e.g., forgetting to recycle a `BufLease` or reading a `Span` after recycling its buffer back to the ring).
 

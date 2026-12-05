@@ -7,7 +7,6 @@ perno_gpu/.pixi/
 *.a
 *.so
 *.dylib
-*.dll
 *.ll
 *.bc
 *.mojoc

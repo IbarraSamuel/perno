@@ -1,14 +1,14 @@
-"""Platform-normalized negative `IoError` codes for macOS, Linux, and Windows."""
+"""Platform-normalized negative `IoError` codes for macOS and Linux."""
 
 from std.sys import CompilationTarget
 
 
 @fieldwise_init
 struct IoError(Equatable, TrivialRegisterPassable, Writable):
-    """Compact negative error code normalizing POSIX/Darwin/Linux/Win32 errors.
+    """Compact negative error code normalizing POSIX/Darwin/Linux errors.
 
     Non-negative codes represent success (`OK = 0`), negative codes between
-    `-999` and `-1` represent platform-matched `-errno` / Win32 codes, and
+    `-999` and `-1` represent platform-matched `-errno` codes, and
     codes `<= -1000` represent Perno synthetic status/policy errors.
     """
 
@@ -28,12 +28,7 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
     comptime MFILE = Self(-24)
     comptime PIPE = Self(-32)
 
-    comptime AGAIN = Self(
-        Int32(
-            -10035 if CompilationTarget._os()
-            == "windows" else (-35 if CompilationTarget.is_macos() else -11)
-        )
-    )
+    comptime AGAIN = Self(Int32(-35 if CompilationTarget.is_macos() else -11))
     comptime WOULDBLOCK = Self.AGAIN
     comptime NOSYS = Self(Int32(-78 if CompilationTarget.is_macos() else -38))
     comptime OPNOTSUPP = Self(
@@ -63,10 +58,7 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
         Int32(-57 if CompilationTarget.is_macos() else -107)
     )
     comptime TIMED_OUT = Self(
-        Int32(
-            -258 if CompilationTarget._os()
-            == "windows" else (-60 if CompilationTarget.is_macos() else -110)
-        )
+        Int32(-60 if CompilationTarget.is_macos() else -110)
     )
     comptime CONNREFUSED = Self(
         Int32(-61 if CompilationTarget.is_macos() else -111)
@@ -78,12 +70,8 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
         Int32(-36 if CompilationTarget.is_macos() else -115)
     )
     comptime CANCELED = Self(
-        Int32(
-            -995 if CompilationTarget._os()
-            == "windows" else (-89 if CompilationTarget.is_macos() else -125)
-        )
+        Int32(-89 if CompilationTarget.is_macos() else -125)
     )
-    comptime WIN_IO_PENDING = Self(-997)
 
     # Perno synthetic negative error codes (<= -1000)
     comptime CONCURRENCY_UNAVAILABLE = Self(-1000)
@@ -104,52 +92,12 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
         return Self(errno)
 
     @inline(.always)
-    @staticmethod
-    def from_win32_error(err: UInt32) -> Self:
-        """Normalizes a Win32 / Winsock `GetLastError()` code into `IoError`."""
-        match err:
-            case 0:
-                return Self.OK
-            case 997:  # ERROR_IO_PENDING / WSA_IO_PENDING
-                return Self.WIN_IO_PENDING
-            case 995:  # ERROR_OPERATION_ABORTED
-                return Self.CANCELED
-            case 258:  # WAIT_TIMEOUT
-                return Self.TIMED_OUT
-            case 10035:  # WSAEWOULDBLOCK
-                return Self.AGAIN
-            case 10036:  # WSAEINPROGRESS
-                return Self.INPROGRESS
-            case 10054:  # WSAECONNRESET
-                return Self.CONNRESET
-            case 10055:  # WSAENOBUFS
-                return Self.NO_BUFS
-            case 10060:  # WSAETIMEDOUT
-                return Self.TIMED_OUT
-            case 10061:  # WSAECONNREFUSED
-                return Self.CONNREFUSED
-            case 5:  # ERROR_ACCESS_DENIED
-                return Self.ACCES
-            case 6:  # ERROR_INVALID_HANDLE
-                return Self.BADF
-            case 87:  # ERROR_INVALID_PARAMETER
-                return Self.INVAL
-            case _:
-                return Self(-Int32(err))
-
-    @inline(.always)
-    @staticmethod
-    def from_win32(err: UInt32) -> Self:
-        """Alias for `from_win32_error`."""
-        return Self.from_win32_error(err)
-
-    @inline(.always)
     def is_ok(self) -> Bool:
         return self.code >= 0
 
     @inline(.always)
     def is_would_block(self) -> Bool:
-        return self == Self.AGAIN or self == Self.WIN_IO_PENDING
+        return self == Self.AGAIN
 
     @inline(.always)
     def is_canceled(self) -> Bool:
@@ -223,8 +171,6 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("IoError(EINPROGRESS)")
             case == Self.CANCELED.code:
                 writer.write("IoError(ECANCELED)")
-            case == Self.WIN_IO_PENDING.code:
-                writer.write("IoError(ERROR_IO_PENDING)")
             case == Self.CONCURRENCY_UNAVAILABLE.code:
                 writer.write("IoError(CONCURRENCY_UNAVAILABLE)")
             case == Self.EPOLL_FALLBACK_REQUIRED.code:

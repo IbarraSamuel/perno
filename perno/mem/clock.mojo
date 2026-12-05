@@ -12,10 +12,6 @@ from perno.sys.posix import (
     mach_timebase_info_t,
     timespec_t,
 )
-from perno.sys.windows_iocp import (
-    QueryPerformanceCounter,
-    QueryPerformanceFrequency,
-)
 
 
 comptime DEFAULT_CLOCK_SHIFT: UInt8 = 32
@@ -125,26 +121,14 @@ struct CalibratedClock(TrivialRegisterPassable):
                     self._use_os_fallback = True
             else:
                 self._use_os_fallback = True
-        elif CompilationTarget._os() == "windows":
-            var qpf: Int64 = 0
-            if QueryPerformanceFrequency(Pointer(to=qpf)) != 0 and qpf > 0:
-                self.freq_hz = UInt64(qpf)
-                self.mult = _compute_mult_from_hz(self.freq_hz, Self.shift)
-            else:
-                self._use_os_fallback = True
         else:
             self._use_os_fallback = True
 
     @inline(.always)
     @staticmethod
     def now_raw() -> UInt64:
-        """Reads the raw hardware counter (or QPC on Windows)."""
-        comptime if CompilationTarget._os() == "windows":
-            var qpc: Int64 = 0
-            _ = QueryPerformanceCounter(Pointer(to=qpc))
-            return UInt64(qpc)
-        else:
-            return read_raw_counter()
+        """Reads the raw hardware counter."""
+        return read_raw_counter()
 
     @inline(.always)
     def raw_to_ns(self, raw: UInt64) -> UInt64:

@@ -8,5 +8,4 @@ Submodules:
 - `linux_uring`: Linux 5.15-6.15+ io_uring UAPI structs and syscall wrappers.
 - `linux_epoll`: Linux x86_64/arm64 epoll ABI and eventfd wrappers.
 - `macos_kqueue`: Darwin kevent64_s, timespec_c, and kqueue/kevent64 wrappers.
-- `windows_iocp`: Windows OVERLAPPED, OVERLAPPED_ENTRY, WSABUF, and Win32 IOCP bindings.
 """

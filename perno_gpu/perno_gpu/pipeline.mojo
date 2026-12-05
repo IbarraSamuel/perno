@@ -1785,7 +1785,7 @@ struct GpuPipelineExecutor[
             sh_w[].push_job(job^)
             return (Int32(0), sig, flag^)
 
-        # HOST_DMA_INLINE (or Windows single-thread fallback): 1-pass SIMD + non-blocking flag poll
+        # HOST_DMA_INLINE (single-thread fallback): 1-pass SIMD + non-blocking flag poll
         _ = bridge.register_poll[MaxGpuEventPoller](
             MaxGpuEventPoller(flag, target_value=sig), op
         )

@@ -1,13 +1,16 @@
 [workspace]
 name = "perno"
 version = "0.1.0"
-channels = ["conda-forge"]
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = ">=1.3.0.dev0"
 
 [tasks]
 format = "mojo format perno perno_gpu tests bench examples"
-build-alloc-spy = "clang -O2 -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.dylib 2>/dev/null || clang -O2 -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.so"
-build-fiber-asm = "clang -c perno/fiber/asm/switch_aarch64_darwin.s -o /tmp/perno_fiber_switch.o"
+build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.dylib; else clang -O2 -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_alloc_spy.so -ldl; fi'"
+build-fiber-asm = "sh -c 'set -e; os=$(uname -s); arch=$(uname -m); if [ \"$os\" = \"Darwin\" ]; then src=perno/fiber/asm/switch_aarch64_darwin.s; elif [ \"$arch\" = \"aarch64\" ] || [ \"$arch\" = \"arm64\" ]; then src=perno/fiber/asm/switch_aarch64_linux.s; else src=perno/fiber/asm/switch_x86_64_sysv.s; fi; clang -c \"$src\" -o /tmp/perno_fiber_switch.o'"
 build-package = "sh -c 'mkdir -p package && mojo precompile --Werror perno -o package/perno.mojoc'"
 build-gpu-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc'", depends-on = ["build-package"] }
 test-mojoc-core = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(ls -1 \"$TMP_DIR/package\")\" = \"perno.mojoc\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package", "build-alloc-spy"] }
@@ -17,7 +20,7 @@ test-abi = "mojo run -I . tests/test_abi.mojo"
 test-mem = "mojo run -I . tests/test_mem_clock_wheel.mojo"
 test-slab-hybrid = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_slab_hybrid.mojo -o /tmp/perno_test_slab_hybrid && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_slab_hybrid; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_slab_hybrid; fi'", depends-on = ["build-alloc-spy"] }
 test-sync = "mojo run -I . tests/test_sync.mojo"
-test-core = { cmd = "mojo build -O2 -I . tests/test_core_p2300.mojo -o /tmp/perno_test_core && DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_core", depends-on = ["build-alloc-spy"] }
+test-core = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_core_p2300.mojo -o /tmp/perno_test_core && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_core; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_core; fi'", depends-on = ["build-alloc-spy"] }
 test-core-algebra = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_core_algebra.mojo -o /tmp/perno_test_core_algebra && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_core_algebra; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_core_algebra; fi'", depends-on = ["build-alloc-spy"] }
 test-kqueue = "mojo run -I . tests/test_proactor_kqueue.mojo"
 test-linux-policy = "mojo run -I . tests/test_proactor_linux_policy.mojo"
@@ -35,10 +38,13 @@ test-challenger = "mojo run -I . -I perno_gpu tests/test_challenger_concurrency.
 test-regressions = "mojo run -I . tests/test_gate2_regressions.mojo"
 test-quickstart = "mojo run -I . tests/test_readme_quickstart.mojo"
 test-examples = "sh -c 'for f in examples/tcp_echo.mojo examples/rpc_timeout_cancel.mojo examples/udp_and_fs.mojo examples/parallel_quicksort.mojo examples/dst_protocol_test.mojo examples/http_server.mojo examples/async_fanout_race.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
+test-examples-compute = "sh -c 'for f in examples/parallel_quicksort.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
 test = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-resilience", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-challenger", "test-regressions", "test-quickstart", "test-examples"] }
 test-dst = "mojo run -I . tests/test_dst_sim.mojo"
 test-compile-fail = "mojo run -I . tests/compile_fail/runner.mojo"
 test-cross = "mojo run -I . tests/test_cross_compile.mojo"
-bench-l0 = { cmd = "mojo build -O3 -I . bench/bench_l0_pipelined.mojo -o /tmp/perno_bench_l0 && DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_l0", depends-on = ["build-alloc-spy"] }
-bench-micro = { cmd = "mojo build -O3 -I . bench/bench_micro.mojo -o /tmp/perno_bench_micro && DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_micro", depends-on = ["build-alloc-spy"] }
-bench-macro = { cmd = "mojo build -O3 -I . bench/bench_macro.mojo -o /tmp/perno_bench_macro && DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_macro", depends-on = ["build-alloc-spy"] }
+test-linux-core = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-sched", "test-fiber", "test-io", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-regressions", "test-examples-compute", "test-dst", "test-compile-fail", "test-cross", "test-mojoc-gpu"] }
+test-all = { depends-on = ["test", "test-dst", "test-compile-fail", "test-cross", "test-mojoc"] }
+bench-l0 = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_l0_pipelined.mojo -o /tmp/perno_bench_l0 && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_l0; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_l0; fi'", depends-on = ["build-alloc-spy"] }
+bench-micro = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_micro.mojo -o /tmp/perno_bench_micro && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_micro; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_micro; fi'", depends-on = ["build-alloc-spy"] }
+bench-macro = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_macro.mojo -o /tmp/perno_bench_macro && if [ \"$(uname -s)\" = \"Darwin\" ]; then DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_macro; else LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_macro; fi'", depends-on = ["build-alloc-spy"] }

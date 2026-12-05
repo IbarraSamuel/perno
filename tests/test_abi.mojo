@@ -1,3 +1,4 @@
+from std.ffi import c_size_t
 from std.testing import assert_equal, assert_true, TestSuite
 from std.sys.info import CompilationTarget, size_of, align_of
 from std.time import sleep
@@ -19,6 +20,7 @@ from perno.sys.posix import (
     sigaction_t,
     clock_gettime_nsec_np,
     CLOCK_UPTIME_RAW,
+    sysctlbyname,
 )
 from perno.sys.socket import (
     sockaddr_in,
@@ -41,7 +43,6 @@ from perno.sys.thread import (
 from perno.sys.linux_uring import verify_linux_uring_abi
 from perno.sys.linux_epoll import verify_linux_epoll_abi
 from perno.sys.macos_kqueue import verify_macos_kqueue_abi
-from perno.sys.windows_iocp import verify_windows_iocp_abi
 from perno.core.duration import Duration, verify_duration_abi
 from perno.core.traits import SendBytes, SendInt, SendScalar, SendString
 from perno.mem.clock import CalibratedClock
@@ -112,7 +113,23 @@ def test_topology_and_qos_steering() raises:
     assert_true(p_cores >= 1, "expected at least 1 P-core")
 
     comptime if CompilationTarget.is_apple_silicon():
-        assert_true(e_cores >= 1, "expected at least 1 E-core on Apple Silicon")
+        var nperflevels: Int32 = 0
+        var sz = c_size_t(size_of[Int32]())
+        var rc = sysctlbyname(
+            "hw.nperflevels",
+            Pointer(to=nperflevels).unsafe_bitcast[NoneType](),
+            Pointer(to=sz),
+        )
+        if rc == 0 and nperflevels >= 2:
+            assert_true(
+                e_cores >= 1,
+                "expected at least 1 E-core when hw.nperflevels >= 2",
+            )
+        else:
+            assert_true(
+                e_cores >= 0,
+                "expected non-negative E-core count on virtualized macOS",
+            )
 
     var qos_rc = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
     assert_equal(qos_rc, 0)
@@ -165,11 +182,13 @@ def test_calibrated_clock_uint128_edge_values() raises:
     assert_true(raw_before > 0 or freq > 0)
 
     # Test large raw counter values that would overflow 64-bit intermediate
-    # `raw * mult` (e.g. 1 hour, 24 hours, and 2^48 ticks) to ensure UInt128
-    # arithmetic is lossless and never wraps at ~1 hour uptime.
-    var one_hour_ticks = UInt64(3600) * (
-        freq if freq > 0 else UInt64(24_000_000)
+    # `raw * mult` (e.g. 1 hour, 24 hours, 10 days, and 2^40 / 2^44 ticks) to
+    # ensure UInt128 arithmetic is lossless across both 24 MHz ARM counters and
+    # multi-GHz x86_64 TSCs.
+    var tick_hz = clk.freq_hz if clk.freq_hz > 0 else (
+        freq if freq > 0 else UInt64(1_000_000_000)
     )
+    var one_hour_ticks = UInt64(3600) * tick_hz
     var ns_1h = clk.raw_to_ns(one_hour_ticks)
     # 1 hour = 3.6e12 ns; verify no wraparound (must be within [3.0e12, 4.2e12])
     assert_true(
@@ -184,12 +203,34 @@ def test_calibrated_clock_uint128_edge_values() raises:
         String(t"24h UInt128 conversion wrapped: {ns_24h}"),
     )
 
+    var ten_day_ticks = one_day_ticks * UInt64(10)
+    var ns_10d = clk.raw_to_ns(ten_day_ticks)
+    assert_true(
+        ns_10d > ns_24h * UInt64(9),
+        String(t"10d UInt128 conversion wrapped: {ns_10d}"),
+    )
+
     var edge_2_40 = UInt64(1) << 40
     var ns_2_40 = clk.raw_to_ns(edge_2_40)
-    assert_true(ns_2_40 > ns_1h * UInt64(10), "2^40 tick edge value wrapped")
+    var expected_2_40 = UInt64(
+        (UInt128(edge_2_40) * UInt128(1_000_000_000)) // UInt128(tick_hz)
+    )
+    assert_true(
+        ns_2_40 > (expected_2_40 * UInt64(9)) // UInt64(10)
+        and ns_2_40 < (expected_2_40 * UInt64(11)) // UInt64(10),
+        String(
+            t"2^40 tick edge value wrapped or inaccurate:"
+            t" got={ns_2_40} expected~={expected_2_40}"
+        ),
+    )
     var edge_2_44 = UInt64(1) << 44
     var ns_2_44 = clk.raw_to_ns(edge_2_44)
-    assert_true(ns_2_44 > ns_24h, "2^44 tick edge value wrapped")
+    assert_true(
+        ns_2_44 >= ns_2_40 * UInt64(15) and ns_2_44 <= ns_2_40 * UInt64(17),
+        String(
+            t"2^44 tick edge value wrapped: ns_2_44={ns_2_44} ns_2_40={ns_2_40}"
+        ),
+    )
     assert_equal(clk.elapsed_ns(UInt64(100), UInt64(100)), UInt64(0))
     assert_equal(
         clk.elapsed_ns(UInt64(100), UInt64(100) + one_hour_ticks), ns_1h

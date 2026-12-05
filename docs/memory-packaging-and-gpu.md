@@ -1,6 +1,6 @@
 # Memory Allocators, Cross-Platform Proactors, `.mojoc` Packaging & `perno_gpu`
 
-This guide covers Perno's systems foundation — from the **Hybrid `SlabAllocator[STATS]`**, **`HugeArena`**, **4-level `TimingWheel`**, and **`CalibratedClock`** in Level 3 (`perno.mem`), through the cross-platform **`Proactor`** backends (`KqueueProactor`, `IoUringProactor`, opt-in `EpollProactor`, `WindowsIocpProactor`) and **Apple Silicon P/E-core topology** (`LD-3`, `LD-4`), to **Apache-2.0 `.mojoc` packaging** (`conda.recipe/recipe.yaml`, `pixi run test-mojoc`) and the standalone **`perno_gpu`** package (`LD-6`).
+This guide covers Perno's systems foundation — from the **Hybrid `SlabAllocator[STATS]`**, **`HugeArena`**, **4-level `TimingWheel`**, and **`CalibratedClock`** in Level 3 (`perno.mem`), through the cross-platform **`Proactor`** backends (`KqueueProactor`, `IoUringProactor`, opt-in `EpollProactor`) and **Apple Silicon P/E-core topology** (`LD-3`, `LD-4`), to **Apache-2.0 `.mojoc` packaging** (`conda.recipe/recipe.yaml`, `pixi run test-mojoc`) and the standalone **`perno_gpu`** package (`LD-6`).
 
 ---
 
@@ -150,7 +150,7 @@ Key engineering details:
 UInt64((UInt128(raw) * UInt128(self.mult)) >> UInt128(DEFAULT_CLOCK_SHIFT))
 ```
 
-- **Platform calibration**: Apple Silicon calibrates from `mach_timebase_info` (`125/3`) and `cntfrq_el0` (`24 MHz`), verified against `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`; Linux ARM64 reads `cntfrq_el0`; Linux x86_64 calibrates 64-bit reconstructed `rdtsc` (`EDX:EAX`) over 2 ms against `CLOCK_MONOTONIC`; Windows uses `QueryPerformanceFrequency` / `QueryPerformanceCounter`.
+- **Platform calibration**: Apple Silicon calibrates from `mach_timebase_info` (`125/3`) and `cntfrq_el0` (`24 MHz`), verified against `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`; Linux ARM64 reads `cntfrq_el0`; Linux x86_64 calibrates 64-bit reconstructed `rdtsc` (`EDX:EAX`) over 2 ms against `CLOCK_MONOTONIC`.
 - **Performance & safety**: Compiles to a single widening multiply + fixed-immediate `extr ..., #32` on ARM64 (**`1.34 ns`** non-inlined, `0.59 ns` raw inlined OOO), cannot overflow `UInt64` across decades of uptime, and saturates `ns_to_raw()` to `UInt64.max` before narrowing.
 
 ---
@@ -160,9 +160,7 @@ UInt64((UInt128(raw) * UInt128(self.mult)) >> UInt128(DEFAULT_CLOCK_SHIFT))
 `perno.proactor` defines the zero-vtable `Proactor(AsyncCancelSink, BufferRecycler)` trait and a compile-time `DefaultProactor` alias defaulted on `Runtime`, `CoreShard`, `FiberExecutor`, `FiberIo`, and `ProactorIo`:
 
 ```mojo
-comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else (
-    WindowsIocpProactor if CompilationTarget._os() == "windows" else IoUringProactor
-)
+comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else IoUringProactor
 ```
 
 | Backend | Platform | Completion Model | Doorbell | Key Highlights |
@@ -170,7 +168,6 @@ comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else (
 | **`KqueueProactor`** | macOS (`DefaultProactor`) | `kevent64` + `ReadinessAdapter` | `EVFILT_USER` (`NOTE_TRIGGER`) | 48 B `kevent64_s`, single-syscall `changelist[256]` + `eventlist[256]`, `EV_ADD \| EV_CLEAR`, inline non-blocking send/recv (`0` write arms), `ev.data` `read_avail_hint`, 128 B gen-tagged `FdSlot` (`168 B/conn`), stale-changelist purge on close, lazy 4–8T `BlockingFilePool`. |
 | **`IoUringProactor`** | Linux 5.15–6.15+ (`DefaultProactor`) | Native SQ/CQ ring (`io_uring`) | `eventfd` / `IORING_OP_MSG_RING` | 4-tier `UringTier` ladder (`TIER3_5_15` → `TIER0_6_12`), `UringRingProfile` (`DEFAULT`, `SqPoll`, `Extended`), O(1) `_fd_to_fixed_slot` (`0.335–0.598 ns`), 16 B AoS `UringBufRingState` (`1.297 ns`, `0` `idiv`), batched `IOU_PBUF_RING_INC` slice offsets + OOB clamp, `SEND_ZC` `WAIT_NOTIF`/`F_NOTIF`. |
 | **`EpollProactor`** | Linux *(explicit opt-in)* | `epoll_wait` + `ReadinessAdapter` | `eventfd` | Strictly gated by **LD-3** (`allow_epoll_fallback=True` or `PERNO_ALLOW_EPOLL_FALLBACK=1`); shares 128 B `FdSlot`, `EPOLLET`, lazy `EPOLLOUT`, `EPOLLRDHUP` `peer_eof`, `BufLease` pool, and `BlockingFilePool`. |
-| **`WindowsIocpProactor`** | Windows (`DefaultProactor`) | Native IOCP (`OVERLAPPED` @ offset 0) | `PostQueuedCompletionStatus` (`IOCP_DOORBELL_KEY`) | `IocpOverlappedOp` offset-0 `OVERLAPPED`, batched `GetQueuedCompletionStatusEx` (`64` entries), `CancelIoEx` with `DONE`/`INIT` & `target_op` guards, `BufLease` pool. |
 | **`SimProactor`** | All platforms (DST) | Deterministic virtual clock + `Xoshiro256**` | Virtual wakeup | Virtual TCP/FS tables, configurable `SimFaultConfig`, `verify_zero_leaks()`, `0` insns on `DefaultProactor` (`comptime if Self.P == SimProactor`). |
 
 ### Linux 4-Tier Probe Ladder & Loud `LD-3` `epoll` Fallback Policy
@@ -189,7 +186,7 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` detects heterogeneous core t
 - **Default P-core shards**: `detect_p_core_count()` queries `hw.perflevel0.physicalcpu` on macOS (e.g., `4` P-cores on Apple M1; `hw.cachelinesize = 128 B`, `os_page_size() = 16384 B`) and steers reactor threads to **`QOS_CLASS_USER_INITIATED` (`0x19`)** — or **`QOS_CLASS_USER_INTERACTIVE` (`0x21`)** when `RuntimeConfig(minimal_spin=True)` is set for parked `kqueue` shards. On Linux, shards pin to cores via `set_current_thread_affinity(cpu_id)` (`sched_setaffinity`, 128-byte `cpu_set_t`).
 - **Opt-in E-core offload pool**: `detect_e_core_count()` queries `hw.perflevel1.physicalcpu`. Setting `RuntimeConfig(enable_ecore_offload=True)` (or `num_e_workers > 0`) spawns dedicated background offload workers at **`QOS_CLASS_UTILITY` (`0x11`)** (with **`QOS_CLASS_BACKGROUND` (`0x09`)** also available via `set_current_thread_qos`).
 
-> **Platform Execution Boundary:** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()` / `_os() == "windows"`. On macOS Apple Silicon, all `KqueueProactor`, `SimProactor`, `SlabAllocator`, `TimingWheel`, `CalibratedClock`, and `perno_gpu` host-DMA paths execute natively, while `IoUringProactor`, `EpollProactor`, and `WindowsIocpProactor` are verified via ABI `comptime assert`s, policy unit tests, and cross-target LLVM IR / assembly generation (`pixi run test-cross` across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`). Live Linux `io_uring`/`epoll`, Windows `IOCP`, and MAX GPU device execution require native target OS / GPU hardware.
+> **Platform Execution Boundary:** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()`. On macOS Apple Silicon, all `KqueueProactor`, `SimProactor`, `SlabAllocator`, `TimingWheel`, `CalibratedClock`, and `perno_gpu` host-DMA paths execute natively, while `IoUringProactor` and `EpollProactor` are verified via ABI `comptime assert`s, policy unit tests, and cross-target LLVM IR / assembly generation (`pixi run test-cross` across `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`). Live Linux `io_uring`/`epoll` and MAX GPU device execution require native target OS / GPU hardware.
 
 ---
 

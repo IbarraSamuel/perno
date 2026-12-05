@@ -131,7 +131,6 @@ from perno.proactor import (
     RingProfile,
     SimFaultConfig,
     SimProactor,
-    WindowsIocpProactor,
 )
 from perno.sched import (
     ComputeCtx,

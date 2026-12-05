@@ -332,7 +332,7 @@ Perno brings TigerBeetle-style Deterministic Simulation Testing directly to Mojo
 ```mermaid
 flowchart LR
   PROTO["Generic Protocol: def run_protocol[I: Io](mut io: I, ...)"]
-  PROTO -->|"Monomorphize with FiberIo[DefaultProactor]"| LIVE["CoreShard() -> Kqueue / io_uring / IOCP (0 extra insns!)"]
+  PROTO -->|"Monomorphize with FiberIo[DefaultProactor]"| LIVE["CoreShard() -> Kqueue / io_uring (0 extra insns!)"]
   PROTO -->|"Monomorphize with FiberIo[SimProactor]"| SIM["CoreShard[SimProactor](ProactorConfig(seed, sim_faults))"]
   SIM --> VNET["Virtual TCP + Virtual FS + Xoshiro256** Faults"]
   SIM --> VCLK["Virtual Clock Jump in poll_and_wait() (0 wall sleeps)"]
@@ -493,7 +493,7 @@ def run_resilient_protocol[I: Io](mut io: I) raises -> Tuple[Int, Int, Int]:
 
 
 def main() raises:
-    # A. Run live on DefaultProactor (kqueue / io_uring / IOCP):
+    # A. Run live on DefaultProactor (kqueue / io_uring):
     var live_shard = CoreShard()
     var live_exec = FiberExecutor(live_shard)
 

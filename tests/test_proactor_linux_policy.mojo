@@ -1,4 +1,3 @@
-from std.atomic import Atomic, Ordering
 from std.ffi import c_int, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -24,7 +23,6 @@ from perno.core.header import (
     WorkerHandle,
 )
 from perno.core.linear import BufLease, InFlightOp
-from perno.core.waker import PARK_PARKED, PARK_RUNNING
 from perno.proactor.traits import KernelCaps, ProactorConfig, RingProfile
 from perno.proactor.readiness import PendingIo, ReadinessArmMask
 from perno.proactor.linux_epoll import (
@@ -49,18 +47,6 @@ from perno.proactor.linux_uring import (
     should_allow_epoll_fallback,
     step_down_tier,
     verify_linux_uring_proactor_abi,
-)
-from perno.proactor.windows_iocp import (
-    IocpOverlappedOp,
-    STATUS_CANCELLED,
-    STATUS_CONNECTION_REFUSED,
-    STATUS_CONNECTION_RESET,
-    STATUS_END_OF_FILE,
-    STATUS_PIPE_BROKEN,
-    STATUS_SUCCESS,
-    WindowsIocpProactor,
-    verify_windows_iocp_proactor_abi,
-    win32_iocp_status_to_result,
 )
 from perno.sys.linux_epoll import (
     EPOLLERR,
@@ -125,16 +111,6 @@ from perno.sys.linux_uring import (
     io_uring_params,
     io_uring_probe_64,
     verify_linux_uring_abi,
-)
-from perno.sys.windows_iocp import (
-    ERROR_IO_PENDING,
-    ERROR_OPERATION_ABORTED,
-    OVERLAPPED,
-    OVERLAPPED_ENTRY,
-    WAIT_TIMEOUT,
-    WSABUF,
-    WSAEWOULDBLOCK,
-    verify_windows_iocp_abi,
 )
 
 
@@ -824,138 +800,6 @@ def test_ld3_loud_fail_and_opt_in_epoll_fallback() raises:
     assert_equal(ev_arm.data(), UInt64(42))
 
 
-# ===-----------------------------------------------------------------------===#
-# 5. WindowsIocpProactor Completion Mapping & OVERLAPPED Offset-0 Layout
-# ===-----------------------------------------------------------------------===#
-
-
-def test_windows_iocp_completion_mapping_and_overlapped_offset0() raises:
-    verify_windows_iocp_abi()
-    verify_windows_iocp_proactor_abi()
-    assert_equal(size_of[OVERLAPPED](), 32)
-    assert_equal(align_of[OVERLAPPED](), 8)
-    assert_equal(size_of[OVERLAPPED_ENTRY](), 32)
-    assert_equal(align_of[OVERLAPPED_ENTRY](), 8)
-    assert_equal(size_of[WSABUF](), 16)
-    assert_equal(align_of[WSABUF](), 8)
-
-    # Verify OVERLAPPED sits strictly at byte offset 0 in IocpOverlappedOp
-    var iocp_op = IocpOverlappedOp()
-    var base_addr = Int(Pointer(to=iocp_op))
-    var ov_addr = Int(iocp_op.overlapped_ptr())
-    assert_equal(
-        ov_addr,
-        base_addr,
-        "OVERLAPPED MUST sit at offset 0 of IocpOverlappedOp",
-    )
-    var recovered = IocpOverlappedOp.from_overlapped_ptr(
-        iocp_op.overlapped_ptr()
-    )
-    assert_equal(Int(recovered), base_addr)
-
-    # Verify Win32 / NTSTATUS completion & error mappings
-    assert_equal(IoError.from_win32(ERROR_IO_PENDING), IoError.WIN_IO_PENDING)
-    assert_true(IoError.from_win32(ERROR_IO_PENDING).is_would_block())
-    assert_equal(IoError.from_win32(UInt32(WSAEWOULDBLOCK)), IoError.WOULDBLOCK)
-    assert_true(IoError.from_win32(UInt32(WSAEWOULDBLOCK)).is_would_block())
-    assert_equal(IoError.from_win32(ERROR_OPERATION_ABORTED), IoError.CANCELED)
-    assert_equal(IoError.from_win32(WAIT_TIMEOUT), IoError.TIMED_OUT)
-
-    assert_equal(win32_iocp_status_to_result(STATUS_SUCCESS, 48), Int32(48))
-    assert_equal(win32_iocp_status_to_result(STATUS_END_OF_FILE, 0), Int32(0))
-    assert_equal(
-        win32_iocp_status_to_result(STATUS_CANCELLED, 0), IoError.CANCELED.code
-    )
-    assert_equal(
-        win32_iocp_status_to_result(STATUS_CONNECTION_RESET, 0),
-        IoError.CONNRESET.code,
-    )
-    assert_equal(
-        win32_iocp_status_to_result(STATUS_CONNECTION_REFUSED, 0),
-        IoError.CONNREFUSED.code,
-    )
-    assert_equal(
-        win32_iocp_status_to_result(STATUS_PIPE_BROKEN, 0), IoError.PIPE.code
-    )
-
-    # Exercise WindowsIocpProactor OVERLAPPED_ENTRY dispatch on macOS
-    var iocp = WindowsIocpProactor(ProactorConfig())
-    iocp.init_for_shard(0)
-    assert_equal(iocp.caps().tier, UInt8(1))
-
-    var park_state = Atomic[UInt8](PARK_RUNNING)
-    var dh = iocp.make_doorbell(
-        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
-    )
-    park_state.store[ordering=Ordering.release](PARK_PARKED)
-    dh.ring_if_parked()
-
-    var now_ns: UInt64 = 1_000_000
-    var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
-    )
-    var buf = _TestBuf[UInt8](64)
-    var buf_ptr = buf.ptr()
-
-    # Test normal completion via _dispatch_entry
-    var op = InFlightOp[MutUntrackedOrigin, WindowsIocpProactor](
-        buf_ptr, 64, Int32(7), OpKind.RECV
-    )
-    var hdr = op.header_ptr()
-    var slot_opt = iocp._acquire_slot()
-    var had_slot = Bool(slot_opt)
-    var dispatched_ok = False
-    if case .some(slot) = slot_opt:
-        slot[].reset_for_op(hdr, UInt(7))
-        var entry = OVERLAPPED_ENTRY(
-            UInt64(0),
-            UInt64(Int(slot[].overlapped_ptr())),
-            STATUS_SUCCESS,
-            UInt32(48),
-            UInt32(0),
-        )
-        dispatched_ok = iocp._dispatch_entry(entry, worker)
-    var op_state = hdr[].state
-    var op_res = op^.await_complete(iocp, worker)
-    assert_true(had_slot)
-    assert_true(dispatched_ok)
-    assert_equal(op_state, OpStateCode.DONE)
-    assert_equal(op_res, 48)
-
-    # Test STATUS_CANCELLED completion via _dispatch_entry
-    var cancel_op = InFlightOp[MutUntrackedOrigin, WindowsIocpProactor](
-        buf_ptr, 64, Int32(7), OpKind.RECV
-    )
-    var cancel_hdr = cancel_op.header_ptr()
-    var slot_c_opt = iocp._acquire_slot()
-    var had_slot_c = Bool(slot_c_opt)
-    var dispatched_c_ok = False
-    if case .some(slot_c) = slot_c_opt:
-        slot_c[].reset_for_op(cancel_hdr, UInt(7))
-        var entry_c = OVERLAPPED_ENTRY(
-            UInt64(0),
-            UInt64(Int(slot_c[].overlapped_ptr())),
-            STATUS_CANCELLED,
-            UInt32(0),
-            UInt32(0),
-        )
-        dispatched_c_ok = iocp._dispatch_entry(entry_c, worker)
-    var c_state = cancel_hdr[].state
-    var c_hdr_res = cancel_hdr[].res
-    var c_res = cancel_op^.cancel_and_drain(iocp, worker)
-    assert_true(had_slot_c)
-    assert_true(dispatched_c_ok)
-    assert_equal(c_state, OpStateCode.DONE)
-    assert_equal(c_hdr_res, IoError.CANCELED.code)
-    assert_true(Bool(c_res))
-    if case .some(code) = c_res:
-        assert_equal(code, Int(IoError.CANCELED.code))
-
-    _ = iocp_op
-    _ = now_ns
-    _ = park_state
-
-
 def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     """Regressions for BL-25 (cancel guards), BL-36 (epoll arm telemetry), and BL-42 (EnumLike).
     """
@@ -970,42 +814,9 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     init_hdr.state = OpStateCode.DONE
     uring.submit_cancel(init_ptr)
     assert_equal(init_hdr.state, OpStateCode.DONE)
-
-    # 2. BL-25: WindowsIocpProactor submit_cancel guards INIT/DONE and verifies slot target_op
-    var iocp = WindowsIocpProactor(ProactorConfig())
-    iocp.init_for_shard(0)
-    var win_hdr = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
-    var win_ptr = Pointer(to=win_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
-    iocp.submit_cancel(win_ptr)
-    assert_equal(win_hdr.state, OpStateCode.INIT)
-
-    win_hdr.state = OpStateCode.DONE
-    iocp.submit_cancel(win_ptr)
-    assert_equal(win_hdr.state, OpStateCode.DONE)
-
-    # Recycled slot safety: op_a carries stale user_tag pointing to slot now owned by op_b
-    var op_a = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
-    var op_b = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
-    op_a.state = OpStateCode.SUBMITTED
-    op_b.state = OpStateCode.SUBMITTED
-    var ptr_a = Pointer(to=op_a).unsafe_origin_cast[MutUntrackedOrigin]()
-    var ptr_b = Pointer(to=op_b).unsafe_origin_cast[MutUntrackedOrigin]()
-    if case .some(slot) = iocp._acquire_slot():
-        slot[].reset_for_op(ptr_b, UInt(99))
-        op_a.user_tag = UInt32(slot[].slot_idx)
-        iocp.submit_cancel(ptr_a)
-        assert_equal(
-            op_b.state,
-            OpStateCode.SUBMITTED,
-            "stale user_tag on op_a must not touch recycled slot owner op_b",
-        )
-        iocp._release_slot(slot)
-    _ = op_a
-    _ = op_b
-    _ = win_hdr
     _ = init_hdr
 
-    # 3. BL-36: EpollProactor._apply_arm_mask must not double-count unchanged arms
+    # 2. BL-36: EpollProactor._apply_arm_mask must not double-count unchanged arms
     var ep = EpollProactor(ProactorConfig())
     ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_READ.bits)
     ep._apply_arm_mask(Int32(42), ReadinessArmMask.ARM_READ.bits)

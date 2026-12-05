@@ -52,7 +52,6 @@ from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor
-from perno.proactor.windows_iocp import WindowsIocpProactor
 from perno.sched.worker import CoreShard
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.posix import errno_val
@@ -1299,16 +1298,6 @@ def take_proactor_lease_or_raise[
             return proactor.unsafe_bitcast[
                 EpollProactor
             ]()[].take_lease_or_raise(bgid, res, flags)
-        case == WindowsIocpProactor:
-            if res < 0:
-                raise IoError(res)
-            if res == 0:
-                raise IoError.EOF
-            var bid = UInt16((flags >> 16) & 0xFFFF)
-            var ptr = proactor.unsafe_bitcast[
-                WindowsIocpProactor
-            ]()[]._lease_ptr(bid)
-            return BufLease(bgid, bid, ptr, Int(res), flags)
         case _:
             raise IoError.NOT_SUPPORTED
 
