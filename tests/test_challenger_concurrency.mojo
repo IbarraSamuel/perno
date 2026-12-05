@@ -561,12 +561,12 @@ def test_slab_multi_segment_remote_free_concurrent_reclaim() raises:
     comptime TOTAL = NUM_REMOTE * PER_THREAD
 
     var owner = (
-        alloc(Layout[SlabAllocator](length=1))
+        alloc(Layout[SlabAllocator[]](length=1))
         .unsafe_leak()
         .unsafe_origin_cast[MutUntrackedOrigin]()
     )
 
-    def _mk_s0() -> SlabAllocator:
+    def _mk_s0() -> SlabAllocator[]:
         return SlabAllocator(UInt16(0))
 
     owner.unsafe_write(init_with=_mk_s0)
@@ -653,7 +653,8 @@ def test_slab_multi_segment_remote_free_concurrent_reclaim() raises:
         owner.unsafe_deinit_pointee()
         dealloc(
             Allocation(
-                unsafe_owned_ptr=owner, layout=Layout[SlabAllocator](length=1)
+                unsafe_owned_ptr=owner,
+                layout=Layout[SlabAllocator[]](length=1),
             )
         )
 

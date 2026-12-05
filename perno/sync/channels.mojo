@@ -881,7 +881,9 @@ struct CoreMpscChannel[T: Send & Deinitable](
             db.ring_if_parked()
         return True
 
-    def send_slab(mut self, mut slab: SlabAllocator, var item: Self.T) -> Bool:
+    def send_slab[
+        STATS: Bool
+    ](mut self, mut slab: SlabAllocator[STATS], var item: Self.T) -> Bool:
         """Slab-backed zero-`malloc` enqueue; falls back to `alloc` if size > 4096 B.
         """
         if size_of[_MpscEnvelope[Self.T]]() <= 4096:
@@ -920,7 +922,9 @@ struct CoreMpscChannel[T: Send & Deinitable](
             case _:
                 return None
 
-    def try_recv_slab(mut self, mut slab: SlabAllocator) -> Optional[Self.T]:
+    def try_recv_slab[
+        STATS: Bool
+    ](mut self, mut slab: SlabAllocator[STATS]) -> Optional[Self.T]:
         """Non-blocking consumer dequeue supporting both slab and heap envelopes.
         """
         match self._queue.try_pop():

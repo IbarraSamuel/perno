@@ -11,12 +11,14 @@ from perno.mem.arena import (
 )
 from perno.mem.clock import DEFAULT_CLOCK_SHIFT, CalibratedClock
 from perno.mem.slab import (
+    DEFAULT_SLAB_STATS,
     ENABLE_SLAB_STATS,
     SLAB_MAX_BYTES,
     SLAB_MIN_BYTES,
     SLAB_NUM_CLASSES,
     SegmentHeader,
     SlabAllocator,
+    StatsSlabAllocator,
     class_block_size,
     size_class_for_bytes,
 )

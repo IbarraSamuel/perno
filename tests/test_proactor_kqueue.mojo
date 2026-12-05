@@ -230,7 +230,7 @@ def _slab_cleanup_cb(
     hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     ctx: MutOpaquePointer[MutUntrackedOrigin],
 ):
-    var slab_ptr = ctx.unsafe_bitcast[SlabAllocator]()
+    var slab_ptr = ctx.unsafe_bitcast[SlabAllocator[]]()
     slab_ptr[].free(hdr.unsafe_bitcast[NoneType]())
 
 

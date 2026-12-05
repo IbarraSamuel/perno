@@ -94,7 +94,7 @@ def _slab_op_cleanup(
     op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     ctx: MutOpaquePointer[MutUntrackedOrigin],
 ):
-    var slab = ctx.unsafe_bitcast[SlabAllocator]()
+    var slab = ctx.unsafe_bitcast[SlabAllocator[]]()
     slab[].free(op.unsafe_bitcast[NoneType]())
 
 

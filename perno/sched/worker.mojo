@@ -283,7 +283,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var cal_clock: CalibratedClock
     var now_ns: UInt64
     var wheel: TimingWheel
-    var slab: SlabAllocator
+    var slab: SlabAllocator[]
     var quarantine: CancelQuarantine
 
     var runnext: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]

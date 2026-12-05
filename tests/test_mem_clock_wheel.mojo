@@ -101,7 +101,7 @@ def _init_timer_node() -> TimerNode:
     return TimerNode()
 
 
-def _init_slab0() -> SlabAllocator:
+def _init_slab0() -> SlabAllocator[]:
     return SlabAllocator(UInt16(0))
 
 
@@ -248,14 +248,14 @@ def test_slab_all_size_classes_bitmask_and_growth() raises:
 
 
 struct _RemoteFreeWorkerArgs(Movable):
-    var remote_slab: MutPointer[SlabAllocator, MutUntrackedOrigin]
+    var remote_slab: MutPointer[SlabAllocator[], MutUntrackedOrigin]
     var ptrs: MutPointer[UInt, MutUntrackedOrigin]
     var count: Int
     var start_barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin]
 
     def __init__(
         out self,
-        remote_slab: MutPointer[SlabAllocator, MutUntrackedOrigin],
+        remote_slab: MutPointer[SlabAllocator[], MutUntrackedOrigin],
         ptrs: MutPointer[UInt, MutUntrackedOrigin],
         count: Int,
         start_barrier: MutPointer[Atomic[UInt32], MutUntrackedOrigin],
@@ -287,7 +287,7 @@ def _remote_free_thread_entry(
 
 
 def test_slab_cross_shard_remote_free_mpsc() raises:
-    var slab0_alloc = alloc(Layout[SlabAllocator](length=1))
+    var slab0_alloc = alloc(Layout[SlabAllocator[]](length=1))
     var slab0_ptr = slab0_alloc.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()

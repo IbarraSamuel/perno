@@ -13,7 +13,10 @@ comptime SLAB_NUM_CLASSES: Int = 7
 comptime SLAB_MIN_BYTES: Int = 64
 comptime SLAB_MAX_BYTES: Int = 4096
 comptime SLAB_SEGMENT_MASK: UInt = ~UInt(SEGMENT_64K_SIZE - 1)
-comptime ENABLE_SLAB_STATS: Bool = get_defined_bool["PERNO_SLAB_STATS", False]()
+comptime DEFAULT_SLAB_STATS: Bool = get_defined_bool[
+    "PERNO_SLAB_STATS", False
+]()
+comptime ENABLE_SLAB_STATS: Bool = DEFAULT_SLAB_STATS
 
 
 @inline(.always)
@@ -118,7 +121,9 @@ struct SegmentHeader:
         return count
 
 
-struct SlabAllocator(Defaultable, Deinitable, not Movable):
+struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](
+    Defaultable, Deinitable, not Movable
+):
     """Per-shard zero-lock local slab allocator with single MPSC remote-free queue.
     """
 
@@ -279,7 +284,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
             ](unsafe_from_address=Int(blk_ptr))
             seg[].local_free = None
             self._hot_free.unsafe_ptr().unsafe_offset(cls)[] = next_slot[]
-            comptime if ENABLE_SLAB_STATS:
+            comptime if Self.STATS:
                 seg[].free_count -= 1
                 self._local_allocs += 1
             return blk_ptr
@@ -297,7 +302,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
         ](unsafe_from_address=Int(ptr))
         next_slot[] = seg[].local_free
         seg[].local_free = ptr
-        comptime if ENABLE_SLAB_STATS:
+        comptime if Self.STATS:
             seg[].free_count += 1
             self._local_frees += 1
 
@@ -350,7 +355,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
                     MutUntrackedOrigin,
                 ](unsafe_from_address=Int(blk_ptr))
                 slot[] = next_slot[]
-                comptime if ENABLE_SLAB_STATS:
+                comptime if Self.STATS:
                     Self.segment_for_ptr(blk_ptr)[].free_count -= 1
                     self._local_allocs += 1
                 return blk_ptr
@@ -416,7 +421,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
                 ](unsafe_from_address=Int(ptr))
                 next_slot[] = slot[]
                 slot[] = ptr
-                comptime if ENABLE_SLAB_STATS:
+                comptime if Self.STATS:
                     seg[].free_count += 1
                     self._local_frees += 1
             else:
@@ -463,7 +468,7 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
                     ](unsafe_from_address=Int(blk))
                     next_slot[] = seg[].local_free
                     seg[].local_free = blk
-                    comptime if ENABLE_SLAB_STATS:
+                    comptime if Self.STATS:
                         seg[].free_count += 1
                     count += 1
                     self._remote_reclaimed += 1
@@ -477,6 +482,9 @@ struct SlabAllocator(Defaultable, Deinitable, not Movable):
     def __deinit__(deinit self):
         # HugeArena.__deinit__ unmaps all 2 MiB chunks backing every 64 KiB segment.
         pass
+
+
+comptime StatsSlabAllocator = SlabAllocator[STATS=True]
 
 
 def verify_slab_abi():
