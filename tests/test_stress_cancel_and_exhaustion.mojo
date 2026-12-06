@@ -198,17 +198,31 @@ def test_stress_128_fiber_cancel_storm_default_proactor() raises:
         CompilationTarget.is_macos() or CompilationTarget.is_linux()
     ):
         return
+    var fds_before_shard = _count_open_os_fds()
     var shard = CoreShard(shard_id=UInt16(0))
-    var fds_before = _count_open_os_fds()
+    comptime if CompilationTarget.is_linux():
+        # Trigger lazy `io_uring_setup()` before sampling the storm baseline so
+        # the proactor's own `ring_fd` is excluded from the storm delta and
+        # verified closed on teardown below.
+        shard.proactor_ptr().unsafe_bitcast[
+            IoUringProactor
+        ]()[].ensure_shard_initialized()
+    var fds_before_storm = _count_open_os_fds()
     _run_128_fiber_cancel_storm(shard)
-    var fds_after = _count_open_os_fds()
+    var fds_after_storm = _count_open_os_fds()
     assert_equal(
-        fds_after,
-        fds_before,
+        fds_after_storm,
+        fds_before_storm,
         "128-fiber cancel storm leaked OS file descriptors",
     )
     assert_true(_default_verify_zero_leaks(shard.proactor_ptr()))
     _ = shard^
+    var fds_after_teardown = _count_open_os_fds()
+    assert_equal(
+        fds_after_teardown,
+        fds_before_shard,
+        "CoreShard teardown leaked proactor OS file descriptors",
+    )
 
 
 def test_stress_128_fiber_cancel_storm_sim_chaos() raises:
