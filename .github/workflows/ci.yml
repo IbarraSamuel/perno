@@ -287,6 +287,9 @@ jobs:
           echo "::notice title=${{ matrix.os }}/io_uring-summary::passed=[${passed:-none}] failed=[${failed:-none}]"
           exit "$status"
 
+      - name: External consumer package test (pixi-build-mojo)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-pixi-build" pixi run test-pixi-build
+
   linux-ld3-seccomp:
     name: Linux LD-3 Seccomp Fallback (epoll)
     runs-on: ubuntu-24.04

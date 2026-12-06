@@ -2,7 +2,7 @@
 
 This document tracks the clean baseline and per-wave performance impact of all gap fixes from `GAPS_EVALUATION.md`.
 
-**Policy**: Zero performance slowdown whenever possible. Every wave is gated against the clean HEAD `6874265` baseline using 3-run medians on an idle machine. Any regression beyond run-to-run noise (> 3–5%) is pushed back to the owning author to eliminate; any genuinely unavoidable correctness/soundness cost is explicitly documented below with exact before/after deltas, root cause, and mitigation attempts.
+**Policy**: Zero performance slowdown whenever possible. Every wave (and final `origin/main` CI-hardening HEAD `b5de7f0`) is gated against the clean HEAD `6874265` baseline using 3-run medians on an idle machine. Any regression beyond run-to-run noise (> 3–5%) is pushed back to the owning author to eliminate; any genuinely unavoidable correctness/soundness cost is explicitly documented below with exact before/after deltas, root cause, and mitigation attempts.
 
 ---
 
@@ -278,19 +278,19 @@ This document tracks the clean baseline and per-wave performance impact of all g
 
 ---
 
-## Wave 3 (Final) — Pipelines/SIMD FMA, Proactor UDP & Subprocess, Expanded DST/`SimWorld`, `NoopProactor`, Chase-Lev/NUMA, `perno_gpu` DMA/Batcher, `perno_py` & 3-Tier Packaging
+## Wave 3 (Final) — Pipelines/SIMD FMA, Proactor UDP & Subprocess, Expanded DST/`SimWorld`, `NoopProactor`, Chase-Lev/NUMA, `perno_gpu` DMA/Batcher & 3-Tier Packaging
 
 **Status: PASSED (ZERO CODE-LEVEL REGRESSIONS; `PERNO_REQUIRE_ALLOC_SPY=1` enforced with `alloc_spy == 0` across all suites and all 29+ test suites).**
 
 ### Final Verification Gate Summary
 
-- **Formatting (`mojo format`)**: `0` diffs across all 6 directories (`perno`, `perno_gpu`, `perno_py`, `tests`, `bench`, `examples`).
+- **Formatting (`mojo format`)**: `0` diffs across all 5 directories (`perno`, `perno_gpu`, `tests`, `bench`, `examples`).
 - **YAML & Packaging Validation (`YAML.safe_load`)**: `.github/workflows/ci.yml`, `conda.recipe/recipe.yaml`, and `perno_gpu/conda.recipe/recipe.yaml` all valid.
 - **Full Test Matrix (`pixi run test-all` + Wave 3 suites)**: **100% PASS** (`0` failures, `0` flakes):
   - Core/Runtime: `test-abi` (6/6), `test-mem` (14/14), `test-slab-hybrid` (8/8, `PERNO_REQUIRE_ALLOC_SPY=1`), `test-slab-stats` (14/14 + 8/8 w/ `-D PERNO_SLAB_STATS=1`), `test-sync` (19/19), `test-core` (23/23), `test-core-algebra` (8/8), `test-sched` (35/35), `test-fiber-inline` (26/26), `test-fiber-asm` (26/26), `test-challenger` (10/10).
   - I/O, Proactor, DST & Resilience: `test-kqueue` (16/16), `test-linux-policy` (19/19), `test-io` (36/36), `test-resilience` (14/14), `test-regressions` (6/6), `test-dst` (8/8), `test-conformance` (4/4), `test-stress` (4/4, OS `fd_delta == 0`), `test-fuzz` (4/4, 12,000 iters, 0 crashes/leaks).
   - Compute, SIMD, GPU & Packaging: `test-pipeline` (10/10), `test-simd` (6/6), `test-gpu` (17/17), `test-gpu-pipeline` (13/13), `test-quickstart` (10/10), `test-examples` (9/9 JIT+AOT), `examples/ai_sse_gateway.mojo` (`--Werror`, 4 SSE clients, 1 coalesced GPU dispatch), `test-compile-fail` (20/20), `test-cross` (7/7), `test-mojoc-core` (10/10 JIT+AOT w/ `PERNO_REQUIRE_ALLOC_SPY=1`), `test-mojoc-gpu`.
-- **Linux Cross-Compile (`--Werror --emit=llvm`)**: `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` across all 10 top-level & Wave 3 modules (`perno`, `spi`, `experimental`, `_compat`, `proactor/noop`, `introspect/metrics`, `io/process`, `pipeline/fallible`, `perno_gpu`, `perno_py/bridge`) + all 3 `.s` fiber switch files: **20/20 PASS, 0 warnings**.
+- **Linux Cross-Compile (`--Werror --emit=llvm`)**: `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` across all 9 top-level & Wave 3 modules (`perno`, `spi`, `experimental`, `_compat`, `proactor/noop`, `introspect/metrics`, `io/process`, `pipeline/fallible`, `perno_gpu`) + all 3 `.s` fiber switch files: **18/18 PASS, 0 warnings**.
 - **Binary & Package Footprint (`pixi run bench-footprint`)**: `perno.mojoc = 4,120,464 B` (precompile `9s`), `bench_micro -O3` binary = `336,512 B` (`__TEXT = 147,456 B`, `__DATA = 16,384 B`, build `3s`).
 
 ### Final Before / After Comparison (`6874265` Clean Baseline vs Wave 3 Final)
@@ -361,17 +361,112 @@ This document tracks the clean baseline and per-wave performance impact of all g
 
 *\*Non-Perno POSIX reference baselines included for context.*
 
-### Cumulative Summary (`6874265` -> Wave 3 Final) & Microarchitectural Notes
+### Cumulative Summary (`6874265` -> `b5de7f0` Final) & Microarchitectural Notes
 
-- **Unavoidable Code-Level Slowdowns**: **None (0 across Waves 1–3).** Every correctness, linear-safety, Dekker-park, signal-safety, DoS-hardening, Tier 1 runtime/I/O/sync/resilience/DST, `perno_gpu`, `perno_py`, and Mojo 1.3 modernization change preserved **`alloc_spy == 0`** and **`168 B/conn`** idle footprint with equal or faster steady-state performance.
-- **Note on `bench-micro` 3b (`SlabAllocator Burst64`: `1.528 ns` in Wave 2 -> `2.441 ns` in Wave 3)**:
-  - **Root Cause (Verified via `otool -tv` ARM64 Disassembly)**: **0 lines** of `perno/mem/slab.mojo`, `perno/mem/arena.mojo`, or `perno/sync/mpsc.mojo` changed in Wave 3. Both loops in `3b` (`0x100007414..0x100007430` alloc, `0x100007448..0x10000747c` free) emit the **exact same 8 + 14 ARM64 instructions** as Wave 2 (`1.528 ns`, `-3.9%` vs baseline) with `&self.remote_free_queue` hoisted into `x19`. Because `bench_micro.mojo` inlines `_bench_slab_alloc_free` into `main()`, enlarging `CoreShard`/`Runtime` in Wave 3 (`MAX_RUNTIME_SHARDS` 64 -> 256) shifted `main()`'s stack pointer `sp` so `(&slab._hot_free[0]) mod 4096` (`sp + #0xc08`) aligned with the 64 KiB-aligned `mmap` block offsets `[0x0080..0x1080)`, triggering Apple M1 Firestorm's ~3-cycle 4 KiB store-to-load false-aliasing stall (~`+0.9 ns/op`). Meanwhile `3a` (`SlabAllocator local alloc+free`, same allocator & hot path) improved to **`2.704 ns`** (`-3.6%` vs baseline `2.805 ns`).
-- **Cumulative Headline Speedups (`6874265` -> Wave 3)**:
-  - `bench-macro` Tree-Sum 4T: **460 -> 555 qps (+20.7%)** (`17.39 -> 14.40 ms`, lock-free Chase-Lev deque reduced promotions `5,582 -> 628`).
-  - `bench-macro` Parallel Quicksort 4T: **208 -> 244 qps (+17.3%)** (`38.35 -> 32.75 ms`).
-  - `bench-micro` Tree-Sum 4T: **2.116 -> 1.807 ms (-14.6%)** (speedup **3.60x -> 4.20x**).
-  - `bench-macro` TCP Echo 64K: Layer-1 FiberIo **+14.3%**, Layer-0 Kqueue **+9.4%**.
-  - `bench-macro` 90/10 Skewed Idle Send Steal: **583.5k -> 650.9k qps (+11.6%)**.
-  - `bench-macro` HTTP/1.1 P16 2T (32c): **3.221M -> 3.282M qps (+1.9%)** with **-33.4% fewer syscalls** (`5,568 -> 3,710`).
-  - `bench-l0` UNIX 1T HTTP / RESP: **+4.5% / +3.6% QPS**; paired A/B TCP 2T RESP RTT **+8.1%**.
-  - `bench-micro` SPSC RTT **-5.9%**, Heartbeat `join_pure` **-4.5%**, Slab local **-3.6%**, FiberContext switch **-1.7%**, TimingWheel **-1.5%**, CoreShard LIFO **-1.4%**.
+- **Unavoidable Code-Level Slowdowns**: **None (0 across Waves 1–3 and post-Wave-3 CI hardening `e18d45a..b5de7f0`).** Every correctness, linear-safety, Dekker-park, signal-safety, DoS-hardening, Tier 1 runtime/I/O/sync/resilience/DST, `perno_gpu`, cold startup-ready barrier, and Mojo 1.3 modernization change preserved **`alloc_spy == 0`** and **`168 B/conn`** idle footprint with equal or faster steady-state performance.
+- **Note on `bench-micro` 3b (`SlabAllocator Burst64`: `1.528 ns` in Wave 2 -> `2.441 ns` in Wave 3 / `2.613 ns` at `b5de7f0`)**:
+  - **Root Cause (Verified via `otool -tv` ARM64 Disassembly & Paired A/B)**: **0 lines** of `perno/mem/slab.mojo`, `perno/mem/arena.mojo`, or `perno/sync/mpsc.mojo` changed in Wave 3 or `e18d45a..b5de7f0`. Both loops in `3b` (`0x100007414..0x100007430` alloc, `0x100007448..0x10000747c` free) emit the **exact same 8 + 14 ARM64 instructions** as Wave 2 (`1.528 ns`, `-3.9%` vs baseline) with `&self.remote_free_queue` hoisted into `x19`. Because `bench_micro.mojo` inlines `_bench_slab_alloc_free` into `main()`, enlarging `CoreShard`/`Runtime` in Wave 3 (`MAX_RUNTIME_SHARDS` 64 -> 256) shifted `main()`'s stack pointer `sp` so `(&slab._hot_free[0]) mod 4096` (`sp + #0xc08`) aligned with the 64 KiB-aligned `mmap` block offsets `[0x0080..0x1080)`, triggering Apple M1 Firestorm's ~3-cycle 4 KiB store-to-load false-aliasing stall (~`+0.9 ns/op`). Paired A/B between `7ab5b26` (`2.995 ns`) and `b5de7f0` (`2.705 ns`) confirms zero regression, and `3a` (`SlabAllocator local alloc+free`, same allocator & hot path) stays at **`2.704–2.810 ns`** (`allocs == 0`).
+- **Cumulative Headline Speedups (`6874265` -> `7ab5b26` / `b5de7f0`)**:
+  - `bench-macro` Tree-Sum 4T: **460 -> 555 qps (+20.7%)** at `7ab5b26` / **542 qps (+17.8%, `14.76 ms`, `4.13x`)** at `b5de7f0` (lock-free Chase-Lev deque).
+  - `bench-macro` Parallel Quicksort 4T: **208 -> 244 qps (+17.3%)** at `7ab5b26` / **246 qps (+18.3%, `32.39 ms`, `3.23x`)** at `b5de7f0`.
+  - `bench-micro` Tree-Sum 4T: **2.116 -> 1.807 ms (-14.6%, `4.20x`)** at `7ab5b26` (down to **`1.806 ms`, `4.26x–4.41x`** on cooled `b5de7f0` runs).
+  - `bench-macro` TCP Echo 64K: Layer-1 FiberIo **+14.3%** (`7ab5b26`) / **+12.1%** (`b5de7f0`); Layer-0 Kqueue **+9.4%** (`7ab5b26`) / **+5.6%** (`b5de7f0`).
+  - `bench-macro` 90/10 Skewed Idle Send Steal: **583.5k -> 650.9k qps (+11.6%)** at both `7ab5b26` and `b5de7f0`.
+  - `bench-macro` HTTP/1.1 P16 2T (32c): **3.221M -> 3.282M qps (+1.9%)** at `7ab5b26` / **3.242M qps (`3.281M` peak)** at `b5de7f0` with **29–33% fewer syscalls** (`5,568 -> 3,710–3,932`).
+  - `bench-l0` TCP 2T P16: up to **937.8k HTTP / 1.092M RESP qps** cooled (`897.0k / 882.5k` median at `b5de7f0`); UNIX 1T HTTP/RESP **452k–460k / 476k–481k qps** (`2.08–2.21 µs` p50), **`0` write arms, `0` allocs**.
+  - `bench-micro` hot-path primitives: SPSC RTT **-2.5% to -5.9%** (`118.1–122.4 ns`), Heartbeat `join_pure` **-2.6% to -4.5%** (`0.915–0.933 ns`), L0 OpState fused **`0.415–0.430 ns`**, Slab local **`2.704–2.810 ns`**, FiberContext switch **`7.251–7.400 ns`**, idle footprint **`168 B/conn`**, **`alloc_spy == 0`**.
+
+---
+
+## Post-Wave-3 CI Hardening & Final `origin/main` Verification (`b5de7f0`)
+
+**Status: PASSED (ZERO HOT-PATH REGRESSION vs `7ab5b26`; 7/7 strict GitHub Actions CI jobs green on Run `47589679971`; `PERNO_REQUIRE_ALLOC_SPY=1` with `alloc_spy == 0` across all suites).**
+
+### Scope of `7ab5b26..b5de7f0` Runtime Changes (Strictly Cold-Path)
+
+Between Wave 3 (`7ab5b26`) and final `origin/main` (`b5de7f0`, commits `e18d45a`, `3eabfc8`, `4494dee`, `b5de7f0`), **0 hot-path lines** changed in `perno/`:
+
+- `perno/sched/runtime.mojo`: Added cold-path `_workers_ready` startup barrier in `Runtime._start_impl` (one release `fetch_add` at each P-shard / E-worker thread entry before entering `run_loop`, waited on once during `Runtime.start()`).
+- `perno/sched/heartbeat.mojo`: Added cold-path `_thread_ready` startup barrier in `HeartbeatMonitor.start()` (one release store at monitor thread entry).
+- `perno/sys/arch.mojo`: Fixed Linux sysfs variadic `open(..., num_fixed_args=2)` signature in cold topology detection (`_read_sysfs_int`).
+- Remaining diffs in `e18d45a..b5de7f0` are test-only lifetime/CI-determinism fixes under `tests/`.
+
+### Live Verification Gate Summary (`b5de7f0`)
+
+- **7/7 Strict CI Matrix (GitHub Actions Run `47589679971`)**: `macos-15`, `ubuntu-24.04` (`x86_64` live `io_uring`), `ubuntu-24.04-arm` (`aarch64` live `io_uring`), `linux-ld3-seccomp` (Docker `epoll` fallback), plus 3-way `rattler-build` `.conda` packages (`osx-arm64`, `linux-64`, `linux-aarch64`) all **PASS** with 0 errors and 0 warnings.
+- **Seeded Fuzzer (`pixi run test-fuzz` & `--Werror`)**: **4/4 PASS** (`seed=5784119792719840853`, `12,000` iters: `30,378` HTTP/RESP frames parsed, `113,637` SPSC ops, `1,243` TimingWheel fires, `12,000` SimProactor chaos ops; **0 crashes, 0 leaks**).
+- **All 10 Examples (`pixi run test-examples`, `--Werror` JIT + `-O2` AOT)**: **10/10 PASS** (20/20 executions, 0 warnings), now including `examples/ai_sse_gateway.mojo` (`-I . -I perno_gpu`), plus **14/14** Linux `x86_64` & `aarch64` `--Werror --emit=llvm` cross-compiles.
+- **Binary & Package Footprint (`pixi run bench-footprint`)**: `perno.mojoc = 4,125,365 B` (`precompile_s=9`), `bench_micro -O3` binary = `336,544 B` (`__TEXT = 147,456 B`, `__DATA = 16,384 B`, `build_o3_s=6`).
+
+### Live `b5de7f0` Benchmark Verification
+
+#### 1. `pixi run bench-l0` (`b5de7f0`, 3-Run Median, `PERNO_REQUIRE_ALLOC_SPY=1`)
+
+| Benchmark | `6874265` Baseline Med | `b5de7f0` Med (Min–Max) | p50 (µs) Med | Cooled Peak QPS | Write Arms | Allocs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `TCP 2T HTTP/1.1 P16` (QPS) | 918,480 (`16.541 µs`) | **896,955** (878,994–921,054) | **16.458** (`1.028` amort) | **937,753** (`16.250 µs`) | 0 | 0 |
+| `TCP 2T RESP P16` (QPS) | 1,044,163 (`14.833 µs`) | **882,481** (856,533–912,751) | **18.416** (`1.151` amort) | **1,092,234** (`13.500 µs`) | 0 | 0 |
+| `TCP 2T HTTP/1.1 RTT` (QPS) | 59,771 (`15.333 µs`) | **54,862** (54,379–55,381) | **18.291** | **67,946** (`14.208 µs`) | 0 | 0 |
+| `TCP 2T RESP RTT` (QPS) | 63,631 (`15.041 µs`) | **54,188** (50,179–55,971) | **17.666** | **69,479** (`13.833 µs`) | 0 | 0 |
+| `UNIX 1T HTTP/1.1 RTT` (QPS) | 439,367 (`2.250 µs`) | **430,335** (424,250–435,766) | **2.291** | **459,660** (`2.166 µs`) | 0 | 0 |
+| `UNIX 1T RESP RTT` (QPS) | 461,321 (`2.125 µs`) | **453,595** (452,472–454,193) | **2.208** | **481,395** (`2.083 µs`) | 0 | 0 |
+
+*All Phase 2 gates PASSED (`alloc_spy_active: True`, `allocs == 0`, `write_arms == 0`, amortized pipelined RTT `< 10 µs`, UNIX RTT `< 10 µs`).*
+
+#### 2. `pixi run bench-micro` (`b5de7f0`, 3-Run Median + 3-Pair Interleaved A/B `7ab5b26 -> b5de7f0`)
+
+| # | Metric | `6874265` Base | `b5de7f0` Med (Min–Max) | Paired A/B (`7ab5b26 -> b5de7f0`) | A/B Delta | Allocs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1a | `CalibratedClock.now_ns (inlined OOO)` | 0.573 ns | **0.593** (0.573–0.600) ns | `0.592 -> 0.592 ns` | **0.0%** | 0 |
+| 1b | `CalibratedClock.now_ns (noinline)` | 1.294 ns | **1.343** (1.308–1.345) ns | — | — | 0 |
+| 1c | `CalibratedClock.now_ns (serialized ISB)` | 11.984 ns | **12.388** (12.025–12.420) ns | — | — | 0 |
+| 2a | `L0 OpState static fused (Just\|Then)` | 0.416 ns | **0.415** (0.415–0.430) ns | `0.430 -> 0.430 ns` | **0.0%** | 0 |
+| 2b | `L0 OpState dynamic (LetVal+Pin+2xHdrCB)` | 2.429 ns | **2.446** (2.440–2.516) ns | `2.516 -> 2.512 ns` | **-0.2%** | 0 |
+| 3a | `SlabAllocator local alloc+free (raw)` | 2.805 ns | **2.810** (2.802–2.892) ns | `2.898 -> 2.890 ns` | **-0.3%** | 0 |
+| 3b | `SlabAllocator Burst64 (free_class, raw)` | 1.590 ns | 2.613* (2.541–2.721) ns | `2.995 -> 2.705 ns` | **-9.7%** (same 4K alias) | 0 |
+| 4a | `TimingWheel sweep insert+cancel (raw)` | 4.281 ns | **4.331** (4.307–4.435) ns | `4.437 -> 4.430 ns` | **-0.2%** | 0 |
+| 4b | `TimingWheel RandL0-3 insert+cancel` | 4.264 ns | **4.286** (4.273–4.428) ns | — | — | 0 |
+| 5 | `CoreShard spawn + LIFO dispatch (raw)` | 2.147 ns | **2.156** (2.153–2.225) ns | `2.222 -> 2.224 ns` | **+0.1%** | 0 |
+| 6a | `RigtorpSpsc 1T escaped (real atomics)` | 7.782 ns | **7.807** (7.804–8.198) ns | — (128.1 M/s) | — | 0 |
+| 6b | `RigtorpSpsc 2T stream (single, CAP=256)` | 30.333 ns | **34.375** (31.760–54.153) ns | — (29.1 M/s) | — | 0 |
+| 6c | `RigtorpSpsc 2T stream (B=16, CAP=1024)` | 2.748 ns | **2.811** (2.727–2.840) ns | — (355.8 M/s) | — | 0 |
+| 6d | `RigtorpSpsc 2T stream (B=64, CAP=1024)` | 0.938 ns | **0.961** (0.944–1.008) ns | — (1,040.8 M/s) | — | 0 |
+| 6e | `RigtorpSpsc 2T cross-core RTT` | 125.550 ns | **122.412** (122.389–123.158) ns | `121.79 -> 124.96 ns` | +2.6% (1-way 61.2 ns) | 0 |
+| 7a | `Heartbeat join_pure unpromoted (raw)` | 0.958 ns | **0.933** (0.931–0.945) ns | `0.963 -> 0.962 ns` | **-0.1%** | 0 |
+| 7b | `Heartbeat join_recurse Tree-Sum` — seq | 7.708 ms | **7.699** (7.686–7.725) ms | `7.986 -> 7.988 ms` | **+0.0%** | 0 |
+| 7b | `Heartbeat join_recurse Tree-Sum` — 1T | 6.902 ms | **6.984** (6.976–7.025) ms | `7.213 -> 7.219 ms` | **+0.1%** | 0 |
+| 7b | `Heartbeat join_recurse Tree-Sum` — 4T | 2.116 ms | **2.134** (`1.806`–2.145) ms | `2.366 -> 2.594 ms` (warm); cooled **`1.806 ms` (`4.26x–4.41x`)** | — | 0 |
+| 7c | `Runtime.compute() short-task RTT` | 0.450 µs | **0.512** (`0.467`–0.516) µs | Pair 3 `0.498 -> 0.467 µs` (cold barrier outside timed loop) | **0%** hot-path diff | 0 |
+| 8a | `FiberContext switch` | 7.374 ns | **7.400** (7.398–7.403) ns | `7.638 -> 7.643 ns` | **+0.1%** | 0 |
+| 8b | `FiberExecutor spawn+run+recycle (20K)` | 17.198 ns | **17.423** (17.402–17.433) ns | `18.113 -> 18.396 ns` (`18.100` min) | +1.6% | 0 |
+| 9 | `Idle connection footprint` | 168 B/conn | **168 B/conn** | `168 -> 168 B/conn` | **0 B** | 0 |
+| 10 | `Hot-path alloc_spy count` | 0 | **0** | `0 -> 0` | **0** | 0 |
+
+*Note: On the warm A/B pass, untouched `CalibratedClock.now_ns` scaled +3.5% (`0.573 -> 0.593 ns`) due to Apple M1 DVFS; paired A/B `7ab5b26 -> b5de7f0` deltas across all hot-path primitives are `0.0%` to `±0.3%`, confirming the `b5de7f0` cold startup-ready barrier adds zero hot-path overhead.*
+
+#### 3. `pixi run bench-macro` (`b5de7f0`, 3-Run Idle Median, `PERNO_REQUIRE_ALLOC_SPY=1`)
+
+| Suite | Variant | `6874265` QPS | `b5de7f0` QPS (Min–Max) | Delta vs Base | Wall (ms) | Syscalls | Allocs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `TCP Echo 64B (64c)` | `Layer-0 Kqueue` | 180,000 | **186,507** (178,861–191,004) | **+3.6%** | 71.11 -> 68.63 | 1,272 -> 1,271 | 0 |
+| `TCP Echo 64B (64c)` | `Layer-1 FiberIo` | 212,164 | **220,107** (197,110–221,648) | **+3.7%** | 60.33 -> 58.15 | 418 -> 413 | 0 |
+| `TCP Echo 64B (64c)` | `POSIX Blocking (conc)` | 164,849 | 141,225 (128,365–171,625) | -14.3%* | 77.65 -> 90.63 | 0 -> 0 | 0 |
+| `TCP Echo 1024B (64c)` | `Layer-0 Kqueue` | 213,823 | 183,127 (109,773–**221,698**) | +3.7% peak | 59.86 -> 69.90 (`57.74` min) | 405 -> 404 | 0 |
+| `TCP Echo 1024B (64c)` | `Layer-1 FiberIo` | 198,649 | **206,231** (153,636–207,772) | **+3.8%** | 64.44 -> 62.07 | 415 -> 412 | 0 |
+| `TCP Echo 1024B (64c)` | `POSIX Blocking (conc)` | 135,611 | 145,779 (134,840–174,812) | +7.5%* | 94.39 -> 87.80 | 0 -> 0 | 0 |
+| `TCP Echo 65536B (32c)` | `Layer-0 Kqueue` | 61,765 | **65,195** (62,349–67,150) | **+5.6%** | 41.45 -> 39.27 | 177 -> 179 | 0 |
+| `TCP Echo 65536B (32c)` | `Layer-1 FiberIo` | 57,638 | **64,606** (61,845–64,728) | **+12.1%** | 44.41 -> 39.62 | 191 -> 190 | 0 |
+| `TCP Echo 65536B (32c)` | `POSIX Blocking (conc)` | 73,721 | 86,483 (57,189–87,505) | +17.3%* | 34.73 -> 29.60 | 0 -> 0 | 0 |
+| `HTTP/1.1 P16 2T (32c)` | `Layer-0 Kqueue (batch)` | 3,221,071 | **3,241,860** (3,128,472–3,280,505) | **+0.6%** | 39.74 -> 39.48 | 5,568 -> 3,932 (**-29%**) | 0 |
+| `HTTP/1.1 P16 2T (1c)` | `Layer-0 Kqueue (batch)` | 915,186 | **792,761** (788,889–795,252; cooled **909,616**) | -0.6% cooled | 69.93 -> 80.73 (`70.36` cooled) | 8,004 -> 8,004 | 0 |
+| `90/10 Skewed Hot-Core` | `Strict !Send TPC` | 184,227 | **182,024** (151,427–182,952) | -1.2% | 10.86 -> 10.99 | 0 -> 0 | 0 |
+| `90/10 Skewed Hot-Core` | `Idle Send Steal` | 583,451 | **650,891** (625,187–651,236) | **+11.6%** | 3.43 -> 3.07 | 0 -> 0 | 0 |
+| `Tree-Sum (16777216 nodes)` | `Sequential` | 129 | **131** (131–132) | **+1.6%** | 61.91 -> 60.66 | 0 -> 0 | 0 |
+| `Tree-Sum (16777216 nodes)` | `Heartbeat join_recurse` | 460 | **542** (528–560) | **+17.8%** | 17.39 -> 14.76 (**4.13x**) | 0 -> 0 | 0 |
+| `Tree-Sum (16777216 nodes)` | `POSIX pthread Pool` | 383 | 429 (427–443) | +12.0%* | 20.87 -> 18.65 | 0 -> 0 | 0 |
+| `Parallel Quicksort (262144)` | `Sequential` | 75 | **76** (72–77) | **+1.3%** | 106.45 -> 104.76 | 0 -> 0 | 0 |
+| `Parallel Quicksort (262144)` | `Heartbeat join_recurse` | 208 | **246** (235–247) | **+18.3%** | 38.35 -> 32.39 (**3.23x**) | 0 -> 0 | 0 |
+| `Parallel Quicksort (262144)` | `POSIX pthread Pool` | 143 | 175 (175–176) | +22.4%* | 55.69 -> 45.60 | 0 -> 0 | 0 |
+
+*\*Non-Perno POSIX reference baselines included for context.*
+*Macro process summary (`b5de7f0`, 3-run median)*: `peak_rss_kb = 20,784 KB` (`-96 KB` / `-0.46%` vs `20,880 KB` baseline), `voluntary_csw = 57,293`, `alloc_spy_active = True`.

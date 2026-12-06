@@ -3,6 +3,28 @@ name = "perno"
 version = "0.1.0"
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[package]
+name = "perno"
+version = "0.1.0"
+description = "Thread-per-core, zero-allocation async I/O and compute runtime in pure Mojo."
+license = "Apache-2.0"
+license-file = "LICENSE"
+homepage = "https://github.com/IbarraSamuel/perno"
+repository = "https://github.com/IbarraSamuel/perno"
+readme = "README.md"
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+
+[package.build.config.pkg]
+name = "perno"
+path = "perno"
+extra-args = ["--Werror"]
+
+[package.host-dependencies]
+mojo-compiler = ">=1.3.0.dev0"
 
 [dependencies]
 mojo = ">=1.3.0.dev0"
@@ -16,6 +38,155 @@ build-gpu-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror
 test-mojoc-core = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(LC_ALL=C ls -1 \"$TMP_DIR/package\")\" = \"perno.mojoc\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package", "build-alloc-spy"] }
 test-mojoc-gpu = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_gpu_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$REPO_DIR/package/perno_gpu.mojoc\" \"$TMP_DIR/package/\"; printf \"%s\\n\" \"from perno import CoreShard, SimProactor\" \"from perno_gpu import GpuBackendKind, GpuCompletionBridge, GpuPipelineExecutor, MaxGpuEventPoller, MaxHostBuffer, gpu_bias, gpu_scale\" \"def main() raises:\" \"    var stage = gpu_scale[DType.float32](2.0) | gpu_bias[DType.float32](1.0)\" \"    var src = MaxHostBuffer[DType.float32](16)\" \"    var dst = MaxHostBuffer[DType.float32](16)\" \"    for i in range(16):\" \"        src[i] = Float32(i)\" \"    var shard = CoreShard[SimProactor]()\" \"    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())\" \"    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())\" \"    var exec = GpuPipelineExecutor[DType.float32](GpuBackendKind.HOST_DMA_INLINE)\" \"    var receipt = shard.block_on(exec.submit_sender(stage, src, dst, bridge))\" \"    if receipt.elem_count != 16 or dst[5] != Float32(11.0):\" \"        raise Error(\\\"unexpected gpu mojoc result\\\")\" > \"$TMP_DIR/gpu_consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(LC_ALL=C ls -1 \"$TMP_DIR/package\" | tr \"\\n\" \" \")\" = \"perno.mojoc perno_gpu.mojoc \"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\" -o \"$TMP_DIR/gpu_consumer_bin\"; \"$TMP_DIR/gpu_consumer_bin\"; rm -rf \"$TMP_DIR\"'", depends-on = ["build-gpu-package"] }
 test-mojoc = { depends-on = ["test-mojoc-core", "test-mojoc-gpu"] }
+test-pixi-build = """sh -eu -c '
+REPO_DIR="$(pwd)"
+PIXI_BIN="${PIXI_EXE:-$(command -v pixi)}"
+TMP_DIR="$(mktemp -d /tmp/perno_pixi_build_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+
+cat <<EOF > "$TMP_DIR/pixi.toml"
+[workspace]
+name = "perno-pixi-build-consumer"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = ">=1.3.0.dev0"
+perno = { path = "$REPO_DIR" }
+EOF
+
+cat <<ENDMOJO > "$TMP_DIR/main.mojo"
+from std.collections import Array, Span
+from std.memory import Pointer
+from std.testing import assert_equal, assert_true
+
+from perno import (
+    BufLease,
+    BufferRecycler,
+    CoreShard,
+    Duration,
+    FiberExecutor,
+    FiberIo,
+    Just,
+    Runtime,
+    RuntimeConfig,
+    SimProactor,
+    SlabAllocator,
+    Then,
+    sim_run,
+)
+from perno.spi import WallClock
+from perno.sys.random import fill_random
+
+
+def _add_one(var x: Int) -> Int:
+    return x + 1
+
+
+struct _TestRecycler(BufferRecycler, Defaultable):
+    var recycled_count: Int
+    var last_bid: UInt16
+
+    def __init__(out self):
+        self.recycled_count = 0
+        self.last_bid = 0
+
+    def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
+        _ = bgid
+        _ = flags
+        self.recycled_count += 1
+        self.last_bid = bid
+
+
+def main() raises:
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    assert_equal(shard.block_on(Then(Just[Int](41), _add_one)), 42)
+
+    var exec = FiberExecutor(shard)
+
+    def _fiber_sleep(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.sleep(Duration.ms(250))
+        return 99
+
+    assert_equal(exec.run_fiber(_fiber_sleep), 99)
+    assert_true(
+        shard.proactor_ref().virtual_now_ns >= Duration.ms(250).as_ns()
+    )
+    _ = exec^
+    assert_true(shard.proactor_ref().verify_zero_leaks())
+
+    def _sim_task(mut io: FiberIo[SimProactor]) raises -> Int:
+        io.sleep(Duration.secs(2))
+        return 123
+
+    var sim_res = sim_run(_sim_task)
+    assert_equal(sim_res.value, 123)
+    assert_true(sim_res.zero_leaks)
+    assert_true(sim_res.virtual_now_ns >= Duration.secs(2).as_ns())
+
+    var now_ns = WallClock.now_unix_ns()
+    assert_true(now_ns > UInt64(1_700_000_000_000_000_000))
+
+    var rnd = List[UInt8](length=32, fill=UInt8(0))
+    fill_random(Span(rnd))
+    var any_nonzero = False
+    for i in range(len(rnd)):
+        if rnd[i] != UInt8(0):
+            any_nonzero = True
+            break
+    assert_true(any_nonzero)
+
+    var backing: Array[UInt8, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    var raw = Pointer(to=backing[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rec = _TestRecycler()
+    var lease = BufLease(UInt16(1), UInt16(7), raw, 8, UInt32(0))
+    var lease_len = lease.len
+    lease^.release(rec)
+    assert_equal(lease_len, 8)
+    assert_equal(rec.recycled_count, 1)
+    assert_equal(rec.last_bid, UInt16(7))
+    _ = backing[0]
+
+    var slab = SlabAllocator(UInt16(0))
+    if case .some(ptr) = slab.alloc_class(0):
+        slab.free_class(0, ptr)
+    else:
+        raise Error("SlabAllocator.alloc_class(0) failed")
+
+    var total: Int
+    with Runtime[SimProactor](RuntimeConfig(num_p_shards=2)) as rt:
+
+        def _sum_chunk(lo: Int, hi: Int) -> Int:
+            var acc = 0
+            for i in range(lo, hi):
+                acc += i
+            return acc
+
+        def _add(a: Int, b: Int) -> Int:
+            return a + b
+
+        total = rt[].parallel_reduce(0, 1000, 0, _sum_chunk, _add)
+    assert_equal(total, (1000 * 999) // 2)
+
+    print("perno pixi-build-mojo consumer OK")
+ENDMOJO
+
+PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+export PATH
+unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
+      PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
+      PIXI_ENVIRONMENT_NAME PIXI_ENVIRONMENT_PLATFORMS PIXI_IN_SHELL PIXI_PROMPT \
+      CONDA_DEFAULT_ENV CONDA_PREFIX CONDA_SHLVL MODULAR_HOME
+
+cd "$TMP_DIR"
+"$PIXI_BIN" install
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+"$PIXI_BIN" run mojo run --Werror main.mojo
+"$PIXI_BIN" run mojo build --Werror -O3 main.mojo -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'"""
 test-abi = "mojo run -I . tests/test_abi.mojo"
 test-mem = "mojo run -I . tests/test_mem_clock_wheel.mojo"
 test-slab-hybrid = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_slab_hybrid.mojo -o /tmp/perno_test_slab_hybrid && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_slab_hybrid; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_slab_hybrid; fi'", depends-on = ["build-alloc-spy"] }
@@ -38,7 +209,7 @@ test-gpu-pipeline = { cmd = "sh -c 'set -e; mojo build -O2 -I . -I perno_gpu tes
 test-challenger = "mojo run -I . -I perno_gpu tests/test_challenger_concurrency.mojo"
 test-regressions = "mojo run -I . tests/test_gate2_regressions.mojo"
 test-quickstart = "mojo run -I . tests/test_readme_quickstart.mojo"
-test-examples = "sh -c 'for f in examples/tcp_echo.mojo examples/rpc_timeout_cancel.mojo examples/udp_and_fs.mojo examples/parallel_quicksort.mojo examples/dst_protocol_test.mojo examples/http_server.mojo examples/async_fanout_race.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
+test-examples = "sh -c 'set -e; for f in examples/tcp_echo.mojo examples/rpc_timeout_cancel.mojo examples/udp_and_fs.mojo examples/parallel_quicksort.mojo examples/dst_protocol_test.mojo examples/http_server.mojo examples/async_fanout_race.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run --Werror -I . \"$f\" && mojo build --Werror -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin; done; mojo run --Werror -I . -I perno_gpu examples/ai_sse_gateway.mojo && mojo build --Werror -O2 -I . -I perno_gpu examples/ai_sse_gateway.mojo -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin'"
 test-examples-compute = "sh -c 'for f in examples/parallel_quicksort.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
 test = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-resilience", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-challenger", "test-regressions", "test-quickstart", "test-examples"] }
 test-dst = "mojo run -I . tests/test_dst_sim.mojo"

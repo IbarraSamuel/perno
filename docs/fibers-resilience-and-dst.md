@@ -1,8 +1,8 @@
 # Stackful Fibers, Zero-TLS Resilience & Deterministic Simulation Testing
 
-Perno's Layer-1 fiber runtime delivers sequential `try` / `with` / loop control flow at **`16.833 ns`** per spawn-run-recycle lifecycle and **`214,595 QPS`** on 64-byte TCP echo—with **zero steady-state heap allocations (`alloc_spy == 0`)**, **zero ambient TLS (`LD-5`)**, real `StopToken` cancellation across resilience policies, and **sub-millisecond deterministic simulation testing (DST)** over the exact same protocol code.
+Perno's Layer-1 fiber runtime delivers sequential `try` / `with` / loop control flow at **`17.423 ns`** (`17.208 ns` cooled) per spawn-run-recycle lifecycle (`7.25–7.40 ns` context switch) and **`220,107 QPS`** on 64-byte TCP echo—with **zero steady-state heap allocations (`alloc_spy == 0`)**, **zero ambient TLS (`LD-5`)**, real `StopToken` cancellation across resilience policies, fiber-native async synchronization, and **sub-millisecond deterministic simulation testing (DST)** over the exact same protocol code.
 
-> **Related Guides:** [README](../README.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
+> **Related Guides:** [README](../README.md) · [COMPATIBILITY.md](../COMPATIBILITY.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
 
 ---
 
@@ -34,20 +34,23 @@ Key architectural invariants in `perno/fiber/executor.mojo`:
 
 - **Origin-tracked `FiberExecutor[origin, P = DefaultProactor]`**: Binds `ref[origin] shard` or `ref[origin] proactor` at compile time (`0 B` / `0 ns`), making Mojo ASAP destruction of the underlying `CoreShard` while the executor is alive a compile error.
 - **Zero-alloc stack-top control block**: `Fiber` (`not Movable`, offset-0 `resume_header: IntrusiveOpHeader`, `PinnedSlot`-deferred cold contexts/timers) is placement-constructed directly at `(stack_top - size_of[Fiber]()) & ~align_mask` inside the pooled `64 KiB` `VirtualStack`—eliminating heap allocations per fiber (`alloc_spy == 0`).
-- **Unified `run_fiber[R, F]`**: Both `FiberExecutor.run_fiber`, `Runtime.run_fiber`, and free-function `run_fiber(shard, fn)` support `raises IoError`, `raises Error`, and non-raising closures returning any `R: Movable & Deinitable` via stack-pinned `_RunBoxRet*` boxes (`0` heap allocs).
+- **One-line & unified `run_fiber[R, F]`**: Top-level `perno.run(entry, config=...)` starts a `Runtime`, executes a fiber, and shuts down cleanly in `finally`, while `perno.sim_run(entry, seed=..., faults=...)` runs deterministic `SimProactor` sessions with automatic end-of-run leak/FD invariant checks (`SimRunResult`). `FiberExecutor.run_fiber`, `Runtime.run_fiber`, and free-function `run_fiber(shard, fn)` all support `raises IoError`, `raises Error`, and non-raising closures returning any `R: Movable & Deinitable` via stack-pinned `_RunBoxRet*` boxes (`0` heap allocs).
 - **Single-`poll_and_wait` idle loops**: `run_until_idle()` and `run_until_done()` drain all ready fibers before calling `proactor.poll_and_wait(next_deadline, wh)`, cutting `kevent64` syscalls by `~50%`.
+- **Live fiber introspection & ASan fiber hooks**: `exec.dump_fibers(writer)` / `exec.dump_fibers_to_string()` (and `perno.introspect.dump_executor_fibers`) capture live `FiberSnapshot`s (`fiber_state_name`, `op_kind_name`, wait FD) with zero hot-path overhead. Under `--sanitize address`, `perno/fiber/context.mojo` automatically enables `__sanitizer_start_switch_fiber` / `__sanitizer_finish_switch_fiber` (`asan_fiber_hooks_enabled()`), compiling to 0 instructions in normal builds.
 - **Safe abandoned `async_op` teardown**: `FiberIo.async_op` wires a stack-local `StopSource` into `_FiberAsyncOpReceiver` (`StopTokenProvider`) and registers `Fiber.active_stop_src` (`0 ns` overhead on normal fibers). If a `FiberExecutor` is torn down with suspended fibers still alive, `__deinit__` marks each live fiber `FIBER_DONE`, fires `stop_src[].request_stop(self._wh)` + flushes/harvests proactor completions, cancels `io_timer`/`io_wait`, purges shard queues, and releases stacks with zero leaks or stack UAFs.
 
-### 1.3 Structured Concurrency & Linear Resource Guards
+### 1.3 Structured Concurrency, Async I/O, Sync Primitives & Multi-Shard Orchestration
 
-| API (`from perno import ...`) | Semantics & Safety Guarantee |
+| API (`from perno import ...` / submodules) | Semantics & Safety Guarantee |
 | :--- | :--- |
-| **`IoGroup.for_io(io)`** + **`grp.spawn(io, arg^, handler)`** | Infers `IoGroup[I]` automatically and moves `Arg: Movable & Deinitable` (`TcpStream`, `OneshotSender`, `File`, loop indices, `addr.copy()`) inline inside the existing task box (`0` extra allocs, `0` loop-capture aliasing). Join with `grp^.wait_all(io)` (`raises IoError`) or `grp^.wait_all_raising(io)` (`raises Error`). |
-| **`ClosingListener`** / **`ClosingStream`** / **`ClosingFile`** / **`ClosingUdpSocket`** | Linear `not Deinitable` `with` guards created via `.closing(io)`. `__enter__` returns a `MutPointer` (`__accesses(none io_origin)`) and `__exit__(deinit self)` unconditionally closes the FD on normal return, `break`, or `raise`. |
-| **`RecvStream.next_scoped(io)`** & **`next_or_eof(io)`** | `next_scoped(io)` yields `Optional[ScopedIoLease]` for zero-leak buffered loops (`while case .some(var chunk) = rstream.next_scoped(io): with chunk^ as data:`), automatically recycling the `BufLease` on `__exit__`/`__deinit__` and returning an empty `Span` after release. `next_or_eof(io)` yields raw linear `BufLease` directly. |
-| **`TcpStream.recv_timeout(io, Span(buf), Duration)`** | Zero-alloc `TimingWheel` + `OptionalStopSlot` receive bounded by `Duration` (raises `IoError.TIMED_OUT` on expiry and cancels the in-flight socket op). |
-| **`TcpListener.accept_stoppable(io, tok)`** | Accepts the next connection or raises `IoError.STOPPED` / `IoError.CANCELED` immediately when `StopToken` fires (enabling clean graceful shutdown). |
-| **`OpenOptions` presets & `File` helpers** | `OpenOptions.read_only()`, `.write_create()`, `.read_write_create()`, `.append_create()`, `.with_mode(Int)`; `File.create(io, path)`, `File.open_read(io, path)`, and short-I/O-safe `write_all_at(io, offset, data)` / `read_exact_at(io, offset, Span(buf))`. |
+| **`IoGroup.for_io(io)`** (`TaskTracker`) & **`ScopedIoGroup`** (`with io.scope() as grp:`) | Infers `IoGroup[I]` automatically, moves `Arg: Movable & Deinitable` inline via `grp.spawn(io, arg^, handler)`, **reaps completed task slots in O(1)** (`reap_completed`, keeping memory O(active connections)), supports `set_max_concurrency(limit)` & `wait_one(io)`, and `ScopedIoGroup` cancels + drains all child fibers automatically on scope exit. Join manually with `grp^.wait_all(io)` / `close_and_wait(io)` / `wait_all_raising(io)`. |
+| **`Deadline`** & **`IdleTracker` / `IdleEntry`** | Monotonic deadline calculations (`Deadline.after(io, dur)`) and O(1) intrusive LRU idle-connection eviction on `TimingWheel` (`register`, `touch`, `evict_expired`). |
+| **`ClosingListener` (`ClosingTcpListener`)**, **`ClosingStream` (`ClosingTcpStream`)**, **`ClosingFile`**, **`ClosingUdpSocket`**, **`ClosingUnixListener`/`Stream`**, **`ClosingPipe`** | Linear `not Deinitable` `with` guards created via `.closing(io)`. `__enter__` returns a `MutPointer` (`__accesses(none io_origin)`) and `__exit__(deinit self)` unconditionally closes the FD on normal return, `break`, or `raise`. |
+| **`RecvStream.next_scoped(io)`**, **`TcpStream.into_split()`**, **`accept_resilient`**, **`recv_timeout`**, **`SendTimeoutSender`** | `next_scoped(io)` yields `Optional[ScopedIoLease]` for zero-leak buffered loops; `into_split()` splits full-duplex TCP into `OwnedReadHalf` + `OwnedWriteHalf` (`ClosingReadHalf`/`ClosingWriteHalf`); `accept_resilient(io, tok)` auto-retries transient `ECONNABORTED`/`EINTR` errors (`IoError.is_transient_accept_error()`); `recv_timeout` / `SendTimeoutSender` bound operations on `TimingWheel`. |
+| **Streams, Wire Buffers & Middleware** (`perno.io.stream`, `perno.bytes`, `perno.service`) | Monomorphized `AsyncRead`/`AsyncWrite`/`AsyncBufRead` + `BufReader`/`BufWriter`/`MemStream`; zero-copy atomic-refcounted `Bytes`/`BytesMut`/`BufChain` (`iovec`-ready); zero-vtable, zero-TLS `Service`/`Layer`/`ServiceBuilder` (`svc \| map_request(...) \| stop_check()`). |
+| **IPv6, Unix Sockets, Async DNS, Proactor UDP, Async FS & Subprocesses** | `SockAddr` supports IPv4, IPv6 (`ipv6`, `ipv6_loopback`, `parse("[::1]:8080")`), and `AF_UNIX` (`SockAddr.unix`); `UnixListener`/`UnixStream`; off-reactor `perno.io.dns.{resolve_host, connect_host}`; native proactor `UdpSocket` (`RecvFromSender`, `RecvFromTimeoutSender`, `SendToSender`, multicast/broadcast, zero polling); `File` + async `metadata`/`read_dir`/`create_dir`/`remove_file`/`rename`/`sendfile_to`; async subprocesses (`perno.io.process`: `Command`, `Child`, `AsyncPipe`, native `__enum Stdio`). |
+| **Async Sync Primitives & `Interval`** (`perno.sync`, `perno.core.timer`) | Cross-shard & fiber-aware `AsyncSemaphore`, `AsyncMutex`, `Notify`, `Watch`, `BoundedChannel`, `OneshotChannel` plus zero-atomic single-shard `LocalSemaphore`/`LocalMutex`/`LocalNotify`/`LocalWatch`/`LocalBoundedChannel`/`local_oneshot_channel`; drift-free `Interval` with native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`). |
+| **Multi-Shard Servers, OS Signals, Limits & Graceful Drain** (`perno.sched`) | `rt[].start_serving_all_shards` / `serve_all_shards` (`MultiShardServer`: Linux `SO_REUSEPORT` / macOS FD handoff), `MultiShardStopSource`, native `SignalWatcher` (`EVFILT_SIGNAL` on macOS / `signalfd` on Linux, `RuntimeConfig(enable_signal_handler=True)`), `RuntimeLimits` admission caps, `liveness_report`/`liveness_check`, two-phase `rt[].drain(readiness_delay, drain_timeout) -> DrainOutcome`, and `SpawnBlocking*Sender` / `AsyncCompute*Sender` / `perno.io.run_blocking`. |
 
 ### 1.4 `StackPool` Guard Pages, Lazy `madvise` & `sigaltstack` Diagnostics (`perno/fiber/stack_pool.mojo`)
 
@@ -69,13 +72,13 @@ Perno enforces Locked Decision 2 (`LD-2`) in `perno/fiber/context.mojo` and `per
 
 ### 1.6 Verified Layer-1 Fiber Performance (Apple M1, `-O3`, `alloc_spy == 0`)
 
-| Benchmark | Perno (`-O3`) | Reference | Notes |
+| Benchmark | Perno (`-O3`, `b5de7f0` Med) | Reference | Notes |
 | :--- | :---: | :---: | :--- |
-| **`FiberContext` Switch (ARM64 naked `pop.inline_asm`)** | **`7.237 ns`** | `8.07–8.10 ns` (C++20) / `7.96–7.97 ns` (Zig) | Beats C++20 & Zig; preserves 21 regs |
-| **`FiberExecutor` Spawn+Run+Recycle (20K)** | **`16.833 ns/fiber`** | — | Zero-RAS-drift direct entry + 1-way restore, `0` allocs |
-| **TCP Echo 64B (64c) — Layer-1 `FiberIo`** | **`214,595 QPS`** (`p99=327.7 µs`) | `137,979 QPS` (POSIX 128 threads) | **`1.56×`** POSIX QPS, `0` allocs |
-| **TCP Echo 1024B (64c) — Layer-1 `FiberIo`** | **`205,579 QPS`** (`p99=344.1 µs`) | `145,978 QPS` (`p99=1,441.8 µs`, POSIX) | **`4.2×`** lower p99 vs POSIX, `0` allocs |
-| **TCP Echo 65536B (32c) — Layer-1 `FiberIo`** | **`65,044 QPS`** | `53,238 QPS` (`p99=2,752.5 µs`, POSIX) | **`1.22×`** POSIX QPS, `0` allocs |
+| **`FiberContext` Switch (ARM64 naked `pop.inline_asm`)** | **`7.400 ns`** (`7.251 ns` cooled) | `8.07–8.10 ns` (C++20) / `7.96–7.97 ns` (Zig) | Beats C++20 & Zig; preserves 21 regs (`0` ASan overhead when off) |
+| **`FiberExecutor` Spawn+Run+Recycle (20K)** | **`17.423 ns/fiber`** (`17.208 ns` cooled) | — | Zero-RAS-drift direct entry + 1-way restore, `0` allocs |
+| **TCP Echo 64B (64c) — Layer-1 `FiberIo`** | **`220,107 QPS`** | `141,225 QPS` (POSIX 128 threads) | **`1.56×`** POSIX QPS (`+3.7%` vs baseline), `0` allocs |
+| **TCP Echo 1024B (64c) — Layer-1 `FiberIo`** | **`206,231 QPS`** | `145,779 QPS` (POSIX 128 threads) | **`1.41×`** POSIX QPS (`+3.8%` vs baseline), `0` allocs |
+| **TCP Echo 65536B (32c) — Layer-1 `FiberIo`** | **`64,606 QPS`** | `86,483 QPS` (POSIX 64 threads) | **`+12.1%`** vs baseline, `0` allocs |
 
 ### 1.7 Runnable Example: Graceful Stoppable TCP Server (`IoGroup` + `Closing*` + `next_scoped` + `recv_timeout`)
 
@@ -211,25 +214,27 @@ Calling OS `sleep()` inside a retry backoff stalls the entire thread-per-core sh
 
 All Layer-0 resilience senders conform to `ComposableSender` (plugging straight into `|`, flat `&`, and `group(...)`), conditionally conform to `StopAwareSender` when their inner sender(s) do, use raw-pointer `@staticmethod` state-machine callbacks (zero `mut self` `noalias` aliasing on synchronous completion), and execute with **`alloc_spy == 0`**.
 
-### 3.1 `RetryPolicy`
+### 3.1 `RetryPolicy`, `JitteredRetryPolicy` & `RetryPredicate`
 
-`RetryPolicy` is a `TrivialRegisterPassable`, `Equatable`, `Writable` value type with NaN/Inf/overflow sanitization (`max_attempts` clamped `>= 1`, invalid multipliers clamped to `1.0`, backoff capped at `_MAX_BACKOFF_NS = 86_400 s`):
-
-- `RetryPolicy.immediate(max_attempts)` — zero backoff delay.
-- `RetryPolicy.fixed(max_attempts, backoff: Duration)` — constant delay between retries.
-- `RetryPolicy.exponential(max_attempts, initial_backoff, backoff_multiplier=2.0, max_backoff=Duration.secs(60))` — capped exponential backoff (`initial_delay()`, `next_delay(current)`).
+- **`RetryPolicy`** (`BackoffPolicy`, `TrivialRegisterPassable`, `Equatable`, `Writable`) sanitizes NaN/Inf/overflow (`max_attempts` clamped `>= 1`, backoff capped at `86,400 s`):
+  - `RetryPolicy.immediate(max_attempts)` — zero backoff delay.
+  - `RetryPolicy.fixed(max_attempts, backoff: Duration)` — constant delay between retries.
+  - `RetryPolicy.exponential(max_attempts, initial_backoff, backoff_multiplier=2.0, max_backoff=Duration.secs(60))` — capped exponential backoff (`initial_delay()`, `next_delay(current)`).
+- **`JitteredRetryPolicy` & native `__enum JitterMode`** (`NONE`, `FULL`, `EQUAL`, `DECORRELATED`): Deterministic seedable jitter over `RetryPolicy` preventing thundering herds while staying 100% reproducible under `SimProactor` DST.
+- **`RetryPredicate`**: `AlwaysRetry` (`every_error()`), `ClosureRetryPredicate`, and `retryable_io_error(err)` so callers retry only transient failures (`EAGAIN`, `ECONNRESET`, `ETIMEDOUT`, etc.) while short-circuiting permanent errors immediately.
 
 ### 3.2 Complete Layer-0 Resilience Sender & `SenderAdaptor` Pipe Reference
 
 | Sender / Builder (`from perno.resilience import ...`) | Pipe `SenderAdaptor` (`sender \| ...`) | Linear `BufLease`? | Key Mechanics |
 | :--- | :--- | :---: | :--- |
-| **`Retry[S, F]`** / `retry_sender(factory, policy)` | *(factory-driven)* | Yes | Trampoline `_in_drive` loop survives 200+ sync attempts without stack overflow; `TimingWheel` `SleepSender` backoff; stops immediately on `StopToken` / `STOPPED` |
-| **`Fallback[S1, S2]`** / `fallback_sender(p^, s^)` | **`fallback_to(secondary^)`** (`FallbackStage`) | Yes | Separate `PinnedSlot`s for primary & secondary; never masks `set_stopped()` / `IoError.STOPPED` / active `StopToken` |
+| **`Retry[S, F]`** / `retry_sender(factory, policy, [pred])` | *(factory-driven)* | Yes | Trampoline `_in_drive` loop survives 200+ sync attempts without stack overflow; `TimingWheel` `SleepSender` backoff with optional `JitteredRetryPolicy` & `RetryPredicate`; stops immediately on `StopToken` / `STOPPED` |
+| **`Fallback[S1, S2]`** / `fallback_sender(p^, s^)` | **`fallback_to(secondary^)`** (`FallbackStage`) | Yes | Separate `PinnedSlot`s for primary & secondary; linear `FallbackStage` when `S2` is linear; never masks `set_stopped()` / `IoError.STOPPED` / active `StopToken` |
 | **`Recover[S, E, V, F]`** / `recover_sender(s^, fn)` | **`recover_with(handler^)`** (`RecoverStage`) | Yes | Maps non-cancellation `S.Error -> S.Value`; never masks cancellation |
 | **`Timeout[S]`** / `timeout_sender(s^, dur)` | **`timeout_after(dur)`** (`TimeoutStage`) | When `S: StopAwareSender` | Short-circuits pre-stopped outer token without starting `S`; `OptionalStopSlot` = `0 B` overhead for plain receivers; coexists cleanly with `perno.core.with_timeout` |
 | **`AfterDelay[S]`** / `after_delay(s^, delay)` | **`delay_by(delay)`** (`AfterDelayStage`) | Yes | `SleepSender` prefix forwarding `StopToken`; skips starting `S` on early stop |
 | **`Race[S1, S2]`** / `Race.hedged(...)` / `race_sender` / `hedged_race_sender` | **`race_with(s2^)`** / **`hedged_with(backup^, delay)`** (`RaceStage`) | `Deinitable` values | Immediate (`delay=0`) or hedged race: early primary win skips backup & cancels hedge timer; early primary failure launches backup immediately; cancels loser via `StopToken` & drains |
 | **`HedgedSelect[S1, S2]`** / `hedged_select_sender` | *(delegates to `IoSelect`)* | `Deinitable` values | Heterogeneous hedged race built directly on `IoSelect[S1, AfterDelay[S2]]` returning `SelectValue[S1.Value, S2.Value]` |
+| **`CircuitBreakerSender[S]`** / `circuit_breaker_sender(s^, breaker)` | **`with_circuit_breaker(breaker)`** (`CircuitBreakerStage`) | Yes | Native `__enum CircuitState` (`CLOSED`/`OPEN`/`HALF_OPEN`), `CircuitBreakerConfig`, `CircuitBreakerTicket`; fast-fails while open, probes cleanly in half-open, never penalizes `STOPPED` |
 
 ### 3.3 Runnable Example: Zero-Alloc Layer-0 Resilience Pipeline on `CoreShard[SimProactor]`
 
@@ -327,12 +332,15 @@ For fiber and generic `def proto[I: Io](mut io: I)` code, `perno.resilience` pro
 | **`timeout`** | `(mut io, duration: Duration, op: def(mut I, StopToken) raises IoError -> V, stop_token = StopToken())` | Uses a **stack-pinned zero-alloc `_IoTimeoutGuard`** (offset-0 `IntrusiveOpHeader` + `TimerNode` + child `StopSource` + `outer_stop_node` chaining any outer `StopToken`)—zero heap allocations and zero extra fibers; distinguishes outer `IoError.STOPPED` from deadline `IoError.TIMED_OUT` |
 | **`race`** & **`hedged_race`** | `(mut io, primary, backup, [hedge_delay], stop_token = StopToken())` | **Structured concurrency** over stack-pinned `_IoRaceShared[V]` + `_IoRaceBranchBox` + `WaitNode`s (`done1`, `done2`). Spawns branches via `io_spawn_raw`, cancels `hedge_stop` early if primary wins or fails, cancels losing branch via `branch_stop`, and **always joins** every spawned fiber via `io_await_wait_node` before stack-pinned boxes leave scope |
 | **Sender Bridges** | `timeout_sender_io`, `race_senders`, `hedged_race_senders`, `hedged_select` | Awaits Layer-0 `Timeout`, `Race`, or `IoSelect[S1, AfterDelay[S2]]` directly inside any `Io` function with optional outer `StopToken` |
+| **`circuit_breaker_call`** | `(mut io, mut breaker, op, [stop_token])` | Guards Layer-1 `Io` calls with `CircuitBreaker` (`CLOSED`/`OPEN`/`HALF_OPEN`), recording successes/failures without counting `IoError.STOPPED` against breaker health |
+| **`TokenBucket` & `GcraRateLimiter`** | `try_acquire(now_ns)`, `wait_time(now_ns)`, `acquire(io, [cost/count], [stop_token])` | Zero-alloc rate limiters (token bucket and `TrivialRegisterPassable` GCRA virtual-scheduling limiter) sleeping cooperatively on `TimingWheel` via `sleep_stoppable` |
+| **`Bulkhead`** | `try_acquire(n)`, `acquire(io, n, [stop_token])`, `call(io, op, [stop_token])`, `try_call(io, op)` | Concurrency-isolation limiter built over `AsyncSemaphore` bounding in-flight requests per downstream dependency with cancel-safe permit release |
 
 ---
 
-## 5. Deterministic Simulation Testing (`SimProactor`)
+## 5. Deterministic Simulation Testing (`SimProactor` & `SimWorld`)
 
-Perno brings TigerBeetle-style Deterministic Simulation Testing directly to Mojo async protocols via `SimProactor` (`perno/proactor/sim.mojo`)—**without writing mocks or duplicating protocol code**.
+Perno brings TigerBeetle-style Deterministic Simulation Testing directly to Mojo async protocols via `SimProactor` and multi-node `SimWorld` (`perno/proactor/sim.mojo`)—**without writing mocks or duplicating protocol code**, and runnable in one line via `perno.sim_run`.
 
 ### 5.1 Write Once as `def proto[I: Io](mut io: I)`, Run Live AND Simulated
 
@@ -340,18 +348,18 @@ Perno brings TigerBeetle-style Deterministic Simulation Testing directly to Mojo
 flowchart LR
   PROTO["Generic Protocol: def run_protocol[I: Io](mut io: I, ...)"]
   PROTO -->|"Monomorphize with FiberIo[DefaultProactor]"| LIVE["CoreShard() -> Kqueue / io_uring (0 extra insns!)"]
-  PROTO -->|"Monomorphize with FiberIo[SimProactor]"| SIM["CoreShard[SimProactor](ProactorConfig(seed, sim_faults))"]
-  SIM --> VNET["Virtual TCP + Virtual FS + Xoshiro256** Faults"]
-  SIM --> VCLK["Virtual Clock Jump in poll_and_wait() (0 wall sleeps)"]
-  SIM --> LEAK["verify_zero_leaks() (slabs + BufLease refcounts == 0)"]
+  PROTO -->|"Monomorphize with FiberIo[SimProactor]"| SIM["perno.sim_run / CoreShard[SimProactor](ProactorConfig(seed, sim_faults))"]
+  SIM --> VNET["Virtual TCP/UDP/Unix/Pipe + Crash-Consistent FS + Xoshiro256** Faults"]
+  SIM --> VCLK["Virtual Clock Jump + SimWorld Multi-Node Cluster (0 wall sleeps)"]
+  SIM --> LEAK["assert_invariants() (slabs + BufLease refcounts + open FDs == 0)"]
 ```
 
 - **Zero-cost production monomorphization**: Both `CoreShard` and `FiberExecutor` wire `SimProactor.virtual_now_ns` behind `@inline(.always)` `comptime if Self.P == SimProactor:`. Verified at `-O3` ARM64 ASM: **`DefaultProactor` emits `0` extra instructions (`10 vs 10` insns) and `0 ns` runtime overhead**.
-- **Full virtual TCP & FS hooks**: `Io` provides `io_tcp_bind`, `io_tcp_connect`, and `io_file_open` which monomorphize to POSIX sockets/files on `DefaultProactor` and to `SimProactor`'s in-memory virtual port table, parked `accept`/`recv`/`recv_buffered` waiters, and virtual filesystem table when `Self.P == SimProactor`.
+- **Full virtual I/O, network chaos & crash-consistent storage**: `SimProactor` models virtual TCP, UDP (`virtual_udp_*`), Unix sockets (`virtual_unix_*`), pipes (`virtual_pipe_pair`), virtual wall-clock skew/jumps (`wall_now_ns`, `set_wall_clock_skew_ns`, `advance_wall_clock_jump`), virtual signal injection (`inject_signal`), directional network partitions & blackholes (`partition_fd`, `heal_partition`, `blackhole_fd`, `set_rx_buf_cap`), and a **crash-consistent virtual filesystem** separating dirty page-cache writes from `submit_fsync`-committed durable sectors (`simulate_power_loss(tear_sectors=True)`, `crash_and_recover`, `durable_file_size`, `is_file_dirty`).
 
-### 5.2 Fault Injection (`ProactorConfig` + `SimFaultConfig`)
+### 5.2 Fault Injection (`SimFaultConfig`, Swarm Testing, Flight Recorder & Shrinkers)
 
-`SimProactor` uses a deterministic `Xoshiro256StarStar` PRNG seeded via `ProactorConfig(seed=..., sim_faults=SimFaultConfig(...))`:
+`SimProactor` uses a deterministic `Xoshiro256StarStar` PRNG seeded via `ProactorConfig(seed=..., sim_faults=SimFaultConfig(...))` (with environment replay via `PERNO_DST_SEED` / `PERNO_DST_FAULT_MASK` and `read_dst_seed()` / `read_dst_fault_mask()` in `perno.proactor.sim`):
 
 | `SimFaultConfig` Field | Default | `SimFaultConfig.chaos()` | Simulated Kernel Behavior |
 | :--- | :---: | :---: | :--- |
@@ -361,17 +369,27 @@ flowchart LR
 | `delayed_notif_pct` | `0` | `75` | Delays `SEND_ZC` `IORING_CQE_F_NOTIF` notifications |
 | `cancel_race_pct` | `0` | `30` | Races `submit_cancel` against in-flight completions (sometimes cancel wins with `-ECANCELED`, sometimes completion wins) |
 | `buf_inc_pct` | `0` | `25` | Simulates `IOU_PBUF_RING_INC` incremental buffer consumption (`IORING_CQE_F_BUF_MORE`) |
+| `udp_loss_pct` / `udp_dup_pct` | `0` / `0` | `0` *(active in `.swarm(seed)`)* | Drops or duplicates virtual UDP datagrams |
+| `reset_pct` / `connect_fail_pct` | `0` / `0` | `0` *(active in `.swarm(seed)`)* | Injects TCP `ECONNRESET` resets and transient `ECONNREFUSED` connects |
+| `tail_spike_pct` / `tail_spike_max_ns` | `0` / `0` | `0` *(active in `.swarm(seed)`)* | Injects bimodal virtual latency tail spikes |
+| `enospc_pct` / `eio_pct` | `0` / `0` | `0` *(active in `.swarm(seed)`)* | Injects filesystem `ENOSPC` / `EIO` faults on writes & `fsync` |
+| `sched_shuffle_pct` / `rx_buf_cap` | `0` / `0` | `0` *(active in `.swarm(seed)`)* | Randomizes event/node step order and enforces bounded virtual TCP receive windows |
 | `min_delay_ns` / `max_delay_ns` | `1_000` / `50_000` | `500` / `100_000` | Virtual latency window sampled per operation |
+
+Additional DST tooling in `perno.proactor.sim`:
+- **Swarm testing (`SimFaultConfig.swarm(seed)`)**: Derives a deterministic subset of the 14 fault classes (`fault_mask`) per seed so long DST campaigns explore diverse fault combinations rather than masking bugs with all faults on at once.
+- **Flight recorder & fault shrinkers**: `SimFlightRecorder` captures a ring of recent virtual events formatted by `format_reproducer()` (printing `PERNO_DST_SEED=... PERNO_DST_FAULT_MASK=...`), while `shrink_fault_sequence` and `shrink_fault_mask` delta-debug failing fault subsets down to minimal reproducers.
+- **Multi-node `SimWorld`**: Single-threaded deterministic cluster coordinating multiple `SimProactor` nodes with `partition_nodes` / `heal_nodes` / `heal_all_nodes`, `send_cross_node`, shuffled `step()` / `run_until_idle()`, and `assert_all_invariants(strict_fds=True)`.
 
 ### 5.3 Deterministic Virtual Clock Jumping & Leak Verification
 
 When all fibers on a `SimProactor` shard are suspended waiting for I/O or timers, `SimProactor.poll_and_wait(timeout_ns, worker)` computes `earliest = min(deliver_at_ns)` across pending events and advances `virtual_now_ns` immediately to `min(earliest, virtual_now_ns + timeout_ns)` with **zero wall-clock sleeps**:
 
-- **20 resilience DST seeds** (exercising exponential retry backoffs, 30s/10s/5s canceled timeouts, non-masking fallbacks, hedged races, and failover under `short_io_pct=40, reorder_pct=20`): complete in **`~0.3–0.8 ms` real wall time** (`tests/test_resilience.mojo`).
+- **20 resilience DST seeds** (exercising jittered exponential retry backoffs, circuit breakers, rate limiters, 30s/10s/5s canceled timeouts, non-masking fallbacks, hedged races, and failover under `short_io_pct=40, reorder_pct=20`): complete in **`~0.3–0.8 ms` real wall time** (`tests/test_resilience.mojo`, `14/14`).
 - **20 TCP + File protocol seeds × 5 simulated seconds** (`100` simulated seconds under `short_io_pct=60, reorder_pct=30`): complete in **`< 1 ms` real wall time** (`examples/dst_protocol_test.mojo`).
-- **50 seeds × 5 simulated seconds** (`250` simulated seconds): complete in **`3.5 ms` real wall time** (`tests/test_dst_sim.mojo`).
+- **50 seeds × 5 simulated seconds + `SimWorld` + crash-consistent storage + swarm/shrinker** (`tests/test_dst_sim.mojo`, `8/8`): complete in milliseconds with zero leaks.
 - **Automated leak & timer assertions**:
-  - `sim_shard.proactor_ref().verify_zero_leaks()` verifies `allocated_slabs == freed_slabs and active_lease_total() == 0`.
+  - `perno.sim_run(entry, seed=..., faults=...)` runs `entry` on `CoreShard[SimProactor]` + `FiberExecutor` and automatically invokes `assert_invariants(strict_fds=True)` (verifying `verify_zero_leaks()`, zero pending ops, and zero leaked virtual FDs) before returning `SimRunResult`.
   - Checking `sim_shard.proactor_ref().virtual_now_ns < Duration.secs(2).as_ns()` proves that canceled `30s` / `10s` timers were genuinely removed from the `TimingWheel` rather than silently left behind.
 
 ### 5.4 Runnable Example: One Generic Resilient Protocol Tested Live & Across 20 DST Seeds
@@ -565,5 +583,5 @@ def main() raises:
 - [README](../README.md) — Quickstarts, runnable examples (`examples/tcp_echo.mojo`, `examples/rpc_timeout_cancel.mojo`, `examples/dst_protocol_test.mojo`, `examples/ergonomic_pipelines.mojo`), and full benchmark highlights
 - [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) — Layer-0 zero-vtable senders, `|` / flat `&` / `group` algebra, `StopToken`/`OptionalStopSlot`, and linear `not Deinitable` `BufLease`/`InFlightOp`
 - [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, single-entry `perno.pipeline` DAGs, `comptime_run`, Mermaid/DOT introspection, zero-cost `Tracing`, and register-fused `perno.simd`
-- [Memory, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`/`CalibratedClock`, cross-platform proactors, `.mojoc` packaging, and standalone `perno_gpu`
+- [Memory, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`/`CalibratedClock`, cross-platform proactors, `pixi-build-mojo`/`.mojoc` packaging, and optional last-layer `perno_gpu`
 - [DESIGN.md](../DESIGN.md) — Full living architecture specification, ABI tables, and optimization history

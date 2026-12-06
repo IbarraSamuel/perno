@@ -1,6 +1,6 @@
 """Phase 6 Honest Microbenchmark Suite (`pixi run bench-micro`).
 
-Methodology (`SPEC.md` SS 5.1, post-BL-17 audit):
+Methodology (honest raw timing; see `DESIGN.md` & `PERFORMANCE_IMPACT.md`):
   - Compiled with `mojo build -O3`
   - Pinned to P-core (`QOS_CLASS_USER_INITIATED` on macOS, `sched_setaffinity(0)` on Linux)
   - Warmup iterations before every timed measurement

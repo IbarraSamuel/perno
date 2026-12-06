@@ -8,7 +8,6 @@ package:
 source:
   # Local checkout build from repo root:
   #   `rattler-build build --recipe perno_gpu/conda.recipe/recipe.yaml`
-  # For modular-community submissions, replace with a `git:` URL and 40-char `rev:`.
   - path: ../..
 
 build:

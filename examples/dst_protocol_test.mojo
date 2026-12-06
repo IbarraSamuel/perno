@@ -3,9 +3,10 @@
 Demonstrates:
 - ONE unmodified `def run_protocol[I: Io](mut io: I, ...)` generic over `Io`
 - Live execution on `DefaultProactor` (native `kqueue` / `io_uring`)
-- Fault-injected execution on `SimProactor` (`ProactorConfig(seed=..., sim_faults=...)`)
+- Fault-injected execution via `perno.sim_run(...)` (`SimProactor` + `SimFaultConfig`)
   running 20 seeds x 5 simulated seconds = 100 simulated seconds in milliseconds
-  under 60% short-I/O and 30% completion reordering with zero virtual leaks
+  under 60% short-I/O and 30% completion reordering with automatic strict
+  invariant verification (zero buffer leaks, zero pending ops, zero leaked FDs)
 """
 
 from std.testing import assert_equal, assert_true
@@ -19,12 +20,12 @@ from perno import (
     File,
     Io,
     IoGroup,
-    ProactorConfig,
     SimFaultConfig,
     SimProactor,
     SockAddr,
     TcpListener,
     TcpStream,
+    sim_run,
 )
 
 
@@ -39,7 +40,7 @@ def run_protocol[
         var grp = IoGroup.for_io(io)
 
         def _server(mut sio: I) raises {var listener, mut echoed}:
-            with listener[].accept(sio).closing(sio) as conn:
+            with listener[].accept_resilient(sio).closing(sio) as conn:
                 var rx = List[UInt8](length=19, fill=UInt8(0))
                 conn[].recv_exact(sio, Span(rx))
                 echoed = conn[].send_all(sio, Span(rx))
@@ -97,22 +98,21 @@ def main() raises:
     var sim_total = 0
 
     for seed_idx in range(20):
-        var cfg = ProactorConfig(
-            seed=UInt64(7000 + seed_idx), sim_faults=faults
-        )
-        var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
-        var sim_exec = FiberExecutor(sim_shard)
 
         def _run_sim(mut io: FiberIo[SimProactor]) raises -> Int:
             return run_protocol(
                 io, Duration.secs(5), String("/sim/state.bin"), use_file=True
             )
 
-        sim_total += sim_exec.run_fiber(_run_sim)
-        assert_true(
-            sim_shard.proactor_ref().virtual_now_ns >= Duration.secs(5).as_ns()
+        var sim_res = sim_run(
+            _run_sim,
+            seed=UInt64(7000 + seed_idx),
+            faults=faults,
         )
-        assert_true(sim_shard.proactor_ref().verify_zero_leaks())
+        sim_total += sim_res.value
+        assert_true(sim_res.virtual_now_ns >= Duration.secs(5).as_ns())
+        assert_true(sim_res.zero_leaks)
+        assert_equal(sim_res.open_fds, 0)
 
     var wall_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
     assert_equal(sim_total, 20 * 19)

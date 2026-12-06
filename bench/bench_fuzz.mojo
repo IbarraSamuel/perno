@@ -381,14 +381,14 @@ def _fuzz_spsc(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
             for _ in range(burst):
                 var popped = ring.try_pop()
                 if len(shadow) == 0:
-                    if Bool(popped):
+                    if case .some(_) = popped:
                         raise Error("RigtorpSpsc popped from empty ring")
                 else:
-                    if not Bool(popped):
+                    guard case .some(val) = popped else:
                         raise Error("RigtorpSpsc missed item in non-empty ring")
                     var exp = shadow[0]
                     _ = shadow.pop(0)
-                    if popped.value() != exp:
+                    if val != exp:
                         raise Error("RigtorpSpsc FIFO ordering mismatch")
                 total_ops += 1
         if ring.len() != len(shadow):
@@ -396,8 +396,9 @@ def _fuzz_spsc(mut rng: Xoshiro256StarStar, iters: Int) raises -> Int:
 
     # Drain remaining
     while len(shadow) > 0:
-        var popped = ring.try_pop()
-        if not Bool(popped) or popped.value() != shadow[0]:
+        guard case .some(val) = ring.try_pop() else:
+            raise Error("RigtorpSpsc drain mismatch")
+        if val != shadow[0]:
             raise Error("RigtorpSpsc drain mismatch")
         _ = shadow.pop(0)
 

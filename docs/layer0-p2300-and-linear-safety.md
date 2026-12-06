@@ -2,7 +2,7 @@
 
 Perno's **Layer 0** (`perno.core`) is a zero-vtable, zero-heap-allocation implementation of the C++ P2300 `Sender` / `Receiver` / `OperationState` execution model built natively for Mojo 1.3. It pairs compile-time monomorphized state machines and a unified `|` / `&` / `group(...)` operator algebra with Mojo's linear `not Deinitable` types and origin tracking to prevent buffer use-after-free, forgotten I/O cancellations, and error-type mismatches at compile time.
 
-> **When to use Layer 0 vs. Layer 1:** Reach for **Layer 0** when building ultra-low-latency custom I/O pipelines (such as pipelined HTTP/RESP parsers or zero-copy `BufLease` loops) where even a stackful fiber is unnecessary (`0.430 ns/op` static fused, `2.434 ns/op` dynamic `OpState`, `alloc_spy == 0`). For general network servers, RPC clients, and sequential `try`/`with` control flow, prefer **Layer 1 stackful fibers** (see [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md)).
+> **When to use Layer 0 vs. Layer 1:** Reach for **Layer 0** when building ultra-low-latency custom I/O pipelines (such as pipelined HTTP/RESP parsers or zero-copy `BufLease` loops) where even a stackful fiber is unnecessary (`0.415 ns/op` static fused, `2.446 ns/op` dynamic `OpState` at `b5de7f0`, `alloc_spy == 0`). For general network servers, RPC clients, and sequential `try`/`with` control flow, prefer **Layer 1 stackful fibers** (see [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md)). For the three-tier API stability boundary (`perno` vs. `perno.spi` vs. `perno.experimental`), see [`COMPATIBILITY.md`](../COMPATIBILITY.md).
 
 ---
 
@@ -32,9 +32,10 @@ flowchart LR
 | `Receiver(Deinitable, Movable)` | `set_value[T: Movable](deinit self, mut worker, var value: T)`, `set_error[E: Movable & Deinitable](deinit self, mut worker, var err: E)`, `set_stopped(deinit self, mut worker)` | Single-shot completion continuation (`deinit self` statically prevents double completion). |
 | `OperationState(Deinitable)` | `start(mut self, mut worker: WorkerHandle)` (concrete impls add `not Movable`) | Pinned in-place state machine holding intrusive headers, timer nodes, and nested child `PinnedSlot`s. |
 | `PinnedSlot[T: AnyType]` | `not Movable`, `Deinitable where IsTriviallyDeinitable[T]`, `unsafe_write(init_with=...)`, `unsafe_deinit()` / `unsafe_forget()` | Inline `!pop.array<1, T>` storage enabling in-place construction of `not Movable` child `OperationState`s while preventing silent leaks of non-trivial `T` at compile time. |
-| `BufferRecycler` / `AsyncCancelSink` / `ProactorDrainer` | `recycle_buf(...)`, `submit_cancel(...)`, `harvest_completions(...)`, `poll_and_wait(...)` | Leaf traits in Level 2 (`perno.core`) refined by Level 4 `Proactor` and Level 7 `Io`, keeping the import DAG strictly acyclic. |
-| `Send` / `Sync` + Whitelisted `Send*` | `SendInt`, `SendScalar[dt]`, `SendString`, `SendBytes` | Explicit cross-shard transfer markers (`SendInt` is `2 vs 2` insns vs `Int`, with no blanket `TrivialRegisterPassable` pointer-smuggling loophole). |
-| `Duration` / `IoError` | `Duration` (8 B `TrivialRegisterPassable`, `ns`/`us`/`ms`/`secs`/`zero`); `IoError` (4 B `TrivialRegisterPassable`, normalized negative errnos + synthetic codes `<= -1000`) | Zero-cost time (`4 vs 4` insns vs `UInt64`) and error representation across macOS and Linux. |
+| `BufferRecycler` / `AsyncCancelSink` / `ProactorDrainer` / `IoBufferDomain` | `recycle_buf(...)`, `submit_cancel(...)`, `harvest_completions(...)`, `poll_and_wait(...)`, `IoBufferDomain.{HEAP, REGISTERED, SLAB, GPU_PINNED}` | Leaf traits and buffer-domain constants in Level 2 (`perno.core`, canonically exported via `perno.spi`) refined by Level 4 `Proactor`, Level 7 `Io`, and Level 8 `perno_gpu`, keeping the import DAG strictly acyclic. |
+| `Send` / `Sync` + Whitelisted `Send*` | `SendInt`, `SendScalar[dt]`, `SendString`, `SendBytes`, `SendOptional[T: Send]` | Explicit cross-shard transfer markers (`SendInt` is `2 vs 2` insns vs `Int`, with no blanket `TrivialRegisterPassable` pointer-smuggling loophole; `SendOptional[T]` enforces `T: Send` at compile time). |
+| `Duration` / `Interval` / `IoError` / `IoErrorContext` | `Duration` (`8 B` `TrivialRegisterPassable`); `Interval` + native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`); `IoError` (`4 B` hot-path errno + `is_transient`/`is_retryable`/`is_transient_accept_error`); cold `IoErrorContext` (`err.with_context(...)`) | Zero-cost time (`4 vs 4` insns vs `UInt64`), drift-free periodic timers (`Interval.tick()` `IntervalTickSender`), and zero-bloat error context across macOS and Linux. |
+| `LinearCancelable` / Conditional `Deinitable` | `Just[T]`, `Then`, `SelectValue`, `FallbackStage` propagate `not Deinitable` whenever holding linear `BufLease` | Prevents silent dropping of unconsumed linear `BufLease`s wrapped inside senders or combinator values at compile time (verified by `20/20` compile-fail fixtures). |
 
 ---
 
@@ -178,8 +179,8 @@ def main() raises:
 
 Because `ComposableSender` and `SenderAdaptor` live in Level 2 (`perno.core`), higher-level opt-in Option B submodules such as `perno.resilience` (Level 7b) plug directly into `|` and `&` with zero circular imports and zero runtime cost when unused:
 
-- **Option B Senders** (e.g., `perno.resilience.{Retry, Fallback, Recover, Timeout, AfterDelay, Race}`) conform to `ComposableSender`, so they participate directly on both sides of `|` and `&`.
-- **Option B Pipe Adaptors** (`fallback_to`, `recover_with`, `timeout_after`, `delay_by`, `race_with`, `hedged_with`) conform to `SenderAdaptor`, so they sit cleanly on the RHS of `sender | adaptor`.
+- **Option B Senders**: `perno.resilience` (`Retry`, `Fallback`, `Recover`, `Timeout`, `AfterDelay`, `Race`, `CircuitBreakerSender`), `perno.pipeline` (`ComputeStageSender` / `pipeline_sender`, `TryComputeStageSender` / `try_pipeline_sender`), `perno.sync` async-primitive senders (`AsyncSemaphore`, `AsyncMutex`, `Notify`, `Watch`, `BoundedChannel` + `Local*`), `perno.core.timer` (`IntervalTickSender`), `perno.sched` (`SpawnBlocking*Sender`, `AsyncCompute*Sender`), `perno.io` (`RecvFromSender`, `SendToSender`, `SendTimeoutSender`, `File*Sender`), and standalone `perno_gpu.GpuPipelineSender` all conform to `ComposableSender`, so they participate directly on both sides of `|` and `&`.
+- **Option B Pipe Adaptors**: `perno.resilience` (`fallback_to`, `recover_with`, `timeout_after`, `delay_by`, `race_with`, `hedged_with`, `with_circuit_breaker`) and `perno.pipeline` (`on_compute(stage^, shard)`) conform to `SenderAdaptor`, so they sit cleanly on the RHS of `sender | adaptor`.
 - **Plain `Sender`s** that only implement `Sender` (not `ComposableSender`) still compose on the RHS of `&` directly, or on the LHS of `|`/`&` via zero-overhead `pipe(sender^)`.
 
 ```mojo
@@ -418,18 +419,25 @@ def main() raises:
 
 ### Compile-Fail Safety Guarantee Table
 
-All 13 compile-fail fixtures in `tests/compile_fail/` are CI-verified via `pixi run test-compile-fail`, alongside `_AllValuesDeinitable` comptime assertions in `tests/test_core_algebra.mojo`:
+All **20/20** compile-fail fixtures in `tests/compile_fail/` are CI-verified via `pixi run test-compile-fail`, alongside `_AllValuesDeinitable` comptime assertions in `tests/test_core_algebra.mojo`:
 
 | Violation Prevented | Fixture / Mechanism | Exact Compiler Diagnostic Substrings |
 | :--- | :--- | :--- |
 | Dropping unconsumed `InFlightOp` | `fail_drop_inflight.mojo` | `abandoned without being explicitly destroyed` / `InFlightOp must be consumed` |
 | Raising an error over an unconsumed `InFlightOp` | `fail_raise_over_inflight.mojo` | `abandoned without being explicitly destroyed` / `value was not consumed when an error is thrown` |
+| Dropping unconsumed `OwnedInFlightOp` | `fail_drop_owned_inflight.mojo` | `abandoned without being explicitly destroyed` / `OwnedInFlightOp must be consumed` |
 | Dropping unconsumed `BufLease` | `fail_drop_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `BufLease must be returned via release` |
 | Use-after-release of `BufLease.as_span()` | `fail_buf_lease_uaf.mojo` | `uninitialized value` (`lease`) |
 | Dropping `BufLeaseScope` outside `with` | `fail_drop_buf_lease_scope.mojo` | ``BufLeaseScope must be consumed via a `with` statement`` |
 | Dropping `ScopedInFlightOp` outside `with` | `fail_drop_scoped_inflight.mojo` | ``ScopedInFlightOp must be consumed via a `with` statement`` |
+| Dropping `Just[BufLease]` unconsumed | `fail_drop_just_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `Just[T] holding a linear non-Deinitable value` |
+| Dropping `Then(Just[BufLease], ...)` unconsumed | `fail_drop_then_just_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `Then` |
+| Dropping `SelectValue` holding linear `BufLease` | `fail_drop_select_value_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `SelectValue holding a linear non-Deinitable value` |
+| Dropping `FallbackStage` holding linear `BufLease` | `fail_drop_fallback_stage_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `FallbackStage holding a linear non-Deinitable secondary sender` |
 | Moving a pinned `OperationState` | `fail_move_opstate.mojo` | `Movable` / `cannot transfer value` |
 | Transferring a `!Send` value across shards | `fail_send_nonsend.mojo` | `does not conform to trait 'Send'` |
+| Sending a `!Send` `LocalOneshotSender` across shards | `fail_send_local_oneshot.mojo` | `Send` / `does not conform to trait 'Send'` |
+| Wrapping a `!Send` type in `SendOptional[T]` | `fail_send_optional_nonsend.mojo` | `SendOptional` / `has 'Send' type` |
 | Mismatched `Error` types in `WhenAll` | `fail_when_all_error_mismatch.mojo` | `constraint failed` / `WhenAll requires S1.Error == S2.Error` |
 | Non-`IoError` sender in `WithTimeout` | `fail_with_timeout_error_mismatch.mojo` | `constraint failed` / `WithTimeout requires S.Error == IoError` |
 | Mismatched `Error` types in `IoSelect` | `fail_io_select_error_mismatch.mojo` | `constraint failed` / `IoSelect requires S1.Error == S2.Error` |
@@ -457,12 +465,13 @@ Cooperative cancellation uses zero heap allocations by embedding intrusive nodes
 | `IntrusiveOpHeader` | `32` | `8` | Offset 0 = `VyukovMpscNode.next`; non-nullable `CompleteFn` |
 | `TimerNode` | `40` | `8` | Intrusive doubly-linked `TimingWheel` node |
 | `WorkerHandle` | `64` | `8` | `TrivialRegisterPassable`, zero ambient TLS (`LD-5`) |
-| `Duration` / `IoError` | `8` / `4` | `8` / `4` | Identical ABI to `UInt64` / `Int32` |
+| `Duration` / `IoError` / `MissedTickBehavior` | `8` / `4` / `1` | `8` / `4` / `1` | Identical ABI to `UInt64` / `Int32` / 1 B native `__enum` (`IoErrorContext` is cold-path only) |
 | `StopSource` / `StopToken` / `StopCallbackNode` | `16` / `8` / `40` | `8` | Zero-heap intrusive cancellation primitives |
 | `OptionalStopSlot[False]` / `OptionalStopSlot[True]` | **`0`** / `48` | `1` / `8` | Completely erased for non-`StopTokenProvider` receivers |
-| `JustOp[Int, _EmptyRecv]` | **`16`** | `8` | Minimal immediate value state |
+| `Just[Int]` / `JustOp[Int, _EmptyRecv]` | **`8`** / **`16`** | `8` | Minimal immediate value sender (`-8 B` in Wave 1; linear when `T` is linear) & state |
 | `ThenOp` (`Just[Int] \| then(...)`, `_EmptyRecv`) | **`16`** | `8` | Exact zero-byte fusion over `JustOp` |
 | `LetValueOp` (`Just[Int] \| let_value(...)`, `_EmptyRecv`) | **`48`** | `8` | Two inline `PinnedSlot`s; full 2-stage pinned `LetValue+Then` pipeline `<= 128 B` |
+| `OneshotOpState` | `-32 B` vs inline hdr | `8` | Reuses refcounted `OneshotSlot.wake_hdr` (UAF-safe across teardown) |
 | `SleepOp[_EmptyRecv]` *(non-stop)* | **`88`** | `8` | `OptionalStopSlot[False]` = `0 B` (`<= 96 B` budget) |
 | `SleepOp[_StopRecv]` *(stop-aware)* / `WithStopTokenOp[SleepSender, _EmptyRecv]` | `144` | `8` | Adds `48 B` `OptionalStopSlot[True]` + `8 B` `StopToken` receiver |
 | `WithTimeoutOp[SleepSender, _EmptyRecv]` | `272` | `8` | Embeds inner `SleepOp`, `TimerNode`, `_TimeoutTimerBox`, `StopSource` |
@@ -472,23 +481,23 @@ Cooperative cancellation uses zero heap allocations by embedding intrusive nodes
 
 ### Verified `-O3` ARM64 ASM Parity & Benchmark Results (Apple M1)
 
-All measurements below are raw wall-clock timings (`0` loop-overhead subtraction) verified sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`) at `-O3` with `DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` confirming **`alloc_spy == 0`**:
+All measurements below are raw wall-clock 3-run medians (`0` loop-overhead subtraction) verified sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`) at `-O3` with `PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` confirming **`alloc_spy == 0`** (see [`PERFORMANCE_IMPACT.md`](../PERFORMANCE_IMPACT.md)):
 
 - **`|` / `&` Zero-Overhead ASM Parity**:
   - `Just(x) | then(_add1) | let_value(...)` compiles to **byte-identical ARM64 `-O3` ASM (3 instructions)** compared to nested `LetValue(Then(...), ...)`.
   - `Just(a) & Just(b) & Just(c) | then(_sum3)` constant-folds to **3 instructions** (`add`, `add`, `ret`).
   - `GroupSender` and `PipeSender` satisfy `comptime assert size_of[OpState]() == size_of[Inner.OpState]()` (`0 B` overhead).
-- **Microbenchmarks (`pixi run bench-micro`)**:
-  - Static fused L0 `OpState` (`Just | Then`): **`0.430 ns/op`** (`alloc_spy == 0`).
-  - Dynamic L0 `OpState` (`LetValue + Pin + 2×HdrCB`, `128 B` state): **`2.434 ns/op`** (beating the `< 3.0 ns` L0 budget, `alloc_spy == 0`).
-  - `CoreShard` local LIFO push+pop+run: **`2.114 ns/op`** (`alloc_spy == 0`).
+- **Microbenchmarks (`pixi run bench-micro`, HEAD `b5de7f0`)**:
+  - Static fused L0 `OpState` (`Just | Then`): **`0.415 ns/op`** (`0.415–0.430 ns`, `alloc_spy == 0`).
+  - Dynamic L0 `OpState` (`LetValue + Pin + 2×HdrCB`, `128 B` state): **`2.446 ns/op`** (`2.415 ns` cooled; beating the `< 3.0 ns` L0 budget, `alloc_spy == 0`).
+  - `CoreShard` local LIFO push+pop+run: **`2.156 ns/op`** (`2.118 ns` cooled; `alloc_spy == 0`).
 - **Pure Layer-0 Pipelined Loopback (`pixi run bench-l0`, zero fibers, `write_arms == 0`, `alloc_spy == 0`)**:
-  - TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c): **`772,545 req/s`** (`batch_p50 = 20.63 µs`, `batch_p99 = 30.54 µs`, amortized `1.289 µs/req`).
-  - TCP 2T `127.0.0.1` RESP (`P=16`, 1c): **`932,061 req/s`** (`batch_p50 = 17.79 µs`, `batch_p99 = 26.92 µs`, amortized `1.111 µs/req`).
-  - `AF_UNIX` 1T HTTP/1.1 / RESP (`P=1`): **`340,847 req/s`** (`p50 = 2.33 µs`) / **`459,105 req/s`** (`p50 = 2.17 µs`).
+  - TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c): **`896,955 req/s`** median / **`937,753 req/s`** cooled peak (`16.46 µs` batch p50, `1.03 µs` amort).
+  - TCP 2T `127.0.0.1` RESP (`P=16`, 1c): **`882,481 req/s`** median / **`1,092,234 req/s`** cooled peak (`13.5–18.4 µs` batch p50).
+  - `AF_UNIX` 1T HTTP/1.1 / RESP (`P=1`): **`430,335 req/s`** (`459.7k` peak, `p50 = 2.17–2.29 µs`) / **`453,595 req/s`** (`481.4k` peak, `p50 = 2.08–2.21 µs`).
 - **Multi-Connection Macrobenchmarks (`pixi run bench-macro`, `alloc_spy == 0`)**:
-  - TCP 2T HTTP/1.1 `P=16` (32c): **`3,151,199 QPS`** (`batch_p50 = 155.6 µs`, `p99 = 204.8 µs`), **`168 B/conn`** idle connection footprint (`128 B` `FdSlot`).
-  - TCP Echo 1024 B (64c) Layer-0 `Kqueue`: **`217,665 QPS`** (`p99 = 327.7 µs`, `4.4×` lower p99 than POSIX blocking).
+  - TCP 2T HTTP/1.1 `P=16` (32c): **`3,241,860 QPS`** (`3.281M` peak, `-29%` fewer syscalls vs baseline), **`168 B/conn`** idle connection footprint (`128 B` `FdSlot`).
+  - TCP Echo 64 B / 1024 B (64c) Layer-0 `Kqueue`: **`186,507 QPS`** / **`221,698 QPS`** peak (`alloc_spy == 0`).
 
 ---
 
@@ -503,5 +512,5 @@ All measurements below are raw wall-clock timings (`0` loop-overhead subtraction
 - [README.md](../README.md) — Quickstarts, layer selection matrix, and runnable examples
 - [Compute Pipelines, Introspection & Register-Fused SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, `perno.pipeline`, `comptime_run`, `Tracing`, and `perno.simd`
 - [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md) — Layer-1 `FiberExecutor` / `Io` / `IoGroup`, `perno.resilience`, and `SimProactor` DST
-- [Memory, Cross-Platform Proactors, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`, `CalibratedClock`, `.mojoc` packaging, and `perno_gpu`
+- [Memory, Cross-Platform Proactors, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`, `CalibratedClock`, `pixi-build-mojo`/`.mojoc` packaging, and optional last-layer `perno_gpu`
 - [DESIGN.md](../DESIGN.md) — Full living architecture & ABI specification

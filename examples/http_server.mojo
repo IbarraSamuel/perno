@@ -3,8 +3,8 @@
 Demonstrates:
 - `with Runtime(RuntimeConfig(num_p_shards=2)) as rt:` + `rt[].start_serving_all_shards(...)`
   (Linux `SO_REUSEPORT` per-shard listeners / macOS multi-shard FD handoff + `accept_resilient`)
-- Zero-leak `IoGroup` completed-task reaping & bounded `RuntimeLimits`
-- Zero-copy `BufLease` request parsing via `RecvStream.next_scoped(io)`
+- Zero-copy `BufLease` reads via `RecvStream.next_scoped(io)` into `BytesMut`
+- SIMD `find_crlf_crlf` request boundary scanning + O(1) `BytesMut.advance(...)` framing
 - Zero-copy `StringSpan` responses over keep-alive and HTTP/1.1 pipelined requests
 - Graceful two-phase shutdown via `MultiShardStopSource` & `rt[].drain(...)`
 """
@@ -14,6 +14,7 @@ from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
+    BytesMut,
     CoreShard,
     DefaultProactor,
     Duration,
@@ -26,23 +27,7 @@ from perno import (
     StopToken,
     TcpStream,
 )
-
-
-def _find_crlf_crlf(data: Span[UInt8, _], start: Int) -> Int:
-    """Returns the byte index right after `\\r\\n\\r\\n`, or -1 if incomplete.
-    """
-    var n = len(data)
-    var i = start
-    while i + 3 < n:
-        if (
-            data[i] == 13
-            and data[i + 1] == 10
-            and data[i + 2] == 13
-            and data[i + 3] == 10
-        ):
-            return i + 4
-        i += 1
-    return -1
+from perno.simd import find_crlf_crlf
 
 
 def _route_response(req_line: StringSpan) -> StaticString:
@@ -97,31 +82,25 @@ def main() raises:
                 _ = s1_ptr[].fetch_add[ordering=Ordering.relaxed](1)
             with conn^.closing(cio) as c:
                 var rstream = c[].recv_stream()
-                var pending = List[UInt8](capacity=512)
+                var pending = BytesMut(capacity=512)
                 while case .some(var chunk) = rstream.next_scoped(cio):
                     with chunk^ as data:
-                        for i in range(len(data)):
-                            pending.append(data[i])
+                        pending.extend(data)
 
-                    # Parse all complete pipelined requests in `pending`.
-                    var pos = 0
+                    # Parse all complete pipelined requests in `pending` using
+                    # SIMD `find_crlf_crlf` + O(1) `BytesMut.advance(...)`.
                     while True:
-                        var end = _find_crlf_crlf(Span(pending), pos)
-                        if end < 0:
+                        var hdr_end = find_crlf_crlf(pending.as_span())
+                        if hdr_end < 0:
                             break
+                        var end = hdr_end + 4
                         var req_slice = StringSpan(
-                            unsafe_from_utf8=Span(pending)[pos:end]
+                            unsafe_from_utf8=pending.as_span()[0:end]
                         )
                         var resp = _route_response(req_slice)
                         _ = c[].send_all(cio, resp)
                         _ = served_ptr[].fetch_add[ordering=Ordering.relaxed](1)
-                        pos = end
-
-                    if pos > 0:
-                        var rem = len(pending) - pos
-                        for k in range(rem):
-                            pending[k] = pending[pos + k]
-                        pending.shrink(rem)
+                        pending.advance(end)
 
         var srv = rt[].start_serving_all_shards(
             SockAddr.localhost(0), _serve_conn

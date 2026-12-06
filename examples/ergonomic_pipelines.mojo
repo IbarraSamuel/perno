@@ -1,16 +1,18 @@
 """End-to-end showcase of Perno's Mostra-inspired ergonomics & hybrid slab stats.
 
 Demonstrates:
-  1. Compute DAG pipelines (`|` / flat `&` / `group`, capturing closures, single
-     front-door `rt[].compute(...)`, `comptime_run` + `comptime assert`, and
-     zero-cost `Tracing` + `format_trace()`).
-  2. Static graph introspection (`GraphStats` and `to_mermaid()`).
-  3. Layer-0 P2300 `|` / `&` / `group` sender composition.
-  4. Perno-native resilience (`retry`, `fallback`, `timeout`, `hedged_race`)
+  1. Compute DAG pipelines (`|` / flat `&` / `.grouped()`, type-inferred `stage(f)`
+     capturing closures, single front-door `rt[].compute(...)`, `comptime_run` +
+     `comptime assert`, and zero-cost `Tracing` + `format_trace()`).
+  2. Fallible & `StopToken`-cancellable compute pipelines (`try_stage`, `as_try`,
+     `rt_try_run`) with typed `IoError` propagation.
+  3. Static graph introspection (`GraphStats` and `to_mermaid()`).
+  4. Layer-0 P2300 `|` / `&` / `sender_group` sender composition.
+  5. Perno-native resilience (`retry`, `fallback`, `timeout`, `hedged_race`)
      running deterministically over virtual time under `SimProactor` DST.
-  5. Register-fused `FusedSimd` (`ScaleSimd | BiasSimd | ClampSimd | CastSimd`)
+  6. Hardware-FMA register-fused `FusedSimd` (`ScaleSimd | BiasSimd | ClampSimd | CastSimd`)
      + `par_span` on `Runtime`.
-  6. Hybrid `StatsSlabAllocator` alongside zero-overhead `SlabAllocator[False]`
+  7. Hybrid `StatsSlabAllocator` alongside zero-overhead `SlabAllocator[False]`
      in the same program without `-D PERNO_SLAB_STATS=1`.
 """
 
@@ -19,7 +21,7 @@ from std.math import abs
 from std.memory import MutOpaquePointer
 from std.testing import assert_equal, assert_false, assert_true
 
-from perno.core.algebra import group as sender_group, then
+from perno.core.algebra import sender_group, then
 from perno.core.combinators import Just
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -28,12 +30,14 @@ from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.introspect import GraphStats, graph_stats, to_mermaid
 from perno.mem import SlabAllocator, StatsSlabAllocator
 from perno.pipeline import (
+    as_try,
     fn_stage,
-    group as pipe_group,
     named,
     rt_run_traced,
+    rt_try_run,
     spread,
     stage,
+    try_stage,
 )
 from perno.pipeline.compt import F, Spread as ComptSpread
 from perno.proactor.sim import SimProactor
@@ -88,6 +92,16 @@ def _l0_combine(var v: Tuple[Int, Int, Tuple[Int, Int]]) -> Int:
     return v[0] + v[1] + v[2][0] * v[2][1]
 
 
+def _try_require_positive(x: Int) raises IoError -> Int:
+    if x <= 0:
+        raise IoError.INVAL
+    return x * 2
+
+
+def _try_add7(x: Int) raises IoError -> Int:
+    return x + 7
+
+
 def main() raises:
     # -------------------------------------------------------------------------
     # 1 & 5. Compute DAG (`|` / flat `&` / `group`, `comptime_run`, Tracing,
@@ -108,13 +122,16 @@ def main() raises:
     var s_in = named["ingest"](fn_stage(_inc))
     var s_a = named["double"](fn_stage(_dbl))
     var s_b = named["square"](fn_stage(_sq))
-    var s_c = named["scale"](stage[Int, Int](_mul_scale))
+    var s_c = named["scale"](stage(_mul_scale))
     var s_merge = named["merge"](spread(_sum3))
     var dag = s_in | (s_a & s_b & s_c) | s_merge
 
     var g_inner = s_a & s_b
-    var grouped_dag = (pipe_group(g_inner) & s_c) | named["pack"](
+    var grouped_dag = (g_inner.grouped() & s_c) | named["pack"](
         fn_stage(_combine_grouped)
+    )
+    var try_dag = try_stage(_try_require_positive) | (
+        as_try(fn_stage(_inc)) & try_stage(_try_add7)
     )
 
     var stats = graph_stats(dag)
@@ -148,6 +165,8 @@ def main() raises:
     var simd_stage = par_span(simd_kernel)
 
     var l0_result: Int
+    var try_ok: Tuple[Int, Int]
+    var try_saw_inval = False
     with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
         # Single front-door `rt[].compute(...)` for the entire compute DAG
         dag_val = dag.run(rt[], 4)  # 5 -> (10, 25, 15) -> 50
@@ -156,12 +175,19 @@ def main() raises:
         )  # ((8, 16), 12) -> 8*100+16*10+12=972
         ct_rt_val = cpipe.run(rt[], 4)
 
+        # Fallible compute pipeline (`try_stage` + `as_try` + `rt_try_run`)
+        try_ok = rt_try_run(rt[], try_dag, 5)  # 5 -> 10 -> (11, 17)
+        try:
+            _ = rt_try_run(rt[], try_dag, -3)
+        except err:
+            try_saw_inval = err == IoError.INVAL
+
         var traced = rt_run_traced(rt[], dag, 4)
         assert_equal(traced[0], 50)
         assert_equal(traced[1].span_count(), 5)
         trace_text = traced[1].format_trace()
 
-        # Layer-0 zero-allocation P2300 `|` / flat `&` / `group` sender pipeline
+        # Layer-0 zero-allocation P2300 `|` / flat `&` / `sender_group` sender pipeline
         var l0_sender = (Just(10) | then(_l0_add1)) & Just(20) & sender_group(
             Just(3) & Just(4)
         ) | then(_l0_combine)
@@ -173,6 +199,9 @@ def main() raises:
     assert_equal(dag_val, 50)
     assert_equal(grp_val, 972)
     assert_equal(ct_rt_val, CT_VAL)
+    assert_equal(try_ok[0], 11)
+    assert_equal(try_ok[1], 17)
+    assert_true(try_saw_inval)
     assert_equal(l0_result, 11 + 20 + 3 * 4)
 
     for i in range(SIMD_N):
@@ -298,7 +327,21 @@ def main() raises:
     assert_false(stats_slab.segment_count() == 0)
 
     print("ergonomic_pipelines OK:")
-    print("  compute_dag=", dag_val, "grouped=", grp_val, "comptime=", CT_VAL)
+    print(
+        "  compute_dag=",
+        dag_val,
+        "grouped=",
+        grp_val,
+        "comptime=",
+        CT_VAL,
+        "try_dag=(",
+        try_ok[0],
+        ",",
+        try_ok[1],
+        ", inval_caught=",
+        try_saw_inval,
+        ")",
+    )
     print("  l0_sender=", l0_result, "simd_n=", SIMD_N)
     print(
         "  sim_resilience=(retry=",

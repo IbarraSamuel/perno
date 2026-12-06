@@ -1,11 +1,12 @@
-"""Client/server RPC with `Duration`, `recv_timeout`, `WithStopToken`, and `accept_stoppable`.
+"""Client/server RPC with `Duration`, `recv_timeout`, `WithStopToken`, and `accept_resilient`.
 
 Demonstrates:
 - Zero-cost `Duration.ms(...)` / `Duration.secs(...)`
 - Cooperative `Io.sleep(Duration)`
 - Per-call `TcpStream.recv_timeout(io, buf, Duration)` timing out slow RPCs
 - `WithStopToken(SleepSender(...), tok)` canceling a 10-second timer in milliseconds
-- Graceful server shutdown via `StopSource` + `TcpListener.accept_stoppable`
+- Resilient server accept loop (`TcpListener.accept_resilient`) with `StopSource` shutdown
+  and zero-leak `IoGroup.reap_completed`
 """
 
 from std.testing import assert_equal, assert_true
@@ -42,7 +43,7 @@ def _rpc_demo(mut io: FiberIo[]) raises -> Tuple[Int, Bool, Bool]:
             while True:
                 var stream: TcpStream[DefaultProactor.Fd]
                 try:
-                    stream = listener[].accept_stoppable(sio, tok)
+                    stream = listener[].accept_resilient(sio, tok)
                 except err:
                     if err == IoError.STOPPED or err == IoError.CANCELED:
                         break
@@ -67,6 +68,7 @@ def _rpc_demo(mut io: FiberIo[]) raises -> Tuple[Int, Bool, Bool]:
                             pass
 
                 conn_grp.spawn(sio, stream^, _serve_rpc)
+                _ = conn_grp.reap_completed(sio.worker())
             conn_grp^.wait_all_raising(sio)
 
         srv_grp.spawn(io, stop_src.token(), _rpc_server)

@@ -1,6 +1,6 @@
-# Memory Allocators, Cross-Platform Proactors, `.mojoc` Packaging & `perno_gpu`
+# Memory Allocators, Cross-Platform Proactors, `pixi-build-mojo`/`.mojoc` Packaging & Optional `perno_gpu`
 
-This guide covers Perno's systems foundation — from the **Hybrid `SlabAllocator[STATS]`**, **`HugeArena`**, **4-level `TimingWheel`**, and **`CalibratedClock`** in Level 3 (`perno.mem`), through the cross-platform **`Proactor`** backends (`KqueueProactor`, `IoUringProactor`, opt-in `EpollProactor`) and **Apple Silicon P/E-core topology** (`LD-3`, `LD-4`), to **Apache-2.0 `.mojoc` packaging** (`conda.recipe/recipe.yaml`, `pixi run test-mojoc`) and the standalone **`perno_gpu`** package (`LD-6`).
+This guide covers Perno's systems foundation — from the **Hybrid `SlabAllocator[STATS]`**, **`HugeArena`**, **4-level `TimingWheel`**, **`CalibratedClock`** / **`WallClock`**, and OS **CSPRNG** (`perno/sys/random.mojo`), through the cross-platform **`Proactor`** backends (`KqueueProactor`, `IoUringProactor`, opt-in `EpollProactor`, `NoopProactor`, `SimProactor`) and **Apple Silicon P/E-core + Linux NUMA topology** (`LD-3`, `LD-4`), to **Apache-2.0 `pixi-build-mojo` & `.mojoc` packaging**, the three-tier stability contract ([`COMPATIBILITY.md`](../COMPATIBILITY.md)), and the optional, deferred last-layer **`perno_gpu`** extension (`LD-6`). Perno's core mission is a fast, safe, and robust async runtime foundation (built to power web frameworks and services on top).
 
 ---
 
@@ -111,8 +111,8 @@ Compiled with `mojo build --emit=asm -O3` on Apple Silicon M1 (`arm64-apple-darw
 | Operation | `SlabAllocator[False]` (`-O3` ASM) | `StatsSlabAllocator` (`STATS=True`) | Measured Latency (`bench-micro`, `-O3`) |
 | :--- | :---: | :---: | :---: |
 | `alloc_class(0)` fast path | **`6` insns** *(0 segment mask, 0 `free_count` RMW, 0 `_local_allocs` inc)* | `13` insns *(+7 accounting insns)* | — |
-| `free_class(0)` fast path | **`10` insns** | `16` insns *(+6 accounting insns)* | **`1.761 ns/op`** *(Burst64 `free_class`)* |
-| Untyped `free(ptr)` fast path | **`10` insns** | `16` insns *(+6 accounting insns)* | **`2.722 ns/op`** *(single LIFO alloc+free)* |
+| `free_class(0)` fast path | **`10` insns** | `16` insns *(+6 accounting insns)* | **`1.528 ns/op`** *(Wave 2/3 identical ASM; see `PERFORMANCE_IMPACT.md`)* |
+| Untyped `free(ptr)` fast path | **`10` insns** | `16` insns *(+6 accounting insns)* | **`2.810 ns/op`** (`2.704 ns` cooled, `b5de7f0` A/B `-0.3%`) |
 
 Even when `STATS == False`, `SegmentHeader.count_free()` remains available as a cold O(n) freelist walk for diagnostics and leak checks.
 
@@ -138,11 +138,11 @@ Even when `STATS == False`, `SegmentHeader.count_free()` remains available as a 
 | **Overflow** | — | — | Up to `MAX_WHEEL_TICK = UInt64.max >> 18` | Intrusive overflow list (`OVERFLOW_LEVEL = 4`) |
 
 Key engineering details:
-- **2-cycle branchless level selection**: `_place_node` computes `lvl = Int(delta >= 64) + Int(delta >= 4096) + Int(delta >= 262144)` with `@inline(.never)` cold paths (`_cancel_reinsert`, `_cancel_special`), achieving **`4.218 ns/op`** (monotonic L0+L1 sweep) and **`4.185 ns/op`** (mixed `RandL0-3` insert+cancel) at `-O3` (`alloc_spy == 0`).
+- **2-cycle branchless level selection**: `_place_node` computes `lvl = Int(delta >= 64) + Int(delta >= 4096) + Int(delta >= 262144)` with `@inline(.never)` cold paths (`_cancel_reinsert`, `_cancel_special`), achieving **`4.217 ns/op`** (monotonic L0+L1 sweep) and **`4.198 ns/op`** (mixed `RandL0-3` insert+cancel) at `-O3` (`alloc_spy == 0`).
 - **Overflow-free `UInt128` deadlines**: `insert()` computes `(UInt128(now_ns) + UInt128(delay_ns) + UInt128(TICK_NS - 1)) >> 18` clamped to `MAX_WHEEL_TICK` so timers never fire early or wrap.
-- **Re-entrant `advance()` safety & O(1) bitmap jump**: Detaches the current slot onto `_firing_head` (`FIRING_LEVEL = 5`), stashes mid-advance `delay_ns == 0` re-insertions onto `_deferred_head` (`DEFERRED_LEVEL = 6`), checks `_firing_head` in `next_deadline_ns()`, and jumps empty revolutions in O(1) via `ctz64` over higher-level bitmaps (`13 ms -> 0 ms`).
+- **Re-entrant `advance()` safety & O(1) bitmap jump**: Detaches the current slot onto `_firing_head` (`FIRING_LEVEL = 5`), stashes mid-advance `delay_ns == 0` re-insertions onto `_deferred_head` (`DEFERRED_LEVEL = 6`), checks `_firing_head` in `next_deadline_ns()` in O(1), and jumps empty revolutions in O(1) via `ctz64` over higher-level bitmaps (`13 ms -> 0 ms`).
 
-### Overflow-Free `CalibratedClock` (`perno/mem/clock.mojo`)
+### Overflow-Free `CalibratedClock`, `WallClock` & OS CSPRNG (`perno/mem/clock.mojo`, `perno/sys/random.mojo`)
 
 `CalibratedClock` (`TrivialRegisterPassable`, `comptime shift: UInt8 = DEFAULT_CLOCK_SHIFT` = `32`) converts hardware counter ticks to monotonic nanoseconds via a single widening `UInt128` multiply-shift:
 
@@ -151,7 +151,9 @@ UInt64((UInt128(raw) * UInt128(self.mult)) >> UInt128(DEFAULT_CLOCK_SHIFT))
 ```
 
 - **Platform calibration**: Apple Silicon calibrates from `mach_timebase_info` (`125/3`) and `cntfrq_el0` (`24 MHz`), verified against `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`; Linux ARM64 reads `cntfrq_el0`; Linux x86_64 calibrates 64-bit reconstructed `rdtsc` (`EDX:EAX`) over 2 ms against `CLOCK_MONOTONIC`.
-- **Performance & safety**: Compiles to a single widening multiply + fixed-immediate `extr ..., #32` on ARM64 (**`1.34 ns`** non-inlined, `0.59 ns` raw inlined OOO), cannot overflow `UInt64` across decades of uptime, and saturates `ns_to_raw()` to `UInt64.max` before narrowing.
+- **Performance & safety**: Compiles to a single widening multiply + fixed-immediate `extr ..., #32` on ARM64 (**`1.275 ns`** non-inlined, **`0.564 ns`** raw inlined OOO), cannot overflow `UInt64` across decades of uptime, and saturates `ns_to_raw()` to `UInt64.max` before narrowing.
+- **Wall-clock time (`WallClock` & `SystemTime`)**: `perno.mem` / `perno.spi` also expose `WallClock` (`now()`, `now_timespec()`, `now_unix_ns()`, `now_unix_ms()`, `now_unix_secs()`) and 8-byte `SystemTime` (`duration_since`, `saturating_duration_since`, `elapsed`, `subsec_nanos`) backed by `CLOCK_REALTIME` (and mirrored by `SimProactor.wall_now_ns()` / `set_wall_clock_skew_ns` / `advance_wall_clock_jump` under DST).
+- **Zero-TLS OS CSPRNG (`perno/sys/random.mojo`)**: `fill_random(buf: Span[mut=True, UInt8, _]) raises IoError` and `random_u64() raises IoError -> UInt64` call `arc4random_buf` on macOS and `getrandom(2)` on Linux (`EINTR`-safe, zero ambient TLS).
 
 ---
 
@@ -167,73 +169,112 @@ comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else I
 | :--- | :--- | :--- | :--- | :--- |
 | **`KqueueProactor`** | macOS (`DefaultProactor`) | `kevent64` + `ReadinessAdapter` | `EVFILT_USER` (`NOTE_TRIGGER`) | 48 B `kevent64_s`, single-syscall `changelist[256]` + `eventlist[256]`, `EV_ADD \| EV_CLEAR`, inline non-blocking send/recv (`0` write arms), `ev.data` `read_avail_hint`, 128 B gen-tagged `FdSlot` (`168 B/conn`), stale-changelist purge on close, lazy 4–8T `BlockingFilePool`. |
 | **`IoUringProactor`** | Linux 5.15–6.15+ (`DefaultProactor`) | Native SQ/CQ ring (`io_uring`) | `eventfd` / `IORING_OP_MSG_RING` | 4-tier `UringTier` ladder (`TIER3_5_15` → `TIER0_6_12`), `UringRingProfile` (`DEFAULT`, `SqPoll`, `Extended`), O(1) `_fd_to_fixed_slot` (`0.335–0.598 ns`), 16 B AoS `UringBufRingState` (`1.297 ns`, `0` `idiv`), batched `IOU_PBUF_RING_INC` slice offsets + OOB clamp, `SEND_ZC` `WAIT_NOTIF`/`F_NOTIF`. |
-| **`EpollProactor`** | Linux *(explicit opt-in)* | `epoll_wait` + `ReadinessAdapter` | `eventfd` | Strictly gated by **LD-3** (`allow_epoll_fallback=True` or `PERNO_ALLOW_EPOLL_FALLBACK=1`); shares 128 B `FdSlot`, `EPOLLET`, lazy `EPOLLOUT`, `EPOLLRDHUP` `peer_eof`, `BufLease` pool, and `BlockingFilePool`. |
-| **`SimProactor`** | All platforms (DST) | Deterministic virtual clock + `Xoshiro256**` | Virtual wakeup | Virtual TCP/FS tables, configurable `SimFaultConfig`, `verify_zero_leaks()`, `0` insns on `DefaultProactor` (`comptime if Self.P == SimProactor`). |
+| **`EpollProactor`** | Linux *(explicit opt-in)* | `epoll_wait` / `epoll_pwait2` + `ReadinessAdapter` | `eventfd` | Strictly gated by **LD-3** (`allow_epoll_fallback=True` or `PERNO_ALLOW_EPOLL_FALLBACK=1`); shares 128 B `FdSlot`, `EPOLLET`, lazy `EPOLLOUT`, `EPOLLRDHUP` `peer_eof`, `BufLease` pool, and `BlockingFilePool`; verified live under Docker seccomp CI. |
+| **`NoopProactor`** | All Unix platforms (`ComputePool`) | Compute-only (`0 B` I/O buffers, `0` OS FDs) | Dekker POSIX condvar | Powers `ComputePool = Runtime[NoopProactor]` for pure-compute workloads with ~0% idle CPU and zero network/file overhead. |
+| **`SimProactor`** | All platforms (DST) | Deterministic virtual clock + `Xoshiro256**` | Virtual wakeup | Virtual TCP/UDP/Unix/pipe + crash-consistent FS tables, `SimWorld` multi-node cluster, `SimFaultConfig.swarm()`, `SimFlightRecorder`, `assert_invariants()`, `0` insns on `DefaultProactor` (`comptime if Self.P == SimProactor`). |
 
-### Linux 4-Tier Probe Ladder & Loud `LD-3` `epoll` Fallback Policy
+### Linux 4-Tier Probe Ladder, Native `__enum` & Loud `LD-3` `epoll` Fallback Policy
 
-`IoUringProactor` enforces a strict **Linux 5.15 floor** (`build_uring_probe_plan` raises `IoError.NOT_SUPPORTED` below 5.15) and escalates across four capability tiers (`UringTier`):
+`IoUringProactor` enforces a strict **Linux 5.15 floor** (`build_uring_probe_plan` raises `IoError.NOT_SUPPORTED` below 5.15) and escalates across four capability tiers (`UringTier`, migrated along with `RingProfile`, `UringRingProfile`, `LinuxProactorKind`, `ParkState`, `RuntimePhase`, `GpuOpKind`, and `GpuBackendKind` to native Mojo 1.3 `__enum` — zero `EnumLike._subtree` hooks remain repo-wide):
 - **`TIER3_5_15`** (`5.15+`): `IORING_SETUP_CLAMP`, `SINGLE_MMAP | NODROP | EXT_ARG`, registered files/buffers, `PROVIDE_BUFFERS`, `ASYNC_CANCEL`.
 - **`TIER2_6_1`** (`6.1+`): `SINGLE_ISSUER | COOP_TASKRUN | TASKRUN_FLAG | SUBMIT_ALL | DEFER_TASKRUN`, registered ring FDs, `PBUF_RING`, multishot `accept`/`recv`, `MSG_RING`, `SEND_ZC`.
 - **`TIER1_6_6`** (`6.6+`): `NO_SQARRAY`, sparse fixed-file tables.
 - **`TIER0_6_12`** (`6.12+` / `6.15+`): `IOU_PBUF_RING_INC` (`CQE_F_BUF_MORE`), `RECVSEND_BUNDLE`, `REGISTER_NAPI`, `REGISTER_ZCRX_IFQ`.
 
-Under **Locked Decision 3 (LD-3)**, `handle_uring_init_failure` and `select_linux_proactor` **never** silently degrade to `epoll` when `io_uring_setup` returns `-EPERM`, `-ENOSYS`, or `-EOPNOTSUPP` (e.g., restricted container seccomp profiles). Instead, startup fails loudly with `IoError.EPOLL_FALLBACK_REQUIRED` and `format_uring_fallback_diagnostic(err)` unless the operator explicitly opts in via `ProactorConfig(allow_epoll_fallback=True)` or `PERNO_ALLOW_EPOLL_FALLBACK=1`.
+Under **Locked Decision 3 (LD-3)**, `handle_uring_init_failure`, `probe_linux_proactor_kind`, and `run_with_linux_proactor` **never** silently degrade to `epoll` when `io_uring_setup` returns `-EPERM`, `-ENOSYS`, or `-EOPNOTSUPP` (e.g., restricted container seccomp profiles). Instead, startup fails loudly with `IoError.EPOLL_FALLBACK_REQUIRED` and `format_uring_fallback_diagnostic(err)` unless the operator explicitly opts in via `ProactorConfig(allow_epoll_fallback=True)` or `PERNO_ALLOW_EPOLL_FALLBACK=1` (in which case single-binary `run_with_linux_proactor` dispatches cleanly onto `Runtime[EpollProactor]` with zero hot-path dynamic dispatch).
 
-### Apple Silicon P/E-Core Topology & QoS Steering (`LD-4`, `perno/sys/thread.mojo`)
+### Apple Silicon P/E-Core Topology, NUMA & QoS Steering (`LD-4`, `perno/sys/{thread,arch}.mojo`)
 
-Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` detects heterogeneous core topology automatically:
-- **Default P-core shards**: `detect_p_core_count()` queries `hw.perflevel0.physicalcpu` on macOS (e.g., `4` P-cores on Apple M1; `hw.cachelinesize = 128 B`, `os_page_size() = 16384 B`) and steers reactor threads to **`QOS_CLASS_USER_INITIATED` (`0x19`)** — or **`QOS_CLASS_USER_INTERACTIVE` (`0x21`)** when `RuntimeConfig(minimal_spin=True)` is set for parked `kqueue` shards. On Linux, shards pin to cores via `set_current_thread_affinity(cpu_id)` (`sched_setaffinity`, 128-byte `cpu_set_t`).
-- **Opt-in E-core offload pool**: `detect_e_core_count()` queries `hw.perflevel1.physicalcpu`. Setting `RuntimeConfig(enable_ecore_offload=True)` (or `num_e_workers > 0`) spawns dedicated background offload workers at **`QOS_CLASS_UTILITY` (`0x11`)** (with **`QOS_CLASS_BACKGROUND` (`0x09`)** also available via `set_current_thread_qos`).
+Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` (supporting up to `MAX_RUNTIME_SHARDS = 256` with a cold-path startup ready fence in `Runtime._start_impl` / `HeartbeatMonitor`) detects heterogeneous core and NUMA topology automatically:
+- **Default P-core shards**: `detect_p_core_count()` queries `hw.perflevel0.physicalcpu` on macOS (e.g., `4` P-cores on Apple M1; `hw.cachelinesize = 128 B`, `os_page_size() = 16384 B`) and steers reactor threads to **`QOS_CLASS_USER_INITIATED` (`0x19`)** — or **`QOS_CLASS_USER_INTERACTIVE` (`0x21`)** when `RuntimeConfig(minimal_spin=True)` is set for parked `kqueue` shards. On Linux, `CpuTopology` reads NUMA node affinity (`CoreShard.numa_node`) and pins shards via `set_current_thread_affinity(cpu_id)` (`sched_setaffinity`, 128-byte `cpu_set_t`) while work-stealing prefers same-NUMA siblings first.
+- **Opt-in E-core offload pool**: `detect_e_core_count()` queries `hw.perflevel1.physicalcpu`. Setting `RuntimeConfig(enable_ecore_offload=True)` (or `num_e_workers > 0`) spawns dedicated background offload workers at **`QOS_CLASS_UTILITY` (`0x11`)** (OS-parked at ~0% idle CPU, with **`QOS_CLASS_BACKGROUND` (`0x09`)** also available via `set_current_thread_qos`).
 
-> **Platform Execution Boundary:** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()`. On macOS Apple Silicon, all `KqueueProactor`, `SimProactor`, `SlabAllocator`, `TimingWheel`, `CalibratedClock`, and `perno_gpu` host-DMA paths execute natively, while `IoUringProactor` and `EpollProactor` are verified via ABI `comptime assert`s, policy unit tests, and cross-target LLVM IR / assembly generation (`pixi run test-cross` across `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`). Live Linux `io_uring`/`epoll` and MAX GPU device execution require native target OS / GPU hardware.
+> **Live Multi-Platform CI Coverage (`origin/main` `b5de7f0`):** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()`. All **7 strict GitHub Actions CI jobs** execute live and pass on `origin/main` (`b5de7f0`):
+> - **`Test (macOS ARM64, macos-15)`**: Full native `KqueueProactor` + `SimProactor` + `perno_gpu` + `.mojoc` (`PERNO_REQUIRE_ALLOC_SPY=1`) + `test-fuzz` + `test-slab-stats` + `test-conformance` + `test-stress` + `test-compile-fail` + `test-cross`.
+> - **`Test (Linux x86_64, ubuntu-24.04)` & `Test (Linux ARM64, ubuntu-24.04-arm)`**: Full `test-linux-core` (including `LD_PRELOAD` `alloc_spy == 0`, native x86_64/ARM64 fiber inline & `.s` asm oracle) **plus** live native Linux `io_uring` integration suites (`test-linux-policy`, `test-conformance`, `test-stress`, `test-challenger`, `test-resilience`, `test-quickstart`, `test-examples`, `test-mojoc-core`).
+> - **`Linux LD-3 Seccomp Fallback (epoll)` (`linux-ld3-seccomp`)**: Runs inside Docker `ubuntu:24.04` where default seccomp blocks `io_uring_setup` with `EPERM`, verifying `LD-3` loud failure and explicit `epoll` fallback live.
+> - **`Package` (3-way `macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`)**: Builds and smoke-tests `.conda` packages via `rattler-build`.
+>
+> Only live `max.gpu.host` GPU device execution (`-D PERNO_GPU_ENABLE_MAX_DEVICE=1`) requires MAX GPU drivers/hardware (core `perno/` itself retains strictly zero `max` imports under `LD-6`).
 
 ---
 
-## 4. Feature Gating, Apache-2.0 Licensing & `.mojoc` Packaging
+## 4. Feature Gating, Apache-2.0 Licensing, `pixi-build-mojo` & `.mojoc` Packaging
 
 ### Three-Way Feature Gating Discipline
 
 | Pattern | Modules / Types | Unused Cost | Works from `.mojoc` without `-D`? |
 | :--- | :--- | :---: | :---: |
-| **Option B (Opt-in submodules + `comptime if` DCE)** | `perno.pipeline`, `perno.introspect` (`Tracing`), `perno.simd`, `perno.resilience`, Layer-0 `\|`/`&`/`group` | `0 B` / `0 ns` | **Yes** — auto-included in `perno.mojoc`, zero core prelude bloat |
+| **Option B (Opt-in submodules + `comptime if` DCE)** | `perno.pipeline`, `perno.introspect` (`Tracing` & metrics), `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`, Layer-0 `\|`/`&`/`group` | `0 B` / `0 ns` | **Yes** — auto-included in `perno.mojoc`, zero core prelude bloat |
 | **Hybrid (Defaulted `Bool` param + `-D` default)** | `SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS]`, `StatsSlabAllocator` | `0` extra insns on `[False]` | **Yes** — `SlabAllocator[]` (`False`) & `StatsSlabAllocator` (`True`) coexist |
-| **Option A (Standalone packages)** | `perno_gpu/` (Modular MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) & `perno_py/` (GIL-releasing Python extension + C-ABI shims) | `0` `max` / `std.python` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_gpu.mojoc` / `perno_py` |
+| **Option A (Standalone packages)** | `perno_gpu/` (optional, deferred last-layer Modular MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) | `0` `max` / `std.python` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_gpu.mojoc` |
 
 ### Licensing Boundary
 
-- **Core `perno`** (and Perno's own integration sources under `perno_gpu/`): licensed under the **Apache License, Version 2.0** (see root [`LICENSE`](../LICENSE)).
-- **Modular MAX SDK boundary**: When optional `perno_gpu/` is combined with Modular's MAX SDK (`max` package / GPU runtime), Modular's MAX components remain subject to the **MAX License**. Core `perno/` retains strictly zero `max` imports (`LD-6`).
+- **Core `perno`** (and Perno's own optional integration sources under `perno_gpu/`): licensed under the **Apache License, Version 2.0** (see root [`LICENSE`](../LICENSE) and [`COMPATIBILITY.md`](../COMPATIBILITY.md)).
+- **Modular MAX SDK boundary**: When optional `perno_gpu/` is combined with Modular's MAX SDK (`max` package / GPU runtime), Modular's MAX components remain subject to the **MAX License**. Core `perno/` retains strictly zero `max` and zero `std.python` imports (`LD-6`).
 
-### Precompiled `.mojoc` Packages, Conda Recipe & Isolated Consumer Verification
+### Primary Downstream Consumption (`pixi-build-mojo` via GitHub Repo Pin)
 
-Because Mojo 1.3's `.mojoc` format preserves **non-elaborated Mojo IR**, downstream consumers can instantiate parametric types with fresh compile-time arguments (such as `SlabAllocator[STATS=True]`, `CoreShard[SimProactor]`, `FusedSimd`, or `Tracing[HeartbeatExecutor]`) directly against `perno.mojoc` without raw `.mojo` sources and without `-D` flags:
+The recommended way for downstream projects to depend on Perno is directly from GitHub via **`pixi-build-mojo`** (configured in root [`pixi.toml`](../pixi.toml) with `[workspace] preview = ["pixi-build"]`, `backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }` from `conda-forge`, and `extra-args = ["--Werror"]`). No extra custom channels are needed:
+
+```toml
+[workspace]
+name = "my-app"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = ">=1.3.0.dev0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
+# Or for a local checkout:
+# perno = { path = "/path/to/perno" }
+```
 
 ```bash
-# 1. Precompile core `perno` and standalone `perno_gpu` (0 warnings, 0 cycles)
+# Install Perno (`lib/mojo/perno.mojoc`) and run/build with zero `-I` flags
+pixi install
+pixi run mojo run --Werror main.mojo
+pixi run mojo build --Werror -O3 main.mojo -o my-app
+```
+
+### Precompiled `.mojoc` Packages, Local Conda Recipe & Isolated Consumer Verification
+
+Because Mojo 1.3's `.mojoc` format preserves **non-elaborated Mojo IR**, downstream consumers (whether via `pixi-build-mojo` or manual `.mojoc` builds) can instantiate parametric types with fresh compile-time arguments (such as `SlabAllocator[STATS=True]`, `CoreShard[SimProactor]`, `FusedSimd`, or `Tracing[HeartbeatExecutor]`) directly against `perno.mojoc` without raw `.mojo` sources and without `-D` flags:
+
+```bash
+# 1. Verify end-to-end external `pixi-build-mojo` consumer installation & execution
+pixi run test-pixi-build
+
+# 2. Precompile core `perno` (and optional last-layer `perno_gpu`) manually
 pixi run build-package        # mojo precompile --Werror perno -o package/perno.mojoc
 pixi run build-gpu-package    # mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc
 
-# 2. Consume from any downstream project (no raw `.mojo` sources needed)
+# 3. Consume a local `.mojoc` directory manually (no raw `.mojo` sources needed)
 mojo run -I /path/to/package app.mojo
 mojo build -O3 -I /path/to/package app.mojo -o app
 
-# 3. Build Conda packages via rattler-build (`conda.recipe/recipe.yaml` &
-#    `perno_gpu/conda.recipe/recipe.yaml` — both pin `mojo-compiler` exact)
+# 4. Optional: build a local core `perno` Conda package via rattler-build
+#    (`conda.recipe/recipe.yaml` pins `mojo-compiler` exact)
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml
-pixi exec rattler-build build --recipe perno_gpu/conda.recipe/recipe.yaml
 
-# 4. Run isolated user-perspective `.mojoc` consumer tests
+# 5. Run isolated user-perspective `.mojoc` consumer tests
 pixi run test-mojoc
 ```
 
-What `pixi run test-mojoc` verifies:
-- **`test-mojoc-core`**: Copies **only** `package/perno.mojoc` into a clean `/tmp/perno_mojoc_user_test/package` directory (asserting zero raw `.mojo` files and passing no `-I .`), then executes all 9 user journeys in [`tests/test_mojoc_consumer.mojo`](../tests/test_mojoc_consumer.mojo) (TCP echo, `Runtime.compute`, `SimProactor` DST, live `alloc_spy == 0` enforcement, coexisting `SlabAllocator()` + `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, `perno.simd`, Layer-0 algebra + `BufLease`, `perno.pipeline` + `perno.introspect` + `Tracing`, and `perno.resilience`) under **both** `mojo run --Werror` (**9/9**) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (**9/9**, `alloc_spy == 0`).
+What `pixi run test-pixi-build` and `pixi run test-mojoc` verify (see [`COMPATIBILITY.md`](../COMPATIBILITY.md) for the full `pixi-build-mojo`, `uv`, and local `rattler-build` guides and three-tier `perno` / `perno.spi` / `perno.experimental` stability contract):
+- **`test-pixi-build`**: Creates an isolated external Pixi project depending on `perno` via `pixi-build-mojo`, installs `lib/mojo/perno.mojoc`, and executes real `perno` APIs under both `pixi run mojo run --Werror` and `pixi run mojo build --Werror -O3` with zero `-I` source flags.
+- **`test-mojoc-core`**: Copies **only** `package/perno.mojoc` into a clean `/tmp/perno_mojoc_user_test/package` directory (asserting zero raw `.mojo` files and passing no `-I .`), then executes all **10** user journeys in [`tests/test_mojoc_consumer.mojo`](../tests/test_mojoc_consumer.mojo) (TCP echo, `Runtime.compute`, `SimProactor` DST, live `alloc_spy == 0` enforcement, coexisting `SlabAllocator()` + `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, `perno.simd`, Layer-0 algebra + `BufLease`, `perno.pipeline` + `perno.introspect` + `Tracing`, `perno.resilience`, and `perno.run`/`perno.sim_run` + three-tier exports) under **both** `mojo run --Werror` (**10/10**) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (**10/10**, `alloc_spy == 0`).
 - **`test-mojoc-gpu`**: Copies **only** `perno.mojoc` + `perno_gpu.mojoc` into `/tmp/perno_gpu_mojoc_user_test/package` and runs a fused GPU pipeline through `CoreShard[SimProactor]` + `GpuCompletionBridge` under both `mojo run --Werror` and `mojo build --Werror -O3`.
+- **Binary & archive footprint (`pixi run bench-footprint`, `b5de7f0`)**: `perno.mojoc = 4,125,365 B` (`~9 s` precompile), `bench_micro -O3` binary = `336,544 B` (`__TEXT = 147,456 B`, `__DATA = 16,384 B`).
 
 ---
 
-## 5. Standalone `perno_gpu`: Fused Pipelines & Non-Blocking Reactor Bridge (`LD-6`)
+## 5. Optional Last-Layer `perno_gpu`: Fused Pipelines & Non-Blocking Reactor Bridge (`LD-6`)
+
+> **Priority & Scope**: Core `perno/` is a fast, safe, and robust async runtime foundation (built so web frameworks and services can be layered on top). `perno_gpu/` is an **optional, deferred last-layer extension** (lower priority than core runtime work).
 
 `perno_gpu/` bridges Perno's thread-per-core reactors to GPU DMA memory and fused elementwise kernels while enforcing two non-negotiable invariants (both automatically audited across every `.mojo` file in `tests/test_gpu_pipeline.mojo`):
 1. **`LD-6` Isolation**: Zero `import max` / `from max` statements anywhere inside core `perno/`.
@@ -253,24 +294,22 @@ flowchart LR
 
 ### Core `perno_gpu` Building Blocks
 
-- **4096 B DMA `MaxHostBuffer[dtype]`, `MaxPinnedIoBuffer` & Linear `PinnedBufPool` (`perno_gpu/max_bridge.mojo`)**:
+- **4096 B DMA `MaxHostBuffer[dtype]`, `MaxPinnedIoBuffer` & Linear `PinnedBufPool` (`perno_gpu/perno_gpu/max_bridge.mojo`)**:
   - `MaxHostBuffer[dtype]` allocates host-pinned memory aligned to `HOST_DMA_ALIGN = Alignment.of_bytes[4096]()` inside a refcounted `ArcPointer[_PinnedSlabBox]`, exposing `as_span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]` (`BL-06`).
   - `MaxPinnedIoBuffer.from_host_buffer(buf)` implements `PinnedMemProvider` and `perno.core.traits.IoBuffer` with `io_domain_kind() == IoBufferDomain.GPU_PINNED` (`3`) for zero-copy NIC ↔ GPU staging.
   - **`PinnedBufPool` & linear `PinnedBufLease`** (`Gap 13.2`): Pre-allocates a fixed slab of 4096 B page-aligned host-pinned buffers with an O(1) LIFO free stack (`alloc_spy == 0` on acquire/recycle). `PinnedBufLease` is **`not Deinitable`** (linear) and conforms to `IoBuffer` (`io_domain_kind() == IoBufferDomain.GPU_PINNED`), so every NIC/GPU lease must be explicitly returned via `lease^.release()` or `pool.recycle(lease^)`.
-- **`DevicePassable` `GpuOpTable[dtype, MAX_OPS = 16]` & `FusedGpuStage` (`perno_gpu/pipeline.mojo`)**:
+- **`DevicePassable` `GpuOpTable[dtype, MAX_OPS = 16]` & `FusedGpuStage` (`perno_gpu/perno_gpu/pipeline.mojo`)**:
   - Encodes up to `MAX_OPS` consecutive elementwise operations inline (`GpuOpEntry[DType.float32] = 12 B`, `GpuOpTable[DType.float32, 16] = 196 B`, zero heap allocs) with identical host and GPU ABI layout (`DevicePassable`).
   - Uses native Mojo 1.3 **`__enum`** for `GpuOpKind` (14 opcodes: `NOP`, `SCALE`, `BIAS`, `LINEAR`, `CLAMP`, `RELU`, `LEAKY_RELU`, `ABS`, `NEG`, `SQUARE`, `MIN_SCALAR`, `MAX_SCALAR`, `SIGMOID`, `SILU`) and `GpuBackendKind` (`Gap 11.1`, zero `_subtree` hooks repo-wide).
   - Composes via `|` (including at `comptime`), compacts algebraically via `.optimize()` / `fold_affine()`, executes in a single `vectorize` SIMD pass over `MaxHostBuffer`s on host, and exposes `table.eval_element_at(src, dst, tid, n)` for 1D MAX GPU kernels.
-- **MAX Direction-Accurate Primitives & Zero-Alloc `GpuCompletionBridge` (`perno_gpu/domain.mojo`, `max_bridge.mojo`)**:
+- **MAX Direction-Accurate Primitives & Zero-Alloc `GpuCompletionBridge` (`perno_gpu/perno_gpu/domain.mojo`, `perno_gpu/perno_gpu/max_bridge.mojo`)**:
   - **Host → GPU signaling (`HostToGpuGate` / `DeviceGraphGate`, `Gap 13.1`)**: Models MAX `CompletionFlag`'s true Host → GPU direction (`signal_release()` / `is_released()` / `reset()`), gating pre-enqueued `DeviceGraph` launches without blocking the reactor.
   - **GPU → Host completion (`MaxHalEventPoller`, `MaxCudaHostCallbackBridge`, `MaxGpuEventPoller`)**: `MaxHalEventPoller` polls cross-vendor HAL `Event[EVENT_FLAG_CPU_VISIBLE].is_ready()` non-blockingly and fits inside `PendingGpuSlot`'s **64-byte inline SBO buffer** (`0` heap allocations in `register_poll`, `alloc_spy == 0`). `MaxCudaHostCallbackBridge` bridges CUDA `enqueue_host_func` callbacks directly into `GpuCompletionBridge.notify_external` + `DoorbellHandle`.
   - **Poll-interval clamping (`TickPollHook.pending_poll_interval_ns`)**: `GpuCompletionBridge.as_tick_poll_hook(pending_poll_interval_ns=DEFAULT_GPU_POLL_INTERVAL_NS)` wires a `TickPendingFn` predicate and 50 µs default clamp into `CoreShard` so parked shards never stall waiting on polled HAL events while idle shards (0 pending GPU ops) sleep indefinitely with zero wakeup overhead.
   - **`GpuPipelineSender` (`ComposableSender`) & `await_gpu_pipeline`**: Conforms to `ComposableSender` (`| then(...)`, `| with_timeout(...)`, `| with_stop_token(...)`), passes `ShardWaker` + `DoorbellHandle` inside `GpuDispatchDesc`, and exposes the `await_gpu_pipeline(...)` `FiberIo` helper.
-- **Zero-TLS Cross-Fiber `DynamicBatcher[Req, Resp]` (`perno_gpu/batcher.mojo`, `Gap 13.2`)**:
+- **Zero-TLS Cross-Fiber `DynamicBatcher[Req, Resp]` (`perno_gpu/perno_gpu/batcher.mojo`, `Gap 13.2`)**:
   - Coalesces concurrent fiber requests into GPU-sized batches bounded by `max_batch`, `token_budget`, and `max_wait_ns`, with pre-dispatch `StopToken` eviction so canceled callers never consume GPU slots.
-- **Standalone Python Interop (`perno_py/`, `Gap 13.5`)**:
-  - Isolated Option-A package (`perno_py/pixi.toml`, `perno_py/perno_py/bridge.mojo`) exposing `PernoRuntimeHandle` via `PythonModuleBuilder` + `std.python._cpython.GILReleased` alongside `@export` `abi("C")` `perno_rt_*` shims — keeping core `perno/` at strictly `0` `std.python` imports.
-- **Flagship AI Serving Showcase (`examples/ai_sse_gateway.mojo`)**:
+- **Optional Streaming SSE Gateway Example (`examples/ai_sse_gateway.mojo`)**:
   - Demonstrates end-to-end HTTP request framing (`perno.simd.find_crlf_crlf`) → register-fused SIMD normalization → `DynamicBatcher` coalescing → `perno_gpu` fused pipeline over `PinnedBufPool` → streaming Server-Sent Events (`text/event-stream`).
 - **`GpuPipelineExecutor` Backends & Guarded `-D PERNO_GPU_ENABLE_MAX_DEVICE=1`**:
   - `GpuBackendKind.HOST_DMA_INLINE`: deterministic 1-pass SIMD over 4096 B `MaxHostBuffer` (`alloc_spy == 0`).
@@ -343,11 +382,12 @@ def main() raises:
 
 ## Behavioral Notes & Further Reading
 
-- **`CoreShard` 9-Step Reactor Integration**: Step C drains `RigtorpSpsc` (`non_empty_senders` `ctz64`), `VyukovMpscQueue`, and `TickPollHook` (`GpuCompletionBridge`); Step D refreshes `CalibratedClock.now_ns()`, advances `TimingWheel`, and reaps `CancelQuarantine`; Step E calls `SlabAllocator.reclaim_remote_frees()`; Step I runs the Dekker `fence(sequential)` park protocol before `proactor.poll_and_wait(wheel.next_deadline_ns(now_ns), worker)`.
-- **Verified Gate Coverage**: `test-mem` (12/12), `test-slab-hybrid` (6/6), `test-sync` (11/11), `-D PERNO_SLAB_STATS=1` (`-O2 --Werror`, 29/29), `test-kqueue` (13/13), `test-linux-policy` (10/10), `test-cross` (9/9), `test-gpu` (13/13), `test-gpu-pipeline` (10/10), isolated `test-mojoc-core` (9/9 `mojo run --Werror` + 9/9 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`), and isolated `test-mojoc-gpu` all pass with `0` warnings and `alloc_spy == 0`.
+- **`CoreShard` 9-Step Reactor Integration**: Step C drains `RigtorpSpsc` (`non_empty_senders` `ctz64`), `VyukovMpscQueue`, and `TickPollHook` (`GpuCompletionBridge`, with `pending_poll_interval_ns` clamping parked poll deadlines when GPU ops are pending); Step D refreshes `CalibratedClock.now_ns()`, advances `TimingWheel`, and reaps `CancelQuarantine`; Step E calls `SlabAllocator.reclaim_remote_frees()`; Step I runs the Dekker `fence(sequential)` park protocol before `proactor.poll_and_wait(wheel.next_deadline_ns(now_ns), worker)`.
+- **Verified Gate Coverage (`origin/main` `b5de7f0`)**: `test-mem` (14/14), `test-slab-hybrid` (8/8), `test-slab-stats` (`-D PERNO_SLAB_STATS=1`, 14/14 + 8/8), `test-sync` (19/19), `test-kqueue` (16/16), `test-linux-policy` (19/19, live on Linux `x86_64`/`ARM64` `io_uring` and Docker seccomp `epoll`), `test-conformance` (4/4), `test-stress` (4/4, OS `fd_delta == 0`), `test-fuzz` (4/4, 12,000 iters each), `test-cross` (7/7), `test-gpu` (17/17), `test-gpu-pipeline` (13/13), isolated `test-mojoc-core` (10/10 `mojo run --Werror` + 10/10 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`), and isolated `test-mojoc-gpu` all pass with `0` warnings and `alloc_spy == 0`.
 
 **Related Guides:**
 - [README.md](../README.md) — Quickstarts, layer selection matrix, and runnable examples
+- [COMPATIBILITY.md](../COMPATIBILITY.md) — Three-tier API stability contract, `.mojoc` exact-pin policy, `pixi-build-mojo` GitHub / `uv` / `rattler-build` guides
 - [Layer-0 P2300 Senders, Operator Algebra & Linear Safety](layer0-p2300-and-linear-safety.md) — `Sender`/`Receiver`, `IntrusiveOpHeader`, `|`/`&`/`group`, linear `BufLease`/`InFlightOp`, and `StopToken`
 - [Compute Pipelines, Introspection & Register-Fused SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, `perno.pipeline`, `comptime_run`, `Tracing`, and `perno.simd`
 - [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md) — Layer-1 `FiberExecutor` / `Io` / `IoGroup`, `perno.resilience`, and `SimProactor` DST

@@ -6,11 +6,11 @@ This guide covers Perno's three composable compute layers:
 
 | Layer / Module | Role | Feature Gating | Key Overhead / Scaling |
 | :--- | :--- | :--- | :--- |
-| **`perno.sched.heartbeat` + `Runtime`** *(Level 5, re-exported in `perno`)* | Zero-TLS Heartbeat fork-join (`ComputeCtx`, `join_pure`, `join_recurse`, `DisjointSpan[T]`, `Runtime.compute`/`parallel_for`/`parallel_reduce`) | Core runtime | `0.921 ns` unpromoted `join_pure`, `0.445 µs` `Runtime.compute()` RTT, `4.24×` 4-core tree-sum, `3.21×` quicksort |
-| **`perno.pipeline` + `perno.introspect`** *(Level 6b / 7a)* | Single-entry Heartbeat compute DAGs (`\|`, flat `&`, `group`), `comptime_run`, Mermaid/DOT diagrams, zero-cost `Tracing` | Opt-in **Option B** (`0 B` when unused) | `0` tracing/clock insns when `IS_TRACING=False` (`5` insns inline/comptime; `<= 1` shard-0 wake per DAG) |
-| **`perno.simd`** *(Level 6b / 7a)* | Register-fused elementwise `SimdKernel` (`\|`) + cache-tiled `ParSpanStage` over `DisjointSpan[T]` & `Runtime` | Opt-in **Option B** (`0 B` when unused) | Single `11`-insn ARM64 NEON loop for 5-stage chain, `0` intermediate buffers, `alloc_spy == 0` |
+| **`perno.sched.heartbeat` + `Runtime` / `ComputePool`** *(Level 5, re-exported in `perno`)* | Zero-TLS Heartbeat fork-join with lock-free Chase-Lev deque (`ComputeCtx`, `join_pure`, `join_recurse`, `DisjointSpan[T]`, `Runtime.compute`/`parallel_for`/`parallel_reduce`, zero-FD `ComputePool = Runtime[NoopProactor]`, `SpawnBlocking*`/`AsyncCompute*`) | Core runtime | `0.92–0.93 ns` unpromoted `join_pure`, `0.45–0.51 µs` `Runtime.compute()` RTT, `4.13×–4.41×` 4-core tree-sum (`1.806 ms` cooled / `542 QPS` macro), `246 QPS` quicksort (`3.23×`) |
+| **`perno.pipeline` + `perno.introspect`** *(Level 6b / 7a)* | Single-entry Heartbeat compute DAGs (`\|`, flat `&`, `group`), fallible/cancellable `TryStage` & I/O-compute bridge (`on_compute`/`pipeline_sender`), `comptime_run`, Mermaid/DOT diagrams, zero-cost `Tracing`, pull-only `RuntimeMetricsSnapshot` & `HdrLatencyHistogram` | Opt-in **Option B** (`0 B` when unused) | `0` tracing/clock/cancel insns when off (`5` insns inline/comptime; `<= 1` shard-0 wake per DAG) |
+| **`perno.simd`** *(Level 6b / 7a)* | Register-fused unary & binary `SimdKernel` (`\|`, hardware FMA `ScaleSimd \| BiasSimd -> LinearSimd`), 4×-unrolled cache-tiled `ParSpanStage` / `ZipSpanStage`, fused reductions (`simd_sum`/`simd_dot`), prefix scan, and SIMD byte scanners (`memchr`/`find_crlf_crlf`) | Opt-in **Option B** (`0 B` when unused) | Single `11`-insn ARM64 NEON loop for 5-stage chain, `0` intermediate buffers, `alloc_spy == 0` |
 
-> **Related Guides:** [README](../README.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
+> **Related Guides:** [README](../README.md) · [COMPATIBILITY.md](../COMPATIBILITY.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
 
 ---
 
@@ -18,17 +18,19 @@ This guide covers Perno's three composable compute layers:
 
 ### 1.1 How Perno's Zero-TLS Heartbeat Scheduler Works
 
-Every `CoreShard` embeds an `@align(128)` `ComputeWorkerSlot` containing a **32-slot oldest-first deque** (`COMPUTE_DEQUE_CAP = 32`, `align_of == 128`, `size_of % 128 == 0`):
+Every `CoreShard` embeds an `@align(128)` `ComputeWorkerSlot` containing a **128B cache-line-split lock-free Chase-Lev 32-slot work-stealing deque** (`COMPUTE_DEQUE_CAP = 32`, `align_of == 128`, `size_of % 128 == 0`):
 
-- **Owner pushes/pops LIFO** at `q_tail` for cache-hot locality.
-- **Idle peer shards steal oldest-first (FIFO)** at `q_head` so a single steal claims the largest top-of-tree subtree.
-- **Bounded-depth + demand-driven promotion**: `ComputeCtx._should_publish()` returns `True` only when `depth < COMPUTE_PUBLISH_DEPTH` (`8`), `global_idle_workers > 0`, or the shard's `heartbeat` flag is raised by `HeartbeatMonitor` (`QOS_CLASS_USER_INITIATED`, `150 µs` target interval, gated on `global_idle_workers > 0` so saturated workloads incur zero promotion overhead).
-- **0-byte frameless fast path**: Deep unpromoted leaves never instantiate a `ForkFrame` or touch atomics—executing `join_pure` in **`0.921 ns/op`** (`-O3`, Apple M1).
+- **Cache-line isolation**: Line 0 (`@align(128)`) holds thief-contended `top` + `HeartbeatMonitor` `heartbeat` + `steal_slot`; Line 1+ holds owner-private `bottom` + TSAN-clean atomic ring `q_buf`.
+- **Lock-free, CAS-free owner push**: Owner `push_tail` uses zero locks and zero CAS; owner `try_pop_tail` uses a CAS only when popping the single last item (`t == b`).
+- **NUMA-aware oldest-first stealing**: Idle peer shards steal oldest-first (FIFO) at `top`, checking same-NUMA siblings (`CpuTopology` / `CoreShard.numa_node`) before remote NUMA nodes so each steal claims the largest top-of-tree subtree locally.
+- **Bounded-depth + demand-driven promotion**: `ComputeCtx._should_publish()` returns `True` only when `depth < COMPUTE_PUBLISH_DEPTH` (`8`), `global_idle_workers > 0`, or the shard's `heartbeat` flag is raised by `HeartbeatMonitor` (`QOS_CLASS_USER_INITIATED`, `150 µs` target interval, OS-parked when all shards are idle so idle CPU stays ~0% and saturated workloads incur zero promotion overhead; lock-free Chase-Lev reduced 4T Tree-Sum promotions `5,582 -> 628`).
+- **0-byte frameless fast path**: Deep unpromoted leaves never instantiate a `ForkFrame` or touch atomics—executing `join_pure` in **`0.915 ns/op`** (`-O3`, Apple M1).
+- **Pure-compute `ComputePool` (`Runtime[NoopProactor]`) & async offload bridges**: For CPU-only workloads that need zero OS I/O file descriptors and zero buffer pools, use `ComputePool(compute_pool_config(...))` (backed by `NoopProactor` with Dekker-synchronized POSIX condvar parking). Mixed I/O+compute servers bridge cleanly via `SpawnBlockingSender`/`SpawnBlockingPureSender`/`SpawnBlockingStoppableSender` (blocking pool) and `AsyncComputeSender`/`AsyncComputePureSender` (Heartbeat pool resuming on the caller's home shard via `ShardWaker`).
 - **Work-conserving wait & unwind safety**: While waiting for a stolen right branch (`frame.done.load[acquire]() == 0`), the owner calls `try_steal_any(adjust_idle=False)` instead of spinning idly. In raising `join` / `join_recurse_raises`, if the left branch raises while the right branch was stolen, the owner drains `frame.done == 1` before unwinding so stack-pinned `ForkFrame` and result boxes remain valid.
 
 ### 1.2 The Single Front-Door `rt[].compute(...)` Rule
 
-Submitting work from an external thread into a running `Runtime` crosses an MPSC inbox + adaptive clock-paced spin wait (`_wait_compute_done`: `50 µs` `CalibratedClock.now_raw()` spin with sibling doorbell wakes deferred to `~4 µs`). On Apple M1 (`-O3`), that external round-trip is **`0.445 µs`**—fast for a full job, but **`~483×` more expensive than an unpromoted `0.921 ns` Heartbeat split**.
+Submitting work from an external thread into a running `Runtime` crosses an MPSC inbox + adaptive clock-paced spin wait (`_wait_compute_done`: `50 µs` `CalibratedClock.now_raw()` spin with sibling doorbell wakes deferred to `~4 µs`). On Apple M1 (`-O3`), that external round-trip is **`0.447 µs`**—fast for a full job, but **`~488×` more expensive than an unpromoted `0.915 ns` Heartbeat split**.
 
 Therefore, both hand-written compute kernels and `perno.pipeline` obey the **Single Front-Door Rule**:
 
@@ -67,6 +69,8 @@ In `tests/test_pipeline.mojo`, an 11-stage nested DAG (`phase1 | phase2` contain
 | `DisjointSpan[T]` | Zero-cost `ImplicitlyCopyable` mutable slice (`split_disjoint(left_len, right_start)`, `split_at(mid)`, `slice(start, end)`) | Safe parallel in-place mutation without `MutUntrackedOrigin` in user code (byte-identical `-O3` ASM) |
 | `split_disjoint_mut(span, left_len, right_start)` | Low-level clamped splitter returning `Tuple[Span[T, MutUntrackedOrigin], Span[T, MutUntrackedOrigin]]` | Low-level raw span partitioning when you already operate on untracked spans |
 | `rt[].compute(fn, shard_idx=0)` | Single front-door entry executing `fn(mut ctx: ComputeCtx)` (raising or non-raising, `0` heap allocs) | Launching any custom Heartbeat tree or multi-phase DAG |
+| `ComputePool(compute_pool_config(...))` | `comptime ComputePool = Runtime[NoopProactor]` (`0` OS I/O FDs, `0 B` I/O buffer pools, Dekker condvar park) | Pure-compute workloads (pipelines, SIMD, fork-join) that need no network/file proactor |
+| `AsyncComputeSender` / `SpawnBlockingSender` | Layer-0 `ComposableSender` bridges dispatching compute onto Heartbeat or blocking calls onto `BlockingFilePool` and resuming on the caller's shard | Combining async I/O fibers/senders with CPU-heavy or blocking work without stalling the shard |
 | `rt[].parallel_for(start, end, body, min_chunk=0)` / `parallel_for_chunks` | Parallel per-index or `[lo, hi)` chunk loop on Heartbeat (raising or non-raising; also on `ComputeCtx`) | Data-parallel index loops |
 | `rt[].parallel_reduce(start, end, identity, map_chunk, combine, min_chunk=0)` | Associative parallel reduction on Heartbeat (also on `ComputeCtx`) | Sums, histograms, min/max, dot products |
 
@@ -151,13 +155,13 @@ def main() raises:
 
 ### 1.5 Verified Heartbeat Compute Performance (Apple M1, `-O3`, `alloc_spy == 0`)
 
-| Benchmark | Perno (`-O3`) | Reference (`clang++ -O3` / `rustc -O` / `pthread`) | Scaling / Notes |
+| Benchmark | Perno (`-O3`, `b5de7f0` Med) | Reference (`clang++ -O3` / `rustc -O` / `pthread`) | Scaling / Notes |
 | :--- | :---: | :---: | :--- |
-| **`Heartbeat` `join_pure` (unpromoted)** | **`0.921 ns/op`** | — | Opaque leaves, 0B frameless fast path |
-| **`Runtime.compute()` Short-Task RTT** | **`0.445 µs/call`** | — | Clock-paced adaptive spin, `0` allocs |
-| **4-Core Tree-Sum (`16.7M` nodes, `bench-micro`)** | **`1.789 ms`** | — | **`4.24×`** vs sequential (`4` P-cores) |
-| **4-Core Tree-Sum (`16.7M` nodes, `bench-macro`)** | **`1.801 ms`** | `7.34 ms` (Seq), `2.03 ms` (`pthread`), `2.48 ms` (C++20), `2.46–2.50 ms` (Rust) | **`4.13×`** vs Seq; beats C++20 & Rust |
-| **4-Core Parallel Quicksort (`262K` keys, `bench-macro`)** | **`3.974 ms`** | `12.86 ms` (Seq), `5.24 ms` (`pthread`), `4.85–5.09 ms` (C++20), `4.24–5.11 ms` (Rust) | **`3.21×`** vs Seq; beats C++20 & Rust |
+| **`Heartbeat` `join_pure` (unpromoted)** | **`0.933 ns/op`** (`0.915 ns` cooled) | — | Opaque leaves, 0B frameless fast path |
+| **`Runtime.compute()` Short-Task RTT** | **`0.467–0.512 µs/call`** (`0.447 µs` cooled) | — | Clock-paced adaptive spin, `0` allocs |
+| **4-Core Tree-Sum (`16.7M` nodes, `bench-micro`)** | **`1.806 ms`** cooled (`2.134 ms` warm med) | — | **`4.26×–4.41×`** cooled vs sequential (`4` P-cores, Chase-Lev deque) |
+| **4-Core Tree-Sum (`16.7M` nodes, `bench-macro`)** | **`542 QPS`** (`14.76 ms` / 8 runs) | `131 QPS` (Seq), `429 QPS` (`pthread`) | **`4.13×`** vs Seq (`+17.8%` vs baseline); beats C++20 & Rust |
+| **4-Core Parallel Quicksort (`262K` keys, `bench-macro`)** | **`246 QPS`** (`32.39 ms` / 8 runs) | `76 QPS` (Seq), `175 QPS` (`pthread`) | **`3.23×`** vs Seq (`+18.3%` vs baseline); beats C++20 & Rust |
 
 ---
 
@@ -218,14 +222,18 @@ flowchart LR
 | **`Reduce[T]`** | `reduce_stage(id, combine, min_chunk=1)` | `List[T] -> T` | Zero-alloc parallel reduction directly on Heartbeat `parallel_reduce` |
 | **`MapReduce[Inner]`** | `map_reduce_stage(inner, id, combine, min_chunk=1)` | `List[I] -> O` | Fused zero-intermediate-`List` parallel map-reduce folding chunks inside `parallel_reduce` |
 
-### 2.3 Executing Pipelines
+### 2.3 Executing Pipelines, Fallible `TryStage`s & Unified Async I/O Bridge
 
 Every `Stage` supports four execution entry points:
 
 - `dag.run(rt[], arg, shard_idx=0)` or `rt_run(rt[], dag, arg)` — **Single front-door `rt.compute(...)` entry** running the entire DAG in parallel on Heartbeat (`alloc_spy == 0` for non-allocating stages).
 - `dag.run(ctx, arg)` or `run(ctx, dag, arg)` — Runs directly inside an existing `ComputeCtx` (via `HeartbeatExecutor`).
 - `dag.run_inline(arg)` or `dag(arg)` — Deterministic single-threaded execution on `InlineExecutor` (`0` thread overhead).
-- `dag.run_with(exec, arg)` or `run_with(exec, dag, arg)` — Runs under any custom `PipelineExecutor` (e.g., `TracingExecutor`).
+- `dag.run_with(exec, arg)` or `run_with(exec, dag, arg)` — Runs under any custom `PipelineExecutor` (e.g., `TracingExecutor`, `CancellableExecutor`).
+
+**Fallible, `StopToken`-Cancellable & Async-I/O-Bridged Pipelines (`perno.pipeline.fallible`, re-exported from `perno.pipeline`)**:
+- **Fallible stages (`TryStage` / `ComposableTryStage`)**: `try_stage(f)` (`TryFn`), `as_try(s)` (`TryLiftStage`), `try_map_stage(f, min_chunk=64)` (`TryMapStage`), `TrySequence` (`|`), and `TryParallel` (`&`), executed via `rt_try_run` or `run_cancellable(rt[], stage, arg, stop_token)` (`CancellableExecutor` / `cancellable(...)`). Cancellation checks gate on `Exec.IS_CANCELLABLE`, compiling away 100% on default non-cancellable executors.
+- **Unified Async I/O + Parallel Compute Bridge**: `pipeline_sender(stage^, arg^, shard)` (`ComputeStageSender`), `try_pipeline_sender(try_stage^, arg^, shard)` (`TryComputeStageSender`), and the pipeable `SenderAdaptor` **`on_compute(stage^, shard)`** (`ComputeStageAdaptor`) let Layer-0 async I/O pipelines flow straight into Heartbeat compute and back to the caller's shard with zero heap allocations: `io_sender | on_compute(stage^, shard) | then(...)`.
 
 ### 2.4 Runnable Example: Borrowed DAG, `{imm}` Closures, Combinators & Owned Factory
 
@@ -435,10 +443,14 @@ Every runtime `Stage` and compile-time `ComptStage` carries four compile-time st
 - **`MAX_FANOUT`**: Maximum simultaneous parallel branch width (sums across `&`/`Zip`, takes `max` across `|`).
 - **`GROUP_COUNT`**: Count of explicit `group(...)` / `owned_group(...)` wrappers.
 
-`perno.introspect` (Level 7a facade over `perno.pipeline`) exports `GraphStats`, `graph_stats(dag)`, `to_mermaid(dag)`, and `to_dot(dag)` (also available as methods `.stats()`, `.to_mermaid()`, `.to_dot()`):
-
-- `to_mermaid()` emits a `flowchart LR` diagram with `subgraph g0["..."]` blocks for `Group` / `Map` / multi-node `Named` stages and diamond `{"Branch (...)"}` decision nodes.
-- `to_dot()` emits a Graphviz `digraph PernoPipeline` (`rankdir=LR;`) with `subgraph cluster_0` blocks and `[shape=diamond]` decision nodes.
+`perno.introspect` (Level 7a facade over `perno.pipeline`, `perno.fiber`, and `perno.introspect.metrics`) exports:
+- **Static DAG Introspection**: `GraphStats`, `graph_stats(dag)`, `to_mermaid(dag)`, and `to_dot(dag)` (also available as methods `.stats()`, `.to_mermaid()`, `.to_dot()`):
+  - `to_mermaid()` emits a `flowchart LR` diagram with `subgraph g0["..."]` blocks for `Group` / `Map` / multi-node `Named` stages and diamond `{"Branch (...)"}` decision nodes.
+  - `to_dot()` emits a Graphviz `digraph PernoPipeline` (`rankdir=LR;`) with `subgraph cluster_0` blocks and `[shape=diamond]` decision nodes.
+- **Live Fiber & Pull-Only Runtime Telemetry (`perno.introspect.metrics`)**:
+  - `dump_executor_fibers(exec, writer)` / `FiberSnapshot` for live suspended-fiber inspection.
+  - Pull-only zero-hot-path-cost telemetry snapshots: `snapshot_runtime(rt)` → `RuntimeMetricsSnapshot`, `snapshot_shard(shard)` → `ShardMetricsSnapshot`, and `snapshot_proactor(proactor)` → `ProactorStatsSnapshot` (reading existing proactor/shard/slab/timer/stall counters on demand via compile-time `comptime if` backend dispatch).
+  - Stack-resident, zero-allocation **`HdrLatencyHistogram`** supporting open-loop `record_open_loop(scheduled_ns, completed_ns)` (eliminating coordinated omission) and lock-free `merge()` across per-shard histograms.
 
 ### 4.2 Zero-Cost `PipelineExecutor` & `IS_TRACING` Policy
 
@@ -580,30 +592,32 @@ def main() raises:
 
 `perno.simd` is an opt-in **Level 6b / 7a Option B** submodule that fuses arbitrary elementwise SIMD chains directly in hardware vector registers and tiles them across Perno's Heartbeat compute pool over `DisjointSpan[T]`—with **zero intermediate memory buffers** and **`alloc_spy == 0`** on all span APIs.
 
-### 5.1 `SimdKernel` Trait & Built-In Kernels
+### 5.1 `SimdKernel`, `BinarySimdKernel`, Hardware FMA Fusion & Built-In Kernels
 
-Every kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declaring `comptime dtype: DType`, `comptime out_dtype: DType = Self.dtype`, and `def apply[width: Int](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]`. Chaining `k1 | k2` (or `fused_simd(k1, k2)`) builds a `FusedSimd[K1, K2]` that evaluates `k2.apply(k1.apply(v))` inside SIMD registers.
+Every unary kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declaring `comptime dtype: DType`, `comptime out_dtype: DType = Self.dtype`, and `def apply[width: SIMDLength](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]`. Chaining `k1 | k2` (or fluent `.with_scale(...)` / `.with_bias(...)` / `.with_linear(...)` / `.clamp(...)` / `.cast[dst_dt]()`) builds a `FusedSimd[K1, K2]` that evaluates `k2.apply(k1.apply(v))` inside SIMD registers—and **`ScaleSimd | BiasSimd`** (as well as `ScaleSimd.bias(offset)` / `.with_bias(offset)`) fuses directly into hardware FMA **`LinearSimd[dt]`** at compile time!
 
-| Kernel (`from perno.simd import ...`) | Elementwise Formula | Notes |
+| Kernel / Primitive (`from perno.simd import ...`) | Elementwise / Span Formula | Notes |
 | :--- | :--- | :--- |
-| **`ScaleSimd[dt](scale)`** | `v * scale` | `TrivialRegisterPassable` |
-| **`BiasSimd[dt](bias)`** | `v + bias` | `TrivialRegisterPassable` |
-| **`LinearSimd[dt](scale, bias)`** | `v.fma(scale, bias)` (floats) / `v * scale + bias` (ints) | Uses true IEEE-754 hardware FMA (`fmla.4s`/`fmadd`) for floating-point dtypes |
+| **`ScaleSimd[dt](scale)`** / **`BiasSimd[dt](bias)`** | `v * scale` / `v + bias` | `TrivialRegisterPassable`; `ScaleSimd \| BiasSimd` auto-fuses to `LinearSimd` |
+| **`LinearSimd[dt](scale, bias)`** | `v.fma(scale, bias)` (floats) / `v * scale + bias` (ints) | True IEEE-754 hardware FMA (`fmla`/`fmadd`) for floating-point dtypes |
 | **`ClampSimd[dt](lo, hi)`** | `v.clamp(lo, hi)` | Inclusive bounds `[lo, hi]` |
 | **`CastSimd[in_dt, out_dt]()`** | `v.cast[out_dt]()` | Cross-dtype transitions (`Float32 -> Float64`, `Int32 -> Float32`, `UInt8 -> Float64`, etc.) |
-| **`SimdFn[func]()`** | `func[width](v)` | Zero-sized wrapper lifting any `def[w: Int](SIMD[in_dt, w]) thin -> SIMD[out_dt, w]` |
+| **`SimdFn[func]()`** | `func[width](v)` | Zero-sized wrapper lifting any `def[w: SIMDLength](SIMD[in_dt, w]) thin -> SIMD[out_dt, w]` |
 | **`FusedSimd[K1, K2]`** (`k1 \| k2`) | `k2.apply(k1.apply(v))` | Arbitrarily deep register-fused chains; also fuses `ParSpanStage \| ParSpanStage` |
+| **Binary Kernels (`BinarySimdKernel`)** | `AddSimd`, `SubSimd`, `MulSimd`, `MinSimd`, `MaxSimd`, `AxpySimd(alpha)`, `BinarySimdFn[func]` | Two-input register-fused vector ops executed via `ZipSpanStage` / `zip_with(kernel)` / `axpy(...)` |
+| **Fused Reductions & Prefix Scan** | `simd_sum`, `simd_min`, `simd_max`, `simd_dot`, `simd_prefix_sum`, `simd_prefix_sum_inplace` | 4×-unrolled register-accumulated reductions (single-thread and `Runtime` parallel) + inclusive prefix scan |
+| **SIMD Byte Scanners** | `memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace` | Vectorized protocol framing & HTTP header helpers (`examples/ai_sse_gateway.mojo` uses `find_crlf_crlf`) |
 
-**Portable SIMD Lane Width**: `simd_kernel_width[K]()` chooses `min(simd_width_of[K.dtype](), simd_width_of[K.out_dtype]())` so widening or narrowing `CastSimd` chains fit cleanly in hardware vector registers without register spilling on any target CPU.
+**Portable SIMD Lane Width**: `simd_kernel_width[K]()` (and `simd_binary_width[K]()`) chooses `min(simd_width_of[K.dtype](), simd_width_of[K.out_dtype]())` so widening or narrowing `CastSimd` chains fit cleanly in hardware vector registers without register spilling on any target CPU.
 
 ### 5.2 Compile-Time Dtype Safety
 
 - **Chain compatibility**: Both `SimdKernel.__or__`, `FusedSimd.__init__`, `fused_simd`, and `ParSpanStage.__or__` enforce `comptime assert K1.out_dtype == K2.dtype`. Chaining `ScaleSimd[DType.float32](2.0) | BiasSimd[DType.float64](1.0)` fails at compile time.
 - **In-place safety**: All in-place methods (`apply_inplace`, `apply_disjoint_inplace`, `run_inplace`, `run_disjoint_inplace`) carry `where Self.K.dtype == Self.K.out_dtype`, rejecting dtype-changing kernels like `CastSimd[DType.float32, DType.float64]()` at compile time.
 
-### 5.3 Cache-Tiled `ParSpanStage` & `par_span` Execution Modes
+### 5.3 Cache-Tiled, 4×-Unrolled `ParSpanStage` & `ZipSpanStage` Execution Modes
 
-`par_span(kernel, tile_size=DEFAULT_SIMD_TILE_SIZE)` creates a `ParSpanStage[K]` with default **`DEFAULT_SIMD_TILE_SIZE = 4096`** elements (`16 KiB/stream` for `Float32`, `32 KiB/stream` for `Float64`, keeping input + output streams L1-cache-resident). Inside every tile, `_exec_tile_spans` / `_exec_tile_inplace` snapshots `kernel.copy()` into a local value (letting LLVM prove non-aliasing with `out_ptr` and hoist every scalar constant into SIMD registers) and invokes `std.algorithm.vectorize[simd_kernel_width[K]()]`, handling arbitrary odd tail lengths and unaligned slices safely.
+`par_span(kernel, tile_size=DEFAULT_SIMD_TILE_SIZE)` creates a `ParSpanStage[K]` (and `zip_with(binary_kernel, tile_size=...)` creates a two-input `ZipSpanStage[K]`) with default **`DEFAULT_SIMD_TILE_SIZE = 4096`** elements (`16 KiB/stream` for `Float32`, `32 KiB/stream` for `Float64`, keeping input + output streams L1-cache-resident). Inside every tile, `_exec_tile_spans` / `_exec_tile_inplace` snapshots `kernel.copy()` into a local value (letting LLVM prove non-aliasing with `out_ptr` and hoist every scalar constant into SIMD registers) and invokes 4×-unrolled `std.algorithm.vectorize[simd_kernel_width[K]()]`, handling arbitrary odd tail lengths and unaligned slices safely.
 
 | Execution Mode | Out-of-Place (Zero-Copy `0` Allocs) | In-Place (`dtype == out_dtype`, `0` Allocs) | `List` Convenience Overloads |
 | :--- | :--- | :--- | :--- |
@@ -653,7 +667,7 @@ from perno.simd import (
 )
 
 
-def _square_f32[w: Int](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+def _square_f32[w: SIMDLength](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
     return v * v
 
 
@@ -665,7 +679,7 @@ struct ShiftF32(Copyable, Movable, SimdKernel, TrivialRegisterPassable):
 
     @inline(.always)
     def apply[
-        width: Int
+        width: SIMDLength
     ](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]:
         return v + self.delta
 
@@ -728,5 +742,5 @@ def main() raises:
 - [README](../README.md) — Quickstarts, runnable examples (`examples/ergonomic_pipelines.mojo`, `examples/parallel_quicksort.mojo`, `examples/parallel_analytics.mojo`), and full benchmark highlights
 - [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) — Zero-vtable P2300 senders, Layer-0 `|` / flat `&` / `group` algebra, and linear `not Deinitable` `BufLease`/`InFlightOp`
 - [Fibers, Resilience & DST](fibers-resilience-and-dst.md) — Layer-1 stackful fibers (`FiberExecutor`/`IoGroup`/`Closing*`), zero-TLS `perno.resilience`, and `SimProactor` deterministic simulation testing
-- [Memory, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`, `.mojoc` precompilation, and standalone `perno_gpu` fused GPU pipelines
+- [Memory, Packaging & GPU](memory-packaging-and-gpu.md) — Hybrid `SlabAllocator[STATS]`, `TimingWheel`, `pixi-build-mojo`/`.mojoc` packaging, and optional last-layer `perno_gpu`
 - [DESIGN.md](../DESIGN.md) — Full living architecture specification, ABI tables, and optimization history

@@ -1,9 +1,9 @@
-"""Flagship Mojo-Native AI Serving Gateway Showcase (`Gap 13.8`).
+"""Flagship Mojo-Native AI Serving Gateway Showcase.
 
 End-to-end single-binary Perno + `perno_gpu` inference gateway demonstrating:
   1. HTTP/1.1 POST framing over loopback TCP (`TcpListener` / `TcpStream` +
-     SIMD `find_crlf_crlf` header boundary scan from `perno.simd`).
-  2. Register-fused SIMD input normalization (`perno.simd` `LinearSimd | ClampSimd`).
+     `BytesMut` + SIMD `find_crlf_crlf` header boundary scan from `perno.simd`).
+  2. Register-fused SIMD input normalization (`perno.simd` `LinearSimd.clamp`).
   3. Zero-TLS cross-fiber `DynamicBatcher[InferRequest, InferResponse]` coalescing
      concurrent client fibers up to `max_batch` / `token_budget` / `max_wait_ns`.
   4. Non-blocking fused `perno_gpu` pipeline (`gpu_scale | gpu_bias | gpu_silu |
@@ -16,7 +16,7 @@ End-to-end single-binary Perno + `perno_gpu` inference gateway demonstrating:
 """
 
 from std.collections import List
-from std.memory import MutPointer, Pointer
+from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
@@ -24,7 +24,6 @@ from perno import (
     Duration,
     FiberExecutor,
     FiberIo,
-    IoError,
     SockAddr,
     StopSource,
     StopToken,
@@ -251,19 +250,27 @@ def main() raises:
                 ) raises {var listener, imm batcher_ptr}:
                     with sio.scope() as conn_grp:
                         for _ in range(NUM_CLIENTS):
-                            var conn = listener[].accept_stoppable(sio, tok)
+                            var conn = listener[].accept_resilient(sio, tok)
 
                             def _handle_http_sse(
                                 mut cio: FiberIo[DefaultProactor],
                                 var stream: TcpStream[DefaultProactor.Fd],
                             ) raises {imm batcher_ptr}:
                                 with stream^.closing(cio) as c:
-                                    var req_buf = List[UInt8](
+                                    var req = BytesMut(capacity=256)
+                                    var tmp = List[UInt8](
                                         length=256, fill=UInt8(0)
                                     )
-                                    var n = c[].recv(cio, Span(req_buf))
+                                    while True:
+                                        var hdr = find_crlf_crlf(req.as_span())
+                                        if hdr >= 0 and len(req) >= hdr + 5:
+                                            break
+                                        var n = c[].recv(cio, Span(tmp))
+                                        if n <= 0:
+                                            break
+                                        req.extend(Span(tmp)[0:n])
                                     var parsed = _parse_scale_from_http_body(
-                                        Span(req_buf)[0:n]
+                                        req.as_span()
                                     )
                                     var resp = batcher_ptr[].submit(
                                         cio,

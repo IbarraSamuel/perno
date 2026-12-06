@@ -1,7 +1,7 @@
 """Phase 6 Honest Self-Contained Macrobenchmark Suite (`pixi run bench-macro`).
 
-Implements 100% self-contained Mojo/POSIX workloads (`SPEC.md` SS 5.3, post-BL-18
-audit) with fixed-allocation `HdrHistogram` (`p50`/`p99`/`p99.9`/`p99.99`), QPS,
+Implements 100% self-contained Mojo/POSIX workloads (see `DESIGN.md` &
+`PERFORMANCE_IMPACT.md`) with fixed-allocation `HdrHistogram` (`p50`/`p99`/`p99.9`/`p99.99`), QPS,
 RSS (`getrusage`), `alloc_spy`, and syscall / context-switch counters, emitting a
 human-readable table plus structured CSV and JSON blocks:
   1. TCP Echo (64B / 1KB / 64KB, matched concurrent connections across all 3):
@@ -14,7 +14,7 @@ human-readable table plus structured CSV and JSON blocks:
   3. 90/10 Skewed Hot-Core Stress (`Runtime` 4 shards):
      Strict `!Send` TPC vs Idle `Send` Stealing (`p99` tail comparison)
   4. Fine-Grained Heartbeat Tree-Sum (16.7M) & Parallel Quicksort (262K):
-     Sequential vs `Heartbeat` `ComputeCtx` (128B oldest-first deque +
+     Sequential vs `Heartbeat` `ComputeCtx` (128B lock-free Chase-Lev deque +
      `join_recurse` + `split_disjoint_mut`) vs POSIX `pthread` Pool Baseline
      (each run sequentially with zero cross-pool spinner contention)
 """

@@ -2,19 +2,25 @@
 
 This document specifies Perno's Mojo toolchain compatibility rules, `.mojoc` binary
 packaging policy, three-tier API stability contract (`Gap 13.8`), and recommended
-downstream consumption workflows (`pixi`, `uv`, `rattler-build`, and `modular-community`).
+downstream consumption workflows (primary GitHub repository dependency via
+`pixi-build-mojo`, plus precompiled `.mojoc`, `uv`, and local `rattler-build`).
+
+Perno is a **fast, safe, and robust pure-Mojo async runtime** built as a foundation
+for web frameworks, RPC services, and network/data systems on top (not a web
+framework itself). Standalone `perno_gpu/` is an optional, deferred last-layer
+extension.
 
 ---
 
 ## 1. Supported Platforms & Mojo Toolchain Matrix
 
-Perno targets **Unix platforms natively** (Windows is supported via WSL2 on Linux):
+Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` & `aarch64`), with all 7 strict CI jobs (native macOS `kqueue`, live Linux `x86_64` & `ARM64` `io_uring`, Docker seccomp `LD-3` `epoll` policy, and 3-way `rattler-build` `.conda` packaging) verified on `origin/main`:
 
 | Platform | Architecture | Default Proactor | Minimum OS / Kernel | Status |
 | :--- | :--- | :--- | :--- | :---: |
 | **macOS** | Apple Silicon (`arm64`) | `KqueueProactor` | macOS Sequoia 15+ | Tier-1 Native CI (`macos-15`) |
-| **Linux** | `x86_64` (`x86-64-v3`) | `IoUringProactor` *(opt-in `EpollProactor`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04`) |
-| **Linux** | `aarch64` (Neoverse N1+) | `IoUringProactor` *(opt-in `EpollProactor`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04-arm`) |
+| **Linux** | `x86_64` (`x86-64-v3`) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04`, live `io_uring` + Docker seccomp `epoll`) |
+| **Linux** | `aarch64` (Neoverse N1+) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04-arm`, live `io_uring`) |
 
 ### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
 
@@ -22,8 +28,10 @@ Perno targets **Unix platforms natively** (Windows is supported via WSL2 on Linu
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive format preserves
   non-elaborated Mojo IR and **requires an exact `mojo-compiler` version match** between
   package build and consumer execution.
-  - Every Conda recipe (`conda.recipe/recipe.yaml` and `perno_gpu/conda.recipe/recipe.yaml`)
-    enforces `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
+  - Downstream Pixi projects consuming Perno via `pixi-build-mojo` automatically build
+    `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
+  - The local Conda recipe (`conda.recipe/recipe.yaml`) enforces
+    `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
   - When consuming Perno across different nightly snapshots without matching Conda builds,
     compile directly from source (`-I /path/to/perno` or `mojo precompile`) against your
     local `mojo-compiler`.
@@ -42,9 +50,9 @@ compatibility module:
 
 | Tier | Import Path | Audience & Scope | Stability Commitment (`0.x` → `1.0`) |
 | :---: | :--- | :--- | :--- |
-| **Tier 1** | `perno` | Application prelude: `perno.run`, `perno.sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `ComputePool`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`/`TcpStream`/`UdpSocket`/`File`, `Duration`, `Interval`, `IoError`, `StopSource`/`StopToken`, `Bytes`/`BytesMut`/`BufChain`, `Service`/`Layer`, `AsyncMutex`/`AsyncSemaphore`/`Notify`/`Watch`/`BoundedChannel`/`OneshotChannel`, plus opt-in submodules (`perno.pipeline`, `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`). | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
-| **Tier 2** | `perno.spi` | Systems Programming Interface: `CoreShard`, `Proactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, Layer-0 `Sender`/`Receiver`/`OperationState`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
-| **Tier 3** | `perno.experimental` | Evolving diagnostics & kernel previews: `FiberSnapshot`, `dump_executor_fibers`, `UringTier`, `LinuxProactorKind`, `probe_linux_proactor_kind`, `asan_fiber_hooks_enabled`, `guard_registry_active_count`, `use_asm_oracle`, `save_fp_ctrl`, plus standalone `perno_gpu` MAX device hooks & `perno_py`. | May change between minor releases while graduating to Tier 1 or Tier 2. |
+| **Tier 1** | `perno` | Application prelude: `perno.run`, `perno.sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `ComputePool`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`/`TcpStream`/`UdpSocket`/`File`, `Duration`, `Interval`, `IoError`, `IoErrorContext`, `StopSource`/`StopToken`, `Bytes`/`BytesMut`/`BufChain`, `Service`/`Layer`, `AsyncMutex`/`AsyncSemaphore`/`Notify`/`Watch`/`BoundedChannel`/`OneshotChannel`, plus opt-in submodules (`perno.pipeline`, `perno.introspect`, `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`). | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
+| **Tier 2** | `perno.spi` | Systems Programming Interface: `CoreShard`, `Proactor`, `NoopProactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `WallClock`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, `SpawnBlockingSender`/`AsyncComputeSender`, Layer-0 `Sender`/`Receiver`/`OperationState`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
+| **Tier 3** | `perno.experimental` | Evolving diagnostics & kernel previews: `FiberSnapshot`, `dump_executor_fibers`, `UringTier`, `LinuxProactorKind`, `probe_linux_proactor_kind`, `asan_fiber_hooks_enabled`, `guard_registry_active_count`, `use_asm_oracle`, `save_fp_ctrl`, plus optional standalone `perno_gpu` MAX device hooks (deferred last-layer extension). | May change between minor releases while graduating to Tier 1 or Tier 2. |
 | **Internal** | `perno._compat` | Mojo nightly compiler/stdlib compatibility shim (`TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to Perno; not part of the public compatibility contract. |
 
 > **0.1.x Backwards Compatibility Note**: Legacy Tier-2 symbols historically imported from
@@ -55,75 +63,80 @@ compatibility module:
 
 ## 3. Standalone Option-A Packages & Licensing Boundary (`LD-6`)
 
-| Package | Path | License | Dependencies |
+| Package | Path | License | Scope & Dependencies |
 | :--- | :--- | :--- | :--- |
-| **`perno`** (core) | `perno/` | **Apache-2.0** | Pure Mojo stdlib + OS syscalls (**0** `max` imports, **0** `std.python` imports) |
-| **`perno_gpu`** | `perno_gpu/` | **Apache-2.0** *(MAX runtime subject to MAX License when enabled)* | `perno`; optional Modular MAX GPU device hooks gated behind `-D PERNO_GPU_ENABLE_MAX_DEVICE=1` |
-| **`perno_py`** | `perno_py/` | **Apache-2.0** | `perno` + Python / `std.python` (`PythonModuleBuilder` + `GILReleased`) |
+| **`perno`** (core) | `perno/` | **Apache-2.0** | **Primary async runtime**: Pure Mojo stdlib + OS syscalls (**0** `max` imports, **0** `std.python` imports) |
+| **`perno_gpu`** *(optional, deferred last layer)* | `perno_gpu/` | **Apache-2.0** *(MAX runtime subject to MAX License when enabled)* | Lower-priority optional extension over `perno`; Modular MAX GPU device hooks gated behind `-D PERNO_GPU_ENABLE_MAX_DEVICE=1` |
 
 ---
 
 ## 4. Downstream Consumption Workflows
 
-### A. Pixi (`conda-forge` + Modular Nightly Channel)
+### A. Pixi GitHub Repository Dependency via `pixi-build-mojo` *(Primary / Recommended)*
 
-Add Modular's nightly channel in your project's `pixi.toml`:
+Perno's root [`pixi.toml`](pixi.toml) configures `[workspace] preview = ["pixi-build"]` and the
+`pixi-build-mojo` backend (`>=0.2.10,<1`, available directly from `conda-forge` on `osx-arm64`,
+`linux-64`, and `linux-aarch64` with no extra third-party channels required). Downstream Pixi
+projects can depend on Perno directly from GitHub (pinned by commit SHA) or a local checkout:
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+name = "my-app"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
 
 [dependencies]
 mojo = ">=1.3.0.dev0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
+# Or for a local checkout:
+# perno = { path = "/path/to/perno" }
 ```
 
-Consume Perno from a precompiled `.mojoc` directory or local checkout:
+Install, run, and build with **zero `-I` source flags** — `pixi-build-mojo` builds
+`lib/mojo/perno.mojoc` via `mojo precompile --Werror` and pins the consumer's exact
+`mojo-compiler` automatically:
 
 ```bash
-# Build precompiled archives
-pixi run build-package        # -> package/perno.mojoc
-pixi run build-gpu-package    # -> package/perno_gpu.mojoc
+pixi install
+pixi run mojo run --Werror main.mojo
+pixi run mojo build --Werror -O3 main.mojo -o my-app
+```
 
-# Compile/run downstream app against `.mojoc` only (zero raw `.mojo` sources needed)
+Verify the end-to-end external consumer workflow locally from the Perno repository via
+`pixi run test-pixi-build`.
+
+### B. Manual Precompiled `.mojoc` or `uv` Nightly Wheel Workflow
+
+When consuming Perno without `pixi-build` (for example from a local `.mojoc` build or a `uv`
+virtual environment using Modular's nightly wheel index):
+
+```bash
+# Option 1: Precompile from a local checkout with Pixi
+pixi run build-package        # -> package/perno.mojoc
 pixi run mojo run -I /path/to/perno/package app.mojo
 pixi run mojo build -O3 -I /path/to/perno/package app.mojo -o app
-```
 
-### B. `uv` / Python Wheel Workflow (Source + `mojo precompile`)
-
-When managing Modular's nightly Mojo toolchain in a `uv` virtual environment:
-
-```bash
+# Option 2: Precompile against Modular's nightly Mojo wheel in `uv`
 uv venv --python 3.12
 uv pip install --prerelease=allow \
   --extra-index-url https://whl.modular.com/nightly/simple/ \
   mojo
 
-# Precompile Perno once for your installed nightly wheel
 uv run mojo precompile --Werror /path/to/perno/perno -o .mojoc/perno.mojoc
-uv run mojo precompile --Werror -I .mojoc /path/to/perno/perno_gpu/perno_gpu -o .mojoc/perno_gpu.mojoc
-
-# Run or build your application
 uv run mojo run -I .mojoc app.mojo
 ```
 
-### C. Conda / `rattler-build` & `modular-community` (`prefix.dev`)
+*(Optional last-layer `perno_gpu/` can likewise be precompiled locally via `pixi run build-gpu-package` or `mojo precompile --Werror -I .mojoc /path/to/perno/perno_gpu/perno_gpu -o .mojoc/perno_gpu.mojoc` when explicitly needed.)*
 
-Both `perno` and `perno-gpu` ship standard `rattler-build` recipes with exact `mojo-compiler`
-pinning and smoke tests:
+### C. Local Conda Package Build (`rattler-build`)
+
+For building a local `.conda` archive of core `perno` with exact `mojo-compiler` pinning and
+smoke tests:
 
 ```bash
-# Build core `perno` conda package
 pixi exec rattler-build build \
   -c https://conda.modular.com/max-nightly -c conda-forge \
   --recipe conda.recipe/recipe.yaml
-
-# Build standalone `perno-gpu` conda package
-pixi exec rattler-build build \
-  -c https://conda.modular.com/max-nightly -c conda-forge \
-  --recipe perno_gpu/conda.recipe/recipe.yaml
 ```
-
-For `pixi-build-mojo` / `modular-community` (`prefix.dev`) publishing, replace the local
-`source: path:` entry with a tagged `git:` URL and 40-character `rev:` commit SHA.

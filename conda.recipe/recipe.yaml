@@ -7,7 +7,7 @@ package:
 
 source:
   # Local checkout build (`rattler-build build --recipe conda.recipe/recipe.yaml`).
-  # For modular-community submissions, replace with a `git:` URL and 40-char `rev:`.
+  # Downstream Pixi projects should depend on Perno directly via `pixi-build-mojo` git deps.
   - path: ..
 
 build:
