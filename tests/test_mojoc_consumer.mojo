@@ -12,6 +12,7 @@ from std.math import abs
 from std.memory import Pointer
 from std.os import getenv
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
+from std.time import sleep
 
 from perno import (
     BufLease,
@@ -472,17 +473,47 @@ def test_mojoc_optin_simd() raises:
     var stage_oop = par_span(fused, tile_size=256)
     var stage_ip = par_span(ip_kernel, tile_size=256)
 
-    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
+    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt:
+        assert_true(rt[].is_ready())
+        # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
+        # to complete their first tick before arming process-wide `alloc_spy`.
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            and startup_spins < 2000
+        ):
+            sleep(0.0005)
+            startup_spins += 1
+        assert_true(
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+            "Runtime P-shards did not finish startup before alloc_spy check",
+        )
+
         # Warm once before arming alloc_spy.
         stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 2 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
         if spy_active:
-            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            for _ in range(20):
+                reset_fn()
+                sleep(0.001)
+                if count_fn() == UInt64(0):
+                    break
+            reset_fn()
 
         stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
         stage_ip.run_inplace(rt[], MutSpan(ip_buf))
 
         if spy_active:
             var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+            if allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
             assert_equal(
                 allocs,
                 UInt64(0),

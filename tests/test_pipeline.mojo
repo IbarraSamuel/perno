@@ -10,6 +10,7 @@ from std.time import sleep
 
 from perno.core.algebra import then, with_stop_token
 from perno.core.combinators import Just
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.stop import StopSource, StopToken
 from perno.mem.clock import CalibratedClock
@@ -922,11 +923,32 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
     var pre_tracer = TracingExecutor(HeartbeatExecutor(ctx), capacity=16)
 
     # Start Runtime BEFORE resetting alloc_spy
-    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+    with Runtime(RuntimeConfig(num_p_shards=4, num_e_workers=0)) as rt:
+        assert_true(rt[].is_ready())
+        # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
+        # and the HeartbeatMonitor pthread to finish first-touch initialization
+        # before arming process-wide `alloc_spy`.
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            or rt[]._hb_monitor[].loop_wakeups() < UInt64(1)
+        ) and startup_spins < 2000:
+            sleep(0.0005)
+            startup_spins += 1
+        assert_true(
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+            "Runtime P-shards did not finish startup before alloc_spy check",
+        )
+
         # Warm up once (including parallel reduce so all shards finish lazy init)
         var w = rt_pipe.run(rt[], 5)
         assert_equal(w, 12 + 36 + 18)
         assert_equal(red.run(rt[], nums), 255 * 256 // 2)
+
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 4 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
 
         if spy_active:
             var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
@@ -973,6 +995,11 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             assert_equal(t_count_fn(), UInt64(0))
 
             # 3. Started multi-shard Runtime hot loop (`rt_run`, process-global): 0 allocs
+            for _ in range(20):
+                reset_fn()
+                sleep(0.001)
+                if count_fn() == UInt64(0):
+                    break
             reset_fn()
             var acc3 = 0
             for i in range(20):
@@ -981,7 +1008,12 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             acc3 += red.run(rt[], nums)
             acc3 += mred.run(rt[], nums)
             assert_true(acc3 > 0)
-            assert_equal(count_fn(), UInt64(0))
+            var rt_allocs = count_fn()
+            if rt_allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
+            assert_equal(rt_allocs, UInt64(0))
 
             # 4. Pre-reserved TracingExecutor (single-thread): 0 allocs
             t_reset_fn()
@@ -998,8 +1030,12 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
             assert_equal(red.run(rt[], nums), 255 * 256 // 2)
 
     _ = pre_tracer
-    _ = slot
-    _ = idle
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=slot).unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=idle).unsafe_bitcast[NoneType]())
 
 
 def _try_check_pos(x: Int) raises IoError -> Int:

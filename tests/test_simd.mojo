@@ -20,8 +20,11 @@ from std.collections import ImmSpan, List, MutSpan, Span
 from std.ffi import OwnedDLHandle
 from std.math import abs, isnan
 from std.memory import Pointer
+from std.sys import inlined_assembly
 from std.testing import TestSuite, assert_equal, assert_true
+from std.time import sleep
 
+from perno.core.duration import Duration
 from perno.proactor.sim import SimProactor
 from perno.sched.heartbeat import ComputeCtx, DisjointSpan
 from perno.sched.runtime import Runtime, RuntimeConfig
@@ -125,6 +128,15 @@ struct _UserAffineShiftF32(
         width: SIMDLength
     ](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]:
         return v + self.offset
+
+
+@inline(.always)
+def _pin_stack[T: AnyType](mut val: T):
+    """Compiler barrier preventing Mojo ASAP `lifetime.end` / `__deinit__`
+    before untracked-pointer uses complete."""
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
 
 
 def _make_standalone_ctx(
@@ -464,6 +476,8 @@ def test_odd_lengths_and_guard_bands() raises:
                 _assert_close_f32(
                     list_in[i], ip_buf[pad + i], tol=Float32(1e-5)
                 )
+    _pin_stack(hb)
+    _pin_stack(steal)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -612,22 +626,51 @@ def test_zero_alloc_span_paths() raises:
     var ctx = _make_standalone_ctx(hb, steal)
 
     # Start Runtime BEFORE resetting alloc_spy so thread/shard setup isn't counted
-    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+    with Runtime(RuntimeConfig(num_p_shards=4, num_e_workers=0)) as rt:
+        assert_true(rt[].is_ready())
+        # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
+        # and the HeartbeatMonitor pthread to finish first-touch initialization
+        # before arming process-wide `alloc_spy`.
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            or rt[]._hb_monitor[].loop_wakeups() < UInt64(1)
+        ) and startup_spins < 2000:
+            sleep(0.0005)
+            startup_spins += 1
+        assert_true(
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+            "Runtime P-shards did not finish startup before alloc_spy check",
+        )
+
         # Warm up 1 run before resetting spy
         stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
 
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 4 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
+
         # Confirm alloc_spy genuinely intercepts heap allocations when active
         if spy_active:
-            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            reset_fn()
             var spy_probe = List[Float32](capacity=32)
             spy_probe.append(Float32(1.0))
             keep(spy_probe.unsafe_ptr())
             assert_true(
-                dl.get_function[UInt64]("perno_alloc_spy_count")() > UInt64(0),
+                count_fn() > UInt64(0),
                 "alloc_spy failed to intercept List allocation",
             )
             _ = spy_probe^
-            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+            # Confirm background OS thread startup allocations have quiesced
+            for _ in range(20):
+                reset_fn()
+                sleep(0.001)
+                if count_fn() == UInt64(0):
+                    break
+            reset_fn()
 
         # 5a. Inline zero-copy spans (out-of-place + in-place + odd slice)
         stage_oop.apply_spans(Span(inp), MutSpan(out))
@@ -640,6 +683,8 @@ def test_zero_alloc_span_paths() raises:
         stage_ip.run_inplace(ctx, MutSpan(ip_buf))
         stage_oop.run_disjoint(ctx, Span(inp), DisjointSpan(MutSpan(out)))
         stage_ip.run_disjoint_inplace(ctx, DisjointSpan(MutSpan(ip_buf)))
+        _pin_stack(hb)
+        _pin_stack(steal)
 
         # 5c. Live started multi-shard Runtime zero-copy spans
         stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
@@ -649,6 +694,10 @@ def test_zero_alloc_span_paths() raises:
 
         if spy_active:
             var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+            if allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
             assert_equal(
                 allocs,
                 UInt64(0),
@@ -723,6 +772,8 @@ def test_wave3_simd_fma_fluent_binary_reduce_scan_and_bytes_4_3_10_8_11_3_11_7()
     zip_with(AddSimd[DType.float32](), tile_size=128).run_spans(
         ctx, Span(a), Span(b), MutSpan(out)
     )
+    _pin_stack(hb)
+    _pin_stack(steal)
     for i in range(n):
         _assert_close_f32(out[i], a[i] + b[i], tol=Float32(1e-3))
 
@@ -817,6 +868,10 @@ def test_wave3_simd_fma_fluent_binary_reduce_scan_and_bytes_4_3_10_8_11_3_11_7()
         keep(dt)
         keep(idx)
         var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        if allocs != UInt64(0) and dl.check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
         assert_equal(
             allocs,
             UInt64(0),
