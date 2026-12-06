@@ -2120,6 +2120,7 @@ def _heartbeat_monitor_entry(
 ) -> MutOpaquePointer[MutUntrackedOrigin]:
     _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
     var mon = arg.unsafe_bitcast[HeartbeatMonitor]()
+    mon[]._thread_ready.store[ordering=Ordering.release](UInt8(1))
     var base_us = mon[]._interval_us
     var sleep_sec = Float64(base_us) / 1_000_000.0
     var idle_streak = 0
@@ -2218,6 +2219,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
     var _total_workers: Int
     var _park_when_idle: Bool
     var _stop_flag: Atomic[UInt8]
+    var _thread_ready: Atomic[UInt8]
     var _parked: _HbAlignedAtomicU8
     var _emitted_ticks: Atomic[UInt64]
     var _loop_wakeups: Atomic[UInt64]
@@ -2245,6 +2247,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         self._total_workers = total_workers if total_workers > 0 else 0
         self._park_when_idle = park_when_idle
         self._stop_flag = Atomic[UInt8](0)
+        self._thread_ready = Atomic[UInt8](0)
         self._parked = _HbAlignedAtomicU8()
         self._emitted_ticks = Atomic[UInt64](0)
         self._loop_wakeups = Atomic[UInt64](0)
@@ -2266,6 +2269,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         self._total_workers = total_workers if total_workers > 0 else 0
         self._park_when_idle = park_when_idle
         self._stop_flag = Atomic[UInt8](0)
+        self._thread_ready = Atomic[UInt8](0)
         self._parked = _HbAlignedAtomicU8()
         self._emitted_ticks = Atomic[UInt64](0)
         self._loop_wakeups = Atomic[UInt64](0)
@@ -2320,6 +2324,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         )
         _ = self._sync.init()
         self._stop_flag.store[ordering=Ordering.release](UInt8(0))
+        self._thread_ready.store[ordering=Ordering.release](UInt8(0))
         self._parked.value.store[ordering=Ordering.release](UInt8(0))
         self._thread = Thread.spawn(
             _heartbeat_monitor_entry,
@@ -2328,6 +2333,18 @@ struct HeartbeatMonitor(Deinitable, not Movable):
             .unsafe_origin_cast[MutUntrackedOrigin](),
         )
         self._started = True
+        # Cold-path startup fence: wait for the monitor pthread to finish OS/QoS
+        # entry before returning so callers see deterministic post-start state.
+        var ready_spins = 0
+        while (
+            self._thread_ready.load[ordering=Ordering.acquire]() == UInt8(0)
+            and ready_spins < 40_000
+        ):
+            if ready_spins < 256:
+                cpu_relax()
+            else:
+                sleep(0.00005)
+            ready_spins += 1
 
     def stop(mut self):
         if not self._started:

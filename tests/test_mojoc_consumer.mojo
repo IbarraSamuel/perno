@@ -673,6 +673,10 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
         )() if thread_spy else dl.get_function[UInt64](
             "perno_alloc_spy_count"
         )()
+        if allocs != UInt64(0) and dl.check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
         assert_equal(
             allocs,
             UInt64(0),
@@ -735,14 +739,39 @@ def test_mojoc_optin_pipeline_introspect_and_tracing() raises:
     if require_spy:
         assert_true(spy_active, "alloc_spy required for pipeline check")
 
-    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
+    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt:
+        assert_true(rt[].is_ready())
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            and startup_spins < 2000
+        ):
+            sleep(0.0005)
+            startup_spins += 1
+        assert_true(
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+            "Runtime P-shards did not finish startup before alloc_spy check",
+        )
+
         # Warm once before arming alloc_spy.
         assert_equal(dag.run(rt[], 3), 38)
         assert_equal(cpipe.run(rt[], 3), CT_VAL)
         assert_equal(grouped_dag.run(rt[], 3), 38)
 
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 2 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
+
         if spy_active:
-            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            for _ in range(20):
+                reset_fn()
+                sleep(0.001)
+                if count_fn() == UInt64(0):
+                    break
+            reset_fn()
         var acc = 0
         for _ in range(64):
             acc += dag.run(rt[], 3)
@@ -751,6 +780,10 @@ def test_mojoc_optin_pipeline_introspect_and_tracing() raises:
         assert_equal(acc, 64 * 3 * 38)
         if spy_active:
             var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+            if allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
             assert_equal(
                 allocs,
                 UInt64(0),
@@ -918,6 +951,10 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
         )() if thread_spy else dl.get_function[UInt64](
             "perno_alloc_spy_count"
         )()
+        if allocs != UInt64(0) and dl.check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
         assert_equal(
             allocs,
             UInt64(0),

@@ -3724,13 +3724,17 @@ def test_heartbeat_monitor_partial_idle_gating_and_zero_idle_storm() raises:
     _ = hbs
     _ = idle
 
-    # 4. Full Runtime with 2 Kqueue/Sim shards completely idle burns 0 heartbeat emissions.
-    comptime P = KqueueProactor if CompilationTarget.is_macos() else SimProactor
+    # 4. Full Runtime with 2 Kqueue/Epoll shards completely idle burns 0 heartbeat emissions.
+    comptime P = KqueueProactor if CompilationTarget.is_macos() else EpollProactor
     var cfg = RuntimeConfig(num_p_shards=2, enable_heartbeat=True)
     with Runtime[P](cfg) as rt:
-        # Wait briefly for both worker threads to finish OS startup and settle idle.
+        # Wait for both P-shards and HeartbeatMonitor to finish startup and settle idle.
         var settle = 0
-        while rt[].global_idle_workers() < 2 and settle < 500:
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            or rt[].global_idle_workers() < 2
+            or rt[]._hb_monitor[].loop_wakeups() < UInt64(1)
+        ) and settle < 2000:
             sleep(0.0005)
             settle += 1
         sleep(0.005)

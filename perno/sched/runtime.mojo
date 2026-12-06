@@ -272,6 +272,7 @@ def _signal_watcher_entry(
 struct _PWorkerArgs[P: Proactor](Copyable, Movable):
     var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
     var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var ready_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
     var cpu_id: Int
     var qos_class: UInt32
 
@@ -398,6 +399,7 @@ def _p_worker_entry[
     elif CompilationTarget.is_linux():
         _ = set_current_thread_affinity(a[].cpu_id)
     var alt_stack = _WorkerSigAltStack()
+    _ = a[].ready_count[].fetch_add[ordering=Ordering.release](Int64(1))
     a[].shard[].run_loop(a[].stop_flag[])
     _rt_pin_keep_alive(
         Pointer(to=alt_stack)
@@ -411,6 +413,7 @@ def _p_worker_entry[
 struct _EWorkerArgs(Copyable, Movable):
     var state: MutPointer[_ECoreWorkerState, MutUntrackedOrigin]
     var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var ready_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
     var cpu_id: Int
 
 
@@ -425,6 +428,7 @@ def _e_worker_entry(
         _ = set_current_thread_qos(QOS_CLASS_UTILITY)
     elif CompilationTarget.is_linux():
         _ = set_current_thread_affinity(a[].cpu_id)
+    _ = a[].ready_count[].fetch_add[ordering=Ordering.release](Int64(1))
 
     var st = a[].state
     var wh = WorkerHandle.standalone(
@@ -1983,6 +1987,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _wait_wake_raw: UInt64
     var _global_idle: OwnedPointer[Atomic[Int]]
     var _stop_flag: OwnedPointer[Atomic[UInt8]]
+    var _workers_ready: OwnedPointer[Atomic[Int64]]
     var _shards: List[OwnedPointer[CoreShard[Self.P]]]
     var _spsc_mesh: List[OwnedPointer[ShardSpscRing]]
     var _p_args: List[_PWorkerArgs[Self.P]]
@@ -2036,6 +2041,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         self._stop_flag = OwnedPointer[Atomic[UInt8]](
             init_with=lambda () -> Atomic[UInt8]: Atomic[UInt8](0)
+        )
+        self._workers_ready = OwnedPointer[Atomic[Int64]](
+            init_with=lambda () -> Atomic[Int64]: Atomic[Int64](0)
         )
 
         self._shards = List[OwnedPointer[CoreShard[Self.P]]](
@@ -3725,7 +3733,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             RuntimePhase.STARTING.raw_value()
         )
         self._stop_flag[].store[ordering=.release](UInt8(0))
+        self._workers_ready[].store[ordering=Ordering.release](Int64(0))
         var stop_ptr = Pointer(to=self._stop_flag[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var ready_ptr = Pointer(to=self._workers_ready[]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
 
@@ -3744,6 +3756,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 _PWorkerArgs[Self.P](
                     sh_ptr,
                     stop_ptr,
+                    ready_ptr,
                     self._topology.shard_cpu_id(i),
                     p_qos,
                 )
@@ -3756,6 +3769,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 _EWorkerArgs(
                     st_ptr,
                     stop_ptr,
+                    ready_ptr,
                     self._topology.shard_cpu_id(self._num_p + e),
                 )
             )
@@ -3797,6 +3811,22 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     self.enable_shutdown_signals(sigs)
                 except err:
                     raise err.to_error()
+
+            # Cold-path startup fence: wait for all spawned P-shard threads
+            # (including one-time `_WorkerSigAltStack` setup) and E-core workers
+            # to complete thread entry before publishing READY (zero hot-path cost).
+            var expected_workers = Int64(self._num_e + self._num_p)
+            var ready_spins = 0
+            while (
+                self._workers_ready[].load[ordering=Ordering.acquire]()
+                < expected_workers
+                and ready_spins < 40_000
+            ):
+                if ready_spins < 256:
+                    cpu_relax()
+                else:
+                    sleep(0.00005)
+                ready_spins += 1
 
             self._started = True
             self._phase.store[ordering=Ordering.release](
