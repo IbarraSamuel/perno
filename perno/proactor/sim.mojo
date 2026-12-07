@@ -1082,7 +1082,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._buf_count = buf_count
         self._buf_mask = buf_count - 1
         self._buf_size = buf_size
-        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
+        self._pool_mem = List[UInt8](unsafe_uninit_length=buf_count * buf_size)
         self.allocated_slabs = 0
         self.freed_slabs = 0
         self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))
@@ -1133,7 +1133,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._buf_count = buf_count
         self._buf_mask = buf_count - 1
         self._buf_size = buf_size
-        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
+        self._pool_mem = List[UInt8](unsafe_uninit_length=buf_count * buf_size)
         self.allocated_slabs = 0
         self.freed_slabs = 0
         self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))
@@ -1183,7 +1183,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._buf_count = buf_count
         self._buf_mask = buf_count - 1
         self._buf_size = buf_size
-        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
+        self._pool_mem = List[UInt8](unsafe_uninit_length=buf_count * buf_size)
         self.allocated_slabs = 0
         self.freed_slabs = 0
         self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))

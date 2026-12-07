@@ -736,30 +736,39 @@ def test_mpsc_has_pending_nonblocking_last_item_r2_edge_02() raises:
     assert_false(ch.has_pending_nonblocking())
 
 
-struct _SpscStrProdArgs:
-    var ring: MutPointer[RigtorpSpsc[String, 16], MutUntrackedOrigin]
+struct _SpscBytesProdArgs:
+    var ring: MutPointer[RigtorpSpsc[List[UInt8], 16], MutUntrackedOrigin]
     var total: Int
 
     def __init__(
         out self,
-        ring: MutPointer[RigtorpSpsc[String, 16], MutUntrackedOrigin],
+        ring: MutPointer[RigtorpSpsc[List[UInt8], 16], MutUntrackedOrigin],
         total: Int,
     ):
         self.ring = ring
         self.total = total
 
 
-def _spsc_str_prod_entry(
+def _make_payload_bytes(seq: Int) -> List[UInt8]:
+    var s = String("perno_r2_spsc_payload_") + String(seq)
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return out^
+
+
+def _spsc_bytes_prod_entry(
     arg: MutOpaquePointer[MutUntrackedOrigin],
 ) -> MutOpaquePointer[MutUntrackedOrigin]:
-    var a = arg.unsafe_bitcast[_SpscStrProdArgs]()
-    var batch = List[String]()
+    var a = arg.unsafe_bitcast[_SpscBytesProdArgs]()
+    var batch = List[List[UInt8]]()
     var sent = 0
     while sent < a[].total:
         batch.clear()
         var chunk = 7 if (a[].total - sent) >= 7 else (a[].total - sent)
         for k in range(chunk):
-            batch.append(String("perno_r2_spsc_payload_") + String(sent + k))
+            batch.append(_make_payload_bytes(sent + k))
         var pushed = a[].ring[].try_push_batch(batch.unsafe_ptr(), chunk)
         if pushed == 0:
             cpu_relax()
@@ -770,7 +779,7 @@ def _spsc_str_prod_entry(
 def test_spsc_len_u64_wraparound_and_unrolled_batch_r2_edge_18_perf_06() raises:
     """R2-EDGE-18 + R2-PERF-06 regression: wraparound-safe `RigtorpSpsc.len()`
     across `UInt64.max` and 4x-unrolled bitmasked batch push/pop integrity for
-    both trivial (`UInt64`) and non-trivial (`String`) types."""
+    both trivial (`UInt64`) and non-trivial (`String` & `List[UInt8]`) types."""
     # 1. R2-EDGE-18: UInt64 wraparound on len()
     var wq = RigtorpSpsc[Int, 4]()
     wq._prod.tail.store[ordering=Ordering.relaxed](UInt64.max - UInt64(1))
@@ -809,24 +818,53 @@ def test_spsc_len_u64_wraparound_and_unrolled_batch_r2_edge_18_perf_06() raises:
         seq += UInt64(b)
     assert_equal(bq.len(), 0)
 
-    # 3. 2-thread non-trivial String batch stress across wraparound
+    # 3. Single-thread heap String batch push/pop across wraparound
+    var st_ring = RigtorpSpsc[String, 16]()
+    var st_in = List[String]()
+    var st_out = List[String]()
+    for _ in range(5):
+        st_out.append(String(""))
+    var st_sent = 0
+    var st_recvd = 0
+    while st_recvd < 128:
+        if st_sent < 128:
+            st_in.clear()
+            var chunk = 7 if (128 - st_sent) >= 7 else (128 - st_sent)
+            for k in range(chunk):
+                st_in.append(
+                    String("perno_r2_spsc_payload_") + String(st_sent + k)
+                )
+            st_sent += st_ring.try_push_batch(st_in.unsafe_ptr(), chunk)
+        var got = st_ring.try_pop_batch(st_out.unsafe_ptr(), 5)
+        for k in range(got):
+            assert_equal(
+                st_out[k],
+                String("perno_r2_spsc_payload_") + String(st_recvd + k),
+            )
+        st_recvd += got
+    assert_true(st_ring.is_empty())
+
+    # 4. 2-thread non-trivial heap-owning batch stress across wraparound.
+    # Uses deep-copied `List[UInt8]` instead of COW ref-counted `String` so
+    # TSan does not false-positive on stdlib `String._drop_ref`'s standalone
+    # `fence(.acquire)` after `fetch_sub(.release)`.
     comptime STR_TOTAL = 2000
-    var sring_alloc = alloc(Layout[RigtorpSpsc[String, 16]](length=1))
+    var sring_alloc = alloc(Layout[RigtorpSpsc[List[UInt8], 16]](length=1))
     var sring_ptr = sring_alloc.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
-    sring_ptr.unsafe_write(RigtorpSpsc[String, 16]())
+    sring_ptr.unsafe_write(RigtorpSpsc[List[UInt8], 16]())
     try:
-        var sargs = _SpscStrProdArgs(sring_ptr, STR_TOTAL)
+        var sargs = _SpscBytesProdArgs(sring_ptr, STR_TOTAL)
         var th = Thread.spawn(
-            _spsc_str_prod_entry,
+            _spsc_bytes_prod_entry,
             Pointer(to=sargs)
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        var rbuf = List[String]()
+        var rbuf = List[List[UInt8]]()
         for _ in range(5):
-            rbuf.append(String(""))
+            rbuf.append(List[UInt8]())
         var recvd = 0
         while recvd < STR_TOTAL:
             var got = sring_ptr[].try_pop_batch(rbuf.unsafe_ptr(), 5)
@@ -834,10 +872,10 @@ def test_spsc_len_u64_wraparound_and_unrolled_batch_r2_edge_18_perf_06() raises:
                 cpu_relax()
                 continue
             for k in range(got):
-                assert_equal(
-                    rbuf[k],
-                    String("perno_r2_spsc_payload_") + String(recvd + k),
-                )
+                var expected = _make_payload_bytes(recvd + k)
+                assert_equal(len(rbuf[k]), len(expected))
+                for b_idx in range(len(expected)):
+                    assert_equal(rbuf[k][b_idx], expected[b_idx])
             recvd += got
         _ = th.join()
         assert_equal(recvd, STR_TOTAL)
