@@ -248,7 +248,7 @@ for f in tests/test_mem_clock_wheel.mojo tests/test_sync.mojo tests/test_fiber.m
   echo "=== ASan: $f ==="
   mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_asan_bin
   if [ "$(uname -s)" = "Linux" ]; then
-    ASAN_SO="$(ldd /tmp/perno_asan_bin | awk "/asan/{print (\\$2 == \"=>\" ? \\$3 : \\$1); exit}")"
+    ASAN_SO="$(ldd /tmp/perno_asan_bin | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
     if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
       LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
     else
@@ -291,7 +291,7 @@ for f in tests/test_sync.mojo tests/test_sched_heartbeat.mojo tests/test_challen
   echo "=== TSan: $f ==="
   mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . -I perno_gpu $TSAN_FLAGS "$f" -o /tmp/perno_tsan_bin
   if [ "$(uname -s)" = "Linux" ]; then
-    TSAN_SO="$(ldd /tmp/perno_tsan_bin | awk "/tsan/{print (\\$2 == \"=>\" ? \\$3 : \\$1); exit}")"
+    TSAN_SO="$(ldd /tmp/perno_tsan_bin | grep -oE "/[^[:space:]]*tsan[^[:space:]]*" | head -n 1 || true)"
     TSAN_PREFIX=""
     if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
       TSAN_PREFIX="setarch $(uname -m) -R"

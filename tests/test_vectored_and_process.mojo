@@ -59,6 +59,7 @@ comptime _ECHILD: Int32 = 10
 
 struct _GlobalAllocSpy(Deinitable, not Movable):
     var active: Bool
+    var thread_spy: Bool
     var _dl: Optional[OwnedDLHandle]
 
     def __init__(out self) raises:
@@ -69,28 +70,51 @@ struct _GlobalAllocSpy(Deinitable, not Movable):
         )
         if not require_spy and not preload_set:
             self.active = False
+            self.thread_spy = False
             self._dl = None
             return
         var dl = OwnedDLHandle()
-        var spy_active = dl.check_symbol(
+        var has_thread = dl.check_symbol(
+            "perno_alloc_spy_thread_count"
+        ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+        var has_global = dl.check_symbol(
             "perno_alloc_spy_count"
         ) and dl.check_symbol("perno_alloc_spy_reset")
+        var spy_active = has_thread or has_global
         assert_alloc_spy_required(spy_active)
         self.active = spy_active
+        self.thread_spy = has_thread
         self._dl = Optional(dl^)
 
     def reset(self) raises:
         if self.active:
-            var f = self._dl.value().get_function[NoneType](
-                "perno_alloc_spy_reset"
+            var f = (
+                self._dl.value()
+                .get_function[NoneType](
+                    "perno_alloc_spy_thread_reset"
+                ) if self.thread_spy else self._dl.value()
+                .get_function[NoneType]("perno_alloc_spy_reset")
             )
             f()
 
     def count(self) raises -> UInt64:
         if not self.active:
             return UInt64(0)
-        var f = self._dl.value().get_function[UInt64]("perno_alloc_spy_count")
-        return f()
+        var f = (
+            self._dl.value()
+            .get_function[UInt64](
+                "perno_alloc_spy_thread_count"
+            ) if self.thread_spy else self._dl.value()
+            .get_function[UInt64]("perno_alloc_spy_count")
+        )
+        var n = f()
+        if n != UInt64(0) and self._dl.value().check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            self._dl.value().get_function[NoneType](
+                "perno_alloc_spy_dump_recent"
+            )()
+        return n
 
 
 def _count_open_fds(limit: Int = 256) -> Int:
@@ -580,6 +604,10 @@ def test_event_driven_child_wait_and_cancel_no_zombies_no_fd_leak() raises:
 
     var fds_before = _count_open_fds()
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    comptime if CompilationTarget.is_linux():
+        shard.proactor_ptr().unsafe_bitcast[
+            IoUringProactor
+        ]()[].ensure_shard_initialized()
     var fds_with_shard_before = _count_open_fds()
     var exec = FiberExecutor(shard)
 
