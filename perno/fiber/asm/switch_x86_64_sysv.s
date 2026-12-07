@@ -88,4 +88,82 @@ perno_fiber_trampoline:
     .cfi_endproc
 .size perno_fiber_trampoline, .-perno_fiber_trampoline
 
+/* Caller-FP linked variant (`-D PERNO_FIBER_LINK_CALLER_FP=1`):
+ *   %rdi = from_ctx, %rsi = to_ctx, %rdx = to_root_fp_addr (0 for OS thread)
+ */
+.p2align 4
+.globl perno_fiber_switch_link_fp
+.type perno_fiber_switch_link_fp, @function
+perno_fiber_switch_link_fp:
+    .cfi_startproc
+    .cfi_def_cfa %rsp, 8
+    .cfi_offset %rip, -8
+    movq %rbx, 0x00(%rdi)
+    movq %rbp, 0x08(%rdi)
+    movq %r12, 0x10(%rdi)
+    movq %r13, 0x18(%rdi)
+    movq %r14, 0x20(%rdi)
+    movq %r15, 0x28(%rdi)
+    leaq 8(%rsp), %rax
+    movq %rax, 0x30(%rdi)
+    movq (%rsp), %rax
+    movq %rax, 0x38(%rdi)
+
+    testq %rdx, %rdx
+    jz 1f
+    movq %rbp, 0(%rdx)
+    movq %rax, 8(%rdx)
+1:
+    .cfi_def_cfa %rdi, 0
+    .cfi_offset %rbx, 0x00
+    .cfi_offset %rbp, 0x08
+    .cfi_offset %r12, 0x10
+    .cfi_offset %r13, 0x18
+    .cfi_offset %r14, 0x20
+    .cfi_offset %r15, 0x28
+    .cfi_offset %rip, 0x38
+
+    movq 0x00(%rsi), %rbx
+    movq 0x08(%rsi), %rbp
+    movq 0x10(%rsi), %r12
+    movq 0x18(%rsi), %r13
+    movq 0x20(%rsi), %r14
+    movq 0x28(%rsi), %r15
+    movq 0x30(%rsi), %rsp
+    .cfi_def_cfa %rsp, 0
+    .cfi_restore %rbx
+    .cfi_restore %rbp
+    .cfi_restore %r12
+    .cfi_restore %r13
+    .cfi_restore %r14
+    .cfi_restore %r15
+    pushq 0x38(%rsi)
+    .cfi_def_cfa_offset 8
+    .cfi_offset %rip, -8
+    retq
+    .cfi_endproc
+.size perno_fiber_switch_link_fp, .-perno_fiber_switch_link_fp
+
+.p2align 4
+.globl perno_fiber_trampoline_link_fp
+.type perno_fiber_trampoline_link_fp, @function
+perno_fiber_trampoline_link_fp:
+    .cfi_startproc
+    .cfi_def_cfa %rbp, 16
+    .cfi_offset %rbp, -16
+    .cfi_offset %rip, -8
+    /* Entry invariant: rsp = stack_top - 24 (rsp % 16 == 8), rbp = stack_top - 16 (root_fp) */
+    leaq 1f(%rip), %rax
+    movq %rax, (%rsp)
+    pushq %rbp
+    .cfi_def_cfa %rsp, 32
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    movq %r13, %rdi
+    callq *%r12
+1:
+    ud2
+    .cfi_endproc
+.size perno_fiber_trampoline_link_fp, .-perno_fiber_trampoline_link_fp
+
 .section .note.GNU-stack,"",@progbits

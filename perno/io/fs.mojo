@@ -1,4 +1,4 @@
-"""Layer 5 monomorphized async `File[Fd]` API (`open`, `OpenOptions`, `read_at`, `write_at`, `sync_all`)."""
+"""Layer 5 monomorphized async `File` API (`open`, `OpenOptions`, `read_at`, `write_at`, `sync_all`)."""
 
 from std.builtin.rebind import downcast
 from std.ffi import c_int
@@ -26,32 +26,18 @@ from perno.core.stop import (
     StopTokenProvider,
 )
 from perno.core.traits import OperationState, Receiver, Sender
-from perno.io.blocking import run_blocking
-from perno.io.tcp import _int32_to_fd
 from perno.io.traits import Io, ProactorIo
 from perno.proactor.sim import SimProactor
-from perno.proactor.traits import Proactor
+from perno.proactor.traits import Proactor, ProactorFileStat
 from perno.sys.posix import (
     S_IFDIR,
     S_IFLNK,
     S_IFMT,
     S_IFREG,
-    closedir as posix_closedir,
-    dirent_name,
     errno_val,
     fstat as posix_fstat,
-    ftruncate as posix_ftruncate,
-    lstat as posix_lstat,
-    mkdir as posix_mkdir,
-    opendir as posix_opendir,
-    readdir as posix_readdir,
-    rename as posix_rename,
-    rmdir as posix_rmdir,
     sendfile as posix_sendfile,
-    set_errno_val,
-    stat as posix_stat,
     stat_t,
-    unlink as posix_unlink,
 )
 from perno.sys.socket import (
     O_APPEND,
@@ -63,11 +49,6 @@ from perno.sys.socket import (
     O_WRONLY,
     open_file,
 )
-
-
-@inline(.always)
-def _fs_fd_to_int32[Fd: TrivialRegisterPassable](fd: Fd) -> Int32:
-    return rebind[Int32](fd)
 
 
 @fieldwise_init
@@ -91,6 +72,12 @@ struct FileMetadata(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         )
         return Self(st.st_size(), mtime, st.st_mode())
 
+    @staticmethod
+    @inline(.always)
+    def from_proactor_stat(st: ProactorFileStat) -> Self:
+        var mtime = st.mtime_sec * Int64(1_000_000_000) + st.mtime_nsec
+        return Self(st.size, mtime, st.mode)
+
     @inline(.always)
     def is_dir(self) -> Bool:
         """Returns `True` if the entry is a directory."""
@@ -107,192 +94,7 @@ struct FileMetadata(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         return (self.mode & S_IFMT) == S_IFLNK
 
 
-struct _OpenReq(Movable):
-    var path: String
-    var flags: c_int
-    var mode: c_int
-
-    def __init__(out self, path: String, flags: c_int, mode: c_int):
-        self.path = path.copy()
-        self.flags = flags
-        self.mode = mode
-
-
-def _blocking_open(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_OpenReq]()
-    while True:
-        var raw_fd = open_file(req[].path, req[].flags, req[].mode)
-        if raw_fd >= 0:
-            return Int64(raw_fd)
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _StatReq(Movable):
-    var path: String
-    var st: stat_t
-
-    def __init__(out self, path: String):
-        self.path = path.copy()
-        self.st = stat_t()
-
-
-def _blocking_stat(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_StatReq]()
-    while True:
-        var rc = posix_stat(req[].path, Pointer(to=req[].st))
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-def _blocking_lstat(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_StatReq]()
-    while True:
-        var rc = posix_lstat(req[].path, Pointer(to=req[].st))
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _MkdirReq(Movable):
-    var path: String
-    var mode: Int
-
-    def __init__(out self, path: String, mode: Int):
-        self.path = path.copy()
-        self.mode = mode
-
-
-def _blocking_mkdir(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_MkdirReq]()
-    while True:
-        var rc = posix_mkdir(req[].path, req[].mode)
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _PathReq(Movable):
-    var path: String
-
-    def __init__(out self, path: String):
-        self.path = path.copy()
-
-
-def _blocking_rmdir(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_PathReq]()
-    while True:
-        var rc = posix_rmdir(req[].path)
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-def _blocking_unlink(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_PathReq]()
-    while True:
-        var rc = posix_unlink(req[].path)
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _RenameReq(Movable):
-    var src: String
-    var dst: String
-
-    def __init__(out self, src: String, dst: String):
-        self.src = src.copy()
-        self.dst = dst.copy()
-
-
-def _blocking_rename(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_RenameReq]()
-    while True:
-        var rc = posix_rename(req[].src, req[].dst)
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _FtruncateReq(TrivialRegisterPassable):
-    var fd: c_int
-    var size: Int64
-
-    def __init__(out self, fd: c_int, size: Int64):
-        self.fd = fd
-        self.size = size
-
-
-def _blocking_ftruncate(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_FtruncateReq]()
-    while True:
-        var rc = posix_ftruncate(req[].fd, req[].size)
-        if rc == 0:
-            return 0
-        var err = IoError.from_errno(errno_val())
-        if err == IoError.INTR:
-            continue
-        return Int64(err.code)
-
-
-struct _ReadDirReq(Movable):
-    var path: String
-    var out: MutPointer[List[String], MutUntrackedOrigin]
-
-    def __init__(
-        out self,
-        path: String,
-        out_ptr: MutPointer[List[String], MutUntrackedOrigin],
-    ):
-        self.path = path.copy()
-        self.out = out_ptr
-
-
-def _blocking_read_dir(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int64:
-    var req = ctx.unsafe_bitcast[_ReadDirReq]()
-    guard case .some(dir) = posix_opendir(req[].path) else:
-        return Int64(IoError.from_errno(errno_val()).code)
-    var err_code: Int64 = 0
-    while True:
-        set_errno_val(0)
-        if case .some(ent) = posix_readdir(dir):
-            var name = dirent_name(ent)
-            if name != "." and name != "..":
-                req[].out[].append(name^)
-        else:
-            var e = errno_val()
-            if e != 0:
-                if IoError.from_errno(e) == IoError.INTR:
-                    continue
-                err_code = Int64(IoError.from_errno(e).code)
-            break
-    _ = posix_closedir(dir)
-    return err_code
-
-
-def _sim_probe_file_size[I: Io](mut io: I, fd: I.Fd) raises IoError -> Int64:
+def _sim_probe_file_size[I: Io](mut io: I, fd: Int32) raises IoError -> Int64:
     """Determines virtual file length under generic simulated `Io` via 1-byte `io_file_read` probes.
     """
     var b: UInt8 = 0
@@ -460,7 +262,7 @@ struct OpenOptions(Copyable, Defaultable, Movable):
 struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var offset: Int64
@@ -472,7 +274,7 @@ struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -572,7 +374,7 @@ struct FileReadAtSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = FileReadAtOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var offset: Int64
@@ -580,7 +382,7 @@ struct FileReadAtSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -607,7 +409,7 @@ struct FileReadAtSender[P: Proactor](ComposableSender, StopAwareSender):
 struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var offset: Int64
@@ -619,7 +421,7 @@ struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -719,7 +521,7 @@ struct FileWriteAtSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = FileWriteAtOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var offset: Int64
@@ -727,7 +529,7 @@ struct FileWriteAtSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -754,7 +556,7 @@ struct FileWriteAtSender[P: Proactor](ComposableSender, StopAwareSender):
 struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var full_sync: Bool
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
@@ -764,7 +566,7 @@ struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         full_sync: Bool,
         var recv: Self.R,
     ):
@@ -858,13 +660,13 @@ struct FileSyncSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = FileSyncOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var full_sync: Bool
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         full_sync: Bool = True,
     ):
         self.proactor = proactor
@@ -878,18 +680,18 @@ struct FileSyncSender[P: Proactor](ComposableSender, StopAwareSender):
 
 
 # ===-----------------------------------------------------------------------===#
-# Layer-5 Monomorphized `File[Fd]`
+# Layer-5 Monomorphized `File` (`Int32` FDs)
 # ===-----------------------------------------------------------------------===#
 
 
-struct File[Fd: TrivialRegisterPassable = Int32](Movable):
+struct File(Movable):
     """Monomorphized async file handle supporting Layer 0 Senders & Layer 5 `Io`.
     """
 
-    var fd: Self.Fd
+    var fd: Int32
     var _closed: Bool
 
-    def __init__(out self, fd: Self.Fd):
+    def __init__(out self, fd: Int32):
         self.fd = fd
         self._closed = False
 
@@ -898,7 +700,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         self._closed = move._closed
 
     @staticmethod
-    def from_fd(fd: Self.Fd) -> Self:
+    def from_fd(fd: Int32) -> Self:
         return Self(fd)
 
     @staticmethod
@@ -909,7 +711,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
             var raw_fd = open_file(path, flags, mode)
             if raw_fd < 0:
                 raise IoError.from_errno(errno_val())
-            return Self(_int32_to_fd[Self.Fd](Int32(raw_fd)))
+            return Self(Int32(raw_fd))
         else:
             raise IoError.NOT_SUPPORTED
 
@@ -922,29 +724,27 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         I: Io
     ](
         mut io: I, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> File[I.Fd]:
+    ) raises IoError -> File:
         """Opens a file via `io` (supports both POSIX backends and `SimProactor` virtual FS).
         """
-        return File[I.Fd](io.io_file_open(path, flags, mode))
+        return File(io.io_file_open(path, flags, mode))
 
     @staticmethod
     def open[
         I: Io
-    ](mut io: I, path: String, opts: OpenOptions) raises IoError -> File[I.Fd]:
+    ](mut io: I, path: String, opts: OpenOptions) raises IoError -> File:
         """Opens a file using `OpenOptions` via `io`."""
-        return File[I.Fd](
-            io.io_file_open(path, opts.to_posix_flags(), opts.mode)
-        )
+        return File(io.io_file_open(path, opts.to_posix_flags(), opts.mode))
 
     @staticmethod
     @inline(.always)
-    def create[I: Io](mut io: I, path: String) raises IoError -> File[I.Fd]:
+    def create[I: Io](mut io: I, path: String) raises IoError -> File:
         """Creates/truncates a read-write file via `io`."""
         return File.open(io, path, OpenOptions.read_write_create())
 
     @staticmethod
     @inline(.always)
-    def open_read[I: Io](mut io: I, path: String) raises IoError -> File[I.Fd]:
+    def open_read[I: Io](mut io: I, path: String) raises IoError -> File:
         """Opens an existing file read-only via `io`."""
         return File.open(io, path, OpenOptions.read_only())
 
@@ -953,27 +753,10 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         I: Io
     ](
         mut io: I, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> File[I.Fd]:
-        """Opens a file off the reactor thread via `run_blocking` (virtual FS in sim).
+    ) raises IoError -> File:
+        """Opens a file asynchronously (`io_uring` `OPENAT`, pool offload, or virtual FS in sim).
         """
-        if io.io_is_simulated():
-            return File[I.Fd](io.io_file_open(path, flags, mode))
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var req = _OpenReq(path, flags, mode)
-            var ctx = (
-                Pointer(to=req)
-                .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-            )
-            try:
-                var rc = run_blocking(io, _blocking_open, ctx)
-                _ = req
-                return File[I.Fd](_int32_to_fd[I.Fd](Int32(rc)))
-            except err:
-                _ = req
-                raise err
-        else:
-            raise IoError.NOT_SUPPORTED
+        return File(io.io_openat(path, flags, mode))
 
     @staticmethod
     def open_async[
@@ -982,8 +765,8 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         path: String,
         opts: OpenOptions = OpenOptions.read_only(),
-    ) raises IoError -> File[I.Fd]:
-        """Opens a file using `OpenOptions` off the reactor thread via `run_blocking`.
+    ) raises IoError -> File:
+        """Opens a file using `OpenOptions` asynchronously without blocking the reactor.
         """
         return File.open_async(io, path, opts.to_posix_flags(), opts.mode)
 
@@ -995,11 +778,11 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         offset: Int64,
         buf: MutPointer[UInt8, _],
         length: Int,
-    ) -> FileReadAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileReadAtSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return FileReadAtSender[P](
             pp,
-            rebind[P.Fd](self.fd),
+            self.fd,
             buf.unsafe_origin_cast[MutUntrackedOrigin](),
             length,
             offset,
@@ -1013,7 +796,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int64,
         buf: Span[mut=True, UInt8, _],
-    ) -> FileReadAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileReadAtSender[P]:
         return self.read_at_sender(proactor, offset, buf.unsafe_ptr(), len(buf))
 
     @inline(.always)
@@ -1024,7 +807,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int,
         buf: Span[mut=True, UInt8, _],
-    ) -> FileReadAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileReadAtSender[P]:
         return self.read_at_sender(
             proactor, Int64(offset), buf.unsafe_ptr(), len(buf)
         )
@@ -1037,11 +820,11 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         offset: Int64,
         buf: ImmPointer[UInt8, _],
         length: Int,
-    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileWriteAtSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return FileWriteAtSender[P](
             pp,
-            rebind[P.Fd](self.fd),
+            self.fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
             length,
             offset,
@@ -1055,7 +838,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int64,
         data: Span[UInt8, _],
-    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileWriteAtSender[P]:
         return self.write_at_sender(
             proactor,
             offset,
@@ -1071,7 +854,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int,
         data: Span[UInt8, _],
-    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileWriteAtSender[P]:
         return self.write_at_sender(
             proactor,
             Int64(offset),
@@ -1087,7 +870,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int64,
         data: StringSpan,
-    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileWriteAtSender[P]:
         return self.write_at_sender(proactor, offset, data.as_bytes())
 
     @inline(.always)
@@ -1098,26 +881,22 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut proactor: P,
         offset: Int,
         data: StringSpan,
-    ) -> FileWriteAtSender[P] where (P.Fd == Self.Fd):
+    ) -> FileWriteAtSender[P]:
         return self.write_at_sender(proactor, Int64(offset), data.as_bytes())
 
     def fsync_sender[
         P: Proactor
-    ](self, mut proactor: P, full_sync: Bool = True) -> FileSyncSender[
-        P
-    ] where (P.Fd == Self.Fd):
+    ](self, mut proactor: P, full_sync: Bool = True) -> FileSyncSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
-        return FileSyncSender[P](pp, rebind[P.Fd](self.fd), full_sync)
+        return FileSyncSender[P](pp, self.fd, full_sync)
 
     @inline(.always)
     def closing[
         io_origin: MutOrigin, //, I: Io
-    ](var self, ref[io_origin] io: I) -> ClosingFile[
-        io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
+    ](var self, ref[io_origin] io: I) -> ClosingFile[io_origin=io_origin, I=I]:
         """Moves this file into a linear `with` guard closing the FD on normal and `raise` exits.
         """
-        var f = File[I.Fd](rebind[I.Fd](self.fd))
+        var f = File(self.fd)
         f._closed = self._closed
         return ClosingFile[io_origin=io_origin, I=I](f^, io)
 
@@ -1129,12 +908,12 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         offset: Int64,
         buf: MutPointer[UInt8, _],
         length: Int,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         var ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_file_read(rebind[I.Fd](self.fd), ptr, length, offset)
+        var n = io.io_file_read(self.fd, ptr, length, offset)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -1148,7 +927,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         buf: Span[mut=True, UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.read_at(io, offset, buf.unsafe_ptr(), len(buf))
 
     @inline(.always)
@@ -1159,7 +938,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         buf: Span[mut=True, UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.read_at(io, Int64(offset), buf.unsafe_ptr(), len(buf))
 
     def read_exact_at[
@@ -1169,12 +948,11 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         buf: Span[mut=True, UInt8, _],
-    ) raises IoError where (I.Fd == Self.Fd):
+    ) raises IoError:
         """Reads exactly `len(buf)` bytes starting at `offset`, looping over short reads.
         """
         var done = 0
         var total = len(buf)
-        var typed_fd = rebind[I.Fd](self.fd)
         var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         while done < total:
             var ptr = base_ptr.unsafe_offset(done)
@@ -1182,7 +960,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             var n = io.io_file_read(
-                typed_fd, ptr, total - done, offset + Int64(done)
+                self.fd, ptr, total - done, offset + Int64(done)
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1199,7 +977,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         buf: Span[mut=True, UInt8, _],
-    ) raises IoError where (I.Fd == Self.Fd):
+    ) raises IoError:
         self.read_exact_at(io, Int64(offset), buf)
 
     def write_at[
@@ -1210,12 +988,12 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         offset: Int64,
         buf: ImmPointer[UInt8, _],
         length: Int,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_file_write(rebind[I.Fd](self.fd), ptr, length, offset)
+        var n = io.io_file_write(self.fd, ptr, length, offset)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -1229,7 +1007,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         data: Span[UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_at(
             io, offset, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
@@ -1242,7 +1020,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         data: Span[UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_at(
             io,
             Int64(offset),
@@ -1258,7 +1036,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         data: StringSpan,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_at(io, offset, data.as_bytes())
 
     @inline(.always)
@@ -1269,7 +1047,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         data: StringSpan,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_at(io, Int64(offset), data.as_bytes())
 
     def write_all_at[
@@ -1279,12 +1057,11 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         data: Span[UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Writes all bytes of `data` starting at `offset`, looping over short writes.
         """
         var done = 0
         var total = len(data)
-        var typed_fd = rebind[I.Fd](self.fd)
         var base_ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -1296,7 +1073,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             var n = io.io_file_write(
-                typed_fd, ptr, total - done, offset + Int64(done)
+                self.fd, ptr, total - done, offset + Int64(done)
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1314,7 +1091,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         data: Span[UInt8, _],
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_all_at(io, Int64(offset), data)
 
     @inline(.always)
@@ -1325,7 +1102,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int64,
         data: StringSpan,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_all_at(io, offset, data.as_bytes())
 
     @inline(.always)
@@ -1336,37 +1113,33 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         offset: Int,
         data: StringSpan,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.write_all_at(io, Int64(offset), data.as_bytes())
 
     def metadata[
         origin: MutOrigin
     ](
         self, mut io: ProactorIo[origin=origin, P=SimProactor]
-    ) raises IoError -> FileMetadata where (Int32 == Self.Fd):
+    ) raises IoError -> FileMetadata:
         """Returns virtual file metadata directly via `SimProactor.file_size`.
         """
         if self._closed:
             raise IoError.BADF
-        var sz = io.proactor_ptr()[].file_size(_fs_fd_to_int32(self.fd))
+        var sz = io.proactor_ptr()[].file_size(self.fd)
         return FileMetadata(Int64(sz), Int64(0), S_IFREG | UInt32(0o644))
 
-    def metadata[
-        I: Io
-    ](self, mut io: I) raises IoError -> FileMetadata where I.Fd == Self.Fd:
+    def metadata[I: Io](self, mut io: I) raises IoError -> FileMetadata:
         """Returns file metadata via inline `fstat` (or virtual size in `SimProactor`).
         """
         if self._closed:
             raise IoError.BADF
         if io.io_is_simulated():
-            var sz = _sim_probe_file_size(io, rebind[I.Fd](self.fd))
+            var sz = _sim_probe_file_size(io, self.fd)
             return FileMetadata(sz, Int64(0), S_IFREG | UInt32(0o644))
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             var st = stat_t()
             while True:
-                var rc = posix_fstat(
-                    c_int(_fs_fd_to_int32(self.fd)), Pointer(to=st)
-                )
+                var rc = posix_fstat(c_int(self.fd), Pointer(to=st))
                 if rc == 0:
                     return FileMetadata.from_stat(st)
                 var err = IoError.from_errno(errno_val())
@@ -1381,58 +1154,34 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         origin: MutOrigin
     ](
         self, mut io: ProactorIo[origin=origin, P=SimProactor]
-    ) raises IoError -> Int64 where (Int32 == Self.Fd):
+    ) raises IoError -> Int64:
         """Returns virtual file size directly via `SimProactor.file_size`."""
         return self.metadata(io).size
 
     @inline(.always)
-    def size[
-        I: Io
-    ](self, mut io: I) raises IoError -> Int64 where I.Fd == Self.Fd:
+    def size[I: Io](self, mut io: I) raises IoError -> Int64:
         """Returns file byte length via `fstat` (or virtual size in `SimProactor`).
         """
         return self.metadata(io).size
 
-    def set_len[
-        I: Io
-    ](mut self, mut io: I, size: Int64) raises IoError where I.Fd == Self.Fd:
-        """Truncates or extends the file to `size` bytes via off-reactor `ftruncate`.
+    def set_len[I: Io](mut self, mut io: I, size: Int64) raises IoError:
+        """Truncates or extends the file to `size` bytes via async `ftruncate`.
         """
         if self._closed:
             raise IoError.BADF
         if size < 0:
             raise IoError.INVAL
-        if io.io_is_simulated():
-            raise IoError.NOT_SUPPORTED
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var req = _FtruncateReq(c_int(_fs_fd_to_int32(self.fd)), size)
-            var ctx = (
-                Pointer(to=req)
-                .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-            )
-            try:
-                _ = run_blocking(io, _blocking_ftruncate, ctx)
-                _ = req
-            except err:
-                _ = req
-                raise err
-        else:
-            raise IoError.NOT_SUPPORTED
+        io.io_ftruncate(self.fd, size)
 
     @inline(.always)
-    def set_len[
-        I: Io
-    ](mut self, mut io: I, size: Int) raises IoError where I.Fd == Self.Fd:
+    def set_len[I: Io](mut self, mut io: I, size: Int) raises IoError:
         """Truncates or extends the file to `size` bytes via off-reactor `ftruncate`.
         """
         self.set_len(io, Int64(size))
 
     def read_to_end[
         I: Io
-    ](mut self, mut io: I, mut out: List[UInt8]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, mut out: List[UInt8]) raises IoError -> Int:
         """Reads the entire file from offset 0 into `out`, returning bytes appended.
         """
         if self._closed:
@@ -1448,7 +1197,6 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
         if hint > 0:
             out.reserve(start_len + hint + 1)
 
-        var typed_fd = rebind[I.Fd](self.fd)
         var offset: Int64 = 0
         var total_read = 0
         comptime MAX_CHUNK: Int = 65536
@@ -1475,7 +1223,7 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
                     constraints="r,~{memory}",
                     has_side_effect=True,
                 ](dst_ptr)
-                n = io.io_file_read(typed_fd, dst_ptr, chunk, offset)
+                n = io.io_file_read(self.fd, dst_ptr, chunk, offset)
                 inlined_assembly[
                     "",
                     NoneType,
@@ -1500,16 +1248,308 @@ struct File[Fd: TrivialRegisterPassable = Int32](Movable):
 
     def sync_all[
         I: Io
-    ](mut self, mut io: I, full_sync: Bool = True) raises IoError where (
-        I.Fd == Self.Fd
-    ):
-        io.io_fsync(rebind[I.Fd](self.fd), full_sync)
+    ](mut self, mut io: I, full_sync: Bool = True) raises IoError:
+        io.io_fsync(self.fd, full_sync)
 
-    def close[
-        I: Io
-    ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def close[I: Io](deinit self, mut io: I) raises IoError:
         if not self._closed:
-            io.io_close(rebind[I.Fd](self.fd))
+            io.io_close(self.fd)
+
+
+struct FileHandle[origin: MutOrigin](TrivialRegisterPassable):
+    """Zero-cost 8-byte `[]`-free forwarding view over a guarded `File` (`11.4`).
+
+    Supports both `f.write_all_at(io, ...)` (zero `[]` derefs!) and legacy
+    `f[].write_all_at(io, ...)` via `__getitem__` with identical register ABI.
+    """
+
+    var _ptr: MutPointer[File, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[File, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] File:
+        return self._ptr[]
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._ptr[].fd
+
+    @inline(.always)
+    def read_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+    ) -> FileReadAtSender[P]:
+        return self._ptr[].read_at_sender(proactor, offset, buf, length)
+
+    @inline(.always)
+    def read_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) -> FileReadAtSender[P]:
+        return self._ptr[].read_at_sender(proactor, offset, buf)
+
+    @inline(.always)
+    def read_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) -> FileReadAtSender[P]:
+        return self._ptr[].read_at_sender(proactor, offset, buf)
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+    ) -> FileWriteAtSender[P]:
+        return self._ptr[].write_at_sender(proactor, offset, buf, length)
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) -> FileWriteAtSender[P]:
+        return self._ptr[].write_at_sender(proactor, offset, data)
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) -> FileWriteAtSender[P]:
+        return self._ptr[].write_at_sender(proactor, offset, data)
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int64,
+        data: StringSpan,
+    ) -> FileWriteAtSender[P]:
+        return self._ptr[].write_at_sender(proactor, offset, data)
+
+    @inline(.always)
+    def write_at_sender[
+        P: Proactor
+    ](
+        self,
+        mut proactor: P,
+        offset: Int,
+        data: StringSpan,
+    ) -> FileWriteAtSender[P]:
+        return self._ptr[].write_at_sender(proactor, offset, data)
+
+    @inline(.always)
+    def fsync_sender[
+        P: Proactor
+    ](self, mut proactor: P, full_sync: Bool = True) -> FileSyncSender[P]:
+        return self._ptr[].fsync_sender(proactor, full_sync)
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+    ) raises IoError -> Int:
+        return self._ptr[].read_at(io, offset, buf, length)
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].read_at(io, offset, buf)
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].read_at(io, offset, buf)
+
+    @inline(.always)
+    def read_exact_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError:
+        self._ptr[].read_exact_at(io, offset, buf)
+
+    @inline(.always)
+    def read_exact_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError:
+        self._ptr[].read_exact_at(io, offset, buf)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+    ) raises IoError -> Int:
+        return self._ptr[].write_at(io, offset, buf, length)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].write_at(io, offset, data)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].write_at(io, offset, data)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](self, mut io: I, offset: Int64, data: StringSpan,) raises IoError -> Int:
+        return self._ptr[].write_at(io, offset, data)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](self, mut io: I, offset: Int, data: StringSpan,) raises IoError -> Int:
+        return self._ptr[].write_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].write_all_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].write_all_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](self, mut io: I, offset: Int64, data: StringSpan,) raises IoError -> Int:
+        return self._ptr[].write_all_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](self, mut io: I, offset: Int, data: StringSpan,) raises IoError -> Int:
+        return self._ptr[].write_all_at(io, offset, data)
+
+    @inline(.always)
+    def metadata[
+        io_origin: MutOrigin
+    ](
+        self, mut io: ProactorIo[origin=io_origin, P=SimProactor]
+    ) raises IoError -> FileMetadata:
+        return self._ptr[].metadata(io)
+
+    @inline(.always)
+    def metadata[I: Io](self, mut io: I) raises IoError -> FileMetadata:
+        return self._ptr[].metadata(io)
+
+    @inline(.always)
+    def size[
+        io_origin: MutOrigin
+    ](
+        self, mut io: ProactorIo[origin=io_origin, P=SimProactor]
+    ) raises IoError -> Int64:
+        return self._ptr[].size(io)
+
+    @inline(.always)
+    def size[I: Io](self, mut io: I) raises IoError -> Int64:
+        return self._ptr[].size(io)
+
+    @inline(.always)
+    def set_len[I: Io](self, mut io: I, size: Int64) raises IoError:
+        self._ptr[].set_len(io, size)
+
+    @inline(.always)
+    def set_len[I: Io](self, mut io: I, size: Int) raises IoError:
+        self._ptr[].set_len(io, size)
+
+    @inline(.always)
+    def read_to_end[
+        I: Io
+    ](self, mut io: I, mut out: List[UInt8]) raises IoError -> Int:
+        return self._ptr[].read_to_end(io, out)
+
+    @inline(.always)
+    def sync_all[I: Io](self, mut io: I, full_sync: Bool = True) raises IoError:
+        self._ptr[].sync_all(io, full_sync)
 
 
 struct ClosingFile[io_origin: MutOrigin, //, I: Io](
@@ -1523,20 +1563,16 @@ struct ClosingFile[io_origin: MutOrigin, //, I: Io](
     """Linear, origin-tracked `with` guard closing `File` on normal or `raise` exit.
     """
 
-    var file: File[Self.I.Fd]
+    var file: File
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var file: File[Fd],
+        var file: File,
         ref[Self.io_origin] io: Self.I,
-    ) where (
-        Self.I.Fd == Fd
     ):
-        var f = File[Self.I.Fd](rebind[Self.I.Fd](file.fd))
+        var f = File(file.fd)
         f._closed = file._closed
         self.file = f^
         self._io = Pointer(to=io)
@@ -1544,10 +1580,8 @@ struct ClosingFile[io_origin: MutOrigin, //, I: Io](
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> MutPointer[File[Self.I.Fd], origin_of(self.file)] __accesses(
-        none Self.io_origin
-    ):
-        return Pointer(to=self.file)
+    ) -> FileHandle[origin_of(self.file)] __accesses(none Self.io_origin):
+        return FileHandle[origin_of(self.file)](Pointer(to=self.file))
 
     @inline(.always)
     def __exit__(deinit self):
@@ -1558,6 +1592,13 @@ struct ClosingFile[io_origin: MutOrigin, //, I: Io](
             except:
                 pass
 
+    @inline(.always)
+    def close(deinit self) raises IoError:
+        """Explicitly consumes and closes this linear file handle."""
+        if not self.file._closed:
+            var fd = self.file.fd
+            self._io[].io_close(fd)
+
 
 # ===-----------------------------------------------------------------------===#
 # Async Path Operations & Zero-Copy `sendfile_to`
@@ -1565,172 +1606,55 @@ struct ClosingFile[io_origin: MutOrigin, //, I: Io](
 
 
 def metadata[I: Io](mut io: I, path: String) raises IoError -> FileMetadata:
-    """Queries filesystem metadata for `path` (following symlinks) off-reactor.
+    """Queries filesystem metadata for `path` (following symlinks) asynchronously.
     """
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _StatReq(path)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_stat, ctx)
-        except err:
-            _ = req
-            raise err
-        var res = FileMetadata.from_stat(req.st)
-        _ = req
-        return res
-    else:
-        raise IoError.NOT_SUPPORTED
+    return FileMetadata.from_proactor_stat(
+        io.io_statx(path, follow_symlinks=True)
+    )
 
 
 def symlink_metadata[
     I: Io
 ](mut io: I, path: String) raises IoError -> FileMetadata:
-    """Queries filesystem metadata for `path` without following symlinks (`lstat`).
+    """Queries filesystem metadata for `path` without following symlinks (`statx`/`lstat`).
     """
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _StatReq(path)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_lstat, ctx)
-        except err:
-            _ = req
-            raise err
-        var res = FileMetadata.from_stat(req.st)
-        _ = req
-        return res
-    else:
-        raise IoError.NOT_SUPPORTED
+    return FileMetadata.from_proactor_stat(
+        io.io_statx(path, follow_symlinks=False)
+    )
 
 
 def create_dir[
     I: Io
 ](mut io: I, path: String, mode: Int = 0o755) raises IoError:
-    """Creates a directory at `path` with permissions `mode` off-reactor."""
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _MkdirReq(path, mode)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_mkdir, ctx)
-            _ = req
-        except err:
-            _ = req
-            raise err
-    else:
-        raise IoError.NOT_SUPPORTED
+    """Creates a directory at `path` with permissions `mode` asynchronously."""
+    io.io_mkdirat(path, c_int(mode))
 
 
 @inline(.always)
 def create_dir[I: Io](mut io: I, path: String, mode: c_int) raises IoError:
-    """Creates a directory at `path` with permissions `mode` off-reactor."""
+    """Creates a directory at `path` with permissions `mode` asynchronously."""
     create_dir(io, path, Int(mode))
 
 
 def remove_dir[I: Io](mut io: I, path: String) raises IoError:
-    """Removes an empty directory at `path` off-reactor."""
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _PathReq(path)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_rmdir, ctx)
-            _ = req
-        except err:
-            _ = req
-            raise err
-    else:
-        raise IoError.NOT_SUPPORTED
+    """Removes an empty directory at `path` asynchronously."""
+    io.io_unlinkat(path, is_dir=True)
 
 
 def remove_file[I: Io](mut io: I, path: String) raises IoError:
-    """Unlinks a file or symlink at `path` off-reactor."""
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _PathReq(path)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_unlink, ctx)
-            _ = req
-        except err:
-            _ = req
-            raise err
-    else:
-        raise IoError.NOT_SUPPORTED
+    """Unlinks a file or symlink at `path` asynchronously."""
+    io.io_unlinkat(path, is_dir=False)
 
 
 def rename[I: Io](mut io: I, src: String, dst: String) raises IoError:
-    """Atomically renames `src` to `dst` off-reactor."""
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var req = _RenameReq(src, dst)
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_rename, ctx)
-            _ = req
-        except err:
-            _ = req
-            raise err
-    else:
-        raise IoError.NOT_SUPPORTED
+    """Atomically renames `src` to `dst` asynchronously."""
+    io.io_renameat(src, dst)
 
 
 def read_dir[I: Io](mut io: I, path: String) raises IoError -> List[String]:
     """Lists entry names in directory `path` off-reactor (skipping `.` and `..`).
     """
-    if io.io_is_simulated():
-        raise IoError.NOT_SUPPORTED
-    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var out = List[String]()
-        var req = _ReadDirReq(
-            path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        var ctx = (
-            Pointer(to=req)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        try:
-            _ = run_blocking(io, _blocking_read_dir, ctx)
-            _ = req
-        except err:
-            _ = req
-            _ = out
-            raise err
-        return out^
-    else:
-        raise IoError.NOT_SUPPORTED
+    return io.io_read_dir(path)
 
 
 comptime _ENOTSOCK_ERR = IoError(
@@ -1764,8 +1688,8 @@ def _sendfile_bounce[
     I: Io
 ](
     mut io: I,
-    file_fd: I.Fd,
-    out_fd: I.Fd,
+    file_fd: Int32,
+    out_fd: Int32,
     offset: Int64,
     count: Int,
 ) raises IoError -> Int:
@@ -1818,8 +1742,8 @@ def sendfile_to[
     I: Io
 ](
     mut io: I,
-    file: File[I.Fd],
-    out_fd: I.Fd,
+    file: File,
+    out_fd: Int32,
     offset: Int64,
     count: Int,
 ) raises IoError -> Int:
@@ -1838,8 +1762,8 @@ def sendfile_to[
     if io.io_is_simulated():
         return _sendfile_bounce(io, file.fd, out_fd, offset, count)
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var in_fd = c_int(_fs_fd_to_int32(file.fd))
-        var dst_fd = c_int(_fs_fd_to_int32(out_fd))
+        var in_fd = c_int(file.fd)
+        var dst_fd = c_int(out_fd)
         var total_sent = 0
         var cur_off = offset
         var eagain_streak = 0
@@ -1887,8 +1811,8 @@ def sendfile_to[
     I: Io
 ](
     mut io: I,
-    file: File[I.Fd],
-    out_fd: I.Fd,
+    file: File,
+    out_fd: Int32,
     offset: Int,
     count: Int,
 ) raises IoError -> Int:

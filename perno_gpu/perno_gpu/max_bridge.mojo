@@ -266,7 +266,7 @@ struct MaxPinnedIoBuffer(Deinitable, IoBuffer, PinnedMemProvider):
         return self._byte_len
 
     @inline(.always)
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         return IoBufferDomain.GPU_PINNED
 
     @inline(.always)
@@ -575,7 +575,7 @@ struct PinnedBufLease(
         return self._byte_len
 
     @inline(.always)
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         return IoBufferDomain.GPU_PINNED
 
     @inline(.always)

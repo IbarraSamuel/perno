@@ -25,6 +25,7 @@ from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle
 from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
 from perno.sys.posix import CLOCK_REALTIME, clock_gettime, timespec_t
+from perno.sys.socket import iovec
 
 
 @inline(.always)
@@ -273,7 +274,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_accept_multi(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        listen_fd: Self.Fd,
+        listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
         self._fail_unsupported(op, worker)
@@ -281,7 +282,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_recv(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -291,7 +292,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_recv_buffered(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
     ):
@@ -300,7 +301,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_send(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -310,7 +311,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
@@ -320,7 +321,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_file_read(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
         offset: Int64,
@@ -331,7 +332,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_file_write(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         len: Int,
         offset: Int64,
@@ -342,7 +343,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_fsync(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
     ):
@@ -351,7 +352,35 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._fail_unsupported(op, worker)
+
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        self._fail_unsupported(op, worker)
+
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        self._fail_unsupported(op, worker)
+
+    def submit_proc_exit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        pid: Int32,
         mut worker: WorkerHandle,
     ):
         self._fail_unsupported(op, worker)

@@ -16,6 +16,7 @@ Perno shards allocate fixed-size blocks (`64..4096 B`) on a lock-free per-core f
 
 ### Exact Declarations & Mojo 1.3 `SlabAllocator[]` Concrete-Type Note
 
+<!-- doc-test: fragment -->
 ```mojo
 comptime DEFAULT_SLAB_STATS: Bool = get_defined_bool["PERNO_SLAB_STATS", False]()
 comptime ENABLE_SLAB_STATS: Bool = DEFAULT_SLAB_STATS
@@ -64,7 +65,7 @@ flowchart LR
 ### Runnable Example: Coexisting `SlabAllocator[False]`, `StatsSlabAllocator` & `CoreMpscChannel`
 
 ```mojo
-from perno import (
+from perno.spi import (
     CoreMpscChannel,
     SendInt,
     SlabAllocator,
@@ -146,6 +147,7 @@ Key engineering details:
 
 `CalibratedClock` (`TrivialRegisterPassable`, `comptime shift: UInt8 = DEFAULT_CLOCK_SHIFT` = `32`) converts hardware counter ticks to monotonic nanoseconds via a single widening `UInt128` multiply-shift:
 
+<!-- doc-test: fragment -->
 ```mojo
 UInt64((UInt128(raw) * UInt128(self.mult)) >> UInt128(DEFAULT_CLOCK_SHIFT))
 ```
@@ -161,6 +163,7 @@ UInt64((UInt128(raw) * UInt128(self.mult)) >> UInt128(DEFAULT_CLOCK_SHIFT))
 
 `perno.proactor` defines the zero-vtable `Proactor(AsyncCancelSink, BufferRecycler)` trait and a compile-time `DefaultProactor` alias defaulted on `Runtime`, `CoreShard`, `FiberExecutor`, `FiberIo`, and `ProactorIo`:
 
+<!-- doc-test: fragment -->
 ```mojo
 comptime DefaultProactor = KqueueProactor if CompilationTarget.is_macos() else IoUringProactor
 ```
@@ -322,7 +325,8 @@ flowchart LR
 ### Runnable Example: Fused GPU Pipeline + `.optimize()` + Origin-Tracked `GpuPipelineSender`
 
 ```mojo
-from perno import CoreShard, Duration, Then, WithTimeout
+from perno import Duration
+from perno.spi import CoreShard, Then, WithTimeout
 from perno_gpu import (
     GpuBackendKind,
     GpuCompletionBridge,

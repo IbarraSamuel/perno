@@ -10,17 +10,19 @@ Demonstrates:
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    ComputeCtx,
-    DisjointSpan,
     Duration,
     FiberIo,
     IoGroup,
-    OneshotSender,
     Runtime,
     RuntimeConfig,
+    oneshot_channel,
+)
+from perno.spi import (
+    ComputeCtx,
+    DisjointSpan,
+    OneshotSender,
     SendInt,
     join_recurse,
-    oneshot_channel,
 )
 
 

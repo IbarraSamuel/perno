@@ -31,7 +31,8 @@ All 6 inline Mojo 1.3 examples below (plus `perno.run`, `perno.sim_run`, and thr
 ### 1. Parallel Compute (`with Runtime`, `parallel_reduce`, & `Runtime.compute`)
 
 ```mojo
-from perno import ComputeCtx, Runtime, RuntimeConfig
+from perno import Runtime, RuntimeConfig
+from perno.spi import ComputeCtx
 
 
 def main() raises:
@@ -73,14 +74,13 @@ def main() raises:
 
 ```mojo
 from perno import (
-    CoreShard,
-    FiberExecutor,
     FiberIo,
     IoGroup,
     SockAddr,
     TcpListener,
     TcpStream,
 )
+from perno.spi import CoreShard, FiberExecutor
 
 
 def main() raises:
@@ -243,14 +243,16 @@ def main() raises:
 
 ```mojo
 from perno import (
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoError,
+    StopToken,
+)
+from perno.spi import (
+    CoreShard,
+    FiberExecutor,
     ProactorConfig,
     SimProactor,
-    StopToken,
 )
 from perno.resilience import (
     RetryPolicy,
@@ -341,7 +343,7 @@ def main() raises:
 ### 6. Layer-0 Zero-Allocation P2300 Algebra & Hybrid `StatsSlabAllocator`
 
 ```mojo
-from perno import (
+from perno.spi import (
     CoreShard,
     Just,
     SlabAllocator,
@@ -401,7 +403,9 @@ All technical specifications, API details, ASM proofs, and architectural trade-o
 
 | Guide | What's Inside |
 | :--- | :--- |
-| **[Layer-0 P2300 & Linear Safety](docs/layer0-p2300-and-linear-safety.md)** | Layer-0 P2300 senders, `\|` / `&` / `group` algebra, `Interval`/`IoErrorContext`, linear `not Deinitable` `BufLease` / `InFlightOp` (`20/20` compile-fail guards), `StopToken`, and zero-alloc `OpState` mechanics. |
+| **[Getting Started](docs/getting-started.md)** | Newcomer Layer-1 async tutorial (`perno.run`, `with Runtime`, `TcpListener`/`TcpStream`, `Closing*` handles, `IoGroup`, `UdpSocket`, `File`, `AsyncMutex`/`Broadcast`, `sim_run`). |
+| **[Troubleshooting & Compiler Errors](docs/troubleshooting.md)** | Compiler-error cookbook mapped directly to `tests/compile_fail/` diagnostics (`not Deinitable` linear guards, `BL-07` origin escape, `Send` violation, immutable `Span` recv, `Error` mismatch, `LD-3`). |
+| **[Layer-0 P2300 & Linear Safety](docs/layer0-p2300-and-linear-safety.md)** | Layer-0 P2300 senders, `\|` / `&` / `group` algebra, `Interval`/`IoErrorContext`, linear `not Deinitable` `BufLease` / `InFlightOp` (`34/34` compile-fail guards), `StopToken`, and zero-alloc `OpState` mechanics. |
 | **[Compute Pipelines & SIMD](docs/compute-pipelines-and-simd.md)** | Lock-free Chase-Lev Heartbeat fork-join, `ComputePool`, single-entry `perno.pipeline` DAGs (incl. fallible `TryStage` & `on_compute`), `comptime_run`, Mermaid/DOT/metrics introspection, zero-cost `Tracing`, and FMA-fused `perno.simd`. |
 | **[Fibers, Resilience & DST](docs/fibers-resilience-and-dst.md)** | Layer-1 stackful fibers (`perno.run`, `FiberExecutor`, `IoGroup`/`ScopedIoGroup`, `Closing*`, full Unix I/O, sync primitives), zero-TLS `perno.resilience` (`Retry`/`CircuitBreaker`/`TokenBucket`/`GcraRateLimiter`/`Bulkhead`), and `SimProactor` / `SimWorld` crash-consistent DST. |
 | **[Memory, Packaging & GPU](docs/memory-packaging-and-gpu.md)** | Hybrid `SlabAllocator[STATS]`, `TimingWheel` / `CalibratedClock` / `WallClock`, OS CSPRNG, cross-platform proactors (`Kqueue`/`IoUring`/`Epoll`/`Noop`), Apache-2.0 `pixi-build-mojo` & `.mojoc` packaging, and optional last-layer `perno_gpu`. |
@@ -542,6 +546,7 @@ pixi run test-gpu-pipeline
 pixi run test-challenger
 pixi run test-regressions
 pixi run test-quickstart
+pixi run test-docs
 pixi run test-examples
 pixi run test-dst
 pixi run test-compile-fail

@@ -50,6 +50,7 @@ from perno.proactor.traits import (
     FAULT_CANCEL_RACE,
     FAULT_CONNECT_FAIL,
     FAULT_DELAYED_NOTIF,
+    FAULT_DNS,
     FAULT_EIO,
     FAULT_ENOBUFS,
     FAULT_ENOSPC,
@@ -60,9 +61,12 @@ from perno.proactor.traits import (
     FAULT_TAIL_SPIKE,
     FAULT_UDP_DUP,
     FAULT_UDP_LOSS,
+    BlockingWorkFn,
     KernelCaps,
     Proactor,
     ProactorConfig,
+    ProactorFileStat,
+    ProactorStatBuf,
     SimFaultConfig,
 )
 from perno.sys.linux_uring import (
@@ -72,7 +76,10 @@ from perno.sys.linux_uring import (
     IORING_CQE_F_MORE,
     IORING_CQE_F_NOTIF,
 )
+from perno.sys.posix import S_IFDIR, S_IFREG
 from perno.sys.socket import (
+    AF_INET,
+    AF_INET6,
     O_CREAT,
     O_TRUNC,
     iovec,
@@ -83,18 +90,27 @@ from perno.sys.socket import (
     ntohl,
     ntohs,
     sockaddr_in,
+    sockaddr_in6_linux,
+    sockaddr_in6_macos,
     sockaddr_in_linux,
     sockaddr_in_macos,
+    sockaddr_storage,
+    sockaddr_storage_family,
 )
 
 
-comptime SIM_BUF_COUNT: Int = 64
-comptime SIM_BUF_SIZE: Int = 4096
+comptime SIM_DEFAULT_BUF_COUNT: Int = 256
+comptime SIM_DEFAULT_BUF_SIZE: Int = 4096
 comptime SIM_FLIGHT_RING_CAP: Int = 64
 comptime SIM_DEFAULT_WALL_EPOCH_NS: Int64 = 1_700_000_000_000_000_000
 
-# POSIX ENOSPC (-28 on both Darwin and Linux).
+# POSIX ENOSPC (-28), ENOTDIR (-20), EISDIR (-21), ENOTEMPTY (-66 macOS / -39 Linux).
 comptime SIM_ERR_NOSPC = IoError(Int32(-28))
+comptime _SIM_ERR_NOTDIR = IoError(Int32(-20))
+comptime _SIM_ERR_ISDIR = IoError(Int32(-21))
+comptime _SIM_ERR_NOTEMPTY = IoError(
+    Int32(-66 if CompilationTarget.is_macos() else -39)
+)
 
 # Flight recorder event kind codes.
 comptime FLIGHT_SEND: UInt8 = 1
@@ -600,11 +616,36 @@ struct _SimEvent(Copyable, Movable):
     var seq: UInt64
 
 
-@fieldwise_init
 struct _SimRecvWaiter(Copyable, Movable):
     var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var iov: MutPointer[iovec, MutUntrackedOrigin]
     var length: Int
+    var is_iov: Bool
+
+    def __init__(
+        out self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ):
+        self.op = op
+        self.buf = buf
+        self.iov = MutPointer[iovec, MutUntrackedOrigin](unsafe_from_address=8)
+        self.length = length
+        self.is_iov = False
+
+    def __init__(
+        out self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+    ):
+        self.op = op
+        self.buf = MutPointer[UInt8, MutUntrackedOrigin](unsafe_from_address=8)
+        self.iov = iov
+        self.length = iovcnt
+        self.is_iov = True
 
 
 @fieldwise_init
@@ -619,15 +660,47 @@ struct _SimRecvFromWaiter(Copyable, Movable):
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
 
 
-@fieldwise_init
 struct _SimSendWaiter(Copyable, Movable):
     """Parked sender waiting for bounded `rx_buf_cap` space on peer socket."""
 
     var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     var src_fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var iov: ImmPointer[iovec, ImmUntrackedOrigin]
     var length: Int
     var is_zc: Bool
+    var is_iov: Bool
+
+    def __init__(
+        out self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        is_zc: Bool,
+    ):
+        self.op = op
+        self.src_fd = src_fd
+        self.buf = buf
+        self.iov = ImmPointer[iovec, ImmUntrackedOrigin](unsafe_from_address=8)
+        self.length = length
+        self.is_zc = is_zc
+        self.is_iov = False
+
+    def __init__(
+        out self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+    ):
+        self.op = op
+        self.src_fd = src_fd
+        self.buf = ImmPointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=8)
+        self.iov = iov
+        self.length = iovcnt
+        self.is_zc = False
+        self.is_iov = True
 
 
 struct _SimDatagram(Copyable, Movable):
@@ -646,8 +719,65 @@ struct _SimDatagram(Copyable, Movable):
         self.src_port = src_port
 
 
+def _sim_cstr_to_string(cstr: ImmPointer[UInt8, ImmUntrackedOrigin]) -> String:
+    var n = 0
+    while cstr[unsafe_offset=n] != 0:
+        n += 1
+    var out = String(capacity_bytes=n)
+    for i in range(n):
+        out += chr(Int(cstr[unsafe_offset=i]))
+    return out^
+
+
+def _sim_normalize_path(path: String) -> String:
+    var b = path.as_bytes()
+    var end = len(b)
+    while end > 1 and b[end - 1] == UInt8(ord("/")):
+        end -= 1
+    if end == len(b):
+        return path
+    var out = String(capacity_bytes=end)
+    for i in range(end):
+        out += chr(Int(b[i]))
+    return out^
+
+
+def _sim_has_child_prefix(path: String, dir_prefix: String) -> Bool:
+    var pb = path.as_bytes()
+    var db = dir_prefix.as_bytes()
+    if len(pb) <= len(db):
+        return False
+    for i in range(len(db)):
+        if pb[i] != db[i]:
+            return False
+    if len(db) == 1 and db[0] == UInt8(ord("/")):
+        return True
+    return pb[len(db)] == UInt8(ord("/"))
+
+
+def _sim_direct_child_name(
+    path: String, dir_prefix: String
+) -> Optional[String]:
+    if not _sim_has_child_prefix(path, dir_prefix):
+        return None
+    var pb = path.as_bytes()
+    var db = dir_prefix.as_bytes()
+    var start = 1 if (len(db) == 1 and db[0] == UInt8(ord("/"))) else (
+        len(db) + 1
+    )
+    if start >= len(pb):
+        return None
+    for i in range(start, len(pb)):
+        if pb[i] == UInt8(ord("/")):
+            return None
+    var child = String(capacity_bytes=len(pb) - start)
+    for i in range(start, len(pb)):
+        child += chr(Int(pb[i]))
+    return child^
+
+
 struct _SimVFile(Copyable, Movable):
-    """Crash-consistent virtual disk file with separate `durable_data` and `dirty_data`.
+    """Crash-consistent virtual disk file/directory with separate `durable_data` and `dirty_data`.
     """
 
     var path: String
@@ -657,8 +787,18 @@ struct _SimVFile(Copyable, Movable):
     var last_write_off: Int
     var last_write_len: Int
     var synced_count: Int
+    var is_dir: Bool
+    var deleted: Bool
+    var mode: UInt32
+    var mtime_ns: Int64
 
-    def __init__(out self, path: String):
+    def __init__(
+        out self,
+        path: String,
+        is_dir: Bool = False,
+        mode: UInt32 = 0,
+        mtime_ns: Int64 = 0,
+    ):
         self.path = path
         self.durable_data = List[UInt8]()
         self.dirty_data = List[UInt8]()
@@ -666,6 +806,15 @@ struct _SimVFile(Copyable, Movable):
         self.last_write_off = 0
         self.last_write_len = 0
         self.synced_count = 0
+        self.is_dir = is_dir
+        self.deleted = False
+        if mode != 0:
+            self.mode = mode
+        elif is_dir:
+            self.mode = S_IFDIR | UInt32(0o755)
+        else:
+            self.mode = S_IFREG | UInt32(0o644)
+        self.mtime_ns = mtime_ns
 
 
 struct _SimFdEntry(Copyable, Movable):
@@ -736,6 +885,107 @@ struct _SimFdEntry(Copyable, Movable):
         self.send_waiters = List[_SimSendWaiter]()
 
 
+@fieldwise_init
+struct SimDnsRecord(Copyable, Defaultable, Movable):
+    """Virtual DNS record entry in `SimProactor`'s deterministic DNS table (`6.3`).
+    """
+
+    var host: String
+    var addrs: List[String]
+    var port: UInt16
+    var ttl_ns: UInt64
+    var inserted_at_ns: UInt64
+    var expires_at_ns: UInt64
+    var lookup_count: Int
+
+    def __init__(out self):
+        self.host = String("")
+        self.addrs = List[String]()
+        self.port = 0
+        self.ttl_ns = 0
+        self.inserted_at_ns = 0
+        self.expires_at_ns = 0
+        self.lookup_count = 0
+
+
+def _sim_parse_ipv4_host(ip: String) -> Optional[UInt32]:
+    """Parses dotted-quad IPv4 string into host-order `UInt32`, or `None`."""
+    var b = ip.as_bytes()
+    var n = len(b)
+    if n < 7 or n > 15:
+        return None
+    var octets: UInt32 = 0
+    var octet_idx = 0
+    var cur = 0
+    var has_digit = False
+    for i in range(n):
+        var ch = b[i]
+        if ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")):
+            cur = cur * 10 + Int(ch - UInt8(ord("0")))
+            if cur > 255:
+                return None
+            has_digit = True
+        elif ch == UInt8(ord(".")):
+            if not has_digit or octet_idx >= 3:
+                return None
+            octets = (octets << 8) | UInt32(cur)
+            octet_idx += 1
+            cur = 0
+            has_digit = False
+        else:
+            return None
+    if not has_digit or octet_idx != 3:
+        return None
+    return (octets << 8) | UInt32(cur)
+
+
+def _sim_format_ipv4_host(ip_host: UInt32) -> String:
+    var a = Int((ip_host >> 24) & 0xFF)
+    var b = Int((ip_host >> 16) & 0xFF)
+    var c = Int((ip_host >> 8) & 0xFF)
+    var d = Int(ip_host & 0xFF)
+    return String(t"{a}.{b}.{c}.{d}")
+
+
+def _sim_sockaddr_ipv6_bytes(
+    addr_storage: sockaddr_storage,
+) -> Array[UInt8, 16]:
+    comptime if CompilationTarget.is_macos():
+        ref sin6 = Pointer(to=addr_storage).unsafe_bitcast[
+            sockaddr_in6_macos
+        ]()[]
+        return sin6.sin6_addr.s6_addr.copy()
+    else:
+        ref sin6 = Pointer(to=addr_storage).unsafe_bitcast[
+            sockaddr_in6_linux
+        ]()[]
+        return sin6.sin6_addr.s6_addr.copy()
+
+
+def _sim_is_ipv6_loopback(bytes: Array[UInt8, 16]) -> Bool:
+    for i in range(15):
+        if bytes[i] != UInt8(0):
+            return False
+    return bytes[15] == UInt8(1)
+
+
+def _sim_format_ipv6_short(bytes: Array[UInt8, 16]) -> String:
+    if _sim_is_ipv6_loopback(bytes):
+        return String("::1")
+    var hex = "0123456789abcdef".as_bytes()
+    var out = String(capacity_bytes=39)
+    for grp in range(8):
+        if grp > 0:
+            out += ":"
+        var hi = Int(bytes[grp * 2])
+        var lo = Int(bytes[grp * 2 + 1])
+        out += chr(Int(hex[(hi >> 4) & 0xF]))
+        out += chr(Int(hex[hi & 0xF]))
+        out += chr(Int(hex[(lo >> 4) & 0xF]))
+        out += chr(Int(hex[lo & 0xF]))
+    return out^
+
+
 def _sim_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
     var count_ptr = ctx.unsafe_bitcast[Int]()
     count_ptr[] += 1
@@ -770,14 +1020,22 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     var _udp_dropped_count: Int
     var _udp_duplicated_count: Int
     var _tail_spike_count: Int
+    var _dns_records: List[SimDnsRecord]
+    var _dns_fail_once_ips: List[String]
+    var _dns_lookup_count: Int
+    var _dns_nxdomain_count: Int
+    var _dns_failover_count: Int
 
-    # Buffer pool + IOU_PBUF_RING_INC refcount tracking
-    var _pool_mem: Allocation[UInt8]
+    # Buffer pool + IOU_PBUF_RING_INC refcount tracking (sized once in __init__)
+    var _buf_count: Int
+    var _buf_mask: Int
+    var _buf_size: Int
+    var _pool_mem: List[UInt8]
     var allocated_slabs: Int
     var freed_slabs: Int
-    var active_leases: Array[UInt16, SIM_BUF_COUNT]
-    var kernel_done: Array[Bool, SIM_BUF_COUNT]
-    var _buf_in_pool: Array[Bool, SIM_BUF_COUNT]
+    var active_leases: List[UInt16]
+    var kernel_done: List[Bool]
+    var _buf_in_pool: List[Bool]
     var _next_bid: Int
 
     def __init__(
@@ -813,15 +1071,23 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._udp_dropped_count = 0
         self._udp_duplicated_count = 0
         self._tail_spike_count = 0
+        self._dns_records = List[SimDnsRecord]()
+        self._dns_fail_once_ips = List[String]()
+        self._dns_lookup_count = 0
+        self._dns_nxdomain_count = 0
+        self._dns_failover_count = 0
 
-        self._pool_mem = alloc(
-            Layout[UInt8](length=SIM_BUF_COUNT * SIM_BUF_SIZE)
-        )
+        var buf_count = self.config.validated_sim_pbuf_entries()
+        var buf_size = self.config.validated_pbuf_size()
+        self._buf_count = buf_count
+        self._buf_mask = buf_count - 1
+        self._buf_size = buf_size
+        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
         self.allocated_slabs = 0
         self.freed_slabs = 0
-        self.active_leases = Array[UInt16, SIM_BUF_COUNT](fill=UInt16(0))
-        self.kernel_done = Array[Bool, SIM_BUF_COUNT](fill=True)
-        self._buf_in_pool = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))
+        self.kernel_done = List[Bool](length=buf_count, fill=True)
+        self._buf_in_pool = List[Bool](length=buf_count, fill=True)
         self._next_bid = 0
 
     def __init__(
@@ -856,15 +1122,23 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._udp_dropped_count = 0
         self._udp_duplicated_count = 0
         self._tail_spike_count = 0
+        self._dns_records = List[SimDnsRecord]()
+        self._dns_fail_once_ips = List[String]()
+        self._dns_lookup_count = 0
+        self._dns_nxdomain_count = 0
+        self._dns_failover_count = 0
 
-        self._pool_mem = alloc(
-            Layout[UInt8](length=SIM_BUF_COUNT * SIM_BUF_SIZE)
-        )
+        var buf_count = self.config.validated_sim_pbuf_entries()
+        var buf_size = self.config.validated_pbuf_size()
+        self._buf_count = buf_count
+        self._buf_mask = buf_count - 1
+        self._buf_size = buf_size
+        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
         self.allocated_slabs = 0
         self.freed_slabs = 0
-        self.active_leases = Array[UInt16, SIM_BUF_COUNT](fill=UInt16(0))
-        self.kernel_done = Array[Bool, SIM_BUF_COUNT](fill=True)
-        self._buf_in_pool = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))
+        self.kernel_done = List[Bool](length=buf_count, fill=True)
+        self._buf_in_pool = List[Bool](length=buf_count, fill=True)
         self._next_bid = 0
 
     def __init__(
@@ -898,19 +1172,24 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self._udp_dropped_count = 0
         self._udp_duplicated_count = 0
         self._tail_spike_count = 0
+        self._dns_records = List[SimDnsRecord]()
+        self._dns_fail_once_ips = List[String]()
+        self._dns_lookup_count = 0
+        self._dns_nxdomain_count = 0
+        self._dns_failover_count = 0
 
-        self._pool_mem = alloc(
-            Layout[UInt8](length=SIM_BUF_COUNT * SIM_BUF_SIZE)
-        )
+        var buf_count = self.config.validated_sim_pbuf_entries()
+        var buf_size = self.config.validated_pbuf_size()
+        self._buf_count = buf_count
+        self._buf_mask = buf_count - 1
+        self._buf_size = buf_size
+        self._pool_mem = List[UInt8](length=buf_count * buf_size, fill=UInt8(0))
         self.allocated_slabs = 0
         self.freed_slabs = 0
-        self.active_leases = Array[UInt16, SIM_BUF_COUNT](fill=UInt16(0))
-        self.kernel_done = Array[Bool, SIM_BUF_COUNT](fill=True)
-        self._buf_in_pool = Array[Bool, SIM_BUF_COUNT](fill=True)
+        self.active_leases = List[UInt16](length=buf_count, fill=UInt16(0))
+        self.kernel_done = List[Bool](length=buf_count, fill=True)
+        self._buf_in_pool = List[Bool](length=buf_count, fill=True)
         self._next_bid = 0
-
-    def __deinit__(deinit self):
-        dealloc(self._pool_mem^)
 
     # ===-------------------------------------------------------------------===#
     # Virtual Monotonic Clock, WallClock & Virtual Signals (`6.3`)
@@ -990,6 +1269,210 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             if self._pending_signals[i] == sig:
                 return True
         return False
+
+    # ===-------------------------------------------------------------------===#
+    # Virtual DNS Mock Records & Fault Injection (`6.3`)
+    # ===-------------------------------------------------------------------===#
+
+    def add_dns_record(
+        mut self,
+        host: String,
+        addrs: List[String],
+        ttl_ns: UInt64 = UInt64(0),
+    ):
+        """Registers or replaces a virtual DNS record for `host` (`ttl_ns == 0` never expires).
+        """
+        var exp = (self.virtual_now_ns + ttl_ns) if ttl_ns > 0 else UInt64(0)
+        for i in range(len(self._dns_records)):
+            if self._dns_records[i].host == host:
+                self._dns_records[i].addrs = addrs.copy()
+                self._dns_records[i].port = 0
+                self._dns_records[i].ttl_ns = ttl_ns
+                self._dns_records[i].inserted_at_ns = self.virtual_now_ns
+                self._dns_records[i].expires_at_ns = exp
+                self._dns_records[i].lookup_count = 0
+                return
+        self._dns_records.append(
+            SimDnsRecord(
+                host=host,
+                addrs=addrs.copy(),
+                port=0,
+                ttl_ns=ttl_ns,
+                inserted_at_ns=self.virtual_now_ns,
+                expires_at_ns=exp,
+                lookup_count=0,
+            )
+        )
+
+    def add_dns_record(
+        mut self,
+        host: String,
+        ip: String,
+        port: UInt16 = 0,
+        ttl_ns: UInt64 = UInt64(0),
+    ):
+        """Adds a virtual DNS IP record (appends to existing non-expired entry for multi-record failover).
+        """
+        var exp = (self.virtual_now_ns + ttl_ns) if ttl_ns > 0 else UInt64(0)
+        for i in range(len(self._dns_records)):
+            if self._dns_records[i].host == host:
+                var expired = (
+                    self._dns_records[i].ttl_ns > 0
+                    and self.virtual_now_ns
+                    >= self._dns_records[i].expires_at_ns
+                )
+                if expired:
+                    var fresh = List[String](capacity=1)
+                    fresh.append(ip)
+                    self._dns_records[i].addrs = fresh^
+                    self._dns_records[i].port = port
+                    self._dns_records[i].ttl_ns = ttl_ns
+                    self._dns_records[i].inserted_at_ns = self.virtual_now_ns
+                    self._dns_records[i].expires_at_ns = exp
+                    self._dns_records[i].lookup_count = 0
+                    return
+                var dup = False
+                for j in range(len(self._dns_records[i].addrs)):
+                    if self._dns_records[i].addrs[j] == ip:
+                        dup = True
+                        break
+                if not dup:
+                    self._dns_records[i].addrs.append(ip)
+                if port != 0:
+                    self._dns_records[i].port = port
+                if ttl_ns > 0:
+                    self._dns_records[i].ttl_ns = ttl_ns
+                    self._dns_records[i].inserted_at_ns = self.virtual_now_ns
+                    self._dns_records[i].expires_at_ns = exp
+                return
+        var addrs = List[String](capacity=1)
+        addrs.append(ip)
+        self._dns_records.append(
+            SimDnsRecord(
+                host=host,
+                addrs=addrs^,
+                port=port,
+                ttl_ns=ttl_ns,
+                inserted_at_ns=self.virtual_now_ns,
+                expires_at_ns=exp,
+                lookup_count=0,
+            )
+        )
+
+    def remove_dns_record(mut self, host: String) -> Bool:
+        """Removes any virtual DNS record registered for `host`."""
+        for i in range(len(self._dns_records)):
+            if self._dns_records[i].host == host:
+                var last = len(self._dns_records) - 1
+                if i != last:
+                    self._dns_records[i] = self._dns_records[last].copy()
+                _ = self._dns_records.pop()
+                return True
+        return False
+
+    def clear_dns_records(mut self):
+        """Clears all virtual DNS records and armed failover-once markers."""
+        self._dns_records.clear()
+        self._dns_fail_once_ips.clear()
+
+    @inline(.always)
+    def dns_lookup_count(self) -> Int:
+        return self._dns_lookup_count
+
+    @inline(.always)
+    def dns_nxdomain_count(self) -> Int:
+        return self._dns_nxdomain_count
+
+    @inline(.always)
+    def dns_failover_count(self) -> Int:
+        return self._dns_failover_count
+
+    def _arm_failover_ip_once(mut self, ip: String):
+        for i in range(len(self._dns_fail_once_ips)):
+            if self._dns_fail_once_ips[i] == ip:
+                return
+        self._dns_fail_once_ips.append(ip)
+
+    def _consume_failover_ip_once(mut self, ip: String) -> Bool:
+        var parsed_in = _sim_parse_ipv4_host(ip)
+        for i in range(len(self._dns_fail_once_ips)):
+            var matched = self._dns_fail_once_ips[i] == ip
+            if not matched:
+                if case .some(ip_u32) = parsed_in:
+                    if case .some(rec_u32) = _sim_parse_ipv4_host(
+                        self._dns_fail_once_ips[i]
+                    ):
+                        if ip_u32 == rec_u32:
+                            matched = True
+            if matched:
+                var last = len(self._dns_fail_once_ips) - 1
+                if i != last:
+                    self._dns_fail_once_ips[i] = self._dns_fail_once_ips[last]
+                _ = self._dns_fail_once_ips.pop()
+                return True
+        return False
+
+    def lookup_dns_with_port(
+        mut self, host: String
+    ) raises IoError -> Tuple[List[String], UInt16]:
+        """Resolves `host` against `SimProactor`'s virtual DNS table with fault injection (`6.3`).
+
+        Respects `virtual_now_ns` TTL expiry, `SimFaultConfig.dns_delay_ns`,
+        `dns_nxdomain_pct`, and `dns_failover_first_fail`, while keeping
+        `"localhost"` -> `["127.0.0.1", "::1"]` working by default.
+        """
+        self._dns_lookup_count += 1
+        var query_now_ns = self.virtual_now_ns
+        if self.faults.has_fault(
+            FAULT_DNS
+        ) and self.faults.dns_delay_ns > UInt64(0):
+            self.virtual_now_ns += self.faults.dns_delay_ns
+        if (
+            self.faults.has_fault(FAULT_DNS)
+            and self.faults.dns_nxdomain_pct > UInt8(0)
+            and self.rng.chance_pct(self.faults.dns_nxdomain_pct)
+        ):
+            self._dns_nxdomain_count += 1
+            self.flight.record(
+                self.virtual_now_ns, FLIGHT_FAULT, -1, IoError.NOENT.code
+            )
+            raise IoError.NOENT
+
+        for i in range(len(self._dns_records)):
+            if self._dns_records[i].host == host:
+                if (
+                    self._dns_records[i].ttl_ns > UInt64(0)
+                    and query_now_ns >= self._dns_records[i].expires_at_ns
+                ):
+                    var last = len(self._dns_records) - 1
+                    if i != last:
+                        self._dns_records[i] = self._dns_records[last].copy()
+                    _ = self._dns_records.pop()
+                    raise IoError.NOENT
+                self._dns_records[i].lookup_count += 1
+                if len(self._dns_records[i].addrs) == 0:
+                    raise IoError.NOENT
+                var out = self._dns_records[i].addrs.copy()
+                var port = self._dns_records[i].port
+                if (
+                    self.faults.has_fault(FAULT_DNS)
+                    and self.faults.dns_failover_first_fail
+                    and len(out) >= 2
+                ):
+                    self._arm_failover_ip_once(out[0])
+                return (out^, port)
+
+        if host == "localhost":
+            var out = List[String](capacity=2)
+            out.append(String("127.0.0.1"))
+            out.append(String("::1"))
+            return (out^, UInt16(0))
+        raise IoError.NOENT
+
+    def lookup_dns(mut self, host: String) raises IoError -> List[String]:
+        """Resolves `host` against `SimProactor`'s virtual DNS table (`6.3`)."""
+        var res = self.lookup_dns_with_port(host)
+        return res[0].copy()
 
     # ===-------------------------------------------------------------------===#
     # Network Chaos: Partitions, Blackholes & Backpressure (`12.2`)
@@ -1110,7 +1593,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         """
         var affected = 0
         for i in range(len(self._vfiles)):
-            if self._vfiles[i].has_dirty:
+            if not self._vfiles[i].deleted and self._vfiles[i].has_dirty:
                 var recovered = Self._tear_buffer(
                     self.rng,
                     self._vfiles[i].durable_data,
@@ -1215,10 +1698,19 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         return self._doorbell_wakes
 
     @inline(.always)
+    def buf_count(self) -> Int:
+        return self._buf_count
+
+    @inline(.always)
+    def buf_size(self) -> Int:
+        return self._buf_size
+
+    @inline(.always)
     def active_lease_total(self) -> Int:
         var total = 0
-        for i in range(SIM_BUF_COUNT):
-            total += Int(self.active_leases[i])
+        var p = self.active_leases.unsafe_ptr()
+        for i in range(self._buf_count):
+            total += Int(p.unsafe_offset(i)[])
         return total
 
     @inline(.always)
@@ -1519,6 +2011,58 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         self.enqueue_incoming_conn(lfd, srv_fd)
         return cli_fd
 
+    def virtual_tcp_connect_addr(
+        mut self, addr_storage: sockaddr_storage
+    ) raises IoError -> Int32:
+        """Connects a virtual client socket from `sockaddr_storage` (supporting IPv4/IPv6 & DNS failover).
+        """
+        var fam = sockaddr_storage_family(addr_storage)
+        var target_port: UInt16
+        var target_ip: String
+        if fam == AF_INET:
+            comptime if CompilationTarget.is_macos():
+                var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in_macos
+                ]()
+                target_port = ntohs(sa_ptr[].sin_port)
+                target_ip = _sim_format_ipv4_host(
+                    ntohl(sa_ptr[].sin_addr.s_addr)
+                )
+            else:
+                var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in_linux
+                ]()
+                target_port = ntohs(sa_ptr[].sin_port)
+                target_ip = _sim_format_ipv4_host(
+                    ntohl(sa_ptr[].sin_addr.s_addr)
+                )
+        elif fam == AF_INET6:
+            comptime if CompilationTarget.is_macos():
+                var sa6_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in6_macos
+                ]()
+                target_port = ntohs(sa6_ptr[].sin6_port)
+            else:
+                var sa6_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in6_linux
+                ]()
+                target_port = ntohs(sa6_ptr[].sin6_port)
+            target_ip = _sim_format_ipv6_short(
+                _sim_sockaddr_ipv6_bytes(addr_storage)
+            )
+        else:
+            raise IoError.NOT_SUPPORTED
+
+        if target_ip.byte_length() > 0 and self._consume_failover_ip_once(
+            target_ip
+        ):
+            self._dns_failover_count += 1
+            self.flight.record(
+                self.virtual_now_ns, FLIGHT_FAULT, -1, IoError.CONNREFUSED.code
+            )
+            raise IoError.CONNREFUSED
+        return self.virtual_tcp_connect(target_port)
+
     def virtual_shutdown(mut self, fd: Int32, how: Int32) raises IoError:
         """Performs virtual TCP/Unix half-close (`SHUT_RD=0`, `SHUT_WR=1`, `SHUT_RDWR=2`).
         """
@@ -1726,31 +2270,71 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 var delay = self._sample_delay()
                 self._schedule_event(w.op, delay, Int32(copied), 0)
 
+    def _find_vfile(self, path: String) -> Int:
+        var norm = _sim_normalize_path(path)
+        for i in range(len(self._vfiles)):
+            if not self._vfiles[i].deleted and self._vfiles[i].path == norm:
+                return i
+        return -1
+
     def virtual_file_open(
-        mut self, path: String, flags: c_int
+        mut self, path: String, flags: c_int, mode: c_int = 0o644
     ) raises IoError -> Int32:
         """Opens or creates a crash-consistent virtual file in `SimProactor`'s virtual FS.
         """
-        var vidx = -1
-        for i in range(len(self._vfiles)):
-            if self._vfiles[i].path == path:
-                vidx = i
-                break
+        var norm = _sim_normalize_path(path)
+        var vidx = self._find_vfile(norm)
         if vidx < 0:
             if (flags & O_CREAT) == c_int(0):
                 raise IoError.NOENT
             vidx = len(self._vfiles)
-            self._vfiles.append(_SimVFile(path))
-        elif (flags & O_TRUNC) != c_int(0):
-            self._vfiles[vidx].dirty_data.clear()
-            self._vfiles[vidx].has_dirty = True
-            self._vfiles[vidx].last_write_off = 0
-            self._vfiles[vidx].last_write_len = 0
+            self._vfiles.append(
+                _SimVFile(
+                    norm,
+                    is_dir=False,
+                    mode=S_IFREG | (UInt32(mode) & UInt32(0o777)),
+                    mtime_ns=Int64(self.virtual_now_ns),
+                )
+            )
+        else:
+            if self._vfiles[vidx].is_dir:
+                raise _SIM_ERR_ISDIR
+            if (flags & O_TRUNC) != c_int(0):
+                self._vfiles[vidx].dirty_data.clear()
+                self._vfiles[vidx].has_dirty = True
+                self._vfiles[vidx].last_write_off = 0
+                self._vfiles[vidx].last_write_len = 0
+                self._vfiles[vidx].mtime_ns = Int64(self.virtual_now_ns)
         var fd = Int32(len(self._fds))
         self._fds.append(
             _SimFdEntry(kind=_SIM_FD_FILE, peer_fd=-1, port=0, vfile_idx=vidx)
         )
         return fd
+
+    def virtual_read_dir(self, path: String) raises IoError -> List[String]:
+        """Lists immediate child names of virtual directory `path`."""
+        var norm = _sim_normalize_path(path)
+        if norm != "/":
+            var didx = self._find_vfile(norm)
+            if didx < 0:
+                raise IoError.NOENT
+            if not self._vfiles[didx].is_dir:
+                raise _SIM_ERR_NOTDIR
+        var out = List[String]()
+        for i in range(len(self._vfiles)):
+            if self._vfiles[i].deleted:
+                continue
+            if case .some(name) = _sim_direct_child_name(
+                self._vfiles[i].path, norm
+            ):
+                var dup = False
+                for j in range(len(out)):
+                    if out[j] == name:
+                        dup = True
+                        break
+                if not dup:
+                    out.append(name.copy())
+        return out^
 
     def close_fd(mut self, fd: Int32):
         """Immediately closes `fd`, notifies its peer of EOF, and wakes parked waiters.
@@ -1846,19 +2430,21 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
+        var b = Int(bid) & self._buf_mask
         return (
             self._pool_mem.unsafe_ptr()
-            .unsafe_offset(Int(bid) * SIM_BUF_SIZE)
+            .unsafe_offset(b * self._buf_size)
             .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
 
     def _alloc_bid(mut self) -> Optional[UInt16]:
-        for step in range(SIM_BUF_COUNT):
-            var bid = (self._next_bid + step) % SIM_BUF_COUNT
-            if self._buf_in_pool[bid]:
-                self._buf_in_pool[bid] = False
-                self._next_bid = (bid + 1) % SIM_BUF_COUNT
+        var in_pool = self._buf_in_pool.unsafe_ptr()
+        for step in range(self._buf_count):
+            var bid = (self._next_bid + step) & self._buf_mask
+            if in_pool.unsafe_offset(bid)[]:
+                in_pool.unsafe_offset(bid)[] = False
+                self._next_bid = (bid + 1) & self._buf_mask
                 return UInt16(bid)
         return None
 
@@ -1871,19 +2457,23 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         inc_more: Bool = False,
     ) -> BufLease:
         """Issues a linear `BufLease` for `bid` (`active_leases[bid]++`)."""
-        var b = Int(bid) % SIM_BUF_COUNT
-        self._buf_in_pool[b] = False
-        self.active_leases[b] += 1
+        var b = Int(bid) & self._buf_mask
+        self._buf_in_pool.unsafe_ptr().unsafe_offset(b)[] = False
+        self.active_leases.unsafe_ptr().unsafe_offset(b)[] += 1
         self.allocated_slabs += 1
-        self.kernel_done[b] = not inc_more
+        self.kernel_done.unsafe_ptr().unsafe_offset(b)[] = not inc_more
         return BufLease(bgid, UInt16(b), self.buf_ptr(UInt16(b)), length, flags)
 
     def mark_kernel_done(mut self, bid: UInt16):
         """Marks `bid` finished by kernel (`IOU_PBUF_RING_INC` final slice)."""
-        var b = Int(bid) % SIM_BUF_COUNT
-        self.kernel_done[b] = True
-        if self.active_leases[b] == 0 and not self._buf_in_pool[b]:
-            self._buf_in_pool[b] = True
+        var b = Int(bid) & self._buf_mask
+        self.kernel_done.unsafe_ptr().unsafe_offset(b)[] = True
+        var in_pool = self._buf_in_pool.unsafe_ptr().unsafe_offset(b)
+        if (
+            self.active_leases.unsafe_ptr().unsafe_offset(b)[] == 0
+            and not in_pool[]
+        ):
+            in_pool[] = True
             self.freed_slabs += 1
 
     def take_lease_from_cqe(
@@ -1894,7 +2484,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         if res <= 0 or (flags & IORING_CQE_F_BUFFER) == 0:
             return None
         var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
-        return BufLease(bgid, bid, self.buf_ptr(bid), Int(res), flags)
+        var clamped = Int(res) if Int(res) <= self._buf_size else self._buf_size
+        return BufLease(bgid, bid, self.buf_ptr(bid), clamped, flags)
 
     def take_lease_or_raise(
         mut self, bgid: UInt16, res: Int32, flags: UInt32
@@ -1905,33 +2496,37 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         if res == 0 or (flags & IORING_CQE_F_BUFFER) == 0:
             raise IoError.EOF
         var bid = UInt16((flags >> IORING_CQE_BUFFER_SHIFT) & 0xFFFF)
-        return BufLease(bgid, bid, self.buf_ptr(bid), Int(res), flags)
+        var clamped = Int(res) if Int(res) <= self._buf_size else self._buf_size
+        return BufLease(bgid, bid, self.buf_ptr(bid), clamped, flags)
 
     @inline(.always)
     def retain_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32) -> Bool:
         """Increments `active_leases[bid]` if currently leased (`> 0`)."""
-        var b = Int(bid) % SIM_BUF_COUNT
+        var b = Int(bid) & self._buf_mask
+        var ap = self.active_leases.unsafe_ptr().unsafe_offset(b)
         if (
-            self.active_leases[b] == 0
-            or self.active_leases[b] == UInt16.max
-            or self._buf_in_pool[b]
+            ap[] == 0
+            or ap[] == UInt16.max
+            or self._buf_in_pool.unsafe_ptr().unsafe_offset(b)[]
         ):
             return False
-        self.active_leases[b] += 1
+        ap[] += 1
         return True
 
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         """Decrements `active_leases[bid]`; returns buffer only when `active == 0 and kernel_done`.
         """
-        var b = Int(bid) % SIM_BUF_COUNT
-        if self.active_leases[b] > 0:
-            self.active_leases[b] -= 1
+        var b = Int(bid) & self._buf_mask
+        var ap = self.active_leases.unsafe_ptr().unsafe_offset(b)
+        if ap[] > 0:
+            ap[] -= 1
+        var in_pool = self._buf_in_pool.unsafe_ptr().unsafe_offset(b)
         if (
-            self.active_leases[b] == 0
-            and self.kernel_done[b]
-            and not self._buf_in_pool[b]
+            ap[] == 0
+            and self.kernel_done.unsafe_ptr().unsafe_offset(b)[]
+            and not in_pool[]
         ):
-            self._buf_in_pool[b] = True
+            in_pool[] = True
             self.freed_slabs += 1
 
     # ===-------------------------------------------------------------------===#
@@ -2026,13 +2621,38 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             if self._fds[dst_idx].closed or self._fds[dst_idx].rd_closed:
                 self._schedule_event(sw.op, UInt64(0), IoError.PIPE.code, 0)
                 continue
-            var want = self._apply_short_len(sw.length)
+            var total_len = sw.length
+            if sw.is_iov:
+                total_len = 0
+                for v in range(sw.length):
+                    total_len += Int(sw.iov[unsafe_offset=v].iov_len)
+            var want = self._apply_short_len(total_len)
             var sent = want if want <= free_space else free_space
             if not self.is_blackholed(sw.src_fd) and not self.is_partitioned(
                 sw.src_fd, Int32(dst_idx)
             ):
-                for i in range(sent):
-                    self._fds[dst_idx].rx_buf.append(sw.buf[unsafe_offset=i])
+                if sw.is_iov:
+                    var rem_send = sent
+                    for v in range(sw.length):
+                        if rem_send <= 0:
+                            break
+                        var vbase = sw.iov[unsafe_offset=v].iov_base
+                        var vlen = Int(sw.iov[unsafe_offset=v].iov_len)
+                        var take = vlen if vlen <= rem_send else rem_send
+                        if vbase:
+                            var src_p = ImmPointer[UInt8, ImmUntrackedOrigin](
+                                unsafe_from_address=Int(vbase.value())
+                            )
+                            for i in range(take):
+                                self._fds[dst_idx].rx_buf.append(
+                                    src_p[unsafe_offset=i]
+                                )
+                        rem_send -= take
+                else:
+                    for i in range(sent):
+                        self._fds[dst_idx].rx_buf.append(
+                            sw.buf[unsafe_offset=i]
+                        )
                 self._drain_recv_waiters(dst_idx)
             var delay = self._sample_delay()
             if sw.is_zc and (
@@ -2076,11 +2696,36 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                             self._fds[idx].recv_waiters[i].copy()
                         )
                     _ = self._fds[idx].recv_waiters.pop()
+                    var cap_len = w.length
+                    if w.is_iov:
+                        cap_len = 0
+                        for v in range(w.length):
+                            cap_len += Int(w.iov[unsafe_offset=v].iov_len)
                     var n = self._apply_short_len(
-                        w.length if w.length <= avail else avail
+                        cap_len if cap_len <= avail else avail
                     )
-                    for i in range(n):
-                        w.buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
+                    if w.is_iov:
+                        var rx_off = 0
+                        for v in range(w.length):
+                            if rx_off >= n:
+                                break
+                            var vbase = w.iov[unsafe_offset=v].iov_base
+                            var vlen = Int(w.iov[unsafe_offset=v].iov_len)
+                            var take = vlen if vlen <= (n - rx_off) else (
+                                n - rx_off
+                            )
+                            if vbase:
+                                var dst_p = MutPointer[
+                                    UInt8, MutUntrackedOrigin
+                                ](unsafe_from_address=Int(vbase.value()))
+                                for i in range(take):
+                                    dst_p[unsafe_offset=i] = self._fds[
+                                        idx
+                                    ].rx_buf[rx_off + i]
+                            rx_off += take
+                    else:
+                        for i in range(n):
+                            w.buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
                     var rem = avail - n
                     for i in range(rem):
                         self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]
@@ -2141,9 +2786,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
         var dst = self.buf_ptr(bid)
         var avail = len(self._fds[idx].rx_buf)
-        var actual = self._apply_short_len(
-            avail if avail <= SIM_BUF_SIZE else SIM_BUF_SIZE
-        )
+        var max_sz = self._buf_size
+        var actual = self._apply_short_len(avail if avail <= max_sz else max_sz)
         for i in range(actual):
             dst[unsafe_offset=i] = self._fds[idx].rx_buf[i]
         if actual > 0:
@@ -2154,8 +2798,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 _ = self._fds[idx].rx_buf.pop()
 
         if actual <= 0:
-            self._buf_in_pool[Int(bid)] = True
-            self.kernel_done[Int(bid)] = True
+            var b = Int(bid) & self._buf_mask
+            self._buf_in_pool.unsafe_ptr().unsafe_offset(b)[] = True
+            self.kernel_done.unsafe_ptr().unsafe_offset(b)[] = True
             var delay = self._sample_delay()
             self._schedule_event(op, delay, Int32(actual), 0)
             return
@@ -2163,7 +2808,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         var inc_more = self.faults.has_fault(
             FAULT_BUF_INC
         ) and self.rng.chance_pct(self.faults.buf_inc_pct)
-        self.kernel_done[Int(bid)] = not inc_more
+        self.kernel_done.unsafe_ptr().unsafe_offset(
+            Int(bid) & self._buf_mask
+        )[] = not inc_more
         var flags = IORING_CQE_F_BUFFER | (
             UInt32(bid) << IORING_CQE_BUFFER_SHIFT
         )
@@ -2397,12 +3044,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             return
 
         var dst = self.buf_ptr(bid)
-        var actual = self._apply_short_len(64)
+        var max_sz = 64 if self._buf_size >= 64 else self._buf_size
+        var actual = self._apply_short_len(max_sz)
         for i in range(actual):
             dst[unsafe_offset=i] = UInt8((i + Int(bid)) & 0xFF)
         if actual <= 0:
-            self._buf_in_pool[Int(bid)] = True
-            self.kernel_done[Int(bid)] = True
+            var b = Int(bid) & self._buf_mask
+            self._buf_in_pool.unsafe_ptr().unsafe_offset(b)[] = True
+            self.kernel_done.unsafe_ptr().unsafe_offset(b)[] = True
             var delay = self._sample_delay()
             self._schedule_event(op, delay, Int32(actual), 0)
             return
@@ -2410,7 +3059,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         var inc_more = self.faults.has_fault(
             FAULT_BUF_INC
         ) and self.rng.chance_pct(self.faults.buf_inc_pct)
-        self.kernel_done[Int(bid)] = not inc_more
+        self.kernel_done.unsafe_ptr().unsafe_offset(
+            Int(bid) & self._buf_mask
+        )[] = not inc_more
 
         var flags = IORING_CQE_F_BUFFER | (
             UInt32(bid) << IORING_CQE_BUFFER_SHIFT
@@ -2725,6 +3376,243 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     ):
         self.submit_send(op, fd, buf, len, worker)
 
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.SEND
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        if iovcnt < 0:
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, IoError.INVAL.code, 0)
+            return
+        var total = 0
+        for v in range(Int(iovcnt)):
+            total += Int(iov[unsafe_offset=v].iov_len)
+        self.flight.record(self.virtual_now_ns, FLIGHT_SEND, fd, Int32(total))
+
+        if self.faults.has_fault(FAULT_ENOBUFS) and self.rng.chance_pct(
+            self.faults.enobufs_pct
+        ):
+            var delay = self._sample_delay()
+            self.flight.record(
+                self.virtual_now_ns, FLIGHT_FAULT, fd, IoError.NO_BUFS.code
+            )
+            self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
+            return
+
+        var idx = Int(fd)
+        var sent = self._apply_short_len(total)
+        if (
+            idx >= 0
+            and idx < len(self._fds)
+            and (
+                _is_stream_kind(self._fds[idx].kind)
+                or self._fds[idx].kind == _SIM_FD_PIPE
+            )
+        ):
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
+            if (
+                _is_stream_kind(self._fds[idx].kind)
+                and self.faults.has_fault(FAULT_RESET)
+                and self.rng.chance_pct(self.faults.reset_pct)
+            ):
+                self._fds[idx].peer_closed = True
+                var delay = self._sample_delay()
+                self.flight.record(
+                    self.virtual_now_ns,
+                    FLIGHT_FAULT,
+                    fd,
+                    IoError.CONNRESET.code,
+                )
+                self._schedule_event(op, delay, IoError.CONNRESET.code, 0)
+                return
+            if self._fds[idx].wr_closed or self._fds[idx].peer_rd_closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.PIPE.code, 0)
+                return
+            var peer = Int(self._fds[idx].peer_fd)
+            if peer >= 0 and peer < len(self._fds):
+                var blackholed = self.is_blackholed(fd) or self.is_partitioned(
+                    fd, Int32(peer)
+                )
+                if not blackholed:
+                    var cap = self._effective_rx_cap(peer)
+                    if cap > 0 and sent > 0:
+                        var free_space = cap - len(self._fds[peer].rx_buf)
+                        if free_space <= 0:
+                            self._fds[peer].send_waiters.append(
+                                _SimSendWaiter(op, fd, iov, Int(iovcnt))
+                            )
+                            return
+                        if sent > free_space:
+                            sent = free_space
+                    var rem_send = sent
+                    for v in range(Int(iovcnt)):
+                        if rem_send <= 0:
+                            break
+                        var vbase = iov[unsafe_offset=v].iov_base
+                        var vlen = Int(iov[unsafe_offset=v].iov_len)
+                        var take = vlen if vlen <= rem_send else rem_send
+                        if vbase:
+                            var src_p = ImmPointer[UInt8, ImmUntrackedOrigin](
+                                unsafe_from_address=Int(vbase.value())
+                            )
+                            for i in range(take):
+                                self._fds[peer].rx_buf.append(
+                                    src_p[unsafe_offset=i]
+                                )
+                        rem_send -= take
+                    self._drain_recv_waiters(peer)
+        elif self.strict_badf:
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, IoError.BADF.code, 0)
+            return
+
+        var delay = self._sample_delay()
+        self._schedule_event(op, delay, Int32(sent), 0)
+
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.RECV
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        if iovcnt < 0:
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, IoError.INVAL.code, 0)
+            return
+        var total = 0
+        for v in range(Int(iovcnt)):
+            total += Int(iov[unsafe_offset=v].iov_len)
+        self.flight.record(self.virtual_now_ns, FLIGHT_RECV, fd, Int32(total))
+
+        if self.faults.has_fault(FAULT_ENOBUFS) and self.rng.chance_pct(
+            self.faults.enobufs_pct
+        ):
+            var delay = self._sample_delay()
+            self.flight.record(
+                self.virtual_now_ns, FLIGHT_FAULT, fd, IoError.NO_BUFS.code
+            )
+            self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
+            return
+
+        var idx = Int(fd)
+        if (
+            idx >= 0
+            and idx < len(self._fds)
+            and (
+                _is_stream_kind(self._fds[idx].kind)
+                or self._fds[idx].kind == _SIM_FD_PIPE
+            )
+        ):
+            if self._fds[idx].closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, IoError.BADF.code, 0)
+                return
+            if (
+                _is_stream_kind(self._fds[idx].kind)
+                and self.faults.has_fault(FAULT_RESET)
+                and self.rng.chance_pct(self.faults.reset_pct)
+            ):
+                self._fds[idx].peer_closed = True
+                var delay = self._sample_delay()
+                self.flight.record(
+                    self.virtual_now_ns,
+                    FLIGHT_FAULT,
+                    fd,
+                    IoError.CONNRESET.code,
+                )
+                self._schedule_event(op, delay, IoError.CONNRESET.code, 0)
+                return
+            if self._fds[idx].rd_closed:
+                var delay = self._sample_delay()
+                self._schedule_event(op, delay, 0, 0)
+                return
+            var avail = len(self._fds[idx].rx_buf)
+            if avail == 0:
+                if self._fds[idx].peer_closed:
+                    var delay = self._sample_delay()
+                    self._schedule_event(op, delay, 0, 0)
+                    return
+                self._fds[idx].recv_waiters.append(
+                    _SimRecvWaiter(op, iov, Int(iovcnt))
+                )
+                return
+            var n = self._apply_short_len(total if total <= avail else avail)
+            var rx_off = 0
+            for v in range(Int(iovcnt)):
+                if rx_off >= n:
+                    break
+                var vbase = iov[unsafe_offset=v].iov_base
+                var vlen = Int(iov[unsafe_offset=v].iov_len)
+                var take = vlen if vlen <= (n - rx_off) else (n - rx_off)
+                if vbase:
+                    var dst_p = MutPointer[UInt8, MutUntrackedOrigin](
+                        unsafe_from_address=Int(vbase.value())
+                    )
+                    for i in range(take):
+                        dst_p[unsafe_offset=i] = self._fds[idx].rx_buf[
+                            rx_off + i
+                        ]
+                rx_off += take
+            if n > 0:
+                var rem = avail - n
+                for i in range(rem):
+                    self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]
+                for _ in range(n):
+                    _ = self._fds[idx].rx_buf.pop()
+                self._drain_send_waiters(idx)
+            var delay = self._sample_delay()
+            self._schedule_event(op, delay, Int32(n), 0)
+            return
+
+        var delay = self._sample_delay()
+        if self.strict_badf:
+            self._schedule_event(op, delay, IoError.BADF.code, 0)
+            return
+        var actual = self._apply_short_len(total)
+        var off = 0
+        for v in range(Int(iovcnt)):
+            if off >= actual:
+                break
+            var vbase = iov[unsafe_offset=v].iov_base
+            var vlen = Int(iov[unsafe_offset=v].iov_len)
+            var take = vlen if vlen <= (actual - off) else (actual - off)
+            if vbase:
+                var dst_p = MutPointer[UInt8, MutUntrackedOrigin](
+                    unsafe_from_address=Int(vbase.value())
+                )
+                for i in range(take):
+                    dst_p[unsafe_offset=i] = UInt8((off + i + Int(fd)) & 0xFF)
+            off += take
+        self._schedule_event(op, delay, Int32(actual), 0)
+
+    def submit_proc_exit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        pid: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        self._schedule_event(op, delay, IoError.NOT_SUPPORTED.code, 0)
+
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2953,6 +3841,233 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 self._fds[idx].disk_last_write_len = 0
         self._schedule_event(op, delay, 0, 0)
 
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var rc = work_fn(ctx)
+        var delay = self._sample_delay()
+        self._schedule_event(op, delay, rc, 0)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var path = _sim_cstr_to_string(path_cstr)
+        try:
+            var fd = self.virtual_file_open(path, c_int(flags), c_int(mode))
+            self._schedule_event(op, delay, fd, 0)
+        except err:
+            self._schedule_event(op, delay, err.code, 0)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var norm = _sim_normalize_path(_sim_cstr_to_string(path_cstr))
+        if norm == "/":
+            stat_buf[].norm = ProactorFileStat(
+                S_IFDIR | UInt32(0o755), 0, UInt64(1), 0, 0
+            )
+            stat_buf[].has_norm = True
+            self._schedule_event(op, delay, 0, 0)
+            return
+        var vidx = self._find_vfile(norm)
+        if vidx < 0:
+            self._schedule_event(op, delay, IoError.NOENT.code, 0)
+            return
+        var sz = Int64(len(self._vfiles[vidx].dirty_data))
+        var mt = self._vfiles[vidx].mtime_ns
+        stat_buf[].norm = ProactorFileStat(
+            self._vfiles[vidx].mode,
+            sz,
+            UInt64(vidx + 2),
+            mt // Int64(1_000_000_000),
+            mt % Int64(1_000_000_000),
+        )
+        stat_buf[].has_norm = True
+        self._schedule_event(op, delay, 0, 0)
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var norm = _sim_normalize_path(_sim_cstr_to_string(path_cstr))
+        if norm == "" or norm == "/" or self._find_vfile(norm) >= 0:
+            self._schedule_event(op, delay, IoError.EXIST.code, 0)
+            return
+        self._vfiles.append(
+            _SimVFile(
+                norm,
+                is_dir=True,
+                mode=S_IFDIR | (UInt32(mode) & UInt32(0o777)),
+                mtime_ns=Int64(self.virtual_now_ns),
+            )
+        )
+        self._schedule_event(op, delay, 0, 0)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var norm = _sim_normalize_path(_sim_cstr_to_string(path_cstr))
+        var vidx = self._find_vfile(norm)
+        if vidx < 0:
+            self._schedule_event(op, delay, IoError.NOENT.code, 0)
+            return
+        if is_dir:
+            if not self._vfiles[vidx].is_dir:
+                self._schedule_event(op, delay, _SIM_ERR_NOTDIR.code, 0)
+                return
+            for i in range(len(self._vfiles)):
+                if (
+                    i != vidx
+                    and not self._vfiles[i].deleted
+                    and _sim_has_child_prefix(self._vfiles[i].path, norm)
+                ):
+                    self._schedule_event(op, delay, _SIM_ERR_NOTEMPTY.code, 0)
+                    return
+        else:
+            if self._vfiles[vidx].is_dir:
+                self._schedule_event(op, delay, _SIM_ERR_ISDIR.code, 0)
+                return
+        self._vfiles[vidx].deleted = True
+        self._schedule_event(op, delay, 0, 0)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var src_norm = _sim_normalize_path(_sim_cstr_to_string(src_cstr))
+        var dst_norm = _sim_normalize_path(_sim_cstr_to_string(dst_cstr))
+        var sidx = self._find_vfile(src_norm)
+        if sidx < 0:
+            self._schedule_event(op, delay, IoError.NOENT.code, 0)
+            return
+        if src_norm == dst_norm:
+            self._schedule_event(op, delay, 0, 0)
+            return
+        var didx = self._find_vfile(dst_norm)
+        if didx >= 0:
+            if self._vfiles[sidx].is_dir and not self._vfiles[didx].is_dir:
+                self._schedule_event(op, delay, _SIM_ERR_NOTDIR.code, 0)
+                return
+            if not self._vfiles[sidx].is_dir and self._vfiles[didx].is_dir:
+                self._schedule_event(op, delay, _SIM_ERR_ISDIR.code, 0)
+                return
+            if self._vfiles[didx].is_dir:
+                for i in range(len(self._vfiles)):
+                    if (
+                        i != didx
+                        and not self._vfiles[i].deleted
+                        and _sim_has_child_prefix(
+                            self._vfiles[i].path, dst_norm
+                        )
+                    ):
+                        self._schedule_event(
+                            op, delay, _SIM_ERR_NOTEMPTY.code, 0
+                        )
+                        return
+            self._vfiles[didx].deleted = True
+        var was_dir = self._vfiles[sidx].is_dir
+        self._vfiles[sidx].path = dst_norm
+        self._vfiles[sidx].mtime_ns = Int64(self.virtual_now_ns)
+        if was_dir:
+            var src_len = len(src_norm.as_bytes())
+            for i in range(len(self._vfiles)):
+                if (
+                    i != sidx
+                    and not self._vfiles[i].deleted
+                    and _sim_has_child_prefix(self._vfiles[i].path, src_norm)
+                ):
+                    var pb = self._vfiles[i].path.as_bytes()
+                    var suffix = String(capacity_bytes=len(pb) - src_len)
+                    for k in range(src_len, len(pb)):
+                        suffix += chr(Int(pb[k]))
+                    self._vfiles[i].path = dst_norm + suffix
+        self._schedule_event(op, delay, 0, 0)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        if size < 0:
+            self._schedule_event(op, delay, IoError.INVAL.code, 0)
+            return
+        var idx = Int(fd)
+        if (
+            idx < 0
+            or idx >= len(self._fds)
+            or self._fds[idx].kind != _SIM_FD_FILE
+            or self._fds[idx].closed
+        ):
+            self._schedule_event(op, delay, IoError.BADF.code, 0)
+            return
+        var target = Int(size)
+        var vidx = self._fds[idx].vfile_idx
+        if vidx >= 0 and vidx < len(self._vfiles):
+            self._vfiles[vidx].dirty_data.resize(target, UInt8(0))
+            self._vfiles[vidx].has_dirty = True
+            self._vfiles[vidx].last_write_off = 0
+            self._vfiles[vidx].last_write_len = target
+            self._vfiles[vidx].mtime_ns = Int64(self.virtual_now_ns)
+        else:
+            self._fds[idx].disk_buf.resize(target, UInt8(0))
+            self._fds[idx].disk_has_dirty = True
+            self._fds[idx].disk_last_write_off = 0
+            self._fds[idx].disk_last_write_len = target
+        self._schedule_event(op, delay, 0, 0)
+
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -3006,9 +4121,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     self._pending[i].flags = 0
                     self._pending[i].deliver_at_ns = self.virtual_now_ns
                     if self._pending[i].has_bid:
-                        var b = Int(self._pending[i].bid) % SIM_BUF_COUNT
-                        self.kernel_done[b] = True
-                        self._buf_in_pool[b] = True
+                        var b = Int(self._pending[i].bid) & self._buf_mask
+                        self.kernel_done.unsafe_ptr().unsafe_offset(b)[] = True
+                        self._buf_in_pool.unsafe_ptr().unsafe_offset(b)[] = True
                         self._pending[i].has_bid = False
                         self._pending[i].inc_more = False
                     var j = len(self._pending) - 1
@@ -3181,8 +4296,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 and ev.res > 0
                 and (ev.flags & IORING_CQE_F_BUFFER) != 0
             ):
-                var b = Int(ev.bid) % SIM_BUF_COUNT
-                self.active_leases[b] += 1
+                var b = Int(ev.bid) & self._buf_mask
+                self.active_leases.unsafe_ptr().unsafe_offset(b)[] += 1
                 self.allocated_slabs += 1
                 if ev.inc_more:
                     self.mark_kernel_done(ev.bid)

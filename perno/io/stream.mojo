@@ -5,10 +5,10 @@ Every operation threads the `Io` capability explicitly as `mut io: I`
 over any transport (`TcpStream`, a future `TlsStream[S]`, in-memory
 `MemStream`, DST `SimStream`) with full monomorphization and zero vtables.
 
-The traits are deliberately *unconstrained* on `I.Fd`: Mojo does not support
-`where` clauses on trait methods, so FD-backed implementers (e.g.
-`TcpStream[Fd]`) `rebind[I.Fd](self.fd)` internally, exactly like their
-existing raw `recv`/`send` paths.
+The traits are deliberately *unconstrained* on concrete transport state:
+Mojo does not support `where` clauses on trait methods, so FD-backed
+implementers (e.g. `TcpStream`, `AsyncPipe`) store concrete `Int32`
+descriptors and dispatch directly through `mut io: I`.
 
 `BufReader`/`BufWriter` allocate one heap buffer at construction and perform
 zero allocations per call. `BufReader` keeps an O(1) `[pos, filled)` cursor and

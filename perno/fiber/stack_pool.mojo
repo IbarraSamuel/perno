@@ -36,7 +36,14 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.sys import CompilationTarget, align_of, size_of
+from std.sys import (
+    CompilationTarget,
+    align_of,
+    get_defined_bool,
+    get_defined_int,
+    size_of,
+)
+from std.sys.compile import SanitizeAddress
 
 from perno.core.error import IoError
 from perno.sys.arch import DEFAULT_OS_PAGE_SIZE, cpu_relax, os_page_size
@@ -75,7 +82,13 @@ from perno.sys.posix import (
 )
 
 
-comptime FIBER_STACK_USABLE_BYTES: Int = 65536
+comptime FIBER_STACK_USABLE_BYTES: Int = (
+    262144 if (
+        SanitizeAddress
+        or get_defined_int["__SANITIZE_THREAD", 0]() != 0
+        or get_defined_bool["PERNO_SANITIZE_THREAD", False]()
+    ) else 65536
+)
 comptime FIBER_STACK_MEDIUM_BYTES: Int = 262144
 comptime FIBER_STACK_LARGE_BYTES: Int = 1048576
 comptime FIBER_GUARD_PAGE_COUNT: Int = 1
@@ -382,7 +395,7 @@ def _get_cached_guard_registry() -> (
 ):
     """Lock-free, async-signal-safe lookup of the cached `_GuardRegistry*`."""
     var addr = _cached_guard_registry_slot()[].load[ordering=.acquire]()
-    if addr != 0:
+    if addr > UInt(1):
         return MutPointer[_GuardRegistry, MutUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
@@ -394,17 +407,32 @@ def _get_or_create_guard_registry_slow() -> (
     Optional[MutPointer[_GuardRegistry, MutUntrackedOrigin]]
 ):
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var key = _GUARD_REGISTRY_KEY
-        var p = external_call[
-            "KGEN_CompilerRT_GetOrCreateGlobal",
-            Optional[MutOpaquePointer[MutUntrackedOrigin]],
-        ](key, _init_guard_registry, _destroy_guard_registry)
-        if case .some(raw) = p:
-            var reg = raw.unsafe_bitcast[_GuardRegistry]()
-            _cached_guard_registry_slot()[].store[ordering=.release](
-                UInt(Int(reg))
-            )
-            return reg
+        var slot = _cached_guard_registry_slot()
+        while True:
+            var cur = slot[].load[ordering=.acquire]()
+            if cur > UInt(1):
+                return MutPointer[_GuardRegistry, MutUntrackedOrigin](
+                    unsafe_from_address=Int(cur)
+                )
+            if cur == UInt(1):
+                cpu_relax()
+                continue
+            var expected = UInt(0)
+            if slot[].compare_exchange[
+                success_ordering=.acquire_release,
+                failure_ordering=.acquire,
+            ](expected, UInt(1)):
+                var key = _GUARD_REGISTRY_KEY
+                var p = external_call[
+                    "KGEN_CompilerRT_GetOrCreateGlobal",
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                ](key, _init_guard_registry, _destroy_guard_registry)
+                if case .some(raw) = p:
+                    var reg = raw.unsafe_bitcast[_GuardRegistry]()
+                    slot[].store[ordering=.release](UInt(Int(reg)))
+                    return reg
+                slot[].store[ordering=.release](UInt(0))
+                return None
     return None
 
 
@@ -1157,7 +1185,7 @@ def _destroy_virtual_stack(
 
 @inline(.never)
 def _stack_pool_acquire_slow(
-    pool: MutPointer[StackPool, MutUntrackedOrigin],
+    pool: MutPointer[_StackPoolState, MutUntrackedOrigin],
     usable_bytes: Int,
 ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
     """Cold `StackPool.acquire` path (medium/large class pop or fresh `mmap`).
@@ -1195,7 +1223,7 @@ def _stack_pool_acquire_slow(
 
 @inline(.never)
 def _stack_pool_release_slow(
-    pool: MutPointer[StackPool, MutUntrackedOrigin],
+    pool: MutPointer[_StackPoolState, MutUntrackedOrigin],
     stack: MutPointer[VirtualStack, MutUntrackedOrigin],
 ):
     """Cold `StackPool.release` path (multi-class cache, `madvise` reclamation, or `munmap`).
@@ -1240,12 +1268,12 @@ def _stack_pool_release_slow(
     _destroy_virtual_stack(stack)
 
 
-struct StackPool(Deinitable, not Movable):
-    """Per-shard multi-size-class pool of guard-protected `VirtualStack`s.
+struct _StackPoolState(Deinitable, not Movable):
+    """Heap-pinned backing state for a multi-size-class `StackPool`.
 
-    Pools three size classes (`64 KiB`, `256 KiB`, `1 MiB`) with zero extra
-    overhead on the default `64 KiB` hot path and lazy array allocation for
-    medium/large classes.
+    Separated from `StackPool` so `CoreShard` can lazily own one persistent
+    `_StackPoolState` across repeated `FiberExecutor` / `Runtime.run_fiber`
+    invocations without leaking or unmapping warm stacks between calls (Gap 1.5).
     """
 
     var _buf: MutPointer[
@@ -1361,8 +1389,6 @@ struct StackPool(Deinitable, not Movable):
         return self._total_reclaimed
 
     def ensure_sigaltstack_installed(mut self) raises:
-        """Installs thread `sigaltstack` (saving any prior altstack) and guard fault handler.
-        """
         if not Bool(self._alt_stack):
             var prev = stack_t()
             var alt_ptr = _install_thread_sigaltstack_saving_prev(prev)
@@ -1388,9 +1414,6 @@ struct StackPool(Deinitable, not Movable):
         mut self,
         stack: MutPointer[VirtualStack, MutUntrackedOrigin],
     ):
-        """Returns `stack` to the pool, invoking `madvise` lazily ONLY when
-        the free cache exceeds `_warm_watermark` (zero syscalls on hot reuse).
-        """
         if (
             self._len < self._warm_watermark
             and stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
@@ -1408,8 +1431,6 @@ struct StackPool(Deinitable, not Movable):
         stack: MutPointer[VirtualStack, MutUntrackedOrigin],
         reclaim: Bool,
     ):
-        """Returns `stack` to the pool with explicit `madvise` reclamation control.
-        """
         if reclaim:
             stack[].reclaim_pages()
             self._total_reclaimed += 1
@@ -1435,7 +1456,6 @@ struct StackPool(Deinitable, not Movable):
             _destroy_virtual_stack(stack)
 
     def reclaim_excess(mut self):
-        """Reclaims OS backing pages for cached stacks above warm watermarks."""
         for i in range(self._warm_watermark, self._len):
             self._buf.unsafe_offset(i)[][].reclaim_pages()
             self._total_reclaimed += 1
@@ -1493,3 +1513,129 @@ struct StackPool(Deinitable, not Movable):
                     layout=Layout[UInt8](length=SIGSTKSZ_BYTES),
                 )
             )
+
+
+struct StackPool(Deinitable, not Movable):
+    """Per-shard multi-size-class pool of guard-protected `VirtualStack`s.
+
+    Pools three size classes (`64 KiB`, `256 KiB`, `1 MiB`) with zero extra
+    overhead on the default `64 KiB` hot path and lazy array allocation for
+    medium/large classes. Supports both standalone owned pools and borrowed
+    shard-persistent pools (`borrow_raw`).
+    """
+
+    var _state: MutPointer[_StackPoolState, MutUntrackedOrigin]
+    var _owned: Bool
+
+    def __init__(
+        out self,
+        max_cached: Int = 64,
+        warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
+    ):
+        var st = Self.alloc_raw_state(max_cached, warm_watermark)
+        self._state = st.unsafe_bitcast[_StackPoolState]()
+        self._owned = True
+
+    def __init__(
+        out self, *, borrowed_state: MutOpaquePointer[MutUntrackedOrigin]
+    ):
+        self._state = borrowed_state.unsafe_bitcast[_StackPoolState]()
+        self._owned = False
+
+    @staticmethod
+    def alloc_raw_state(
+        max_cached: Int = 64,
+        warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
+    ) -> MutOpaquePointer[MutUntrackedOrigin]:
+        """Allocates a heap-pinned `_StackPoolState` for shard-persistent storage.
+        """
+        var st_alloc = alloc(Layout[_StackPoolState](length=1))
+        var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _mk_state() {imm max_cached, imm warm_watermark} -> _StackPoolState:
+            return _StackPoolState(max_cached, warm_watermark)
+
+        st_ptr.unsafe_write(init_with=_mk_state)
+        _ = st_alloc^.unsafe_leak()
+        return st_ptr.unsafe_bitcast[NoneType]()
+
+    @staticmethod
+    def destroy_raw_state(raw_state: MutOpaquePointer[MutUntrackedOrigin]):
+        """Destroys and frees a `_StackPoolState` created via `alloc_raw_state`.
+        """
+        var st_ptr = raw_state.unsafe_bitcast[_StackPoolState]()
+        st_ptr.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=st_ptr,
+                layout=Layout[_StackPoolState](length=1),
+            )
+        )
+
+    @staticmethod
+    @inline(.always)
+    def borrow_raw(
+        raw_state: MutOpaquePointer[MutUntrackedOrigin],
+    ) -> StackPool:
+        """Creates a non-owning `StackPool` handle borrowing `raw_state`."""
+        return StackPool(borrowed_state=raw_state)
+
+    @inline(.always)
+    def cached_count(self) -> Int:
+        return self._state[].cached_count()
+
+    @inline(.always)
+    def cached_count_for_size(self, usable_bytes: Int) -> Int:
+        return self._state[].cached_count_for_size(usable_bytes)
+
+    @inline(.always)
+    def warm_watermark(self) -> Int:
+        return self._state[].warm_watermark()
+
+    @inline(.always)
+    def total_allocated(self) -> Int:
+        return self._state[].total_allocated()
+
+    @inline(.always)
+    def total_reclaimed(self) -> Int:
+        return self._state[].total_reclaimed()
+
+    def ensure_sigaltstack_installed(mut self) raises:
+        """Installs thread `sigaltstack` (saving any prior altstack) and guard fault handler.
+        """
+        self._state[].ensure_sigaltstack_installed()
+
+    @inline(.always)
+    def acquire(
+        mut self, usable_bytes: Int = FIBER_STACK_USABLE_BYTES
+    ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
+        return self._state[].acquire(usable_bytes)
+
+    @inline(.always)
+    def release(
+        mut self,
+        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+    ):
+        """Returns `stack` to the pool, invoking `madvise` lazily ONLY when
+        the free cache exceeds `_warm_watermark` (zero syscalls on hot reuse).
+        """
+        self._state[].release(stack)
+
+    def release(
+        mut self,
+        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+        reclaim: Bool,
+    ):
+        """Returns `stack` to the pool with explicit `madvise` reclamation control.
+        """
+        self._state[].release(stack, reclaim)
+
+    def reclaim_excess(mut self):
+        """Reclaims OS backing pages for cached stacks above warm watermarks."""
+        self._state[].reclaim_excess()
+
+    def __deinit__(deinit self):
+        if self._owned:
+            Self.destroy_raw_state(self._state.unsafe_bitcast[NoneType]())

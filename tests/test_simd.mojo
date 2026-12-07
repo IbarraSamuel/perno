@@ -18,9 +18,10 @@ from std.atomic import Atomic
 from std.benchmark import keep
 from std.collections import ImmSpan, List, MutSpan, Span
 from std.ffi import OwnedDLHandle
-from std.math import abs, isnan
+from std.math import abs, isnan, sqrt
 from std.memory import Pointer
 from std.sys import inlined_assembly
+from std.sys.info import simd_width_of
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
 
@@ -46,8 +47,10 @@ from perno.simd import (
     SimdFn,
     SimdKernel,
     SubSimd,
+    WelfordState,
     ascii_to_lower_inplace,
     axpy,
+    filter_span,
     find_crlf,
     find_crlf_crlf,
     fused_simd,
@@ -55,13 +58,17 @@ from perno.simd import (
     par_span,
     simd_dot,
     simd_kernel_width,
+    simd_l2_norm,
     simd_max,
     simd_min,
     simd_prefix_sum,
     simd_prefix_sum_inplace,
     simd_sum,
+    simd_variance_welford,
+    simd_welford_stats,
     zip_with,
 )
+from support.alloc_spy_guard import assert_alloc_spy_required
 
 
 # ===-----------------------------------------------------------------------===#
@@ -596,6 +603,7 @@ def test_zero_alloc_span_paths() raises:
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
     ) and dl.check_symbol("perno_alloc_spy_reset")
+    assert_alloc_spy_required(spy_active)
 
     var n = 65537
     var inp = List[Float32](capacity=n)
@@ -856,6 +864,7 @@ def test_wave3_simd_fma_fluent_binary_reduce_scan_and_bytes_4_3_10_8_11_3_11_7()
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
     ) and dl.check_symbol("perno_alloc_spy_reset")
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         dl.get_function[NoneType]("perno_alloc_spy_reset")()
         axpy(Float32(2.0), Span(a), Span(b), MutSpan(out))
@@ -877,6 +886,567 @@ def test_wave3_simd_fma_fluent_binary_reduce_scan_and_bytes_4_3_10_8_11_3_11_7()
             UInt64(0),
             String(t"Wave 3 perno.simd ops allocated {allocs} times!"),
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# 7. Gap 4.3: `filter_span`, Parallel `simd_prefix_sum`, `simd_l2_norm`,
+#    & Chan/Welford `simd_variance_welford`
+# ===-----------------------------------------------------------------------===#
+
+
+def _pred_pos_f32[
+    w: SIMDLength
+](v: SIMD[DType.float32, w]) -> SIMD[DType.bool, w]:
+    return v.gt(Float32(0.0))
+
+
+def _pred_even_i32[
+    w: SIMDLength
+](v: SIMD[DType.int32, w]) -> SIMD[DType.bool, w]:
+    return (v & Int32(1)).eq(Int32(0))
+
+
+def _pred_all_true_i32[
+    w: SIMDLength
+](v: SIMD[DType.int32, w]) -> SIMD[DType.bool, w]:
+    return v.eq(v)
+
+
+def _pred_all_false_i32[
+    w: SIMDLength
+](v: SIMD[DType.int32, w]) -> SIMD[DType.bool, w]:
+    return v.ne(v)
+
+
+def test_filter_span_edge_lengths_and_parallel() raises:
+    comptime wf32 = simd_width_of[DType.float32]()
+    comptime wi32 = simd_width_of[DType.int32]()
+    var lengths: List[Int] = [
+        0,
+        1,
+        3,
+        wf32 - 1,
+        wf32,
+        wf32 + 1,
+        wi32 - 1,
+        wi32,
+        1025,
+        65537,
+    ]
+    var pad = 3
+    var nan_f32 = Float32(0.0) / Float32(0.0)
+    var guard_i32 = Int32(-999999)
+
+    var hb = Atomic[UInt8](0)
+    var steal = Atomic[UInt](0)
+    var ctx = _make_standalone_ctx(hb, steal)
+
+    for n in lengths:
+        var src_f32 = List[Float32](capacity=n)
+        var exp_f32 = List[Float32](capacity=n)
+        for i in range(n):
+            var v = Float32((i % 13) - 5) * Float32(0.5)
+            src_f32.append(v)
+            if v > Float32(0.0):
+                exp_f32.append(v)
+
+        var dst_f32 = List[Float32](length=n + 2 * pad, fill=nan_f32)
+        var dst_slice = MutSpan(dst_f32)[pad : pad + n]
+        var cnt = filter_span[_pred_pos_f32](Span(src_f32), dst_slice)
+        assert_equal(cnt, len(exp_f32))
+        for i in range(cnt):
+            _assert_close_f32(dst_slice[i], exp_f32[i], tol=Float32(1e-6))
+        for g in range(pad):
+            assert_true(isnan(dst_f32[g]), "filter_span leading guard hit")
+            assert_true(
+                isnan(dst_f32[pad + n + g]), "filter_span trailing guard hit"
+            )
+
+        # Exact-fit destination span smaller than src (exercises non-speculative tail)
+        var exact_dst = List[Float32](
+            length=len(exp_f32) + 2 * pad, fill=nan_f32
+        )
+        var exact_slice = MutSpan(exact_dst)[pad : pad + len(exp_f32)]
+        var cnt_exact = filter_span[_pred_pos_f32](Span(src_f32), exact_slice)
+        assert_equal(cnt_exact, len(exp_f32))
+        for i in range(cnt_exact):
+            _assert_close_f32(exact_slice[i], exp_f32[i], tol=Float32(1e-6))
+        for g in range(pad):
+            assert_true(isnan(exact_dst[g]), "exact filter leading guard hit")
+            assert_true(
+                isnan(exact_dst[pad + len(exp_f32) + g]),
+                "exact filter trailing guard hit",
+            )
+
+        # ComputeCtx parallel filter_span (forced multi-block at tile_size=256)
+        var dst_par = List[Float32](length=n + 2 * pad, fill=nan_f32)
+        var dst_par_slice = MutSpan(dst_par)[pad : pad + n]
+        var cnt_par = filter_span[_pred_pos_f32](
+            ctx, Span(src_f32), dst_par_slice, tile_size=256
+        )
+        assert_equal(cnt_par, len(exp_f32))
+        for i in range(cnt_par):
+            _assert_close_f32(dst_par_slice[i], exp_f32[i], tol=Float32(1e-6))
+        for g in range(pad):
+            assert_true(isnan(dst_par[g]), "par filter leading guard hit")
+            assert_true(
+                isnan(dst_par[pad + n + g]), "par filter trailing guard hit"
+            )
+
+        # Int32 predicates: even, all-true, all-false
+        var src_i32 = List[Int32](capacity=n)
+        var exp_even = List[Int32](capacity=n)
+        for i in range(n):
+            var iv = Int32((i * 7 + 3) % 101 - 50)
+            src_i32.append(iv)
+            if (iv & Int32(1)) == Int32(0):
+                exp_even.append(iv)
+        var dst_i32 = List[Int32](length=n + 2 * pad, fill=guard_i32)
+        var dst_i32_slice = MutSpan(dst_i32)[pad : pad + n]
+        var cnt_even = filter_span[_pred_even_i32](Span(src_i32), dst_i32_slice)
+        assert_equal(cnt_even, len(exp_even))
+        for i in range(cnt_even):
+            assert_equal(dst_i32_slice[i], exp_even[i])
+
+        var cnt_all = filter_span[_pred_all_true_i32](
+            Span(src_i32), dst_i32_slice
+        )
+        assert_equal(cnt_all, n)
+        for i in range(n):
+            assert_equal(dst_i32_slice[i], src_i32[i])
+
+        var cnt_none = filter_span[_pred_all_false_i32](
+            Span(src_i32), dst_i32_slice
+        )
+        assert_equal(cnt_none, 0)
+        for g in range(pad):
+            assert_equal(dst_i32[g], guard_i32)
+            assert_equal(dst_i32[pad + n + g], guard_i32)
+
+    # Multi-core Runtime parallel filter_span
+    var big_n = 65537
+    var big_src = List[Int32](capacity=big_n)
+    var big_exp = List[Int32](capacity=big_n)
+    for i in range(big_n):
+        var v = Int32(i - 20000)
+        big_src.append(v)
+        if (v & Int32(1)) == Int32(0):
+            big_exp.append(v)
+    var big_dst = List[Int32](length=big_n, fill=Int32(0))
+    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+        var rt_cnt = filter_span[_pred_even_i32](
+            rt[], Span(big_src), MutSpan(big_dst), tile_size=1024
+        )
+        assert_equal(rt_cnt, len(big_exp))
+        for i in range(rt_cnt):
+            assert_equal(big_dst[i], big_exp[i])
+
+    _pin_stack(hb)
+    _pin_stack(steal)
+
+
+def test_parallel_prefix_sum_and_inplace() raises:
+    comptime wi32 = simd_width_of[DType.int32]()
+    comptime wf64 = simd_width_of[DType.float64]()
+    var lengths: List[Int] = [
+        0,
+        1,
+        3,
+        wi32 - 1,
+        wi32,
+        wi32 + 1,
+        wf64 - 1,
+        wf64,
+        1025,
+        65537,
+    ]
+
+    var hb = Atomic[UInt8](0)
+    var steal = Atomic[UInt](0)
+    var ctx = _make_standalone_ctx(hb, steal)
+    var scratch_i32 = List[Int32](length=64, fill=Int32(0))
+    var scratch_f64 = List[Float64](length=64, fill=0.0)
+
+    for n in lengths:
+        var inp_i32 = List[Int32](capacity=n)
+        var ref_i32 = List[Int32](capacity=n)
+        var inp_f64 = List[Float64](capacity=n)
+        var ref_f64 = List[Float64](capacity=n)
+        var acc_i = Int32(0)
+        var acc_f = Float64(0.0)
+        for i in range(n):
+            var iv = Int32((i % 29) - 14)
+            var fv = Float64((i % 19) - 9) * 0.25
+            inp_i32.append(iv)
+            inp_f64.append(fv)
+            acc_i += iv
+            acc_f += fv
+            ref_i32.append(acc_i)
+            ref_f64.append(acc_f)
+
+        # Out-of-place serial, ComputeCtx (stack), ComputeCtx (scratch), and in-place
+        var out_ser = List[Int32](length=n, fill=Int32(0))
+        var out_ctx = List[Int32](length=n, fill=Int32(0))
+        var out_scr = List[Int32](length=n, fill=Int32(0))
+        var ip_ctx = inp_i32.copy()
+        var ip_scr = inp_i32.copy()
+
+        simd_prefix_sum(Span(inp_i32), MutSpan(out_ser))
+        simd_prefix_sum(
+            ctx, Span(inp_i32), DisjointSpan(MutSpan(out_ctx)), tile_size=256
+        )
+        simd_prefix_sum(
+            ctx,
+            Span(inp_i32),
+            MutSpan(out_scr),
+            MutSpan(scratch_i32),
+            tile_size=256,
+        )
+        simd_prefix_sum_inplace(
+            ctx, DisjointSpan(MutSpan(ip_ctx)), tile_size=256
+        )
+        simd_prefix_sum_inplace(
+            ctx, MutSpan(ip_scr), MutSpan(scratch_i32), tile_size=256
+        )
+
+        for i in range(n):
+            assert_equal(out_ser[i], ref_i32[i])
+            assert_equal(out_ctx[i], ref_i32[i])
+            assert_equal(out_scr[i], ref_i32[i])
+            assert_equal(ip_ctx[i], ref_i32[i])
+            assert_equal(ip_scr[i], ref_i32[i])
+
+        # Float64 parallel scan (including small tile_size=32 widening test on 65537)
+        var out_f64 = List[Float64](length=n, fill=0.0)
+        var ip_f64 = inp_f64.copy()
+        simd_prefix_sum(
+            ctx,
+            Span(inp_f64),
+            MutSpan(out_f64),
+            MutSpan(scratch_f64),
+            tile_size=32,
+        )
+        simd_prefix_sum_inplace(
+            ctx, DisjointSpan(MutSpan(ip_f64)), tile_size=128
+        )
+        for i in range(n):
+            _assert_close_f64(out_f64[i], ref_f64[i], tol=Float64(1e-9))
+            _assert_close_f64(ip_f64[i], ref_f64[i], tol=Float64(1e-9))
+
+    # Multi-core Runtime parallel prefix scan (out-of-place & in-place)
+    var big_n = 65537
+    var big_in = List[Int32](capacity=big_n)
+    var big_ref = List[Int32](capacity=big_n)
+    var running = Int32(0)
+    for i in range(big_n):
+        var v = Int32((i % 17) - 8)
+        big_in.append(v)
+        running += v
+        big_ref.append(running)
+
+    var big_out = List[Int32](length=big_n, fill=Int32(0))
+    var big_ip = big_in.copy()
+    var big_in_ctx = List[Int32](length=big_n, fill=Int32(0))
+
+    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+        simd_prefix_sum(rt[], Span(big_in), MutSpan(big_out), tile_size=1024)
+        simd_prefix_sum_inplace(rt[], MutSpan(big_ip), tile_size=1024)
+
+        var in_s = Span(big_in)
+        var out_ds = DisjointSpan(MutSpan(big_in_ctx))
+
+        def _scan_inside_compute(
+            mut c: ComputeCtx,
+        ) {imm in_s, imm out_ds}:
+            simd_prefix_sum(c, in_s, out_ds, tile_size=1024)
+
+        rt[].compute(_scan_inside_compute)
+
+    for i in range(big_n):
+        assert_equal(big_out[i], big_ref[i])
+        assert_equal(big_ip[i], big_ref[i])
+        assert_equal(big_in_ctx[i], big_ref[i])
+
+    _pin_stack(hb)
+    _pin_stack(steal)
+
+
+def test_simd_l2_norm_and_welford_variance() raises:
+    comptime wf32 = simd_width_of[DType.float32]()
+    comptime wf64 = simd_width_of[DType.float64]()
+    var lengths: List[Int] = [
+        0,
+        1,
+        3,
+        wf32 - 1,
+        wf32,
+        wf32 + 1,
+        wf64 - 1,
+        wf64,
+        1025,
+        65537,
+    ]
+
+    var hb = Atomic[UInt8](0)
+    var steal = Atomic[UInt](0)
+    var ctx = _make_standalone_ctx(hb, steal)
+
+    for n in lengths:
+        var a_f32 = List[Float32](capacity=n)
+        var a_f64 = List[Float64](capacity=n)
+        var sum_sq_ref = Float64(0.0)
+        var sum_ref = Float64(0.0)
+        for i in range(n):
+            var fv = Float64((i % 23) - 11) * 0.25
+            a_f32.append(Float32(fv))
+            a_f64.append(fv)
+            sum_sq_ref += fv * fv
+            sum_ref += fv
+
+        var l2_ref = sqrt(sum_sq_ref) if n > 0 else Float64(0.0)
+        var mean_ref = sum_ref / Float64(n) if n > 0 else Float64(0.0)
+        var m2_ref = Float64(0.0)
+        for i in range(n):
+            var d = a_f64[i] - mean_ref
+            m2_ref += d * d
+        var pop_var_ref = m2_ref / Float64(n) if n > 0 else Float64(0.0)
+        var samp_var_ref = m2_ref / Float64(n - 1) if n > 1 else Float64(0.0)
+
+        # L2-norm (Float32 & Float64, serial, DisjointSpan, ComputeCtx)
+        var l2_f32_ser = simd_l2_norm(Span(a_f32))
+        var l2_f32_ctx = simd_l2_norm(ctx, Span(a_f32), tile_size=256)
+        var l2_f64_ser = simd_l2_norm(Span(a_f64))
+        var l2_f64_ds = simd_l2_norm(
+            ctx, DisjointSpan(MutSpan(a_f64)), tile_size=256
+        )
+        _assert_close_f32(l2_f32_ser, Float32(l2_ref), tol=Float32(1e-3))
+        _assert_close_f32(l2_f32_ctx, Float32(l2_ref), tol=Float32(1e-3))
+        _assert_close_f64(l2_f64_ser, l2_ref, tol=Float64(1e-8))
+        _assert_close_f64(l2_f64_ds, l2_ref, tol=Float64(1e-8))
+
+        # Welford stats & population/sample variance
+        var st_ser = simd_welford_stats(Span(a_f64))
+        var st_ctx = simd_welford_stats(
+            ctx, DisjointSpan(MutSpan(a_f64)), tile_size=256
+        )
+        assert_equal(st_ser.count, n)
+        assert_equal(st_ctx.count, n)
+        _assert_close_f64(st_ser.mean, mean_ref, tol=Float64(1e-10))
+        _assert_close_f64(st_ctx.mean, mean_ref, tol=Float64(1e-10))
+        _assert_close_f64(
+            simd_variance_welford(Span(a_f64), sample=False),
+            pop_var_ref,
+            tol=Float64(1e-9),
+        )
+        _assert_close_f64(
+            simd_variance_welford(ctx, Span(a_f64), sample=True, tile_size=256),
+            samp_var_ref,
+            tol=Float64(1e-9),
+        )
+        _assert_close_f64(
+            simd_variance_welford(
+                ctx, Span(a_f32), sample=False, tile_size=256
+            ),
+            pop_var_ref,
+            tol=Float64(1e-6),
+        )
+
+    # Numerical stability on large-offset Float64 data (1e9 + small perturbations)
+    # Naive E[X^2] - E[X]^2 loses catastrophic precision here; Chan/Welford stays exact!
+    var big_n = 65537
+    var offset = Float64(1_000_000_000.0)
+    var shifted = List[Float64](capacity=big_n)
+    var const_big = List[Float64](length=1025, fill=offset)
+    var centered = List[Float64](capacity=big_n)
+    var sum_shifted = Float64(0.0)
+    for i in range(big_n):
+        var delta = Float64((i % 11) - 5) * 0.25
+        centered.append(delta)
+        var sv = offset + delta
+        shifted.append(sv)
+        sum_shifted += sv
+
+    var mean_shifted_ref = sum_shifted / Float64(big_n)
+    var m2_shifted_ref = Float64(0.0)
+    for i in range(big_n):
+        var d = shifted[i] - mean_shifted_ref
+        m2_shifted_ref += d * d
+    var ref_shifted_pop = m2_shifted_ref / Float64(big_n)
+    var ref_shifted_samp = m2_shifted_ref / Float64(big_n - 1)
+    var ref_centered_pop = simd_variance_welford(Span(centered), sample=False)
+    var ref_centered_samp = simd_variance_welford(Span(centered), sample=True)
+    # At offset=1e9, ulp(1e9) = 2^-22 (~2.38e-7); Welford keeps variance accurate
+    # within ~1e-8 (vs ~128.0 catastrophic cancellation for naive E[X^2]-E[X]^2).
+    _assert_close_f64(ref_shifted_pop, ref_centered_pop, tol=Float64(1e-7))
+    _assert_close_f64(ref_shifted_samp, ref_centered_samp, tol=Float64(1e-7))
+    assert_equal(simd_variance_welford(Span(const_big)), 0.0)
+
+    # Float32 overflow immunity in L2 norm (1e20^2 = 1e40 overflows Float32, safe in Float64)
+    var huge_f32: List[Float32] = [
+        Float32(1e20),
+        Float32(1e20),
+        Float32(1e20),
+        Float32(1e20),
+    ]
+    _assert_close_f32(
+        simd_l2_norm(Span(huge_f32)), Float32(2e20), tol=Float32(1e15)
+    )
+
+    # Integer variance support
+    var small_i32: List[Int32] = [1, 2, 3, 4, 5]
+    _assert_close_f64(simd_variance_welford(Span(small_i32), sample=False), 2.0)
+    _assert_close_f64(simd_variance_welford(Span(small_i32), sample=True), 2.5)
+
+    # Multi-core Runtime parallel L2-norm and Chan/Welford large-offset variance
+    var l2_exp = Float64(0.0)
+    for i in range(big_n):
+        l2_exp += centered[i] * centered[i]
+    l2_exp = sqrt(l2_exp)
+
+    with Runtime(RuntimeConfig(num_p_shards=4)) as rt:
+        var rt_l2 = simd_l2_norm(rt[], Span(centered), tile_size=1024)
+        _assert_close_f64(rt_l2, l2_exp, tol=Float64(1e-8))
+
+        var rt_pop = simd_variance_welford(
+            rt[], Span(shifted), sample=False, tile_size=1024
+        )
+        var rt_samp = simd_variance_welford(
+            rt[],
+            DisjointSpan(MutSpan(shifted)),
+            sample=True,
+            tile_size=1024,
+        )
+        _assert_close_f64(rt_pop, ref_centered_pop, tol=Float64(1e-7))
+        _assert_close_f64(rt_samp, ref_centered_samp, tol=Float64(1e-7))
+
+        var sh_ds = DisjointSpan(MutSpan(shifted))
+
+        def _welford_l2_inside_compute(
+            mut c: ComputeCtx,
+        ) {imm sh_ds} -> Tuple[Float64, Float64]:
+            return (
+                simd_l2_norm(c, sh_ds, tile_size=1024),
+                simd_variance_welford(c, sh_ds, sample=False, tile_size=1024),
+            )
+
+        var both = rt[].compute(_welford_l2_inside_compute)
+        assert_true(both[0] > offset)
+        _assert_close_f64(both[1], ref_centered_pop, tol=Float64(1e-7))
+
+    _pin_stack(hb)
+    _pin_stack(steal)
+
+
+def test_gap_4_3_zero_alloc_spy() raises:
+    var dl = OwnedDLHandle()
+    var spy_active = dl.check_symbol(
+        "perno_alloc_spy_count"
+    ) and dl.check_symbol("perno_alloc_spy_reset")
+    assert_alloc_spy_required(spy_active)
+
+    var n = 65537
+    var inp = List[Float32](capacity=n)
+    var out = List[Float32](length=n, fill=Float32(0.0))
+    var ip = List[Float32](capacity=n)
+    var f_dst = List[Float32](length=n, fill=Float32(0.0))
+    var scratch = List[Float32](length=64, fill=Float32(0.0))
+    for i in range(n):
+        var v = Float32((i % 41) - 20) * Float32(0.5)
+        inp.append(v)
+        ip.append(v)
+
+    var hb = Atomic[UInt8](0)
+    var steal = Atomic[UInt](0)
+    var ctx = _make_standalone_ctx(hb, steal)
+
+    with Runtime(RuntimeConfig(num_p_shards=4, num_e_workers=0)) as rt:
+        assert_true(rt[].is_ready())
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            or rt[]._hb_monitor[].loop_wakeups() < UInt64(1)
+        ) and startup_spins < 2000:
+            sleep(0.0005)
+            startup_spins += 1
+        assert_true(
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1)
+        )
+
+        # Warm up 1 pass on Runtime before resetting alloc_spy
+        _ = simd_l2_norm(rt[], Span(inp), tile_size=4096)
+
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 4 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
+
+        if spy_active:
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            for _ in range(20):
+                reset_fn()
+                sleep(0.001)
+                if count_fn() == UInt64(0):
+                    break
+            reset_fn()
+
+        # filter_span (serial, ComputeCtx, Runtime)
+        var fc1 = filter_span[_pred_pos_f32](Span(inp), MutSpan(f_dst))
+        var fc2 = filter_span[_pred_pos_f32](
+            ctx, Span(inp), DisjointSpan(MutSpan(f_dst)), tile_size=2048
+        )
+        var fc3 = filter_span[_pred_pos_f32](
+            rt[], Span(inp), MutSpan(f_dst), tile_size=4096
+        )
+
+        # Parallel simd_prefix_sum & simd_prefix_sum_inplace (stack + scratch + Runtime)
+        simd_prefix_sum(Span(inp), MutSpan(out))
+        simd_prefix_sum(
+            ctx,
+            Span(inp),
+            MutSpan(out),
+            MutSpan(scratch),
+            tile_size=2048,
+        )
+        simd_prefix_sum(rt[], Span(inp), MutSpan(out), tile_size=4096)
+        simd_prefix_sum_inplace(ctx, DisjointSpan(MutSpan(ip)), tile_size=2048)
+        simd_prefix_sum_inplace(rt[], MutSpan(ip), tile_size=4096)
+
+        # simd_l2_norm & simd_variance_welford (serial, ComputeCtx, Runtime)
+        var n1 = simd_l2_norm(Span(inp))
+        var n2 = simd_l2_norm(ctx, DisjointSpan(MutSpan(inp)), tile_size=2048)
+        var n3 = simd_l2_norm(rt[], Span(inp), tile_size=4096)
+        var v1 = simd_variance_welford(Span(inp), sample=False)
+        var v2 = simd_variance_welford(
+            ctx, DisjointSpan(MutSpan(inp)), sample=True, tile_size=2048
+        )
+        var v3 = simd_variance_welford(
+            rt[], Span(inp), sample=False, tile_size=4096
+        )
+        keep(fc1)
+        keep(fc2)
+        keep(fc3)
+        keep(n1)
+        keep(n2)
+        keep(n3)
+        keep(v1)
+        keep(v2)
+        keep(v3)
+
+        if spy_active:
+            var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+            if allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
+            assert_equal(
+                allocs,
+                UInt64(0),
+                String(t"Gap 4.3 perno.simd ops allocated {allocs} times!"),
+            )
+
+    _pin_stack(hb)
+    _pin_stack(steal)
 
 
 def main() raises:

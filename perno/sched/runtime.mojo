@@ -13,9 +13,10 @@ Topology & QoS Policy (LD-4):
 from std.atomic import Atomic, Ordering, fence
 from std.builtin.rebind import downcast, rebind, rebind_var
 from std.collections import List
-from std.ffi import c_int, c_size_t
+from std.ffi import c_int, c_size_t, c_ssize_t, external_call
 from std.memory import (
     Allocation,
+    ArcPointer,
     Layout,
     MaybeUninit,
     MutOpaquePointer,
@@ -52,7 +53,11 @@ from perno.core.waker import (
     PARK_RUNNING,
     ShardWaker,
 )
-from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.fiber.executor import (
+    FiberExecutor,
+    FiberIo,
+    ensure_shard_fiber_executor,
+)
 from perno.fiber.stack_pool import FIBER_STACK_USABLE_BYTES
 from perno.io.tcp import SockAddr, TcpListener, TcpStream
 from perno.io.traits import IoGroup
@@ -71,6 +76,7 @@ from perno.proactor.traits import Proactor, ProactorConfig, SimFaultConfig
 from perno.sched.heartbeat import (
     ComputeCtx,
     HeartbeatMonitor,
+    _PosixCondPark,
     parallel_for_chunks as _hb_parallel_for_chunks,
     parallel_for_pure as _hb_parallel_for_pure,
     parallel_reduce as _hb_parallel_reduce,
@@ -80,6 +86,7 @@ from perno.sched.worker import (
     BlockingPoolHandle,
     CoreShard,
     DEFAULT_STALL_WATCHDOG_NS,
+    LazyBlockingPool,
     RuntimeLimits,
     ShardSpscRing,
     StallWatchdogHook,
@@ -101,7 +108,7 @@ from perno.sys.posix import (
     stack_macos_t,
     stack_t,
 )
-from perno.sys.signal import SignalSet, SignalWatcher
+from perno.sys.signal import SIGUSR1, SignalSet, SignalWatcher
 from perno.sys.thread import (
     QOS_CLASS_USER_INITIATED,
     QOS_CLASS_USER_INTERACTIVE,
@@ -109,6 +116,7 @@ from perno.sys.thread import (
     Thread,
     detect_e_core_count,
     detect_p_core_count,
+    pthread_self,
     set_current_thread_affinity,
     set_current_thread_qos,
 )
@@ -159,6 +167,41 @@ __enum RuntimePhase(Equatable, TrivialRegisterPassable, Writable):
         if raw == UInt8(3):
             return Self.STOPPED
         return Self.STARTING
+
+
+__enum TaskPriority(Equatable, TrivialRegisterPassable, Writable):
+    """Task scheduling priority for `LD-4` P-core vs E-core topology routing (`10.7`).
+
+    - `LATENCY`: routes to P-core reactor shards (`QOS_CLASS_USER_INITIATED` /
+      `QOS_CLASS_USER_INTERACTIVE` or pinned Linux CPU affinity).
+    - `BACKGROUND`: routes to opt-in E-core offload workers (`QOS_CLASS_UTILITY`)
+      when `num_e_workers > 0`, falling back cleanly to P-core shards otherwise.
+    """
+
+    case LATENCY
+    case BACKGROUND
+
+    @inline(.always)
+    def raw_value(self) -> UInt8:
+        match self:
+            case .LATENCY:
+                return UInt8(0)
+            case .BACKGROUND:
+                return UInt8(1)
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .LATENCY:
+                writer.write("LATENCY")
+            case .BACKGROUND:
+                writer.write("BACKGROUND")
+
+    @staticmethod
+    @inline(.always)
+    def from_raw(raw: UInt8) -> Self:
+        if raw == UInt8(1):
+            return Self.BACKGROUND
+        return Self.LATENCY
 
 
 @fieldwise_init
@@ -230,6 +273,57 @@ struct RuntimeConfig(Copyable, Movable):
         self.shutdown_signals = shutdown_signals
 
 
+comptime Sigusr1DiagTrampolineFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    MutPointer[String, MutUntrackedOrigin],
+) thin -> None
+
+comptime DiagnosticsHandlerFn = def(
+    MutOpaquePointer[MutUntrackedOrigin], String
+) thin -> None
+"""Callback invoked by `Runtime.enable_sigusr1_diagnostics()` upon receiving `SIGUSR1` (`12.7`)."""
+
+
+def _rt_write_stderr(msg: String):
+    """Writes `msg` directly to POSIX stderr (`fd = 2`)."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var bytes = msg.as_bytes()
+        var total = len(bytes)
+        if total == 0:
+            return
+        var ptr = bytes.unsafe_ptr()
+        var written = 0
+        while written < total:
+            var rem = total - written
+            var rc = external_call["write", c_ssize_t](
+                c_int(2),
+                ptr.unsafe_offset(written).unsafe_bitcast[NoneType](),
+                c_size_t(rem),
+            )
+            if rc <= 0:
+                break
+            written += Int(rc)
+        _ = msg
+
+
+@inline(.always)
+def _acquire_u8_spinlock(lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]):
+    while True:
+        var expected = UInt8(0)
+        if lock[].compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.relaxed,
+            weak=True,
+        ](expected, UInt8(1)):
+            return
+        cpu_relax()
+
+
+@inline(.always)
+def _release_u8_spinlock(lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]):
+    lock[].store[ordering=Ordering.release](UInt8(0))
+
+
 @fieldwise_init
 struct _SignalWatcherArgs(Copyable, Movable):
     var watcher: MutPointer[SignalWatcher, MutUntrackedOrigin]
@@ -237,6 +331,17 @@ struct _SignalWatcherArgs(Copyable, Movable):
     var phase: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
     var last_signal: MutPointer[Atomic[Int32], MutUntrackedOrigin]
     var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var shutdown_enabled: Bool
+    var shutdown_signals: SignalSet
+    var diag_enabled: Bool
+    var diag_write_stderr: Bool
+    var diag_dump_count: MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+    var diag_last_lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var diag_last_dump: MutPointer[String, MutUntrackedOrigin]
+    var diag_rt_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var diag_rt_fn: Optional[Sigusr1DiagTrampolineFn]
+    var diag_user_cb: Optional[DiagnosticsHandlerFn]
+    var diag_user_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
 
 def _signal_watcher_entry(
@@ -246,17 +351,47 @@ def _signal_watcher_entry(
     while a[].stop_flag[].load[ordering=Ordering.acquire]() == 0:
         var sig = a[].watcher[].wait(250)
         if sig > 0:
-            a[].last_signal[].store[ordering=Ordering.release](Int32(sig))
-            var expected = RuntimePhase.READY.raw_value()
-            _ = (
-                a[]
-                .phase[]
-                .compare_exchange[
-                    success_ordering=Ordering.acquire_release,
-                    failure_ordering=Ordering.acquire,
-                ](expected, RuntimePhase.DRAINING.raw_value())
-            )
-            _ = a[].multi_stop[].request_stop()
+            if a[].diag_enabled and sig == SIGUSR1:
+                var dump_box = OwnedPointer[String](
+                    init_with=lambda () -> String: String()
+                )
+                var dump_ptr = Pointer(to=dump_box[]).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                if case .some(rt_p) = a[].diag_rt_ptr:
+                    if case .some(rt_fn) = a[].diag_rt_fn:
+                        rt_fn(rt_p, dump_ptr)
+                if a[].diag_write_stderr and dump_box[].byte_length() > 0:
+                    _rt_write_stderr(dump_box[])
+                if case .some(ucb) = a[].diag_user_cb:
+                    var ctx_p = a[].diag_user_ctx.or_else(
+                        MutOpaquePointer[MutUntrackedOrigin](
+                            unsafe_from_address=8
+                        )
+                    )
+                    ucb(ctx_p, dump_box[].copy())
+                _acquire_u8_spinlock(a[].diag_last_lock)
+                a[].diag_last_dump[] = dump_box[].copy()
+                _release_u8_spinlock(a[].diag_last_lock)
+                deinit(dump_box^)
+                _ = (
+                    a[]
+                    .diag_dump_count[]
+                    .fetch_add[ordering=Ordering.release](UInt64(1))
+                )
+                continue
+            if a[].shutdown_enabled and a[].shutdown_signals.contains(sig):
+                a[].last_signal[].store[ordering=Ordering.release](Int32(sig))
+                var expected = RuntimePhase.READY.raw_value()
+                _ = (
+                    a[]
+                    .phase[]
+                    .compare_exchange[
+                        success_ordering=Ordering.acquire_release,
+                        failure_ordering=Ordering.acquire,
+                    ](expected, RuntimePhase.DRAINING.raw_value())
+                )
+                _ = a[].multi_stop[].request_stop()
         elif sig < 0:
             if a[].stop_flag[].load[ordering=Ordering.acquire]() != 0:
                 break
@@ -316,7 +451,7 @@ struct _WorkerSigAltStack(not Movable):
                     ),
                     Optional(old_ptr),
                 )
-                _ = st_m
+                deinit(st_m^)
             else:
                 var st_l = stack_linux_t()
                 st_l.ss_sp = sp_ptr
@@ -330,7 +465,7 @@ struct _WorkerSigAltStack(not Movable):
                     ),
                     Optional(old_ptr),
                 )
-                _ = st_l
+                deinit(st_l^)
             if rc == 0:
                 self._buf = Optional(
                     alt_alloc
@@ -376,7 +511,7 @@ struct _WorkerSigAltStack(not Movable):
                     ),
                     None,
                 )
-                _ = restore_ss
+                deinit(restore_ss^)
         if case .some(alt_ptr) = self._buf:
             dealloc(
                 Allocation(
@@ -399,6 +534,7 @@ def _p_worker_entry[
     elif CompilationTarget.is_linux():
         _ = set_current_thread_affinity(a[].cpu_id)
     var alt_stack = _WorkerSigAltStack()
+    a[].shard[].first_touch_init()
     _ = a[].ready_count[].fetch_add[ordering=Ordering.release](Int64(1))
     a[].shard[].run_loop(a[].stop_flag[])
     _rt_pin_keep_alive(
@@ -510,38 +646,105 @@ def _rt_pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
 
 comptime _RT_WAIT_SPIN_NS: UInt64 = 50_000
 comptime _RT_WAIT_WAKE_SIBLINGS_NS: UInt64 = 4_000
+comptime _WAIT_INIT: UInt8 = 0
+comptime _WAIT_DONE: UInt8 = 1
+comptime _WAIT_PARKED: UInt8 = 2
+comptime _WAIT_NOTIFYING: UInt8 = 3
+
+
+@inline(.always)
+def _signal_wait_park(
+    mut done: Atomic[UInt8],
+    park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]],
+):
+    var expected = _WAIT_INIT
+    if done.compare_exchange[
+        success_ordering=Ordering.acquire_release,
+        failure_ordering=Ordering.acquire,
+    ](expected, _WAIT_DONE):
+        return
+    if expected == _WAIT_PARKED:
+        var exp_parked = _WAIT_PARKED
+        if done.compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.acquire,
+        ](exp_parked, _WAIT_NOTIFYING):
+            if case .some(p) = park:
+                if p[].is_initialized():
+                    p[].lock()
+                    done.store[ordering=Ordering.release](_WAIT_DONE)
+                    p[].broadcast()
+                    p[].unlock()
+                    return
+            done.store[ordering=Ordering.release](_WAIT_DONE)
+
+
+@inline(.always)
+def _rt_is_done_or_teardown(
+    mut done: Atomic[UInt8],
+    force_teardown: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]],
+) -> Bool:
+    if done.load[ordering=Ordering.acquire]() == _WAIT_DONE:
+        return True
+    if case .some(ft) = force_teardown:
+        return ft[].load[ordering=Ordering.acquire]() != UInt8(0)
+    return False
 
 
 @inline(.always)
 def _rt_wait_done(
     clock: CalibratedClock,
     spin_budget_raw: UInt64,
-    ref done: Atomic[UInt8],
-    target: UInt8 = UInt8(1),
+    mut done: Atomic[UInt8],
+    park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]] = None,
+    park_count: Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]] = None,
+    force_teardown: Optional[
+        MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    ] = None,
 ):
-    """Adaptive time-bounded spin (~50 us) then backoff sleep waiting for `done == target`.
+    """Adaptive time-bounded spin (~50 us) then OS `_PosixCondPark` wait for `done == _WAIT_DONE`.
 
     Avoids the ~38 us macOS `nanosleep` penalty on fast cross-thread wakes while
-    yielding the CPU cleanly for long-running tasks. Reading `now_raw()` inside
-    the spin loop naturally paces polling on Apple Silicon (where `yield` is a
-    1-cycle NOP), preventing MESI cache-line contention on `done`.
+    parking cleanly on POSIX condvar (zero polling) for long-running tasks.
     """
-    if done.load[ordering=.acquire]() == target:
+    if _rt_is_done_or_teardown(done, force_teardown):
         return
     if not clock._use_os_fallback and spin_budget_raw > 0:
         var t0 = CalibratedClock.now_raw()
-        while done.load[ordering=.acquire]() != target:
+        while not _rt_is_done_or_teardown(done, force_teardown):
             if CalibratedClock.now_raw() - t0 < spin_budget_raw:
                 cpu_relax()
             else:
-                sleep(0.00002)
+                break
     else:
         var t0_ns = clock.now_ns()
-        while done.load[ordering=.acquire]() != target:
+        while not _rt_is_done_or_teardown(done, force_teardown):
             if clock.now_ns() - t0_ns < _RT_WAIT_SPIN_NS:
                 cpu_relax()
             else:
-                sleep(0.00002)
+                break
+    if _rt_is_done_or_teardown(done, force_teardown):
+        return
+    if case .some(p) = park:
+        if p[].is_initialized():
+            p[].lock()
+            var exp = _WAIT_INIT
+            if done.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](exp, _WAIT_PARKED):
+                while not _rt_is_done_or_teardown(done, force_teardown):
+                    if case .some(pc) = park_count:
+                        _ = pc[].fetch_add[ordering=Ordering.relaxed](UInt64(1))
+                    p[].wait()
+                p[].unlock()
+                return
+            p[].unlock()
+            while not _rt_is_done_or_teardown(done, force_teardown):
+                cpu_relax()
+            return
+    while not _rt_is_done_or_teardown(done, force_teardown):
+        sleep(0.00002)
 
 
 struct _RuntimeComputeTask[
@@ -552,6 +755,8 @@ struct _RuntimeComputeTask[
     var header: IntrusiveOpHeader
     var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
     var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var poll_io_on_heartbeat: Bool
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var done: Atomic[UInt8]
@@ -560,12 +765,18 @@ struct _RuntimeComputeTask[
         out self,
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+        poll_io_on_heartbeat: Bool = False,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_compute_cb[Self.P, Self.R, Self.F]
         )
         self.shard = shard
         self.fn_ptr = fn_ptr
+        self.wait_park = wait_park
+        self.poll_io_on_heartbeat = poll_io_on_heartbeat
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
         self.done = Atomic[UInt8](0)
@@ -587,13 +798,13 @@ def _rt_compute_cb[
     flags: UInt32,
 ):
     var task = hdr.unsafe_bitcast[_RuntimeComputeTask[P, R, F]]()
-    var ctx = task[].shard[].make_compute_ctx()
+    var ctx = task[].shard[].make_compute_ctx(task[].poll_io_on_heartbeat)
     var fp = task[].fn_ptr.unsafe_bitcast[F]()
     var out = fp[](ctx)
     task[].result.unsafe_ptr().unsafe_write(out^)
     task[].has_result = True
     hdr[].state = OpStateCode.DONE
-    task[].done.store[ordering=.release](UInt8(1))
+    _signal_wait_park(task[].done, task[].wait_park)
 
 
 struct _RuntimeComputeRaisesTask[
@@ -604,6 +815,8 @@ struct _RuntimeComputeRaisesTask[
     var header: IntrusiveOpHeader
     var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
     var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var poll_io_on_heartbeat: Bool
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var err: MaybeUninit[Error]
@@ -614,12 +827,18 @@ struct _RuntimeComputeRaisesTask[
         out self,
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+        poll_io_on_heartbeat: Bool = False,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_compute_raises_cb[Self.P, Self.R, Self.F]
         )
         self.shard = shard
         self.fn_ptr = fn_ptr
+        self.wait_park = wait_park
+        self.poll_io_on_heartbeat = poll_io_on_heartbeat
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
         self.err = MaybeUninit[Error]()
@@ -646,7 +865,7 @@ def _rt_compute_raises_cb[
     flags: UInt32,
 ):
     var task = hdr.unsafe_bitcast[_RuntimeComputeRaisesTask[P, R, F]]()
-    var ctx = task[].shard[].make_compute_ctx()
+    var ctx = task[].shard[].make_compute_ctx(task[].poll_io_on_heartbeat)
     var fp = task[].fn_ptr.unsafe_bitcast[F]()
     try:
         var out = fp[](ctx)
@@ -656,7 +875,138 @@ def _rt_compute_raises_cb[
         task[].err.unsafe_ptr().unsafe_write(e^)
         task[].has_err = True
     hdr[].state = OpStateCode.DONE
-    task[].done.store[ordering=.release](UInt8(1))
+    _signal_wait_park(task[].done, task[].wait_park)
+
+
+struct _RuntimeComputeBgTask[
+    R: Movable & Deinitable,
+    F: def(mut ComputeCtx) -> R,
+](not Movable):
+    var header: IntrusiveOpHeader
+    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var result: MaybeUninit[Self.R]
+    var has_result: Bool
+    var done: Atomic[UInt8]
+
+    def __init__(
+        out self,
+        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+    ):
+        self.header = IntrusiveOpHeader(
+            OpKind.TASK, _rt_compute_bg_cb[Self.R, Self.F]
+        )
+        self.fn_ptr = fn_ptr
+        self.wait_park = wait_park
+        self.result = MaybeUninit[Self.R]()
+        self.has_result = False
+        self.done = Atomic[UInt8](0)
+
+    def __deinit__(deinit self):
+        if self.has_result:
+            self.result.unsafe_ptr().unsafe_deinit_pointee()
+        self.result^.unsafe_forget()
+
+
+def _rt_compute_bg_cb[
+    R: Movable & Deinitable,
+    F: def(mut ComputeCtx) -> R,
+](
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var task = hdr.unsafe_bitcast[_RuntimeComputeBgTask[R, F]]()
+    var hb = Atomic[UInt8](0)
+    var ss = Atomic[UInt](0)
+    var ctx = ComputeCtx(
+        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin](),
+        worker.shard_id,
+    )
+    var fp = task[].fn_ptr.unsafe_bitcast[F]()
+    var out = fp[](ctx)
+    task[].result.unsafe_ptr().unsafe_write(out^)
+    task[].has_result = True
+    deinit(hb^)
+    deinit(ss^)
+    hdr[].state = OpStateCode.DONE
+    _signal_wait_park(task[].done, task[].wait_park)
+
+
+struct _RuntimeComputeBgRaisesTask[
+    R: Movable & Deinitable,
+    F: def(mut ComputeCtx) raises -> R,
+](not Movable):
+    var header: IntrusiveOpHeader
+    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var result: MaybeUninit[Self.R]
+    var has_result: Bool
+    var err: MaybeUninit[Error]
+    var has_err: Bool
+    var done: Atomic[UInt8]
+
+    def __init__(
+        out self,
+        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+    ):
+        self.header = IntrusiveOpHeader(
+            OpKind.TASK, _rt_compute_bg_raises_cb[Self.R, Self.F]
+        )
+        self.fn_ptr = fn_ptr
+        self.wait_park = wait_park
+        self.result = MaybeUninit[Self.R]()
+        self.has_result = False
+        self.err = MaybeUninit[Error]()
+        self.has_err = False
+        self.done = Atomic[UInt8](0)
+
+    def __deinit__(deinit self):
+        if self.has_result:
+            self.result.unsafe_ptr().unsafe_deinit_pointee()
+        if self.has_err:
+            self.err.unsafe_ptr().unsafe_deinit_pointee()
+        self.result^.unsafe_forget()
+        self.err^.unsafe_forget()
+
+
+def _rt_compute_bg_raises_cb[
+    R: Movable & Deinitable,
+    F: def(mut ComputeCtx) raises -> R,
+](
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var task = hdr.unsafe_bitcast[_RuntimeComputeBgRaisesTask[R, F]]()
+    var hb = Atomic[UInt8](0)
+    var ss = Atomic[UInt](0)
+    var ctx = ComputeCtx(
+        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin](),
+        worker.shard_id,
+    )
+    var fp = task[].fn_ptr.unsafe_bitcast[F]()
+    try:
+        var out = fp[](ctx)
+        task[].result.unsafe_ptr().unsafe_write(out^)
+        task[].has_result = True
+    except e:
+        task[].err.unsafe_ptr().unsafe_write(e^)
+        task[].has_err = True
+    deinit(hb^)
+    deinit(ss^)
+    hdr[].state = OpStateCode.DONE
+    _signal_wait_park(task[].done, task[].wait_park)
 
 
 # === Runtime.block_on Stack-Pinned Bridge (2-Phase Atomic Handshake) ===
@@ -669,14 +1019,23 @@ struct _RtBlockOnResult[V: Movable, E: Movable & Deinitable](not Movable):
     var has_err: Bool
     var stopped: Bool
     var phase: Atomic[UInt8]
+    var done: Atomic[UInt8]
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+    ):
         self.value = MaybeUninit[Self.V]()
         self.err = MaybeUninit[Self.E]()
         self.has_value = False
         self.has_err = False
         self.stopped = False
         self.phase = Atomic[UInt8](0)
+        self.done = Atomic[UInt8](0)
+        self.wait_park = wait_park
 
     def __deinit__(deinit self):
         if self.has_value:
@@ -715,7 +1074,10 @@ struct _RtBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
                 rebind_var[Self.V](value^)
             )
         self.result[].has_value = True
-        _ = self.result[].phase.fetch_add[ordering=.release](UInt8(1))
+        if self.result[].phase.fetch_add[ordering=.acquire_release](
+            UInt8(1)
+        ) == UInt8(1):
+            _signal_wait_park(self.result[].done, self.result[].wait_park)
 
     def set_error[
         ErrT: Movable & Deinitable
@@ -723,11 +1085,17 @@ struct _RtBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
         comptime assert ErrT == Self.E, "RtBlockOnReceiver error type mismatch"
         self.result[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
         self.result[].has_err = True
-        _ = self.result[].phase.fetch_add[ordering=.release](UInt8(1))
+        if self.result[].phase.fetch_add[ordering=.acquire_release](
+            UInt8(1)
+        ) == UInt8(1):
+            _signal_wait_park(self.result[].done, self.result[].wait_park)
 
     def set_stopped(deinit self, mut worker: WorkerHandle):
         self.result[].stopped = True
-        _ = self.result[].phase.fetch_add[ordering=.release](UInt8(1))
+        if self.result[].phase.fetch_add[ordering=.acquire_release](
+            UInt8(1)
+        ) == UInt8(1):
+            _signal_wait_park(self.result[].done, self.result[].wait_park)
 
 
 struct _RtBlockOnTask[S: Sender](not Movable):
@@ -740,7 +1108,13 @@ struct _RtBlockOnTask[S: Sender](not Movable):
     var has_op: Bool
     var result: _RtBlockOnResult[Self.S.Value, Self.S.Error]
 
-    def __init__(out self, var sender: Self.S):
+    def __init__(
+        out self,
+        var sender: Self.S,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+    ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _rt_block_on_cb[Self.S])
         self.sender_slot = MaybeUninit[Self.S](sender^)
         self.has_sender = True
@@ -748,7 +1122,7 @@ struct _RtBlockOnTask[S: Sender](not Movable):
             Self.S.OpState[_RtBlockOnReceiver[Self.S.Value, Self.S.Error]]
         ]()
         self.has_op = False
-        self.result = _RtBlockOnResult[Self.S.Value, Self.S.Error]()
+        self.result = _RtBlockOnResult[Self.S.Value, Self.S.Error](wait_park)
 
     def __deinit__(deinit self):
         if self.has_op:
@@ -794,7 +1168,10 @@ def _rt_block_on_cb[
         t[].has_op = True
         t[].op_slot.unsafe_assume_init().start(worker)
     hdr[].state = OpStateCode.DONE
-    _ = t[].result.phase.fetch_add[ordering=.release](UInt8(1))
+    if t[].result.phase.fetch_add[ordering=.acquire_release](UInt8(1)) == UInt8(
+        1
+    ):
+        _signal_wait_park(t[].result.done, t[].result.wait_park)
 
 
 # === Runtime.run_fiber Stack-Pinned Bridges ===
@@ -810,6 +1187,7 @@ struct _RtFiberRetIoErrTask[
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var has_err: Bool
@@ -821,6 +1199,9 @@ struct _RtFiberRetIoErrTask[
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_fiber_ret_ioerr_cb[Self.P, Self.R, Self.F]
@@ -829,6 +1210,7 @@ struct _RtFiberRetIoErrTask[
         self.func = MaybeUninit[Self.F](func^)
         self.has_func = True
         self.usable_stack_bytes = usable_stack_bytes
+        self.wait_park = wait_park
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
         self.has_err = False
@@ -844,6 +1226,30 @@ struct _RtFiberRetIoErrTask[
         self.result^.unsafe_forget()
 
 
+def _rt_fiber_ret_ioerr_entry[
+    P: Proactor,
+    R: Movable & Deinitable,
+    F: def(mut FiberIo[P]) raises IoError -> R,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtFiberRetIoErrTask[P, R, F]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    if t[].has_func:
+        t[].has_func = False
+        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
+        try:
+            var out = fn_val(io_ptr[])
+            t[].result.unsafe_ptr().unsafe_write(out^)
+            t[].has_result = True
+        except err:
+            t[].has_err = True
+            t[].err_code = err.code
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
+
+
 def _rt_fiber_ret_ioerr_cb[
     P: Proactor,
     R: Movable & Deinitable,
@@ -855,19 +1261,19 @@ def _rt_fiber_ret_ioerr_cb[
     flags: UInt32,
 ):
     var t = hdr.unsafe_bitcast[_RtFiberRetIoErrTask[P, R, F]]()
-    if t[].has_func:
-        t[].has_func = False
-        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
-        var exec = FiberExecutor(t[].shard[])
-        try:
-            var out = exec.run_fiber(fn_val^, t[].usable_stack_bytes)
-            t[].result.unsafe_ptr().unsafe_write(out^)
-            t[].has_result = True
-        except err:
-            t[].has_err = True
-            t[].err_code = err.code
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=.release](UInt8(1))
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
+    try:
+        _ = exec[].spawn_fiber(
+            _rt_fiber_ret_ioerr_entry[P, R, F],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            t[].usable_stack_bytes,
+        )
+    except _:
+        t[].has_err = True
+        t[].err_code = IoError.NOMEM.code
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct _RtFiberRetErrTask[
@@ -880,6 +1286,7 @@ struct _RtFiberRetErrTask[
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var err: MaybeUninit[Error]
@@ -891,6 +1298,9 @@ struct _RtFiberRetErrTask[
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_fiber_ret_err_cb[Self.P, Self.R, Self.F]
@@ -899,6 +1309,7 @@ struct _RtFiberRetErrTask[
         self.func = MaybeUninit[Self.F](func^)
         self.has_func = True
         self.usable_stack_bytes = usable_stack_bytes
+        self.wait_park = wait_park
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
         self.err = MaybeUninit[Error]()
@@ -917,6 +1328,30 @@ struct _RtFiberRetErrTask[
         self.err^.unsafe_forget()
 
 
+def _rt_fiber_ret_err_entry[
+    P: Proactor,
+    R: Movable & Deinitable,
+    F: def(mut FiberIo[P]) raises -> R,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtFiberRetErrTask[P, R, F]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    if t[].has_func:
+        t[].has_func = False
+        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
+        try:
+            var out = fn_val(io_ptr[])
+            t[].result.unsafe_ptr().unsafe_write(out^)
+            t[].has_result = True
+        except err:
+            t[].err.unsafe_ptr().unsafe_write(err^)
+            t[].has_err = True
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
+
+
 def _rt_fiber_ret_err_cb[
     P: Proactor,
     R: Movable & Deinitable,
@@ -928,19 +1363,19 @@ def _rt_fiber_ret_err_cb[
     flags: UInt32,
 ):
     var t = hdr.unsafe_bitcast[_RtFiberRetErrTask[P, R, F]]()
-    if t[].has_func:
-        t[].has_func = False
-        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
-        var exec = FiberExecutor(t[].shard[])
-        try:
-            var out = exec.run_fiber(fn_val^, t[].usable_stack_bytes)
-            t[].result.unsafe_ptr().unsafe_write(out^)
-            t[].has_result = True
-        except err:
-            t[].err.unsafe_ptr().unsafe_write(err^)
-            t[].has_err = True
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=.release](UInt8(1))
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
+    try:
+        _ = exec[].spawn_fiber(
+            _rt_fiber_ret_err_entry[P, R, F],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            t[].usable_stack_bytes,
+        )
+    except err:
+        t[].err.unsafe_ptr().unsafe_write(err^)
+        t[].has_err = True
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct _RtFiberRetPureTask[
@@ -953,6 +1388,7 @@ struct _RtFiberRetPureTask[
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var has_err: Bool
@@ -964,6 +1400,9 @@ struct _RtFiberRetPureTask[
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_fiber_ret_pure_cb[Self.P, Self.R, Self.F]
@@ -972,6 +1411,7 @@ struct _RtFiberRetPureTask[
         self.func = MaybeUninit[Self.F](func^)
         self.has_func = True
         self.usable_stack_bytes = usable_stack_bytes
+        self.wait_park = wait_park
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
         self.has_err = False
@@ -987,6 +1427,26 @@ struct _RtFiberRetPureTask[
         self.result^.unsafe_forget()
 
 
+def _rt_fiber_ret_pure_entry[
+    P: Proactor,
+    R: Movable & Deinitable,
+    F: def(mut FiberIo[P]) -> R,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtFiberRetPureTask[P, R, F]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    if t[].has_func:
+        t[].has_func = False
+        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
+        var out = fn_val(io_ptr[])
+        t[].result.unsafe_ptr().unsafe_write(out^)
+        t[].has_result = True
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
+
+
 def _rt_fiber_ret_pure_cb[
     P: Proactor,
     R: Movable & Deinitable,
@@ -998,19 +1458,19 @@ def _rt_fiber_ret_pure_cb[
     flags: UInt32,
 ):
     var t = hdr.unsafe_bitcast[_RtFiberRetPureTask[P, R, F]]()
-    if t[].has_func:
-        t[].has_func = False
-        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
-        var exec = FiberExecutor(t[].shard[])
-        try:
-            var out = exec.run_fiber(fn_val^, t[].usable_stack_bytes)
-            t[].result.unsafe_ptr().unsafe_write(out^)
-            t[].has_result = True
-        except err:
-            t[].has_err = True
-            t[].err_code = err.code
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=.release](UInt8(1))
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
+    try:
+        _ = exec[].spawn_fiber(
+            _rt_fiber_ret_pure_entry[P, R, F],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            t[].usable_stack_bytes,
+        )
+    except _:
+        t[].has_err = True
+        t[].err_code = IoError.NOMEM.code
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct _RtShutdownStopTask(not Movable):
@@ -1022,6 +1482,7 @@ struct _RtShutdownStopTask(not Movable):
         MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
     ]
     var count: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var done: Atomic[UInt8]
 
     def __init__(
@@ -1030,10 +1491,14 @@ struct _RtShutdownStopTask(not Movable):
             MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
         ],
         count: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _rt_shutdown_stop_cb)
         self.sources_ptr = sources_ptr
         self.count = count
+        self.wait_park = wait_park
         self.done = Atomic[UInt8](0)
 
 
@@ -1047,7 +1512,7 @@ def _rt_shutdown_stop_cb(
     for i in range(t[].count):
         _ = t[].sources_ptr.unsafe_offset(i)[][].request_stop(worker)
     hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=.release](UInt8(1))
+    _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct StopSourceGuard[
@@ -1352,6 +1817,9 @@ struct _RtDetachedFiberTask[
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var active_counter: Optional[MutPointer[Atomic[Int], MutUntrackedOrigin]]
+    var counter_dec: Atomic[UInt8]
     var err: MaybeUninit[Error]
     var has_err: Bool
     var done: Atomic[UInt8]
@@ -1361,6 +1829,12 @@ struct _RtDetachedFiberTask[
         shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+        active_counter: Optional[
+            MutPointer[Atomic[Int], MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_detached_fiber_cb[Self.P, Self.F]
@@ -1369,17 +1843,52 @@ struct _RtDetachedFiberTask[
         self.func = MaybeUninit[Self.F](func^)
         self.has_func = True
         self.usable_stack_bytes = usable_stack_bytes
+        self.wait_park = wait_park
+        self.active_counter = active_counter
+        self.counter_dec = Atomic[UInt8](UInt8(0))
         self.err = MaybeUninit[Error]()
         self.has_err = False
         self.done = Atomic[UInt8](0)
 
+    def _dec_active(mut self):
+        var expected = UInt8(0)
+        if self.counter_dec.compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.relaxed,
+        ](expected, UInt8(1)):
+            if case .some(ac) = self.active_counter:
+                _ = ac[].fetch_sub[ordering=Ordering.release](1)
+
     def __deinit__(deinit self):
+        self._dec_active()
         if self.has_func:
             self.func.unsafe_ptr().unsafe_deinit_pointee()
         if self.has_err:
             self.err.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.func^)
         forget_deinit(self.err^)
+
+
+def _rt_detached_fiber_entry[
+    P: Proactor,
+    F: def(mut FiberIo[P]) raises -> None,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtDetachedFiberTask[P, F]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    if t[].has_func:
+        t[].has_func = False
+        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
+        try:
+            fn_val(io_ptr[])
+        except err:
+            t[].err.unsafe_ptr().unsafe_write(err^)
+            t[].has_err = True
+    t[]._dec_active()
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
 
 
 def _rt_detached_fiber_cb[
@@ -1392,17 +1901,20 @@ def _rt_detached_fiber_cb[
     flags: UInt32,
 ):
     var t = hdr.unsafe_bitcast[_RtDetachedFiberTask[P, F]]()
-    if t[].has_func:
-        t[].has_func = False
-        var fn_val = t[].func.unsafe_ptr().unsafe_take_pointee()
-        var exec = FiberExecutor(t[].shard[])
-        try:
-            exec.run_fiber(fn_val^, t[].usable_stack_bytes)
-        except err:
-            t[].err.unsafe_ptr().unsafe_write(err^)
-            t[].has_err = True
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=Ordering.release](UInt8(1))
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
+    try:
+        _ = exec[].spawn_fiber(
+            _rt_detached_fiber_entry[P, F],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            t[].usable_stack_bytes,
+        )
+    except err:
+        t[].err.unsafe_ptr().unsafe_write(err^)
+        t[].has_err = True
+        t[]._dec_active()
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct ShardFiberHandle[
@@ -1418,42 +1930,75 @@ struct ShardFiberHandle[
     var _task: Optional[OwnedPointer[_RtDetachedFiberTask[Self.P, Self.F]]]
     var _clock: CalibratedClock
     var _spin_raw: UInt64
+    var _wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var _force_teardown: Optional[ArcPointer[Atomic[UInt8]]]
 
     def __init__(
         out self,
         var task: OwnedPointer[_RtDetachedFiberTask[Self.P, Self.F]],
         clock: CalibratedClock,
         spin_raw: UInt64,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+        force_teardown: Optional[ArcPointer[Atomic[UInt8]]] = None,
     ):
         self._task = Optional(task^)
         self._clock = clock
         self._spin_raw = spin_raw
+        self._wait_park = wait_park
+        self._force_teardown = force_teardown.copy()
 
     def __init__(out self, *, deinit move: Self):
         self._task = move._task^
         self._clock = move._clock
         self._spin_raw = move._spin_raw
+        self._wait_park = move._wait_park
+        self._force_teardown = move._force_teardown^
 
     @inline(.always)
     def is_done(self) -> Bool:
         if case .some(ref t) = self._task:
-            return t[].done.load[ordering=Ordering.acquire]() != 0
+            return t[].done.load[ordering=Ordering.acquire]() == _WAIT_DONE
         return True
 
+    def _ft_ptr(
+        self,
+    ) -> Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]:
+        if case .some(ref ft) = self._force_teardown:
+            return Optional(
+                Pointer(to=ft[]).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+        return None
+
     def join(deinit self) raises:
+        var ft_ptr = self._ft_ptr()
         if case .some(var t) = self._task^:
-            _rt_wait_done(self._clock, self._spin_raw, t[].done)
+            _rt_wait_done(
+                self._clock,
+                self._spin_raw,
+                t[].done,
+                self._wait_park,
+                force_teardown=ft_ptr,
+            )
             if t[].has_err:
                 t[].has_err = False
                 var err = t[].err.unsafe_ptr().unsafe_take_pointee()
-                _ = t^
+                deinit(t^)
                 raise err^
-            _ = t^
+            deinit(t^)
 
     def __deinit__(deinit self):
+        var ft_ptr = self._ft_ptr()
         if case .some(var t) = self._task^:
-            _rt_wait_done(self._clock, self._spin_raw, t[].done)
-            _ = t^
+            _rt_wait_done(
+                self._clock,
+                self._spin_raw,
+                t[].done,
+                self._wait_park,
+                force_teardown=ft_ptr,
+            )
+            deinit(t^)
 
 
 struct _RtShardFiberTask[
@@ -1466,6 +2011,7 @@ struct _RtShardFiberTask[
     var shard_idx: Int
     var stop_tok: StopToken
     var usable_stack_bytes: Int
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var err: MaybeUninit[Error]
     var has_err: Bool
     var done: Atomic[UInt8]
@@ -1477,6 +2023,9 @@ struct _RtShardFiberTask[
         shard_idx: Int,
         stop_tok: StopToken,
         usable_stack_bytes: Int,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_shard_fiber_cb[Self.P, Self.F]
@@ -1486,6 +2035,7 @@ struct _RtShardFiberTask[
         self.shard_idx = shard_idx
         self.stop_tok = stop_tok.copy()
         self.usable_stack_bytes = usable_stack_bytes
+        self.wait_park = wait_park
         self.err = MaybeUninit[Error]()
         self.has_err = False
         self.done = Atomic[UInt8](0)
@@ -1494,6 +2044,27 @@ struct _RtShardFiberTask[
         if self.has_err:
             self.err.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.err^)
+
+
+def _rt_shard_fiber_entry[
+    P: Proactor,
+    F: def(mut FiberIo[P], Int, StopToken) raises -> None,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtShardFiberTask[P, F]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    var fp = t[].fn_ptr
+    var sid = t[].shard_idx
+    var tok = t[].stop_tok.copy()
+    try:
+        fp.unsafe_bitcast[F]()[](io_ptr[], sid, tok)
+    except err:
+        t[].err.unsafe_ptr().unsafe_write(err^)
+        t[].has_err = True
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
 
 
 def _rt_shard_fiber_cb[
@@ -1506,23 +2077,19 @@ def _rt_shard_fiber_cb[
     flags: UInt32,
 ):
     var t = hdr.unsafe_bitcast[_RtShardFiberTask[P, F]]()
-    var fp = t[].fn_ptr
-    var sid = t[].shard_idx
-    var tok_ptr = Pointer(to=t[].stop_tok).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-    var exec = FiberExecutor(t[].shard[])
-
-    def _entry(mut io: FiberIo[P]) raises {imm fp, imm sid, imm tok_ptr}:
-        fp.unsafe_bitcast[F]()[](io, sid, tok_ptr[].copy())
-
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
     try:
-        exec.run_fiber(_entry, t[].usable_stack_bytes)
+        _ = exec[].spawn_fiber(
+            _rt_shard_fiber_entry[P, F],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            t[].usable_stack_bytes,
+        )
     except err:
         t[].err.unsafe_ptr().unsafe_write(err^)
         t[].has_err = True
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=Ordering.release](UInt8(1))
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct _RtServeShared(Defaultable, not Movable):
@@ -1548,7 +2115,7 @@ struct _RtServeShared(Defaultable, not Movable):
 
 struct _RtServeShardTask[
     P: Proactor,
-    H: def(mut FiberIo[P], var TcpStream[P.Fd], Int, StopToken) raises -> None,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](not Movable):
     var header: IntrusiveOpHeader
     var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
@@ -1567,6 +2134,7 @@ struct _RtServeShardTask[
     var stop_tok: StopToken
     var usable_stack_bytes: Int
     var use_mac_handoff: Bool
+    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
     var err: MaybeUninit[Error]
     var has_err: Bool
     var done: Atomic[UInt8]
@@ -1589,6 +2157,9 @@ struct _RtServeShardTask[
         stop_tok: StopToken,
         usable_stack_bytes: Int,
         use_mac_handoff: Bool,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK, _rt_serve_shard_cb[Self.P, Self.H]
@@ -1604,6 +2175,7 @@ struct _RtServeShardTask[
         self.stop_tok = stop_tok.copy()
         self.usable_stack_bytes = usable_stack_bytes
         self.use_mac_handoff = use_mac_handoff
+        self.wait_park = wait_park
         self.err = MaybeUninit[Error]()
         self.has_err = False
         self.done = Atomic[UInt8](0)
@@ -1614,16 +2186,13 @@ struct _RtServeShardTask[
         forget_deinit(self.err^)
 
 
-def _rt_serve_shard_cb[
+def _rt_serve_shard_run[
     P: Proactor,
-    H: def(mut FiberIo[P], var TcpStream[P.Fd], Int, StopToken) raises -> None,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-    res: Int32,
-    flags: UInt32,
-):
-    var t = hdr.unsafe_bitcast[_RtServeShardTask[P, H]]()
+    mut sio: FiberIo[P],
+    t: MutPointer[_RtServeShardTask[P, H], MutUntrackedOrigin],
+) raises:
     var shard_ptr = t[].shard
     var hp = t[].handler_ptr
     var sh = t[].shared
@@ -1640,177 +2209,40 @@ def _rt_serve_shard_cb[
     var stack_bytes = t[].usable_stack_bytes
     var use_mac = t[].use_mac_handoff
 
-    _ = sh[].active_shards.fetch_add[ordering=Ordering.relaxed](1)
-    var exec = FiberExecutor(shard_ptr[])
+    var tok = tok_ptr[].copy()
+    var cap = shard_ptr[].limits.connection_cap()
+    var conn_grp = IoGroup.for_io(sio)
+    if cap > 0:
+        conn_grp.set_max_concurrency(cap)
 
-    def _run_shard_server(
-        mut sio: FiberIo[P],
-    ) raises {
-        imm shard_ptr,
-        imm hp,
-        imm sh,
-        imm hptrs,
-        imm n_shards,
-        imm sid,
-        imm bind_addr_ptr,
-        imm backlog,
-        imm tok_ptr,
-        imm stack_bytes,
-        imm use_mac,
-    }:
-        var tok = tok_ptr[].copy()
-        var cap = shard_ptr[].limits.connection_cap()
-        var conn_grp = IoGroup.for_io(sio)
-        if cap > 0:
-            conn_grp.set_max_concurrency(cap)
-
-        if use_mac and sid > 0:
-            # macOS worker shard: receive accepted FDs handed off from Shard 0.
-            var my_slot = hptrs.value().unsafe_offset(sid)[]
-            _ = sh[].shards_bound.fetch_add[ordering=Ordering.release](1)
-            comptime if CompilationTarget.is_macos() and P != SimProactor:
-                while True:
-                    var drained_any = False
-                    while case .some(fd) = my_slot[].ring.try_pop():
-                        drained_any = True
-                        if tok.stop_requested():
-                            try:
-                                sio.io_close(rebind[P.Fd](fd))
-                            except _:
-                                pass
-                            continue
-                        if not shard_ptr[].within_slab_limit():
-                            _ = sh[].total_shed.fetch_add[
-                                ordering=Ordering.relaxed
-                            ](UInt64(1))
-                            try:
-                                sio.io_close(rebind[P.Fd](fd))
-                            except _:
-                                pass
-                            continue
-                        var conn = TcpStream[P.Fd].from_fd(rebind[P.Fd](fd))
-
-                        def _conn_entry(
-                            mut cio: FiberIo[P], var c: TcpStream[P.Fd]
-                        ) raises {imm hp, imm sid, imm tok_ptr}:
-                            try:
-                                hp.unsafe_bitcast[H]()[](
-                                    cio, c^, sid, tok_ptr[].copy()
-                                )
-                            except _:
-                                pass
-
-                        conn_grp.spawn(sio, conn^, _conn_entry, stack_bytes)
-                        _ = conn_grp.reap_completed(sio.worker())
-                    if (
-                        tok.stop_requested()
-                        or my_slot[].closed.load[ordering=Ordering.acquire]()
-                        != 0
-                    ):
-                        while case .some(rem_fd) = my_slot[].ring.try_pop():
-                            try:
-                                sio.io_close(rebind[P.Fd](rem_fd))
-                            except _:
-                                pass
-                        break
-                    if not drained_any:
-                        try:
-                            sio.async_op_stoppable(
-                                _FdHandoffWaitSender(my_slot), tok
-                            )
-                        except err:
-                            if (
-                                err == IoError.STOPPED
-                                or err == IoError.CANCELED
-                            ):
-                                break
-                            break
-            _ = conn_grp^.wait_all(sio)
-            return
-
-        # Listener shard:
-        # - Linux SO_REUSEPORT: Shard 0 binds first (resolving port 0), then
-        #   shards 1..N-1 bind the resolved port with SO_REUSEPORT.
-        # - macOS / single-shard / SimProactor: Shard 0 binds and either handles
-        #   all connections or hands off round-robin to shards 1..N-1.
-        var target_addr = bind_addr_ptr[].copy()
-        if not use_mac and sid > 0:
-            while (
-                sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
-                and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-                and not tok.stop_requested()
-            ):
-                sio.io_sleep_ns(UInt64(200_000))
-            if (
-                sh[].bound_failed.load[ordering=Ordering.acquire]() != 0
-                or tok.stop_requested()
-            ):
-                _ = conn_grp^.wait_all(sio)
-                return
-            target_addr = sh[].bound_addr.copy()
-
-        var listener: TcpListener[P.Fd]
-        try:
-            listener = TcpListener.bind(
-                sio, target_addr, reuse_port=True, backlog=backlog
-            )
-        except err:
-            if sid == 0:
-                sh[].bound_failed.store[ordering=Ordering.release](UInt8(1))
-                if use_mac:
-                    if case .some(ptrs) = hptrs:
-                        for k in range(1, n_shards):
-                            ptrs.unsafe_offset(k)[][].close()
-            _ = conn_grp^.wait_all(sio)
-            raise err.to_error()
-
-        if sid == 0:
-            try:
-                sh[].bound_addr = listener.local_addr()
-            except _:
-                sh[].bound_addr = listener.addr.copy()
-            sh[].bound_ready.store[ordering=Ordering.release](UInt8(1))
+    if use_mac and sid > 0:
+        # macOS worker shard: receive accepted FDs handed off from Shard 0.
+        var my_slot = hptrs.value().unsafe_offset(sid)[]
         _ = sh[].shards_bound.fetch_add[ordering=Ordering.release](1)
-
-        var rr = 0
-        with listener^.closing(sio) as l:
-            while not tok.stop_requested():
-                var stream: TcpStream[P.Fd]
-                try:
-                    stream = l[].accept_resilient(sio, tok)
-                except err:
-                    if err == IoError.STOPPED or err == IoError.CANCELED:
-                        break
-                    raise err.to_error()
-
-                _ = sh[].total_accepted.fetch_add[ordering=Ordering.relaxed](
-                    UInt64(1)
-                )
-
-                var handed_off = False
-                comptime if CompilationTarget.is_macos() and P != SimProactor:
-                    if use_mac and n_shards > 1:
-                        var dst = rr % n_shards
-                        rr += 1
-                        if dst > 0:
-                            if case .some(ptrs) = hptrs:
-                                var raw_fd = rebind[Int32](stream.fd)
-                                if ptrs.unsafe_offset(dst)[][].push_fd(raw_fd):
-                                    handed_off = True
-
-                if not handed_off:
+        comptime if CompilationTarget.is_macos() and P != SimProactor:
+            while True:
+                var drained_any = False
+                while case .some(fd) = my_slot[].ring.try_pop():
+                    drained_any = True
+                    if tok.stop_requested():
+                        try:
+                            sio.io_close(fd)
+                        except _:
+                            pass
+                        continue
                     if not shard_ptr[].within_slab_limit():
                         _ = sh[].total_shed.fetch_add[
                             ordering=Ordering.relaxed
                         ](UInt64(1))
                         try:
-                            stream^.close(sio)
+                            sio.io_close(fd)
                         except _:
                             pass
                         continue
+                    var conn = TcpStream.from_fd(fd)
 
-                    def _local_conn_entry(
-                        mut cio: FiberIo[P], var c: TcpStream[P.Fd]
+                    def _conn_entry(
+                        mut cio: FiberIo[P], var c: TcpStream
                     ) raises {imm hp, imm sid, imm tok_ptr}:
                         try:
                             hp.unsafe_bitcast[H]()[](
@@ -1819,28 +2251,182 @@ def _rt_serve_shard_cb[
                         except _:
                             pass
 
-                    conn_grp.spawn(sio, stream^, _local_conn_entry, stack_bytes)
+                    conn_grp.spawn(sio, conn^, _conn_entry, stack_bytes)
                     _ = conn_grp.reap_completed(sio.worker())
-
-        if sid == 0 and use_mac:
-            if case .some(ptrs) = hptrs:
-                for k in range(1, n_shards):
-                    ptrs.unsafe_offset(k)[][].close()
+                if (
+                    tok.stop_requested()
+                    or my_slot[].closed.load[ordering=Ordering.acquire]() != 0
+                ):
+                    while case .some(rem_fd) = my_slot[].ring.try_pop():
+                        try:
+                            sio.io_close(rem_fd)
+                        except _:
+                            pass
+                    break
+                if not drained_any:
+                    try:
+                        sio.async_op_stoppable(
+                            _FdHandoffWaitSender(my_slot), tok
+                        )
+                    except err:
+                        if err == IoError.STOPPED or err == IoError.CANCELED:
+                            break
+                        break
         _ = conn_grp^.wait_all(sio)
+        return
 
+    # Listener shard:
+    # - Linux SO_REUSEPORT: Shard 0 binds first (resolving port 0), then
+    #   shards 1..N-1 bind the resolved port with SO_REUSEPORT.
+    # - macOS / single-shard / SimProactor: Shard 0 binds and either handles
+    #   all connections or hands off round-robin to shards 1..N-1.
+    var target_addr = bind_addr_ptr[].copy()
+    if not use_mac and sid > 0:
+        while (
+            sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
+            and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
+            and not tok.stop_requested()
+        ):
+            sio.io_sleep_ns(UInt64(200_000))
+        if (
+            sh[].bound_failed.load[ordering=Ordering.acquire]() != 0
+            or tok.stop_requested()
+        ):
+            _ = conn_grp^.wait_all(sio)
+            return
+        target_addr = sh[].bound_addr.copy()
+
+    var listener: TcpListener
     try:
-        exec.run_fiber(_run_shard_server^, stack_bytes)
+        listener = TcpListener.bind(
+            sio, target_addr, reuse_port=True, backlog=backlog
+        )
+    except err:
+        if sid == 0:
+            sh[].bound_failed.store[ordering=Ordering.release](UInt8(1))
+            if use_mac:
+                if case .some(ptrs) = hptrs:
+                    for k in range(1, n_shards):
+                        ptrs.unsafe_offset(k)[][].close()
+        _ = conn_grp^.wait_all(sio)
+        raise err.to_error()
+
+    if sid == 0:
+        try:
+            sh[].bound_addr = listener.local_addr()
+        except _:
+            sh[].bound_addr = listener.addr.copy()
+        sh[].bound_ready.store[ordering=Ordering.release](UInt8(1))
+    _ = sh[].shards_bound.fetch_add[ordering=Ordering.release](1)
+
+    var rr = 0
+    with listener^.closing(sio) as l:
+        while not tok.stop_requested():
+            var stream: TcpStream
+            try:
+                stream = l[].accept_resilient(sio, tok)
+            except err:
+                if err == IoError.STOPPED or err == IoError.CANCELED:
+                    break
+                raise err.to_error()
+
+            _ = sh[].total_accepted.fetch_add[ordering=Ordering.relaxed](
+                UInt64(1)
+            )
+
+            var handed_off = False
+            comptime if CompilationTarget.is_macos() and P != SimProactor:
+                if use_mac and n_shards > 1:
+                    var dst = rr % n_shards
+                    rr += 1
+                    if dst > 0:
+                        if case .some(ptrs) = hptrs:
+                            var raw_fd = stream.fd
+                            if ptrs.unsafe_offset(dst)[][].push_fd(raw_fd):
+                                handed_off = True
+
+            if not handed_off:
+                if not shard_ptr[].within_slab_limit():
+                    _ = sh[].total_shed.fetch_add[ordering=Ordering.relaxed](
+                        UInt64(1)
+                    )
+                    try:
+                        stream^.close(sio)
+                    except _:
+                        pass
+                    continue
+
+                def _local_conn_entry(
+                    mut cio: FiberIo[P], var c: TcpStream
+                ) raises {imm hp, imm sid, imm tok_ptr}:
+                    try:
+                        hp.unsafe_bitcast[H]()[](cio, c^, sid, tok_ptr[].copy())
+                    except _:
+                        pass
+
+                conn_grp.spawn(sio, stream^, _local_conn_entry, stack_bytes)
+                _ = conn_grp.reap_completed(sio.worker())
+
+    if sid == 0 and use_mac:
+        if case .some(ptrs) = hptrs:
+            for k in range(1, n_shards):
+                ptrs.unsafe_offset(k)[][].close()
+    _ = conn_grp^.wait_all(sio)
+
+
+def _rt_serve_shard_entry[
+    P: Proactor,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
+](
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var t = arg.unsafe_bitcast[_RtServeShardTask[P, H]]()
+    var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
+    var sh = t[].shared
+    try:
+        _rt_serve_shard_run[P, H](io_ptr[], t)
     except err:
         t[].err.unsafe_ptr().unsafe_write(err^)
         t[].has_err = True
     _ = sh[].active_shards.fetch_sub[ordering=Ordering.release](1)
-    hdr[].state = OpStateCode.DONE
-    t[].done.store[ordering=Ordering.release](UInt8(1))
+    t[].header.state = OpStateCode.DONE
+    _signal_wait_park(t[].done, t[].wait_park)
+
+
+def _rt_serve_shard_cb[
+    P: Proactor,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
+](
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var t = hdr.unsafe_bitcast[_RtServeShardTask[P, H]]()
+    var sh = t[].shared
+    var stack_bytes = t[].usable_stack_bytes
+
+    _ = sh[].active_shards.fetch_add[ordering=Ordering.relaxed](1)
+    var exec = ensure_shard_fiber_executor[P](t[].shard[])
+    try:
+        _ = exec[].spawn_fiber(
+            _rt_serve_shard_entry[P, H],
+            hdr.unsafe_bitcast[NoneType](),
+            None,
+            stack_bytes,
+        )
+    except err:
+        t[].err.unsafe_ptr().unsafe_write(err^)
+        t[].has_err = True
+        _ = sh[].active_shards.fetch_sub[ordering=Ordering.release](1)
+        hdr[].state = OpStateCode.DONE
+        _signal_wait_park(t[].done, t[].wait_park)
 
 
 struct _RtServeState[
     P: Proactor,
-    H: def(mut FiberIo[P], var TcpStream[P.Fd], Int, StopToken) raises -> None,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](not Movable):
     var handler: MaybeUninit[Self.H]
     var has_handler: Bool
@@ -1892,7 +2478,7 @@ struct _RtServeState[
 
 struct MultiShardServer[
     P: Proactor,
-    H: def(mut FiberIo[P], var TcpStream[P.Fd], Int, StopToken) raises -> None,
+    H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](Movable):
     """Non-blocking handle for a running multi-shard TCP server (`1.3`).
 
@@ -1906,21 +2492,40 @@ struct MultiShardServer[
     var _state: Optional[OwnedPointer[_RtServeState[Self.P, Self.H]]]
     var _clock: CalibratedClock
     var _spin_raw: UInt64
+    var _wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var _force_teardown: Optional[ArcPointer[Atomic[UInt8]]]
 
     def __init__(
         out self,
         var state: OwnedPointer[_RtServeState[Self.P, Self.H]],
         clock: CalibratedClock,
         spin_raw: UInt64,
+        wait_park: Optional[
+            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+        ] = None,
+        force_teardown: Optional[ArcPointer[Atomic[UInt8]]] = None,
     ):
         self._state = Optional(state^)
         self._clock = clock
         self._spin_raw = spin_raw
+        self._wait_park = wait_park
+        self._force_teardown = force_teardown.copy()
 
     def __init__(out self, *, deinit move: Self):
         self._state = move._state^
         self._clock = move._clock
         self._spin_raw = move._spin_raw
+        self._wait_park = move._wait_park
+        self._force_teardown = move._force_teardown^
+
+    def _ft_ptr(
+        self,
+    ) -> Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]:
+        if case .some(ref ft) = self._force_teardown:
+            return Optional(
+                Pointer(to=ft[]).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+        return None
 
     def local_addr(self) -> SockAddr:
         if case .some(ref st) = self._state:
@@ -1947,9 +2552,16 @@ struct MultiShardServer[
 
     def wait(deinit self) raises:
         """Waits for all shard server loops to drain and exit."""
+        var ft_ptr = self._ft_ptr()
         if case .some(var st) = self._state^:
             for i in range(len(st[].tasks)):
-                _rt_wait_done(self._clock, self._spin_raw, st[].tasks[i][].done)
+                _rt_wait_done(
+                    self._clock,
+                    self._spin_raw,
+                    st[].tasks[i][].done,
+                    self._wait_park,
+                    force_teardown=ft_ptr,
+                )
             st[]._mark_decremented()
             for i in range(len(st[].tasks)):
                 if st[].tasks[i][].has_err:
@@ -1957,17 +2569,137 @@ struct MultiShardServer[
                     var err = (
                         st[].tasks[i][].err.unsafe_ptr().unsafe_take_pointee()
                     )
-                    _ = st^
+                    deinit(st^)
                     raise err^
-            _ = st^
+            deinit(st^)
 
     def __deinit__(deinit self):
+        var ft_ptr = self._ft_ptr()
         if case .some(var st) = self._state^:
             _ = st[].stop_src[].request_stop()
             for i in range(len(st[].tasks)):
-                _rt_wait_done(self._clock, self._spin_raw, st[].tasks[i][].done)
+                _rt_wait_done(
+                    self._clock,
+                    self._spin_raw,
+                    st[].tasks[i][].done,
+                    self._wait_park,
+                    force_teardown=ft_ptr,
+                )
             st[]._mark_decremented()
-            _ = st^
+            deinit(st^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Gap 12.7: Shard Fiber Diagnostics Hook & Safe Cross-Thread Probe
+# ===-----------------------------------------------------------------------===#
+
+
+def _rt_shard_fiber_dump[
+    P: Proactor
+](
+    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    out_str: MutPointer[String, MutUntrackedOrigin],
+):
+    exec_opaque.unsafe_bitcast[
+        FiberExecutor[origin=MutUntrackedOrigin, P=P]
+    ]()[].dump_fibers(out_str[])
+
+
+def _rt_write_shard_diag[
+    P: Proactor, W: Writer
+](ref shard: CoreShard[P], now_ns: UInt64, mut writer: W,):
+    var lp = shard.last_progress_ns()
+    var age_ms = (now_ns - lp) // UInt64(1_000_000) if now_ns > lp else UInt64(
+        0
+    )
+    writer.write(
+        "[Shard ",
+        shard.shard_id,
+        "] numa=",
+        shard.numa_node,
+        " parked=",
+        shard.is_parked(),
+        " tick_seq=",
+        shard.last_tick_seq(),
+        " last_progress_ns=",
+        lp,
+        " progress_age_ms=",
+        age_ms,
+        " send_q=",
+        shard.send_queue_depth(),
+        " timers=",
+        shard.active_timers(),
+        " quarantine=",
+        shard.quarantine_depth(),
+        " slab_bytes=",
+        shard.slab_bytes(),
+        " active_conns=",
+        shard.active_connections(),
+        " tick_budget_yields=",
+        shard.tick_budget_yields,
+        " stall_warnings=",
+        shard.stall_warnings,
+        " mpsc_pending=",
+        shard.mpsc_inbox.has_pending_nonblocking(),
+        " fiber_exec=",
+        shard.has_fiber_executor(),
+        "\n",
+    )
+    if not shard.dump_active_fibers(writer):
+        writer.write("  (no active shard fiber executor)\n")
+
+
+struct _RtDiagProbe[P: Proactor](not Movable):
+    var header: IntrusiveOpHeader
+    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var now_ns: UInt64
+    var out_buf: String
+    var done: Atomic[UInt8]
+    var refs: Atomic[Int]
+
+    def __init__(
+        out self,
+        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        now_ns: UInt64,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, _rt_diag_probe_cb[Self.P])
+        self.shard = shard
+        self.now_ns = now_ns
+        self.out_buf = String()
+        self.done = Atomic[UInt8](UInt8(0))
+        self.refs = Atomic[Int](2)
+
+
+def _rt_diag_probe_cb[
+    P: Proactor
+](
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var p = hdr.unsafe_bitcast[_RtDiagProbe[P]]()
+    _rt_write_shard_diag(p[].shard[], p[].now_ns, p[].out_buf)
+    p[].done.store[ordering=Ordering.release](UInt8(1))
+    if p[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
+        p.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=p,
+                layout=Layout[_RtDiagProbe[P]](length=1),
+            )
+        )
+
+
+def _rt_sigusr1_diag_trampoline[
+    P: Proactor
+](
+    rt_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    out_buf: MutPointer[String, MutUntrackedOrigin],
+):
+    rt_opaque.unsafe_bitcast[Runtime[P]]()[]._dump_diagnostics_impl(
+        out_buf[], True
+    )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1988,6 +2720,8 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _global_idle: OwnedPointer[Atomic[Int]]
     var _stop_flag: OwnedPointer[Atomic[UInt8]]
     var _workers_ready: OwnedPointer[Atomic[Int64]]
+    var _wait_park: OwnedPointer[_PosixCondPark]
+    var _wait_park_count: Atomic[UInt64]
     var _shards: List[OwnedPointer[CoreShard[Self.P]]]
     var _spsc_mesh: List[OwnedPointer[ShardSpscRing]]
     var _p_args: List[_PWorkerArgs[Self.P]]
@@ -1998,10 +2732,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _e_args: List[_EWorkerArgs]
     var _e_threads: List[Thread]
     var _e_rr: Atomic[UInt64]
+    var _lazy_blocking_pool: OwnedPointer[LazyBlockingPool]
 
     var _hb_monitor: OwnedPointer[HeartbeatMonitor]
     var _multi_stop: MultiShardStopSource
-    var _owned_stop_active: Bool
+    var _owned_stop_active: Atomic[UInt8]
     var _stop_sources: List[MutPointer[StopSource, MutUntrackedOrigin]]
     var _ext_multi_stops: List[
         MutPointer[MultiShardStopSource, MutUntrackedOrigin]
@@ -2009,12 +2744,30 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _phase: Atomic[UInt8]
     var _last_signal: Atomic[Int32]
     var _active_served_shards: Atomic[Int]
+    var _active_spawned_fibers: Atomic[Int]
+    var _force_teardown: ArcPointer[Atomic[UInt8]]
+    var _created_ns: UInt64
+    var _started_ns: UInt64
     var _sig_stop_flag: OwnedPointer[Atomic[UInt8]]
     var _sig_watcher: Optional[OwnedPointer[SignalWatcher]]
     var _sig_args: Optional[OwnedPointer[_SignalWatcherArgs]]
     var _sig_thread: Optional[Thread]
+    var _shutdown_sig_enabled: Bool
+    var _shutdown_sig_set: SignalSet
+    var _diag_sigusr1_enabled: Bool
+    var _diag_write_stderr: Bool
+    var _diag_user_cb: Optional[DiagnosticsHandlerFn]
+    var _diag_user_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _diag_dump_count: OwnedPointer[Atomic[UInt64]]
+    var _diag_last_lock: OwnedPointer[Atomic[UInt8]]
+    var _diag_last_dump: OwnedPointer[String]
     var _started: Bool
+    var _started_atomic: Atomic[UInt8]
+    var _started_ns_atomic: Atomic[UInt64]
     var _shutdown_done: Bool
+    var _shutdown_done_atomic: Atomic[UInt8]
+    var _p_threads_active: Atomic[UInt8]
+    var _diag_sigusr1_atomic: Atomic[UInt8]
 
     def __init__(out self, config: RuntimeConfig = RuntimeConfig()):
         self.config = config.copy()
@@ -2045,6 +2798,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._workers_ready = OwnedPointer[Atomic[Int64]](
             init_with=lambda () -> Atomic[Int64]: Atomic[Int64](0)
         )
+        self._wait_park = OwnedPointer[_PosixCondPark](
+            init_with=lambda () -> _PosixCondPark: _PosixCondPark()
+        )
+        _ = self._wait_park[].init()
+        self._wait_park_count = Atomic[UInt64](UInt64(0))
 
         self._shards = List[OwnedPointer[CoreShard[Self.P]]](
             capacity=self._num_p
@@ -2067,9 +2825,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._e_args = List[_EWorkerArgs](capacity=self._num_e)
         self._e_threads = List[Thread](capacity=self._num_e)
         self._e_rr = Atomic[UInt64](0)
+        self._lazy_blocking_pool = OwnedPointer[LazyBlockingPool](
+            init_with=lambda () -> LazyBlockingPool: LazyBlockingPool()
+        )
 
         self._multi_stop = MultiShardStopSource()
-        self._owned_stop_active = False
+        self._owned_stop_active = Atomic[UInt8](UInt8(0))
         self._stop_sources = List[MutPointer[StopSource, MutUntrackedOrigin]]()
         self._ext_multi_stops = List[
             MutPointer[MultiShardStopSource, MutUntrackedOrigin]
@@ -2077,14 +2838,40 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._phase = Atomic[UInt8](RuntimePhase.STARTING.raw_value())
         self._last_signal = Atomic[Int32](0)
         self._active_served_shards = Atomic[Int](0)
+        self._active_spawned_fibers = Atomic[Int](0)
+        self._force_teardown = ArcPointer[Atomic[UInt8]](
+            Atomic[UInt8](UInt8(0))
+        )
+        self._created_ns = UInt64(0)
+        self._started_ns = UInt64(0)
         self._sig_stop_flag = OwnedPointer[Atomic[UInt8]](
             init_with=lambda () -> Atomic[UInt8]: Atomic[UInt8](0)
         )
         self._sig_watcher = None
         self._sig_args = None
         self._sig_thread = None
+        self._shutdown_sig_enabled = False
+        self._shutdown_sig_set = SignalSet()
+        self._diag_sigusr1_enabled = False
+        self._diag_sigusr1_atomic = Atomic[UInt8](UInt8(0))
+        self._diag_write_stderr = True
+        self._diag_user_cb = None
+        self._diag_user_ctx = None
+        self._diag_dump_count = OwnedPointer[Atomic[UInt64]](
+            init_with=lambda () -> Atomic[UInt64]: Atomic[UInt64](0)
+        )
+        self._diag_last_lock = OwnedPointer[Atomic[UInt8]](
+            init_with=lambda () -> Atomic[UInt8]: Atomic[UInt8](0)
+        )
+        self._diag_last_dump = OwnedPointer[String](
+            init_with=lambda () -> String: String()
+        )
         self._started = False
+        self._started_atomic = Atomic[UInt8](UInt8(0))
+        self._started_ns_atomic = Atomic[UInt64](UInt64(0))
         self._shutdown_done = False
+        self._shutdown_done_atomic = Atomic[UInt8](UInt8(0))
+        self._p_threads_active = Atomic[UInt8](UInt8(0))
 
         # Allocate heap-pinned CoreShards via OwnedPointer (origin-tracked, leak-safe)
         var gi_ptr = Pointer(to=self._global_idle[]).unsafe_origin_cast[
@@ -2127,10 +2914,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
             var sh = OwnedPointer[CoreShard[Self.P]](init_with=_mk_shard)
             _ = sh[].doorbell()
+            sh[].set_fiber_dump_hook(_rt_shard_fiber_dump[Self.P])
             _ = self._multi_stop.attach_shard(sh[])
             self._shards.append(sh^)
 
         self._clock = self._shards[0][].cal_clock
+        self._created_ns = self._clock.now_ns()
         self._wait_spin_raw = self._clock.ns_to_raw(_RT_WAIT_SPIN_NS)
         self._wait_wake_raw = self._clock.ns_to_raw(_RT_WAIT_WAKE_SIBLINGS_NS)
 
@@ -2194,6 +2983,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self._e_states.append(st^)
 
         # Allocate heap-pinned HeartbeatMonitor (strictly 0 < idle < num_p gated + OS park)
+        if self._num_e == 0:
+            var lbp_ptr = Pointer(
+                to=self._lazy_blocking_pool[]
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            for i in range(self._num_p):
+                self._shards[i][].set_lazy_blocking_pool(lbp_ptr)
+
         var hb_interval = self.config.heartbeat_interval_us
         var num_p_total = self._num_p
 
@@ -2280,10 +3076,16 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def blocking_pool_handle(mut self) -> BlockingPoolHandle:
-        """Returns a cross-thread `BlockingPoolHandle` to the parked E-core pool.
+        """Returns a cross-thread `BlockingPoolHandle` to the parked E-core pool
+        (or lazily initializes a bounded 4-thread pool when `num_e_workers == 0`).
         """
         if self._num_e <= 0:
-            return BlockingPoolHandle()
+            comptime if Self.P == SimProactor:
+                return BlockingPoolHandle()
+            else:
+                return self._lazy_blocking_pool[].get_handle(
+                    self.config.limits.max_file_pool_depth
+                )
         return BlockingPoolHandle(
             self._e_state_ptrs.unsafe_ptr().unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -2341,22 +3143,50 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self.mark_draining()
         self.request_stop()
 
-    def enable_shutdown_signals(
-        mut self, signals: SignalSet = SignalSet.shutdown_default()
-    ) raises IoError:
-        """Installs an OS-parked async `SignalWatcher` (`EVFILT_SIGNAL` / `signalfd`, Gap `1.4`)
-        that marks the runtime `DRAINING` and broadcasts `MultiShardStopSource.request_stop()`
-        across all shards upon receiving any signal in `signals`.
+    def _stop_signal_watcher_thread(mut self):
+        self._sig_stop_flag[].store[ordering=Ordering.release](UInt8(1))
+        if case .some(ref w) = self._sig_watcher:
+            w[].wake()
+        if Bool(self._sig_thread):
+            _ = self._sig_thread.value().join()
+        # Pin BOTH `_sig_args` and `_sig_watcher` explicitly AFTER `t.join()`
+        # returns so Mojo ASAP cannot hoist either destructor above `pthread_join`
+        # while `_signal_watcher_entry` is still executing on the watcher thread.
+        if case .some(ref args) = self._sig_args:
+            _rt_pin_keep_alive(
+                Pointer(to=args[])
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+        if case .some(ref w) = self._sig_watcher:
+            _rt_pin_keep_alive(
+                Pointer(to=w[])
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+        self._sig_thread = None
+        self._sig_args = None
+        self._sig_watcher = None
+
+    def _sync_signal_watcher(mut self) raises IoError:
+        """Arms or updates the single OS `SignalWatcher` for shutdown and/or `SIGUSR1` diagnostics.
         """
-        if self._sig_watcher is not None:
+        self._stop_signal_watcher_thread()
+        var combined = SignalSet()
+        if self._shutdown_sig_enabled:
+            combined = combined.union(self._shutdown_sig_set)
+        if self._diag_sigusr1_enabled:
+            combined.add(SIGUSR1)
+        if combined.is_empty():
             return
+
         self._sig_stop_flag[].store[ordering=Ordering.release](UInt8(0))
 
         def _mk_watcher() -> SignalWatcher:
             return SignalWatcher()
 
         var boxed_w = OwnedPointer[SignalWatcher](init_with=_mk_watcher)
-        boxed_w[].open(signals)
+        boxed_w[].open(combined)
         self._sig_watcher = Optional(boxed_w^)
         var w_raw = Pointer(to=self._sig_watcher.value()[]).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -2373,11 +3203,66 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var sf_raw = Pointer(to=self._sig_stop_flag[]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        var sh_en = self._shutdown_sig_enabled
+        var sh_set = self._shutdown_sig_set
+        var dg_en = self._diag_sigusr1_enabled
+        var dg_stderr = self._diag_write_stderr
+        var dg_cnt = Pointer(to=self._diag_dump_count[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var dg_lock = Pointer(to=self._diag_last_lock[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var dg_last = Pointer(to=self._diag_last_dump[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var rt_p = Optional(
+            Pointer(to=self)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var rt_fn: Optional[Sigusr1DiagTrampolineFn] = Optional[
+            Sigusr1DiagTrampolineFn
+        ](_rt_sigusr1_diag_trampoline[Self.P])
+        var ucb = self._diag_user_cb
+        var uctx = self._diag_user_ctx
 
         def _mk_sig_args() {
-            imm w_raw, imm ms_raw, imm ph_raw, imm ls_raw, imm sf_raw
+            imm w_raw,
+            imm ms_raw,
+            imm ph_raw,
+            imm ls_raw,
+            imm sf_raw,
+            imm sh_en,
+            imm sh_set,
+            imm dg_en,
+            imm dg_stderr,
+            imm dg_cnt,
+            imm dg_lock,
+            imm dg_last,
+            imm rt_p,
+            imm rt_fn,
+            imm ucb,
+            imm uctx,
         } -> _SignalWatcherArgs:
-            return _SignalWatcherArgs(w_raw, ms_raw, ph_raw, ls_raw, sf_raw)
+            return _SignalWatcherArgs(
+                w_raw,
+                ms_raw,
+                ph_raw,
+                ls_raw,
+                sf_raw,
+                sh_en,
+                sh_set,
+                dg_en,
+                dg_stderr,
+                dg_cnt,
+                dg_lock,
+                dg_last,
+                rt_p,
+                rt_fn,
+                ucb,
+                uctx,
+            )
 
         self._sig_args = Optional(
             OwnedPointer[_SignalWatcherArgs](init_with=_mk_sig_args)
@@ -2396,17 +3281,277 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self._sig_watcher = None
             raise IoError.AGAIN
 
+    def enable_shutdown_signals(
+        mut self, signals: SignalSet = SignalSet.shutdown_default()
+    ) raises IoError:
+        """Installs an OS-parked async `SignalWatcher` (`EVFILT_SIGNAL` / `signalfd`, Gap `1.4`)
+        that marks the runtime `DRAINING` and broadcasts `MultiShardStopSource.request_stop()`
+        across all shards upon receiving any signal in `signals`.
+        """
+        self._stop_signal_watcher_thread()
+        self._shutdown_sig_enabled = True
+        self._shutdown_sig_set = signals
+        self._sync_signal_watcher()
+
     def disable_shutdown_signals(mut self):
         """Stops and joins the async signal watcher thread and restores prior OS sigactions.
         """
-        self._sig_stop_flag[].store[ordering=Ordering.release](UInt8(1))
-        if case .some(ref w) = self._sig_watcher:
-            w[].wake()
-        if case .some(var t) = self._sig_thread^:
-            _ = t.join()
-        self._sig_thread = None
-        self._sig_args = None
-        self._sig_watcher = None
+        self._stop_signal_watcher_thread()
+        self._shutdown_sig_enabled = False
+        self._diag_sigusr1_enabled = False
+        self._diag_sigusr1_atomic.store[ordering=Ordering.release](UInt8(0))
+
+    def enable_sigusr1_diagnostics(
+        mut self,
+        write_to_stderr: Bool = True,
+        callback: Optional[DiagnosticsHandlerFn] = None,
+        callback_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+    ) raises IoError:
+        """Enables opt-in `SIGUSR1` on-demand diagnostics without interfering with shutdown signals (`12.7`).
+
+        Zero overhead (`0 ns`) when untriggered. Upon `SIGUSR1`, emits
+        `dump_diagnostics()` to stderr (if `write_to_stderr=True`) and/or the
+        optional `callback`, without transitioning `RuntimePhase` or stopping
+        the runtime.
+        """
+        self._stop_signal_watcher_thread()
+        self._diag_sigusr1_enabled = True
+        self._diag_sigusr1_atomic.store[ordering=Ordering.release](UInt8(1))
+        self._diag_write_stderr = write_to_stderr
+        self._diag_user_cb = callback
+        self._diag_user_ctx = callback_ctx
+        self._sync_signal_watcher()
+
+    def disable_sigusr1_diagnostics(mut self):
+        """Disables `SIGUSR1` on-demand diagnostic dumps (retaining shutdown signals if enabled).
+        """
+        self._stop_signal_watcher_thread()
+        self._diag_sigusr1_enabled = False
+        self._diag_sigusr1_atomic.store[ordering=Ordering.release](UInt8(0))
+        self._diag_user_cb = None
+        self._diag_user_ctx = None
+        try:
+            self._sync_signal_watcher()
+        except _:
+            self._stop_signal_watcher_thread()
+
+    @inline(.always)
+    def diag_dump_count(self) -> UInt64:
+        """Number of on-demand `SIGUSR1` diagnostic dumps completed."""
+        return self._diag_dump_count[].load[ordering=Ordering.acquire]()
+
+    def last_sigusr1_diagnostics(mut self) -> String:
+        """Returns the text of the most recent `SIGUSR1` diagnostic dump."""
+        var lp = Pointer(to=self._diag_last_lock[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _acquire_u8_spinlock(lp)
+        var out = self._diag_last_dump[].copy()
+        _release_u8_spinlock(lp)
+        return out^
+
+    def dump_diagnostics[W: Writer](mut self, mut writer: W):
+        """Emits structured runtime, per-shard liveness, and live fiber diagnostics (`12.7`).
+
+        Safe whether the runtime is started, unstarted, draining, or stopped.
+        When worker threads are running, dispatches bounded MPSC probes so
+        live fiber tables are captured race-free on each shard's own thread,
+        falling back to atomic liveness counters if a shard is wedged.
+        """
+        self._dump_diagnostics_impl(writer, False)
+
+    def _dump_diagnostics_impl[
+        W: Writer
+    ](mut self, mut writer: W, from_sig_thread: Bool):
+        var now_ns = self._clock.now_ns()
+        var is_started = self._started_atomic.load[
+            ordering=Ordering.acquire
+        ]() != UInt8(0)
+        var started_ns = self._started_ns_atomic.load[
+            ordering=Ordering.acquire
+        ]()
+        var is_shutdown = self._shutdown_done_atomic.load[
+            ordering=Ordering.acquire
+        ]() != UInt8(0)
+        var p_active = self._p_threads_active.load[
+            ordering=Ordering.acquire
+        ]() != UInt8(0)
+        var sigusr1_diag = self._diag_sigusr1_atomic.load[
+            ordering=Ordering.acquire
+        ]() != UInt8(0)
+        var base_ns = started_ns if (
+            is_started and started_ns > 0
+        ) else self._created_ns
+        var uptime_ms = (now_ns - base_ns) // UInt64(
+            1_000_000
+        ) if now_ns >= base_ns else UInt64(0)
+        var pool_pending = (
+            self.blocking_pool_handle().pending() if self._num_e
+            > 0 else self._lazy_blocking_pool[].pending_if_started()
+        )
+        writer.write("=== Perno Runtime Diagnostics ===\n")
+        writer.write(
+            "phase=",
+            self.phase(),
+            " uptime_ms=",
+            uptime_ms,
+            " p_shards=",
+            self._num_p,
+            " e_workers=",
+            self._num_e,
+            " global_idle=",
+            self.global_idle_workers(),
+            " wait_parks=",
+            self.wait_park_count(),
+            " blocking_pending=",
+            pool_pending,
+            " active_fibers=",
+            self._active_spawned_fibers.load[ordering=Ordering.acquire](),
+            " served_shards=",
+            self._active_served_shards.load[ordering=Ordering.acquire](),
+            " stop_requested=",
+            self.stop_requested(),
+            " last_signal=",
+            self.last_signal(),
+            " sigusr1_diag=",
+            sigusr1_diag,
+            " diag_dumps=",
+            self.diag_dump_count(),
+            "\n",
+        )
+
+        var my_tid = UInt64(pthread_self())
+        var use_probe = (
+            is_started
+            and Self.P != SimProactor
+            and not is_shutdown
+            and p_active
+        )
+        for i in range(self._num_p):
+            var sh_ptr = Pointer(to=self._shards[i][]).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            if not use_probe:
+                if from_sig_thread:
+                    # Signal watcher thread must never walk non-atomic shard or
+                    # FiberExecutor fields concurrently with unstarted/SimProactor
+                    # caller work; report atomic liveness counters only.
+                    var lp = sh_ptr[].last_progress_ns()
+                    var age_ms = (now_ns - lp) // UInt64(
+                        1_000_000
+                    ) if now_ns > lp else UInt64(0)
+                    writer.write(
+                        "[Shard ",
+                        sh_ptr[].shard_id,
+                        "] numa=",
+                        sh_ptr[].numa_node,
+                        " parked=",
+                        sh_ptr[].is_parked(),
+                        " tick_seq=",
+                        sh_ptr[].last_tick_seq(),
+                        " last_progress_ns=",
+                        lp,
+                        " progress_age_ms=",
+                        age_ms,
+                        " send_q=",
+                        sh_ptr[].send_queue_depth(),
+                        " mpsc_pending=",
+                        sh_ptr[].mpsc_inbox.has_pending_nonblocking(),
+                        (
+                            "\n  (signal-thread snapshot without active shard"
+                            " threads; fiber walk skipped)\n"
+                        ),
+                    )
+                else:
+                    _rt_write_shard_diag(sh_ptr[], now_ns, writer)
+                continue
+
+            if (
+                not from_sig_thread
+                and my_tid == sh_ptr[].first_touch_thread_id()
+            ):
+                _rt_write_shard_diag(sh_ptr[], now_ns, writer)
+                continue
+
+            var probe_alloc = alloc(Layout[_RtDiagProbe[Self.P]](length=1))
+            var probe = probe_alloc.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+
+            def _mk_probe() {imm sh_ptr, imm now_ns} -> _RtDiagProbe[Self.P]:
+                return _RtDiagProbe[Self.P](sh_ptr, now_ns)
+
+            probe.unsafe_write(init_with=_mk_probe)
+            _ = probe_alloc^.unsafe_leak()
+            sh_ptr[].waker().wake_header(
+                Pointer(to=probe[].header).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+
+            var t0 = self._clock.now_ns()
+            var got_reply = False
+            while True:
+                if probe[].done.load[ordering=Ordering.acquire]() != UInt8(0):
+                    got_reply = True
+                    break
+                var elapsed = self._clock.now_ns() - t0
+                if elapsed >= UInt64(25_000_000):
+                    break
+                if elapsed < UInt64(50_000):
+                    cpu_relax()
+                else:
+                    sleep(0.0001)
+
+            if got_reply:
+                writer.write(probe[].out_buf)
+            else:
+                var lp = sh_ptr[].last_progress_ns()
+                var age_ms = (now_ns - lp) // UInt64(
+                    1_000_000
+                ) if now_ns > lp else UInt64(0)
+                writer.write(
+                    "[Shard ",
+                    sh_ptr[].shard_id,
+                    "] (probe timed out after 25ms) parked=",
+                    sh_ptr[].is_parked(),
+                    " tick_seq=",
+                    sh_ptr[].last_tick_seq(),
+                    " last_progress_ns=",
+                    lp,
+                    " progress_age_ms=",
+                    age_ms,
+                    " send_q=",
+                    sh_ptr[].send_queue_depth(),
+                    " mpsc_pending=",
+                    sh_ptr[].mpsc_inbox.has_pending_nonblocking(),
+                    "\n",
+                )
+
+            if (
+                probe[].refs.fetch_sub[ordering=Ordering.acquire_release](1)
+                == 1
+            ):
+                probe.unsafe_deinit_pointee()
+                dealloc(
+                    Allocation(
+                        unsafe_owned_ptr=probe,
+                        layout=Layout[_RtDiagProbe[Self.P]](length=1),
+                    )
+                )
+
+        writer.write("=== End Perno Runtime Diagnostics ===\n")
+
+    def dump_diagnostics_to_string(mut self) -> String:
+        """Formats `dump_diagnostics()` into a `String` (`12.7`)."""
+        var s = String()
+        self.dump_diagnostics(s)
+        return s^
+
+    def dump_diagnostics_to_stderr(mut self):
+        """Writes `dump_diagnostics()` directly to stderr (`12.7`)."""
+        var s = self.dump_diagnostics_to_string()
+        _rt_write_stderr(s)
 
     def liveness_report(self, max_stall: Duration) -> ShardLivenessReport:
         """Lock-free liveness snapshot across all P-core shards (`12.9`).
@@ -2457,7 +3602,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         """Returns the shard-`shard_idx`-confined `StopToken` backed by `Runtime`'s
         `MultiShardStopSource` (immune to ASAP stack-UAF and cross-shard callback races).
         """
-        self._owned_stop_active = True
+        self._owned_stop_active.store[ordering=Ordering.relaxed](UInt8(1))
         return self._multi_stop.token_for_shard(
             self._clamp_shard_idx(shard_idx)
         )
@@ -2471,7 +3616,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def request_stop(mut self):
         """Broadcasts cancellation safely to ALL P-core shards (or inline if unstarted).
         """
-        self._owned_stop_active = True
+        self._owned_stop_active.store[ordering=Ordering.relaxed](UInt8(1))
         if len(self._shards) == 0:
             return
         if self._started:
@@ -2586,6 +3731,61 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._shards[idx][].waker().wake_header(op)
         self._hb_monitor[].notify_activity()
 
+    @inline(.always)
+    def _wait_park_ptr(
+        mut self,
+    ) -> Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]:
+        if self._wait_park[].is_initialized():
+            return Optional(
+                Pointer(to=self._wait_park[]).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        return None
+
+    @inline(.always)
+    def _wait_park_count_ptr(
+        mut self,
+    ) -> Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]:
+        return Optional(
+            Pointer(to=self._wait_park_count).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+        )
+
+    @inline(.always)
+    def wait_park_count(self) -> UInt64:
+        """Returns number of OS condvar parks recorded while waiting on `Runtime` tasks (`10.7`).
+        """
+        return self._wait_park_count.load[ordering=Ordering.relaxed]()
+
+    def submit_with_priority(
+        mut self,
+        priority: TaskPriority,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        shard_idx: Int = 0,
+    ):
+        """Routes `op` according to `LD-4` `TaskPriority` (`10.7`).
+
+        - `TaskPriority.LATENCY`: routes to P-core reactor shard `shard_idx`.
+        - `TaskPriority.BACKGROUND`: routes to E-core offload worker when
+          `num_e_workers > 0`, falling back to P-core shard `shard_idx`.
+        """
+        if priority == TaskPriority.BACKGROUND and self._num_e > 0:
+            self.submit_ecore_offload(op)
+            return
+        self.submit_local_task(shard_idx, op)
+
+    def spawn_with_priority(
+        mut self,
+        priority: TaskPriority,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        shard_idx: Int = 0,
+    ):
+        """Spawns an intrusive `op` onto P-core or E-core pool per `TaskPriority` (`10.7`).
+        """
+        self.submit_with_priority(priority, op, shard_idx)
+
     def submit_ecore_offload(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2632,19 +3832,18 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 self._shards[i][].doorbell().ring_if_parked()
 
     @inline(.always)
-    def _wait_compute_done(mut self, active_idx: Int, ref done: Atomic[UInt8]):
-        """Waits for a `compute()` task, waking parked siblings only once
-        stealable `ForkFrame`s are actually published (avoiding both spurious
-        wakes on sequential tasks and lost wakeups if siblings re-park before
-        `active_idx` wakes and pushes forks).
+    def _wait_compute_done(mut self, active_idx: Int, mut done: Atomic[UInt8]):
+        """Waits for a `compute()` task, using adaptive clock-paced spin (~50 us)
+        followed by `_PosixCondPark` notification (`10.7`), waking parked siblings
+        once stealable `ForkFrame`s are published.
         """
-        if done.load[ordering=.acquire]() == UInt8(1):
+        if done.load[ordering=Ordering.acquire]() == _WAIT_DONE:
             return
-        var has_siblings = self._num_p > 1
+        var has_siblings = self._num_p > 1 and active_idx >= 0
         var woke_siblings = not has_siblings
         if not self._clock._use_os_fallback and self._wait_spin_raw > 0:
             var t0 = CalibratedClock.now_raw()
-            while done.load[ordering=.acquire]() != UInt8(1):
+            while done.load[ordering=Ordering.acquire]() != _WAIT_DONE:
                 var dt = CalibratedClock.now_raw() - t0
                 if (
                     not woke_siblings
@@ -2657,13 +3856,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 if dt < self._wait_spin_raw:
                     cpu_relax()
                 else:
-                    if has_siblings and self._any_compute_stealable():
-                        self._hb_monitor[].notify_activity()
-                        self._wake_siblings_for_compute(active_idx)
-                    sleep(0.00002)
+                    break
         else:
             var t0_ns = self._clock.now_ns()
-            while done.load[ordering=.acquire]() != UInt8(1):
+            while done.load[ordering=Ordering.acquire]() != _WAIT_DONE:
                 var dt_ns = self._clock.now_ns() - t0_ns
                 if (
                     not woke_siblings
@@ -2676,20 +3872,175 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 if dt_ns < _RT_WAIT_SPIN_NS:
                     cpu_relax()
                 else:
-                    if has_siblings and self._any_compute_stealable():
-                        self._hb_monitor[].notify_activity()
-                        self._wake_siblings_for_compute(active_idx)
-                    sleep(0.00002)
+                    break
+        if done.load[ordering=Ordering.acquire]() == _WAIT_DONE:
+            return
+        if has_siblings and self._any_compute_stealable():
+            self._hb_monitor[].notify_activity()
+            self._wake_siblings_for_compute(active_idx)
+        if self._wait_park[].is_initialized():
+            self._wait_park[].lock()
+            var exp = _WAIT_INIT
+            if done.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](exp, _WAIT_PARKED):
+                while done.load[ordering=Ordering.acquire]() != _WAIT_DONE:
+                    _ = self._wait_park_count.fetch_add[
+                        ordering=Ordering.relaxed
+                    ](UInt64(1))
+                    self._wait_park[].wait()
+                self._wait_park[].unlock()
+                return
+            self._wait_park[].unlock()
+            while done.load[ordering=Ordering.acquire]() != _WAIT_DONE:
+                cpu_relax()
+            return
+        while done.load[ordering=Ordering.acquire]() != _WAIT_DONE:
+            if has_siblings and self._any_compute_stealable():
+                self._hb_monitor[].notify_activity()
+                self._wake_siblings_for_compute(active_idx)
+            sleep(0.00002)
+
+    def compute_with_priority[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) -> R,
+    ](
+        mut self,
+        priority: TaskPriority,
+        func: F,
+        shard_idx: Int = 0,
+        poll_io_on_heartbeat: Bool = False,
+    ) -> R:
+        """Runs non-raising `func(ctx) -> R` routed via `LD-4` `TaskPriority` (`10.7`).
+        """
+        if priority == TaskPriority.BACKGROUND and self._num_e > 0:
+            if not self._started:
+                var idx = self._clamp_shard_idx(shard_idx)
+                var ctx = self._shards[idx][].make_compute_ctx(
+                    poll_io_on_heartbeat
+                )
+                return func(ctx)
+            var fp = (
+                Pointer(to=func)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_mut_cast[True]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var task = _RuntimeComputeBgTask[R, F](fp, self._wait_park_ptr())
+            var tp = (
+                Pointer(to=task)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _rt_pin_keep_alive(fp)
+            _rt_pin_keep_alive(tp)
+            self.submit_ecore_offload(
+                Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _rt_wait_done(
+                self._clock,
+                self._wait_spin_raw,
+                task.done,
+                self._wait_park_ptr(),
+                self._wait_park_count_ptr(),
+            )
+            _rt_pin_keep_alive(fp)
+            _rt_pin_keep_alive(tp)
+            task.has_result = False
+            var out = task.result.unsafe_ptr().unsafe_take_pointee()
+            deinit(task^)
+            return out^
+        return self.compute(
+            func,
+            shard_idx=shard_idx,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
+
+    def compute_with_priority[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) raises -> R,
+    ](
+        mut self,
+        priority: TaskPriority,
+        func: F,
+        shard_idx: Int = 0,
+        poll_io_on_heartbeat: Bool = False,
+    ) raises -> R:
+        """Runs raising `func(ctx) raises -> R` routed via `LD-4` `TaskPriority` (`10.7`).
+        """
+        if priority == TaskPriority.BACKGROUND and self._num_e > 0:
+            if not self._started:
+                var idx = self._clamp_shard_idx(shard_idx)
+                var ctx = self._shards[idx][].make_compute_ctx(
+                    poll_io_on_heartbeat
+                )
+                return func(ctx)
+            var fp = (
+                Pointer(to=func)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_mut_cast[True]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var task = _RuntimeComputeBgRaisesTask[R, F](
+                fp, self._wait_park_ptr()
+            )
+            var tp = (
+                Pointer(to=task)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _rt_pin_keep_alive(fp)
+            _rt_pin_keep_alive(tp)
+            self.submit_ecore_offload(
+                Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _rt_wait_done(
+                self._clock,
+                self._wait_spin_raw,
+                task.done,
+                self._wait_park_ptr(),
+                self._wait_park_count_ptr(),
+            )
+            _rt_pin_keep_alive(fp)
+            _rt_pin_keep_alive(tp)
+            if task.has_err:
+                task.has_err = False
+                var err = task.err.unsafe_ptr().unsafe_take_pointee()
+                deinit(task^)
+                raise err^
+            task.has_result = False
+            var out = task.result.unsafe_ptr().unsafe_take_pointee()
+            deinit(task^)
+            return out^
+        return self.compute(
+            func,
+            shard_idx=shard_idx,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
 
     def compute[
         R: Movable & Deinitable,
         F: def(mut ComputeCtx) -> R,
-    ](mut self, func: F, shard_idx: Int = 0) -> R:
+    ](
+        mut self,
+        func: F,
+        shard_idx: Int = 0,
+        priority: TaskPriority = TaskPriority.LATENCY,
+        poll_io_on_heartbeat: Bool = False,
+    ) -> R:
         """Runs non-raising `func(ctx) -> R` (including `None`) on the Heartbeat compute pool (0 heap allocs).
         """
+        if priority == TaskPriority.BACKGROUND and self._num_e > 0:
+            return self.compute_with_priority(
+                priority,
+                func,
+                shard_idx=shard_idx,
+                poll_io_on_heartbeat=poll_io_on_heartbeat,
+            )
         var idx = self._clamp_shard_idx(shard_idx)
         if not self._started:
-            var ctx = self._shards[idx][].make_compute_ctx()
+            var ctx = self._shards[idx][].make_compute_ctx(poll_io_on_heartbeat)
             return func(ctx)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -2700,7 +4051,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        var task = _RuntimeComputeTask[Self.P, R, F](sh, fp)
+        var task = _RuntimeComputeTask[Self.P, R, F](
+            sh, fp, self._wait_park_ptr(), poll_io_on_heartbeat
+        )
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
@@ -2717,18 +4070,31 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         _rt_pin_keep_alive(tp)
         task.has_result = False
         var out = task.result.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     def compute[
         R: Movable & Deinitable,
         F: def(mut ComputeCtx) raises -> R,
-    ](mut self, func: F, shard_idx: Int = 0) raises -> R:
+    ](
+        mut self,
+        func: F,
+        shard_idx: Int = 0,
+        priority: TaskPriority = TaskPriority.LATENCY,
+        poll_io_on_heartbeat: Bool = False,
+    ) raises -> R:
         """Runs raising `func(ctx) raises -> R` (including `None`) on the Heartbeat compute pool (0 heap allocs).
         """
+        if priority == TaskPriority.BACKGROUND and self._num_e > 0:
+            return self.compute_with_priority(
+                priority,
+                func,
+                shard_idx=shard_idx,
+                poll_io_on_heartbeat=poll_io_on_heartbeat,
+            )
         var idx = self._clamp_shard_idx(shard_idx)
         if not self._started:
-            var ctx = self._shards[idx][].make_compute_ctx()
+            var ctx = self._shards[idx][].make_compute_ctx(poll_io_on_heartbeat)
             return func(ctx)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -2739,7 +4105,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             .unsafe_mut_cast[True]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        var task = _RuntimeComputeRaisesTask[Self.P, R, F](sh, fp)
+        var task = _RuntimeComputeRaisesTask[Self.P, R, F](
+            sh, fp, self._wait_park_ptr(), poll_io_on_heartbeat
+        )
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
@@ -2757,11 +4125,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         if task.has_err:
             task.has_err = False
             var err = task.err.unsafe_ptr().unsafe_take_pointee()
-            _ = task
+            deinit(task^)
             raise err^
         task.has_result = False
         var out = task.result.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     @inline(.always)
@@ -3102,7 +4470,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var idx = self._clamp_shard_idx(shard_idx)
         if not self._started:
             return self._shards[idx][].block_on(sender^)
-        var task = _RtBlockOnTask[S](sender^)
+        var wp = self._wait_park_ptr()
+        var wpc = self._wait_park_count_ptr()
+        var task = _RtBlockOnTask[S](sender^, wp)
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
@@ -3114,13 +4484,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
         _rt_wait_done(
-            self._clock, self._wait_spin_raw, task.result.phase, UInt8(2)
+            self._clock, self._wait_spin_raw, task.result.done, wp, wpc
         )
         _rt_pin_keep_alive(tp)
         if task.result.has_err:
             task.result.has_err = False
             var err_val = task.result.err.unsafe_ptr().unsafe_take_pointee()
-            _ = task
+            deinit(task^)
             comptime if S.Error == IoError:
                 var io_err = (
                     Pointer(to=err_val)
@@ -3139,11 +4509,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             else:
                 raise Error("Runtime.block_on sender completed with error")
         if task.result.stopped:
-            _ = task
+            deinit(task^)
             raise IoError.STOPPED.to_error()
         task.result.has_value = False
         var out = task.result.value.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     def run_fiber[
@@ -3164,8 +4534,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        var wp = self._wait_park_ptr()
+        var wpc = self._wait_park_count_ptr()
         var task = _RtFiberRetIoErrTask[Self.P, R, F](
-            sh, func^, usable_stack_bytes
+            sh, func^, usable_stack_bytes, wp
         )
         var tp = (
             Pointer(to=task)
@@ -3177,15 +4549,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             var ec = task.err_code
-            _ = task
+            deinit(task^)
             raise IoError(ec)
         task.has_result = False
         var out = task.result.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     def run_fiber[
@@ -3206,8 +4578,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        var wp = self._wait_park_ptr()
+        var wpc = self._wait_park_count_ptr()
         var task = _RtFiberRetErrTask[Self.P, R, F](
-            sh, func^, usable_stack_bytes
+            sh, func^, usable_stack_bytes, wp
         )
         var tp = (
             Pointer(to=task)
@@ -3219,16 +4593,16 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             task.has_err = False
             var err = task.err.unsafe_ptr().unsafe_take_pointee()
-            _ = task
+            deinit(task^)
             raise err^
         task.has_result = False
         var out = task.result.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     def run_fiber[
@@ -3249,8 +4623,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        var wp = self._wait_park_ptr()
+        var wpc = self._wait_park_count_ptr()
         var task = _RtFiberRetPureTask[Self.P, R, F](
-            sh, func^, usable_stack_bytes
+            sh, func^, usable_stack_bytes, wp
         )
         var tp = (
             Pointer(to=task)
@@ -3262,15 +4638,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             idx,
             Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        _rt_wait_done(self._clock, self._wait_spin_raw, task.done)
+        _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
         if task.has_err:
             var ec = task.err_code
-            _ = task
+            deinit(task^)
             raise IoError(ec)
         task.has_result = False
         var out = task.result.unsafe_ptr().unsafe_take_pointee()
-        _ = task
+        deinit(task^)
         return out^
 
     def spawn_fiber_on_shard[
@@ -3290,11 +4666,19 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var func_box = MaybeUninit[F](func^)
         var fp = func_box.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
+        var wp = self._wait_park_ptr()
+        var ac = Optional(
+            Pointer(to=self._active_spawned_fibers).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+        )
+        var ft_copy = self._force_teardown.copy()
+
         def _mk_task() {
-            imm sh, imm fp, imm usable_stack_bytes
+            imm sh, imm fp, imm usable_stack_bytes, imm wp, imm ac
         } -> _RtDetachedFiberTask[Self.P, F]:
             return _RtDetachedFiberTask[Self.P, F](
-                sh, fp.unsafe_take_pointee(), usable_stack_bytes
+                sh, fp.unsafe_take_pointee(), usable_stack_bytes, wp, ac
             )
 
         var boxed = OwnedPointer[_RtDetachedFiberTask[Self.P, F]](
@@ -3302,25 +4686,29 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         forget_deinit(func_box^)
         if not self._started:
-            var wh = self._shards[idx][].worker_handle()
-            _rt_detached_fiber_cb[Self.P, F](
-                Pointer(to=boxed[].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
-                wh,
-                Int32(0),
-                UInt32(0),
-            )
+            boxed[].active_counter = None
+            var exec = FiberExecutor(self._shards[idx][])
+            if boxed[].has_func:
+                boxed[].has_func = False
+                var fn_val = boxed[].func.unsafe_ptr().unsafe_take_pointee()
+                try:
+                    exec.run_fiber(fn_val^, boxed[].usable_stack_bytes)
+                except err:
+                    boxed[].err.unsafe_ptr().unsafe_write(err^)
+                    boxed[].has_err = True
+            boxed[].header.state = OpStateCode.DONE
+            boxed[].done.store[ordering=Ordering.release](_WAIT_DONE)
             return ShardFiberHandle[Self.P, F](
-                boxed^, self._clock, self._wait_spin_raw
+                boxed^, self._clock, self._wait_spin_raw, wp, ft_copy^
             )
 
+        _ = self._active_spawned_fibers.fetch_add[ordering=Ordering.relaxed](1)
         var hdr_ptr = Pointer(to=boxed[].header).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         self.submit_local_task(idx, hdr_ptr)
         return ShardFiberHandle[Self.P, F](
-            boxed^, self._clock, self._wait_spin_raw
+            boxed^, self._clock, self._wait_spin_raw, wp, ft_copy^
         )
 
     def run_on_all_shards[
@@ -3353,10 +4741,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 fp.unsafe_bitcast[F]()[](io, 0, tok0_ptr[].copy())
 
             exec.run_fiber(_entry0, usable_stack_bytes)
-            _ = tok0
+            deinit(tok0^)
             return
 
         _rt_pin_keep_alive(fp)
+        var wp = self._wait_park_ptr()
+        var wpc = self._wait_park_count_ptr()
         var tasks = List[OwnedPointer[_RtShardFiberTask[Self.P, F]]](
             capacity=self._num_p
         )
@@ -3370,10 +4760,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             ]()
 
             def _mk_shard_task() {
-                imm sh, imm fp, imm i, imm tok_ptr, imm usable_stack_bytes
+                imm sh,
+                imm fp,
+                imm i,
+                imm tok_ptr,
+                imm usable_stack_bytes,
+                imm wp,
             } -> _RtShardFiberTask[Self.P, F]:
                 return _RtShardFiberTask[Self.P, F](
-                    sh, fp, i, tok_ptr[].copy(), usable_stack_bytes
+                    sh, fp, i, tok_ptr[].copy(), usable_stack_bytes, wp
                 )
 
             tasks.append(
@@ -3381,7 +4776,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     init_with=_mk_shard_task
                 )
             )
-            _ = tok
+            deinit(tok^)
 
         for i in range(self._num_p):
             self.submit_local_task(
@@ -3392,20 +4787,22 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             )
 
         for i in range(self._num_p):
-            _rt_wait_done(self._clock, self._wait_spin_raw, tasks[i][].done)
+            _rt_wait_done(
+                self._clock, self._wait_spin_raw, tasks[i][].done, wp, wpc
+            )
         _rt_pin_keep_alive(fp)
 
         for i in range(self._num_p):
             if tasks[i][].has_err:
                 tasks[i][].has_err = False
                 var err = tasks[i][].err.unsafe_ptr().unsafe_take_pointee()
-                _ = tasks^
+                deinit(tasks^)
                 raise err^
-        _ = tasks^
+        deinit(tasks^)
 
     def start_serving_all_shards[
         H: def(
-            mut FiberIo[Self.P], var TcpStream[Self.P.Fd], Int, StopToken
+            mut FiberIo[Self.P], var TcpStream, Int, StopToken
         ) raises -> None,
     ](
         mut self,
@@ -3494,6 +4891,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             > 0 else None
         )
 
+        var wp = self._wait_park_ptr()
         for i in range(n_active):
             var sh = Pointer(to=self._shards[i][]).unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -3519,6 +4917,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 imm tok_ptr,
                 imm usable_stack_bytes,
                 imm use_mac_handoff,
+                imm wp,
             } -> _RtServeShardTask[Self.P, H]:
                 return _RtServeShardTask[Self.P, H](
                     sh,
@@ -3532,6 +4931,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     tok_ptr[].copy(),
                     usable_stack_bytes,
                     use_mac_handoff,
+                    wp,
                 )
 
             state[].tasks.append(
@@ -3539,25 +4939,39 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     init_with=_mk_serve_task
                 )
             )
-            _ = tok
-            _ = a_copy
+            deinit(tok^)
+            deinit(a_copy^)
 
         _ = self._active_served_shards.fetch_add[ordering=Ordering.relaxed](
             n_active
         )
 
         if not self._started:
-            var wh = self._shards[0][].worker_handle()
-            _rt_serve_shard_cb[Self.P, H](
-                Pointer(to=state[].tasks[0][].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
-                wh,
-                Int32(0),
-                UInt32(0),
-            )
+            var exec = FiberExecutor(self._shards[0][])
+            var task_ptr = Pointer(to=state[].tasks[0][]).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            _ = state[].shared.active_shards.fetch_add[
+                ordering=Ordering.relaxed
+            ](1)
+
+            def _run_unstarted_serve(
+                mut sio: FiberIo[Self.P],
+            ) raises {imm task_ptr}:
+                _rt_serve_shard_run[Self.P, H](sio, task_ptr)
+
+            try:
+                exec.run_fiber(_run_unstarted_serve, usable_stack_bytes)
+            except err:
+                task_ptr[].err.unsafe_ptr().unsafe_write(err^)
+                task_ptr[].has_err = True
+            _ = state[].shared.active_shards.fetch_sub[
+                ordering=Ordering.release
+            ](1)
+            task_ptr[].header.state = OpStateCode.DONE
+            task_ptr[].done.store[ordering=Ordering.release](_WAIT_DONE)
             return MultiShardServer[Self.P, H](
-                state^, self._clock, self._wait_spin_raw
+                state^, self._clock, self._wait_spin_raw, wp
             )
 
         for i in range(n_active):
@@ -3590,18 +5004,26 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         if state[].shared.bound_failed.load[ordering=Ordering.acquire]() != 0:
             var srv = MultiShardServer[Self.P, H](
-                state^, self._clock, self._wait_spin_raw
+                state^,
+                self._clock,
+                self._wait_spin_raw,
+                wp,
+                self._force_teardown.copy(),
             )
             srv^.wait()
             raise IoError.ADDRINUSE.to_error()
 
         return MultiShardServer[Self.P, H](
-            state^, self._clock, self._wait_spin_raw
+            state^,
+            self._clock,
+            self._wait_spin_raw,
+            wp,
+            self._force_teardown.copy(),
         )
 
     def serve_all_shards[
         H: def(
-            mut FiberIo[Self.P], var TcpStream[Self.P.Fd], Int, StopToken
+            mut FiberIo[Self.P], var TcpStream, Int, StopToken
         ) raises -> None,
     ](
         mut self,
@@ -3629,7 +5051,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         srv^.wait()
 
     def serve_all_shards[
-        H: def(mut FiberIo[Self.P], var TcpStream[Self.P.Fd]) raises -> None,
+        H: def(mut FiberIo[Self.P], var TcpStream) raises -> None,
     ](
         mut self,
         addr: SockAddr,
@@ -3651,7 +5073,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         def _wrapped(
             mut cio: FiberIo[Self.P],
-            var conn: TcpStream[Self.P.Fd],
+            var conn: TcpStream,
             shard_idx: Int,
             tok: StopToken,
         ) raises {imm hp}:
@@ -3666,21 +5088,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             ready_flag=ready_flag,
         )
 
-    def drain(
+    def _drain_quiesce(
         mut self,
-        readiness_delay: Duration = Duration.zero(),
-        drain_timeout: Duration = Duration.secs(5),
-    ) -> DrainOutcome:
-        """Bounded two-phase graceful drain (`STARTING -> READY -> DRAINING -> STOPPED`, `12.9`).
-
-        - Phase 1: Flip `is_ready()` to `False` (`DRAINING`) and wait
-          `readiness_delay` so load balancers stop routing new requests.
-        - Phase 2: Broadcast `MultiShardStopSource.request_stop()` to all shards
-          and wait up to `drain_timeout` for in-flight shard tasks and blocking
-          offloads to quiesce, then finalize `shutdown()`.
-        """
-        var start_ns = self._clock.now_ns()
-
+        readiness_delay: Duration,
+        drain_timeout: Duration,
+    ) -> Tuple[Bool, Int]:
         # Phase 1: mark DRAINING (readiness probe immediately returns False)
         self._phase.store[ordering=Ordering.release](
             RuntimePhase.DRAINING.raw_value()
@@ -3709,8 +5121,16 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 var served_active = self._active_served_shards.load[
                     ordering=Ordering.acquire
                 ]()
+                var spawned_active = self._active_spawned_fibers.load[
+                    ordering=Ordering.acquire
+                ]()
                 var pending_offloads = pool.pending()
-                if stops_done and served_active <= 0 and pending_offloads <= 0:
+                if (
+                    stops_done
+                    and served_active <= 0
+                    and spawned_active <= 0
+                    and pending_offloads <= 0
+                ):
                     graceful = True
                     break
                 var now = self._clock.now_ns()
@@ -3719,7 +5139,55 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     break
                 sleep(0.0002)
 
-        var rem_offloads = pool.pending()
+        return (graceful, pool.pending())
+
+    def drain(
+        mut self,
+        readiness_delay: Duration = Duration.zero(),
+        drain_timeout: Duration = Duration.secs(5),
+    ) -> DrainOutcome:
+        """Bounded two-phase graceful drain (`STARTING -> READY -> DRAINING -> STOPPED`, `12.9`).
+
+        - Phase 1: Flip `is_ready()` to `False` (`DRAINING`) and wait
+          `readiness_delay` so load balancers stop routing new requests.
+        - Phase 2: Broadcast `MultiShardStopSource.request_stop()` to all shards
+          and wait up to `drain_timeout` for in-flight shard tasks, spawned
+          fibers, and blocking offloads to quiesce.
+        - On `drain_timeout` expiry (`graceful == False`), dumps remaining
+          wedged fibers and pending offloads via `dump_diagnostics()` (`12.7`)
+          to stderr before force-teardown (`shutdown()`).
+        """
+        var start_ns = self._clock.now_ns()
+        var res = self._drain_quiesce(readiness_delay, drain_timeout)
+        var graceful = res[0]
+        var rem_offloads = res[1]
+        if not graceful:
+            self.dump_diagnostics_to_stderr()
+        self.shutdown()
+        var end_ns = self._clock.now_ns()
+        var elapsed = (end_ns - start_ns) if end_ns >= start_ns else UInt64(0)
+        return DrainOutcome(graceful, elapsed, rem_offloads)
+
+    def drain[
+        W: Writer
+    ](
+        mut self,
+        readiness_delay: Duration,
+        drain_timeout: Duration,
+        mut diag_writer: W,
+        emit_to_stderr: Bool = False,
+    ) -> DrainOutcome:
+        """Two-phase `drain` emitting wedged-fiber diagnostics to `diag_writer` on timeout (`12.9`).
+        """
+        var start_ns = self._clock.now_ns()
+        var res = self._drain_quiesce(readiness_delay, drain_timeout)
+        var graceful = res[0]
+        var rem_offloads = res[1]
+        if not graceful:
+            var dump = self.dump_diagnostics_to_string()
+            diag_writer.write(dump)
+            if emit_to_stderr:
+                _rt_write_stderr(dump)
         self.shutdown()
         var end_ns = self._clock.now_ns()
         var elapsed = (end_ns - start_ns) if end_ns >= start_ns else UInt64(0)
@@ -3728,7 +5196,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def _start_impl(mut self, fail_after_p: Int = -1) raises:
         if self._started:
             return
+        self._stop_signal_watcher_thread()
         self._shutdown_done = False
+        self._shutdown_done_atomic.store[ordering=Ordering.release](UInt8(0))
+        self._p_threads_active.store[ordering=Ordering.release](UInt8(0))
+        self._force_teardown[].store[ordering=Ordering.release](UInt8(0))
         self._phase.store[ordering=Ordering.release](
             RuntimePhase.STARTING.raw_value()
         )
@@ -3805,13 +5277,6 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             if self.config.enable_heartbeat and self._num_p > 0:
                 self._hb_monitor[].start()
 
-            if self.config.enable_signal_handler:
-                var sigs = self.config.shutdown_signals
-                try:
-                    self.enable_shutdown_signals(sigs)
-                except err:
-                    raise err.to_error()
-
             # Cold-path startup fence: wait for all spawned P-shard threads
             # (including one-time `_WorkerSigAltStack` setup) and E-core workers
             # to complete thread entry before publishing READY (zero hot-path cost).
@@ -3828,10 +5293,30 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     sleep(0.00005)
                 ready_spins += 1
 
+            self._started_ns = self._clock.now_ns()
+            self._started_ns_atomic.store[ordering=Ordering.release](
+                self._started_ns
+            )
+            self._p_threads_active.store[ordering=Ordering.release](
+                UInt8(1) if len(self._p_threads) > 0 else UInt8(0)
+            )
             self._started = True
+            self._started_atomic.store[ordering=Ordering.release](UInt8(1))
             self._phase.store[ordering=Ordering.release](
                 RuntimePhase.READY.raw_value()
             )
+            if self.config.enable_signal_handler:
+                self._shutdown_sig_enabled = True
+                self._shutdown_sig_set = self.config.shutdown_signals
+                try:
+                    self._sync_signal_watcher()
+                except err:
+                    raise err.to_error()
+            elif self._diag_sigusr1_enabled:
+                try:
+                    self._sync_signal_watcher()
+                except err:
+                    raise err.to_error()
         except err:
             # Cleanly signal and join any already-spawned P/E threads and stop
             # HeartbeatMonitor before unwinding so no thread outlives `Runtime`.
@@ -3844,7 +5329,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def shutdown(mut self):
         if self._shutdown_done:
             return
+        # Stop & join the signal watcher thread FIRST so `_sig_thread` cannot
+        # run `dump_diagnostics()` or observe partial teardown of `_p_threads`,
+        # `_lazy_blocking_pool`, or shard `FiberExecutor` instances.
+        self._stop_signal_watcher_thread()
+        self._shutdown_sig_enabled = False
+        self._diag_sigusr1_enabled = False
+        self._diag_sigusr1_atomic.store[ordering=Ordering.release](UInt8(0))
         self._shutdown_done = True
+        self._shutdown_done_atomic.store[ordering=Ordering.release](UInt8(1))
         self._phase.store[ordering=Ordering.release](
             RuntimePhase.DRAINING.raw_value()
         )
@@ -3853,7 +5346,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         #     shards while shards are live so StopCallbackNodes run on their own
         #     owning shards (Gap 3.5).
         var has_owned_stop = (
-            self._owned_stop_active and not self._multi_stop.stop_requested()
+            self._owned_stop_active.load[ordering=Ordering.relaxed]()
+            != UInt8(0)
+            and not self._multi_stop.stop_requested()
         )
         if (has_owned_stop or len(self._ext_multi_stops) > 0) and len(
             self._shards
@@ -3885,11 +5380,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         # 1b. Quiesce legacy single-shard external StopSources on Shard 0.
         if len(self._stop_sources) > 0 and len(self._shards) > 0:
             if self._started:
+                var wp = self._wait_park_ptr()
+                var wpc = self._wait_park_count_ptr()
                 var stop_task = _RtShutdownStopTask(
                     self._stop_sources.unsafe_ptr().unsafe_origin_cast[
                         MutUntrackedOrigin
                     ](),
                     len(self._stop_sources),
+                    wp,
                 )
                 var tp = (
                     Pointer(to=stop_task)
@@ -3903,9 +5401,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     .unsafe_origin_cast[MutUntrackedOrigin]()
                     .unsafe_bitcast[IntrusiveOpHeader](),
                 )
-                _rt_wait_done(self._clock, self._wait_spin_raw, stop_task.done)
+                _rt_wait_done(
+                    self._clock, self._wait_spin_raw, stop_task.done, wp, wpc
+                )
                 _rt_pin_keep_alive(tp)
-                _ = stop_task
+                deinit(stop_task^)
             elif len(self._p_threads) == 0:
                 var wh = self._shards[0][].worker_handle()
                 for i in range(len(self._stop_sources)):
@@ -3930,30 +5430,44 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 _ = self._e_threads[e].join()
             self._p_threads.clear()
             self._e_threads.clear()
+        self._p_threads_active.store[ordering=Ordering.release](UInt8(0))
         self._p_args.clear()
         self._e_args.clear()
+        self._lazy_blocking_pool[].shutdown()
 
-        # 4. Stop HeartbeatMonitor and OS signal watcher (idempotent)
+        # 4. Stop HeartbeatMonitor (signal watcher already joined in step 0)
         self._hb_monitor[].stop()
-        self.disable_shutdown_signals()
 
         # 5. Final bounded drain of any remaining quarantine / remote frees
-        #    (safe now that every worker thread has been joined).
+        #    and destroy abandoned shard fiber executors (safe now that every
+        #    worker thread has been joined).
         for i in range(self._num_p):
             _ = self._shards[i][].run_one_tick()
+            self._shards[i][].destroy_fiber_exec()
             _ = self._shards[i][].quarantine.reap()
             _ = self._shards[i][].slab.reclaim_remote_frees()
 
+        self._active_spawned_fibers.store[ordering=Ordering.release](0)
+        self._force_teardown[].store[ordering=Ordering.release](UInt8(1))
+        if self._wait_park[].is_initialized():
+            self._wait_park[].lock()
+            self._wait_park[].broadcast()
+            self._wait_park[].unlock()
         self._global_idle[].store[ordering=.release](0)
         self._started = False
+        self._started_atomic.store[ordering=Ordering.release](UInt8(0))
+        self._started_ns_atomic.store[ordering=Ordering.release](UInt64(0))
         self._phase.store[ordering=Ordering.release](
             RuntimePhase.STOPPED.raw_value()
         )
 
-    def __enter__(mut self) raises -> MutPointer[Self, origin_of(self)]:
-        """Starts the runtime on `with Runtime(...) as rt:` entry."""
+    def __enter__(
+        mut self,
+    ) raises -> RuntimeHandle[origin_of(self), Self.P]:
+        """Starts the runtime on `with Runtime(...) as rt:` entry returning a `[]`-free `RuntimeHandle` (`11.4`).
+        """
         self.start()
-        return Pointer(to=self)
+        return RuntimeHandle[origin_of(self), Self.P](Pointer(to=self))
 
     def __exit__(mut self):
         """Cleanly shuts down the runtime on `with` exit or exception unwind."""
@@ -3962,6 +5476,615 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def __deinit__(deinit self):
         if not self._shutdown_done:
             self.shutdown()
+        else:
+            self._stop_signal_watcher_thread()
+
+
+struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
+    TrivialRegisterPassable
+):
+    """Zero-cost 8-byte `[]`-free forwarding view over a scoped `Runtime` (`11.4`).
+
+    Supports both `rt.compute(...)` (zero `[]` derefs!) and legacy
+    `rt[].compute(...)` via `__getitem__` with identical register ABI.
+    """
+
+    var _ptr: MutPointer[Runtime[Self.P], Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[Runtime[Self.P], Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] Runtime[Self.P]:
+        return self._ptr[]
+
+    @inline(.always)
+    def num_p_shards(self) -> Int:
+        return self._ptr[].num_p_shards()
+
+    @inline(.always)
+    def num_e_workers(self) -> Int:
+        return self._ptr[].num_e_workers()
+
+    @inline(.always)
+    def global_idle_workers(self) -> Int:
+        return self._ptr[].global_idle_workers()
+
+    @inline(.always)
+    def shard_ref(self, idx: Int) -> ref[Self.origin] CoreShard[Self.P]:
+        return Pointer(to=self._ptr[].shard_ref(idx)).unsafe_origin_cast[
+            Self.origin
+        ]()[]
+
+    @inline(.always)
+    def shard(
+        self, idx: Int
+    ) -> MutPointer[CoreShard[Self.P], MutUntrackedOrigin]:
+        return self._ptr[].shard(idx)
+
+    @inline(.always)
+    def waker(self, idx: Int) -> ShardWaker:
+        return self._ptr[].waker(idx)
+
+    @inline(.always)
+    def oneshot[
+        T: Send & Deinitable
+    ](self, shard_idx: Int = 0) -> Tuple[OneshotSender[T], OneshotReceiver[T]]:
+        return self._ptr[].oneshot[T](shard_idx)
+
+    @inline(.always)
+    def bind_spsc[
+        T: Send, CAP: Int
+    ](
+        self,
+        mut ch: CoreSpscChannel[T, CAP],
+        shard_idx: Int = 0,
+        sender_id: UInt8 = 0,
+    ):
+        self._ptr[].bind_spsc(ch, shard_idx, sender_id)
+
+    @inline(.always)
+    def schedule_on(self, target_idx: Int) -> ScheduleOn:
+        return self._ptr[].schedule_on(target_idx)
+
+    @inline(.always)
+    def blocking_pool_handle(self) -> BlockingPoolHandle:
+        return self._ptr[].blocking_pool_handle()
+
+    @inline(.always)
+    def phase(self) -> RuntimePhase:
+        return self._ptr[].phase()
+
+    @inline(.always)
+    def is_ready(self) -> Bool:
+        return self._ptr[].is_ready()
+
+    @inline(.always)
+    def is_draining(self) -> Bool:
+        return self._ptr[].is_draining()
+
+    @inline(.always)
+    def mark_draining(self):
+        self._ptr[].mark_draining()
+
+    @inline(.always)
+    def last_signal(self) -> Int32:
+        return self._ptr[].last_signal()
+
+    @inline(.always)
+    def inject_signal(self, sig: Int32):
+        self._ptr[].inject_signal(sig)
+
+    @inline(.always)
+    def enable_shutdown_signals(
+        self, signals: SignalSet = SignalSet.shutdown_default()
+    ) raises IoError:
+        self._ptr[].enable_shutdown_signals(signals)
+
+    @inline(.always)
+    def disable_shutdown_signals(self):
+        self._ptr[].disable_shutdown_signals()
+
+    @inline(.always)
+    def enable_sigusr1_diagnostics(
+        self,
+        write_to_stderr: Bool = True,
+        callback: Optional[DiagnosticsHandlerFn] = None,
+        callback_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+    ) raises IoError:
+        self._ptr[].enable_sigusr1_diagnostics(
+            write_to_stderr, callback, callback_ctx
+        )
+
+    @inline(.always)
+    def disable_sigusr1_diagnostics(self):
+        self._ptr[].disable_sigusr1_diagnostics()
+
+    @inline(.always)
+    def diag_dump_count(self) -> UInt64:
+        return self._ptr[].diag_dump_count()
+
+    @inline(.always)
+    def last_sigusr1_diagnostics(self) -> String:
+        return self._ptr[].last_sigusr1_diagnostics()
+
+    @inline(.always)
+    def dump_diagnostics[W: Writer](self, mut writer: W):
+        self._ptr[].dump_diagnostics(writer)
+
+    @inline(.always)
+    def dump_diagnostics_to_string(self) -> String:
+        return self._ptr[].dump_diagnostics_to_string()
+
+    @inline(.always)
+    def dump_diagnostics_to_stderr(self):
+        self._ptr[].dump_diagnostics_to_stderr()
+
+    @inline(.always)
+    def liveness_report(self, max_stall: Duration) -> ShardLivenessReport:
+        return self._ptr[].liveness_report(max_stall)
+
+    @inline(.always)
+    def liveness_check(self, max_stall: Duration) -> Bool:
+        return self._ptr[].liveness_check(max_stall)
+
+    @inline(.always)
+    def stop_token(self, shard_idx: Int = 0) -> StopToken:
+        return self._ptr[].stop_token(shard_idx)
+
+    @inline(.always)
+    def stop_requested(self) -> Bool:
+        return self._ptr[].stop_requested()
+
+    @inline(.always)
+    def request_stop(self):
+        self._ptr[].request_stop()
+
+    @inline(.always)
+    def register_multi_stop_source(self, mut src: MultiShardStopSource):
+        self._ptr[].register_multi_stop_source(src)
+
+    @inline(.always)
+    def unregister_multi_stop_source(self, mut src: MultiShardStopSource):
+        self._ptr[].unregister_multi_stop_source(src)
+
+    @inline(.always)
+    def register_stop_source(
+        self, src: MutPointer[StopSource, MutUntrackedOrigin]
+    ):
+        self._ptr[].register_stop_source(src)
+
+    @inline(.always)
+    def register_stop_source(self, mut src: StopSource):
+        self._ptr[].register_stop_source(src)
+
+    @inline(.always)
+    def unregister_stop_source(
+        self, src: MutPointer[StopSource, MutUntrackedOrigin]
+    ):
+        self._ptr[].unregister_stop_source(src)
+
+    @inline(.always)
+    def unregister_stop_source(self, mut src: StopSource):
+        self._ptr[].unregister_stop_source(src)
+
+    @inline(.always)
+    def register_stop_guard[
+        src_origin: MutOrigin
+    ](
+        self,
+        ref[src_origin] src: StopSource,
+        out reg: StopSourceGuard[Self.P, Self.origin, src_origin],
+    ):
+        reg = self._ptr[].register_stop_guard(src)
+
+    @inline(.always)
+    def submit_send_task(
+        self,
+        shard_idx: Int,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    ):
+        self._ptr[].submit_send_task(shard_idx, op)
+
+    @inline(.always)
+    def submit_local_task(
+        self,
+        shard_idx: Int,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    ):
+        self._ptr[].submit_local_task(shard_idx, op)
+
+    @inline(.always)
+    def wait_park_count(self) -> UInt64:
+        return self._ptr[].wait_park_count()
+
+    @inline(.always)
+    def submit_with_priority(
+        self,
+        priority: TaskPriority,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].submit_with_priority(priority, op, shard_idx)
+
+    @inline(.always)
+    def spawn_with_priority(
+        self,
+        priority: TaskPriority,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].spawn_with_priority(priority, op, shard_idx)
+
+    @inline(.always)
+    def submit_ecore_offload(
+        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ):
+        self._ptr[].submit_ecore_offload(op)
+
+    @inline(.always)
+    def compute_with_priority[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) -> R,
+    ](
+        self,
+        priority: TaskPriority,
+        func: F,
+        shard_idx: Int = 0,
+        poll_io_on_heartbeat: Bool = False,
+    ) -> R:
+        return self._ptr[].compute_with_priority(
+            priority,
+            func,
+            shard_idx=shard_idx,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
+
+    @inline(.always)
+    def compute_with_priority[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) raises -> R,
+    ](
+        self,
+        priority: TaskPriority,
+        func: F,
+        shard_idx: Int = 0,
+        poll_io_on_heartbeat: Bool = False,
+    ) raises -> R:
+        return self._ptr[].compute_with_priority(
+            priority,
+            func,
+            shard_idx=shard_idx,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
+
+    @inline(.always)
+    def compute[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) -> R,
+    ](
+        self,
+        func: F,
+        shard_idx: Int = 0,
+        priority: TaskPriority = TaskPriority.LATENCY,
+        poll_io_on_heartbeat: Bool = False,
+    ) -> R:
+        return self._ptr[].compute(
+            func,
+            shard_idx=shard_idx,
+            priority=priority,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
+
+    @inline(.always)
+    def compute[
+        R: Movable & Deinitable,
+        F: def(mut ComputeCtx) raises -> R,
+    ](
+        self,
+        func: F,
+        shard_idx: Int = 0,
+        priority: TaskPriority = TaskPriority.LATENCY,
+        poll_io_on_heartbeat: Bool = False,
+    ) raises -> R:
+        return self._ptr[].compute(
+            func,
+            shard_idx=shard_idx,
+            priority=priority,
+            poll_io_on_heartbeat=poll_io_on_heartbeat,
+        )
+
+    @inline(.always)
+    def parallel_for_chunks[
+        BodyFn: def(mut ComputeCtx, Int, Int) -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].parallel_for_chunks(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_for_chunks[
+        BodyFn: def(mut ComputeCtx, Int, Int) raises -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ) raises:
+        self._ptr[].parallel_for_chunks(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_for_chunks[
+        BodyFn: def(Int, Int) -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].parallel_for_chunks(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_for_chunks[
+        BodyFn: def(Int, Int) raises -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ) raises:
+        self._ptr[].parallel_for_chunks(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(Int) -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        body: BodyFn,
+        min_chunk: Int = 0,
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].parallel_for(start, end, body, min_chunk, shard_idx)
+
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(Int) raises -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        body: BodyFn,
+        min_chunk: Int = 0,
+        shard_idx: Int = 0,
+    ) raises:
+        self._ptr[].parallel_for(start, end, body, min_chunk, shard_idx)
+
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(Int, Int) -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ):
+        self._ptr[].parallel_for(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_for[
+        BodyFn: def(Int, Int) raises -> None
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        body: BodyFn,
+        shard_idx: Int = 0,
+    ) raises:
+        self._ptr[].parallel_for(start, end, min_chunk, body, shard_idx)
+
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        self,
+        start: Int,
+        end: Int,
+        min_chunk: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+        shard_idx: Int = 0,
+    ) -> T:
+        return self._ptr[].parallel_reduce(
+            start, end, min_chunk, identity, map_chunk, combine, shard_idx
+        )
+
+    @inline(.always)
+    def parallel_reduce[
+        T: Copyable & Deinitable,
+        MapFn: def(Int, Int) -> T,
+        CombFn: def(T, T) -> T,
+    ](
+        self,
+        start: Int,
+        end: Int,
+        identity: T,
+        map_chunk: MapFn,
+        combine: CombFn,
+        min_chunk: Int = 0,
+        shard_idx: Int = 0,
+    ) -> T:
+        return self._ptr[].parallel_reduce(
+            start, end, identity, map_chunk, combine, min_chunk, shard_idx
+        )
+
+    @inline(.always)
+    def block_on[
+        S: Sender
+    ](self, var sender: S, shard_idx: Int = 0) raises -> S.Value:
+        return self._ptr[].block_on(sender^, shard_idx)
+
+    @inline(.always)
+    def run_fiber[
+        R: Movable & Deinitable,
+        F: def(mut FiberIo[Self.P]) raises IoError -> R,
+    ](
+        self,
+        var func: F,
+        shard_idx: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises IoError -> R:
+        return self._ptr[].run_fiber(func^, shard_idx, usable_stack_bytes)
+
+    @inline(.always)
+    def run_fiber[
+        R: Movable & Deinitable,
+        F: def(mut FiberIo[Self.P]) raises -> R,
+    ](
+        self,
+        var func: F,
+        shard_idx: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises -> R:
+        return self._ptr[].run_fiber(func^, shard_idx, usable_stack_bytes)
+
+    @inline(.always)
+    def run_fiber[
+        R: Movable & Deinitable,
+        F: def(mut FiberIo[Self.P]) -> R,
+    ](
+        self,
+        var func: F,
+        shard_idx: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises IoError -> R:
+        return self._ptr[].run_fiber(func^, shard_idx, usable_stack_bytes)
+
+    @inline(.always)
+    def spawn_fiber_on_shard[
+        F: def(mut FiberIo[Self.P]) raises -> None,
+    ](
+        self,
+        shard_idx: Int,
+        var func: F,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises -> ShardFiberHandle[Self.P, F]:
+        return self._ptr[].spawn_fiber_on_shard(
+            shard_idx, func^, usable_stack_bytes
+        )
+
+    @inline(.always)
+    def run_on_all_shards[
+        F: def(mut FiberIo[Self.P], Int, StopToken) raises -> None,
+    ](
+        self,
+        func: F,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises:
+        self._ptr[].run_on_all_shards(func, usable_stack_bytes)
+
+    @inline(.always)
+    def start_serving_all_shards[
+        H: def(
+            mut FiberIo[Self.P], var TcpStream, Int, StopToken
+        ) raises -> None,
+    ](
+        self,
+        addr: SockAddr,
+        var handler: H,
+        backlog: Int32 = 128,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+    ) raises -> MultiShardServer[Self.P, H]:
+        return self._ptr[].start_serving_all_shards(
+            addr, handler^, backlog, usable_stack_bytes
+        )
+
+    @inline(.always)
+    def serve_all_shards[
+        H: def(
+            mut FiberIo[Self.P], var TcpStream, Int, StopToken
+        ) raises -> None,
+    ](
+        self,
+        addr: SockAddr,
+        var handler: H,
+        backlog: Int32 = 128,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        self._ptr[].serve_all_shards(
+            addr, handler^, backlog, usable_stack_bytes, on_bound, ready_flag
+        )
+
+    @inline(.always)
+    def serve_all_shards[
+        H: def(mut FiberIo[Self.P], var TcpStream) raises -> None,
+    ](
+        self,
+        addr: SockAddr,
+        handler: H,
+        backlog: Int32 = 128,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        self._ptr[].serve_all_shards(
+            addr, handler, backlog, usable_stack_bytes, on_bound, ready_flag
+        )
+
+    @inline(.always)
+    def drain(
+        self,
+        readiness_delay: Duration = Duration.zero(),
+        drain_timeout: Duration = Duration.secs(5),
+    ) -> DrainOutcome:
+        return self._ptr[].drain(readiness_delay, drain_timeout)
+
+    @inline(.always)
+    def drain[
+        W: Writer
+    ](
+        self,
+        readiness_delay: Duration,
+        drain_timeout: Duration,
+        mut diag_writer: W,
+        emit_to_stderr: Bool = False,
+    ) -> DrainOutcome:
+        return self._ptr[].drain(
+            readiness_delay, drain_timeout, diag_writer, emit_to_stderr
+        )
+
+    @inline(.always)
+    def start(self) raises:
+        self._ptr[].start()
+
+    @inline(.always)
+    def shutdown(self):
+        self._ptr[].shutdown()
 
 
 # ===-----------------------------------------------------------------------===#

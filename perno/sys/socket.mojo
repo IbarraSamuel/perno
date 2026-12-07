@@ -11,6 +11,8 @@ from std.memory import (
 )
 from std.sys import CompilationTarget, align_of, size_of
 
+from perno.sys.posix import timespec_t
+
 
 # ===-----------------------------------------------------------------------===#
 # Address families, socket types, protocols, and flags
@@ -72,6 +74,9 @@ comptime TCP_KEEPCNT: c_int = 0x102 if CompilationTarget.is_macos() else 6
 
 comptime MSG_DONTWAIT: c_int = 0x80 if CompilationTarget.is_macos() else 0x40
 comptime MSG_NOSIGNAL: c_int = 0x80000 if CompilationTarget.is_macos() else 0x4000
+comptime MSG_WAITFORONE: c_int = 0 if CompilationTarget.is_macos() else 0x10000
+
+comptime SCM_RIGHTS: c_int = 1
 
 comptime F_GETFL: c_int = 3
 comptime F_SETFL: c_int = 4
@@ -427,6 +432,167 @@ struct msghdr_linux(Copyable, Defaultable, Movable):
 comptime msghdr = msghdr_macos if CompilationTarget.is_macos() else msghdr_linux
 
 
+@fieldwise_init
+struct mmsghdr_linux(Copyable, Defaultable, Movable):
+    """Linux `struct mmsghdr` (64 bytes, align 8)."""
+
+    var msg_hdr: msghdr_linux
+    var msg_len: c_uint
+    var _pad0: c_uint
+
+    def __init__(out self):
+        self.msg_hdr = msghdr_linux()
+        self.msg_len = 0
+        self._pad0 = 0
+
+
+comptime mmsghdr = mmsghdr_linux
+
+
+@fieldwise_init
+struct cmsghdr_macos(Copyable, Defaultable, Movable):
+    """Darwin `struct cmsghdr` (12 bytes, align 4)."""
+
+    var cmsg_len: c_uint
+    var cmsg_level: c_int
+    var cmsg_type: c_int
+
+    def __init__(out self):
+        self.cmsg_len = 0
+        self.cmsg_level = 0
+        self.cmsg_type = 0
+
+
+@fieldwise_init
+struct cmsghdr_linux(Copyable, Defaultable, Movable):
+    """Linux `struct cmsghdr` (16 bytes, align 8)."""
+
+    var cmsg_len: c_size_t
+    var cmsg_level: c_int
+    var cmsg_type: c_int
+
+    def __init__(out self):
+        self.cmsg_len = 0
+        self.cmsg_level = 0
+        self.cmsg_type = 0
+
+
+comptime cmsghdr = cmsghdr_macos if CompilationTarget.is_macos() else cmsghdr_linux
+
+
+@inline(.always)
+def cmsg_align(length: Int) -> Int:
+    """Rounds `length` up to platform `CMSG_ALIGN` boundary (4 B Darwin, 8 B Linux LP64).
+    """
+    comptime if CompilationTarget.is_macos():
+        return (length + 3) & ~3
+    else:
+        return (length + 7) & ~7
+
+
+@inline(.always)
+def cmsg_space(length: Int) -> Int:
+    """Returns total control buffer bytes needed for `length` payload bytes (`CMSG_SPACE`).
+    """
+    return cmsg_align(size_of[cmsghdr]()) + cmsg_align(length)
+
+
+@inline(.always)
+def cmsg_len(length: Int) -> Int:
+    """Returns `cmsghdr.cmsg_len` value for `length` payload bytes (`CMSG_LEN`).
+    """
+    return cmsg_align(size_of[cmsghdr]()) + length
+
+
+@inline(.always)
+def cmsg_firsthdr(
+    msg: MutPointer[msghdr, _]
+) -> Optional[MutPointer[cmsghdr, MutUntrackedOrigin]]:
+    """Returns pointer to the first `cmsghdr` in `msg`, or `None` if absent (`CMSG_FIRSTHDR`).
+    """
+    comptime if CompilationTarget.is_macos():
+        var m = msg.unsafe_bitcast[msghdr_macos]()
+        if Int(m[].msg_controllen) < size_of[cmsghdr_macos]():
+            return None
+        if case .some(ctrl) = m[].msg_control:
+            return Optional(
+                ctrl.unsafe_bitcast[cmsghdr]().unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        return None
+    else:
+        var m = msg.unsafe_bitcast[msghdr_linux]()
+        if Int(m[].msg_controllen) < size_of[cmsghdr_linux]():
+            return None
+        if case .some(ctrl) = m[].msg_control:
+            return Optional(
+                ctrl.unsafe_bitcast[cmsghdr]().unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        return None
+
+
+@inline(.always)
+def cmsg_data(
+    cmsg: MutPointer[cmsghdr, _]
+) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    """Returns pointer to payload bytes immediately following `cmsghdr` (`CMSG_DATA`).
+    """
+    return (
+        cmsg.unsafe_bitcast[UInt8]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_offset(cmsg_align(size_of[cmsghdr]()))
+    )
+
+
+@inline(.always)
+def make_cmsghdr(
+    length: Int,
+    level: c_int = SOL_SOCKET,
+    cmsg_type: c_int = SCM_RIGHTS,
+) -> cmsghdr:
+    """Constructs a platform-native `cmsghdr` with the given `cmsg_len`, `cmsg_level`, and `cmsg_type`.
+    """
+    comptime if CompilationTarget.is_macos():
+        var c = cmsghdr_macos()
+        c.cmsg_len = c_uint(length)
+        c.cmsg_level = level
+        c.cmsg_type = cmsg_type
+        return rebind[cmsghdr](c).copy()
+    else:
+        var c = cmsghdr_linux()
+        c.cmsg_len = c_size_t(length)
+        c.cmsg_level = level
+        c.cmsg_type = cmsg_type
+        return rebind[cmsghdr](c).copy()
+
+
+@inline(.always)
+def cmsghdr_len(cmsg: cmsghdr) -> Int:
+    comptime if CompilationTarget.is_macos():
+        return Int(rebind[cmsghdr_macos](cmsg).cmsg_len)
+    else:
+        return Int(rebind[cmsghdr_linux](cmsg).cmsg_len)
+
+
+@inline(.always)
+def cmsghdr_level(cmsg: cmsghdr) -> c_int:
+    comptime if CompilationTarget.is_macos():
+        return rebind[cmsghdr_macos](cmsg).cmsg_level
+    else:
+        return rebind[cmsghdr_linux](cmsg).cmsg_level
+
+
+@inline(.always)
+def cmsghdr_type(cmsg: cmsghdr) -> c_int:
+    comptime if CompilationTarget.is_macos():
+        return rebind[cmsghdr_macos](cmsg).cmsg_type
+    else:
+        return rebind[cmsghdr_linux](cmsg).cmsg_type
+
+
 @inline(.always)
 def make_sockaddr_in_ipv4(
     addr_host_order: UInt32, port_host_order: UInt16
@@ -692,6 +858,41 @@ def sendmsg(fd: c_int, msg: MutPointer[msghdr, _], flags: c_int) -> Int:
 def recvmsg(fd: c_int, msg: MutPointer[msghdr, _], flags: c_int) -> Int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return Int(external_call["recvmsg", c_ssize_t](fd, msg, flags))
+    else:
+        return -1
+
+
+@inline(.always)
+def recvmmsg(
+    fd: c_int,
+    msgvec: MutPointer[mmsghdr, _],
+    vlen: c_uint,
+    flags: c_int,
+    timeout: Optional[MutPointer[timespec_t, MutUntrackedOrigin]] = None,
+) -> c_int:
+    """Linux `recvmmsg(fd, msgvec, vlen, flags, timeout)` (returns `-1` outside Linux).
+    """
+    comptime assert size_of[mmsghdr]() == 64
+    comptime if CompilationTarget.is_linux():
+        return external_call["recvmmsg", c_int](
+            fd, msgvec, vlen, flags, timeout
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def sendmmsg(
+    fd: c_int,
+    msgvec: MutPointer[mmsghdr, _],
+    vlen: c_uint,
+    flags: c_int,
+) -> c_int:
+    """Linux `sendmmsg(fd, msgvec, vlen, flags)` (returns `-1` outside Linux).
+    """
+    comptime assert size_of[mmsghdr]() == 64
+    comptime if CompilationTarget.is_linux():
+        return external_call["sendmmsg", c_int](fd, msgvec, vlen, flags)
     else:
         return -1
 
@@ -1100,6 +1301,14 @@ def verify_socket_abi():
     comptime assert align_of[msghdr_macos]() == 8
     comptime assert size_of[msghdr_linux]() == 56
     comptime assert align_of[msghdr_linux]() == 8
+    comptime assert size_of[mmsghdr_linux]() == 64
+    comptime assert align_of[mmsghdr_linux]() == 8
+    comptime assert size_of[mmsghdr]() == 64
+    comptime assert size_of[cmsghdr_macos]() == 12
+    comptime assert align_of[cmsghdr_macos]() == 4
+    comptime assert size_of[cmsghdr_linux]() == 16
+    comptime assert align_of[cmsghdr_linux]() == 8
+    comptime assert SCM_RIGHTS == 1
     comptime assert size_of[sockaddr_in]() == 16
     comptime assert size_of[sockaddr_in6]() == 28
     comptime assert size_of[sockaddr_storage]() == 128
@@ -1112,11 +1321,14 @@ def verify_socket_abi():
     comptime assert align_of[addrinfo]() == 8
     comptime if CompilationTarget.is_macos():
         comptime assert size_of[msghdr]() == 48
+        comptime assert size_of[cmsghdr]() == 12
         comptime assert SOL_SOCKET == 0xFFFF
         comptime assert SO_REUSEPORT == 0x0200
         comptime assert O_NONBLOCK == 0x0004
     else:
         comptime assert size_of[msghdr]() == 56
+        comptime assert size_of[cmsghdr]() == 16
+        comptime assert MSG_WAITFORONE == 0x10000
         comptime assert SOL_SOCKET == 1
         comptime assert SO_REUSEPORT == 15
         comptime assert O_NONBLOCK == 0x0800

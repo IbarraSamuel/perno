@@ -23,7 +23,12 @@ from std.memory import (
 from std.sys import CompilationTarget
 
 from perno.core.error import IoError
-from perno.core.header import IntrusiveOpHeader, WorkerHandle
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    WorkerHandle,
+)
 from perno.core.linear import BufLease
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import (
@@ -36,18 +41,29 @@ from perno.proactor.readiness import (
     ReadinessAdapter,
     ReadinessArmMask,
 )
+from perno.proactor.traits import (
+    BlockingWorkFn,
+    KernelCaps,
+    Proactor,
+    ProactorConfig,
+    ProactorStatBuf,
+)
 from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
 from perno.sys.posix import errno_val
 from perno.sys.macos_kqueue import (
     EV_ADD,
     EV_CLEAR,
+    EV_DELETE,
     EV_EOF,
     EV_ERROR,
+    EV_ONESHOT,
+    EVFILT_PROC,
     EVFILT_READ,
     EVFILT_USER,
     EVFILT_WRITE,
     KEVENT_FLAG_IMMEDIATE,
     KEVENT_FLAG_NONE,
+    NOTE_EXIT,
     NOTE_FFNOP,
     NOTE_TRIGGER,
     kevent64,
@@ -57,6 +73,7 @@ from perno.sys.macos_kqueue import (
 )
 from perno.sys.socket import (
     close,
+    iovec,
     msghdr,
     set_nonblocking,
     set_nosigpipe,
@@ -104,6 +121,20 @@ def _kqueue_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
         _ = trig
 
 
+@fieldwise_init
+struct _KqueueProcWaiter(Copyable, Defaultable, Movable):
+    var active: Bool
+    var pid: Int32
+    var gen: UInt32
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.active = False
+        self.pid = -1
+        self.gen = 0
+        self.op = None
+
+
 struct KqueueProactor(Deinitable, not Movable, Proactor):
     """Darwin `kevent64` + `ReadinessAdapter` zero-vtable per-shard `Proactor`.
     """
@@ -120,6 +151,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     var _using_local_park: Bool
     var _doorbell_bound: Bool
     var _init_err: IoError
+    var _proc_waiters: List[_KqueueProcWaiter]
 
     # Telemetry counters exposed for Phase 2 gates and tests
     var kqueue_write_arm_count: Int
@@ -151,6 +183,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self._using_local_park = True
         self._doorbell_bound = False
         self._init_err = IoError.OK
+        self._proc_waiters = List[_KqueueProcWaiter]()
 
         self.kqueue_write_arm_count = 0
         self.kqueue_read_arm_count = 0
@@ -520,6 +553,121 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self.inline_write_completions = self.adapter.inline_write_completions
         self._queue_arm_mask(fd, mask)
 
+    @inline(.always)
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_writev(op, fd, iov, iovcnt, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._queue_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_readv(op, fd, iov, iovcnt, worker)
+        self._queue_arm_mask(fd, mask)
+
+    def submit_proc_exit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        pid: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+            if pid <= 0:
+                run_or_defer(worker, op, IoError.INVAL.code, 0)
+                return
+            var slot_idx = -1
+            for i in range(len(self._proc_waiters)):
+                if not self._proc_waiters[i].active:
+                    slot_idx = i
+                    break
+            if slot_idx < 0:
+                slot_idx = len(self._proc_waiters)
+                self._proc_waiters.append(_KqueueProcWaiter())
+            self._proc_waiters[slot_idx].active = True
+            self._proc_waiters[slot_idx].pid = pid
+            self._proc_waiters[slot_idx].op = Optional(op)
+            var gen = self._proc_waiters[slot_idx].gen
+            var packed_udata = (UInt64(gen) << 32) | UInt64(UInt32(slot_idx))
+            var ch = kevent64_s(
+                ident=UInt64(pid),
+                filter=EVFILT_PROC,
+                flags=EV_ADD | EV_ONESHOT,
+                fflags=NOTE_EXIT,
+                data=0,
+                udata=packed_udata,
+                ext=Array[UInt64, 2](fill=0),
+            )
+            var ev = kevent64_s()
+            var empty_to = Optional[
+                ImmPointer[timespec_c, ImmUntrackedOrigin]
+            ]()
+            var rc = kevent64(
+                self._kq,
+                Optional(
+                    Pointer(to=ch)
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                ),
+                c_int(1),
+                Optional(
+                    Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin]()
+                ),
+                c_int(1),
+                KEVENT_FLAG_IMMEDIATE,
+                empty_to,
+            )
+            self.kqueue_syscalls += 1
+            _ = ch
+            if rc > 0:
+                self._proc_waiters[slot_idx].active = False
+                self._proc_waiters[slot_idx].gen += 1
+                self._proc_waiters[slot_idx].op = None
+                if (ev.flags & EV_ERROR) != 0 and ev.data != Int64(3):
+                    run_or_defer(
+                        worker, op, IoError.from_errno(Int32(ev.data)).code, 0
+                    )
+                else:
+                    run_or_defer(worker, op, 0, 0)
+                return
+            if rc < 0:
+                var e = errno_val()
+                self._proc_waiters[slot_idx].active = False
+                self._proc_waiters[slot_idx].gen += 1
+                self._proc_waiters[slot_idx].op = None
+                if e == Int32(3):  # ESRCH: child already exited
+                    run_or_defer(worker, op, 0, 0)
+                else:
+                    run_or_defer(worker, op, IoError.from_errno(e).code, 0)
+                return
+        else:
+            run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -571,6 +719,80 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self._ensure_doorbell_bound()
         self.adapter.submit_fsync(op, fd, full_sync, worker)
 
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_blocking(op, work_fn, ctx, worker)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_openat(op, path_cstr, flags, mode, worker)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_statx(
+            op, path_cstr, follow_symlinks, stat_buf, worker
+        )
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_mkdirat(op, path_cstr, mode, worker)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_unlinkat(op, path_cstr, is_dir, worker)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_renameat(op, src_cstr, dst_cstr, worker)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_ftruncate(op, fd, size, worker)
+
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -595,6 +817,62 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     def submit_cancel(
         mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     ):
+        if target_op[].op_kind == OpKind.POLL:
+            if (
+                target_op[].state == OpStateCode.DONE
+                or target_op[].state == OpStateCode.INIT
+            ):
+                return
+            var target_addr = UInt(Int(target_op))
+            for i in range(len(self._proc_waiters)):
+                if self._proc_waiters[i].active:
+                    if case .some(pop) = self._proc_waiters[i].op:
+                        if UInt(Int(pop)) == target_addr:
+                            var pid = self._proc_waiters[i].pid
+                            self._proc_waiters[i].active = False
+                            self._proc_waiters[i].gen += 1
+                            self._proc_waiters[i].op = None
+                            comptime if CompilationTarget.is_macos():
+                                if self._kq >= 0:
+                                    var ch = kevent64_s(
+                                        ident=UInt64(pid),
+                                        filter=EVFILT_PROC,
+                                        flags=EV_DELETE,
+                                        fflags=UInt32(0),
+                                        data=0,
+                                        udata=0,
+                                        ext=Array[UInt64, 2](fill=0),
+                                    )
+                                    var empty_ev = Optional[
+                                        MutPointer[
+                                            kevent64_s, MutUntrackedOrigin
+                                        ]
+                                    ]()
+                                    var empty_to = Optional[
+                                        ImmPointer[
+                                            timespec_c, ImmUntrackedOrigin
+                                        ]
+                                    ]()
+                                    _ = kevent64(
+                                        self._kq,
+                                        Optional(
+                                            Pointer(to=ch)
+                                            .as_imm()
+                                            .unsafe_origin_cast[
+                                                ImmUntrackedOrigin
+                                            ]()
+                                        ),
+                                        c_int(1),
+                                        empty_ev,
+                                        c_int(0),
+                                        KEVENT_FLAG_IMMEDIATE,
+                                        empty_to,
+                                    )
+                                    _ = ch
+                            target_op[].res = IoError.CANCELED.code
+                            target_op[].flags = 0
+                            self.adapter._canceled_ops.push_back(target_op)
+                            return
         self.adapter.submit_cancel(target_op)
 
     # ===-------------------------------------------------------------------===#
@@ -610,6 +888,29 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
             ref ev = evs.unsafe_offset(i)[]
             if ev.filter == EVFILT_USER:
                 self.doorbell_wake_events += 1
+                continue
+            if ev.filter == EVFILT_PROC:
+                var slot_idx = Int(ev.udata & UInt64(0xFFFF_FFFF))
+                var ev_gen = UInt32(ev.udata >> 32)
+                if slot_idx >= 0 and slot_idx < len(self._proc_waiters):
+                    if (
+                        self._proc_waiters[slot_idx].active
+                        and self._proc_waiters[slot_idx].gen == ev_gen
+                    ):
+                        var op_opt = self._proc_waiters[slot_idx].op
+                        self._proc_waiters[slot_idx].active = False
+                        self._proc_waiters[slot_idx].gen += 1
+                        self._proc_waiters[slot_idx].op = None
+                        if case .some(op) = op_opt:
+                            var res_code = Int32(0)
+                            if (ev.flags & EV_ERROR) != 0 and ev.data != Int64(
+                                3
+                            ):
+                                res_code = IoError.from_errno(
+                                    Int32(ev.data)
+                                ).code
+                            run_or_defer(worker, op, res_code, 0)
+                            dispatched += 1
                 continue
             var fd = Int32(ev.ident)
             var ev_gen = UInt32(ev.udata >> 32)

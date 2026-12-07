@@ -34,18 +34,26 @@ from perno.sched.ops import (
 from perno.sched.runtime import (
     MAX_RUNTIME_SHARDS,
     ComputePool,
+    DiagnosticsHandlerFn,
     DrainOutcome,
     MultiShardServer,
     Runtime,
     RuntimeApp,
     RuntimeConfig,
+    RuntimeHandle,
     RuntimePhase,
     ShardFiberHandle,
     ShardLivenessReport,
     StopSourceGuard,
+    TaskPriority,
     compute_pool_config,
     run_with_linux_proactor,
     with_default_runtime,
+)
+from perno.sched.sim_world import (
+    DEFAULT_SIM_HEARTBEAT_INTERVAL_NS,
+    SimShardWorld,
+    SimShardWorldConfig,
 )
 from perno.sched.worker import (
     COOP_BUDGET,
@@ -53,8 +61,10 @@ from perno.sched.worker import (
     SPSC_MASK_WORDS,
     BlockingPoolHandle,
     CoreShard,
+    FiberDumpActiveFn,
     ParkState,
     RuntimeLimits,
+    SimSpscTransitFn,
     StallWatchdogHook,
     verify_worker_abi,
 )

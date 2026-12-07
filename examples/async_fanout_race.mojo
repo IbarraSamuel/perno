@@ -10,12 +10,15 @@ Demonstrates:
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CalibratedClock,
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoGroup,
+    oneshot_channel,
+)
+from perno.spi import (
+    CalibratedClock,
+    CoreShard,
+    FiberExecutor,
     Just,
     LetValue,
     OneshotSender,
@@ -26,7 +29,6 @@ from perno import (
     WhenAll,
     WithTimeout,
     io_select,
-    oneshot_channel,
 )
 
 

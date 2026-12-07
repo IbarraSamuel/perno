@@ -3,7 +3,7 @@ from std.builtin.rebind import rebind_var
 from std.collections import Array
 from std.ffi import OwnedDLHandle
 from std.memory import Layout, alloc, dealloc
-from std.os import getenv
+from std.os import abort, getenv
 from std.sys import inlined_assembly
 from std.sys.info import size_of, align_of
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -55,18 +55,39 @@ from perno.sync.channels import (
 from perno.sync.primitives import (
     AsyncMutex,
     AsyncMutexGuard,
+    AsyncRwLock,
+    AsyncRwReadGuard,
+    AsyncRwWriteGuard,
     AsyncSemaphore,
     BoundedChannel,
+    Broadcast,
+    BroadcastReceiver,
+    BroadcastRecvResult,
+    BroadcastRecvSender,
     LocalBoundedChannel,
+    LocalBroadcast,
+    LocalBroadcastReceiver,
+    LocalBroadcastRecvSender,
     LocalMutex,
     LocalMutexGuard,
     LocalNotify,
+    LocalRwLock,
+    LocalRwReadGuard,
+    LocalRwReadRawSender,
+    LocalRwReadSender,
+    LocalRwWriteGuard,
+    LocalRwWriteRawSender,
+    LocalRwWriteSender,
     LocalSemaphore,
     LocalSemaphorePermit,
     LocalWatch,
     MutexLockSender,
     NotifiedSender,
     Notify,
+    RwReadRawSender,
+    RwReadSender,
+    RwWriteRawSender,
+    RwWriteSender,
     SemaphoreAcquireSender,
     SemaphorePermit,
     SemaphorePermitSender,
@@ -1320,6 +1341,36 @@ struct _PrimVoidRecv(Receiver, StopTokenProvider):
         elif T == LocalMutexGuard:
             var lk = rebind_var[LocalMutexGuard](value^)
             lk^.forget()
+        elif T == AsyncRwReadGuard:
+            var lk = rebind_var[AsyncRwReadGuard](value^)
+            lk^.forget()
+        elif T == AsyncRwWriteGuard:
+            var lk = rebind_var[AsyncRwWriteGuard](value^)
+            lk^.forget()
+        elif T == LocalRwReadGuard:
+            var lk = rebind_var[LocalRwReadGuard](value^)
+            lk^.forget()
+        elif T == LocalRwWriteGuard:
+            var lk = rebind_var[LocalRwWriteGuard](value^)
+            lk^.forget()
+        elif T == BroadcastRecvResult[Int]:
+            var br = rebind_var[BroadcastRecvResult[Int]](value^)
+            match br:
+                case .value(v):
+                    self.outcome[].last_int = v
+                case .lagged(skipped):
+                    self.outcome[].last_int = -1000 - skipped
+                case .closed():
+                    self.outcome[].last_int = -9999
+        elif T == BroadcastRecvResult[SendInt]:
+            var br = rebind_var[BroadcastRecvResult[SendInt]](value^)
+            match br:
+                case .value(v):
+                    self.outcome[].last_int = v.value
+                case .lagged(skipped):
+                    self.outcome[].last_int = -1000 - skipped
+                case .closed():
+                    self.outcome[].last_int = -9999
         else:
             _ = rebind_var[NoneType](value^)
 
@@ -1420,6 +1471,27 @@ struct _PrimZeroAllocRecv(Receiver, StopTokenProvider):
         elif T == LocalMutexGuard:
             var lk = rebind_var[LocalMutexGuard](value^)
             lk^.unlock()
+        elif T == AsyncRwReadGuard:
+            var lk = rebind_var[AsyncRwReadGuard](value^)
+            lk^.unlock()
+        elif T == AsyncRwWriteGuard:
+            var lk = rebind_var[AsyncRwWriteGuard](value^)
+            lk^.unlock()
+        elif T == LocalRwReadGuard:
+            var lk = rebind_var[LocalRwReadGuard](value^)
+            lk^.unlock()
+        elif T == LocalRwWriteGuard:
+            var lk = rebind_var[LocalRwWriteGuard](value^)
+            lk^.unlock()
+        elif T == BroadcastRecvResult[Int]:
+            var br = rebind_var[BroadcastRecvResult[Int]](value^)
+            match br:
+                case .value(v):
+                    self.last_int[] = v
+                case .lagged(skipped):
+                    self.last_int[] = -1000 - skipped
+                case .closed():
+                    self.last_int[] = -9999
         else:
             _ = rebind_var[NoneType](value^)
 
@@ -2359,6 +2431,12 @@ def test_sync_prim_zero_alloc_spy() raises:
     var lwatch = LocalWatch[Int](0)
     var ch = BoundedChannel[Int](4)
     var lch = LocalBoundedChannel[Int](4)
+    var rw = AsyncRwLock()
+    var lrw = LocalRwLock()
+    var bcast = Broadcast[Int, 8]()
+    var lbcast = LocalBroadcast[Int, 8]()
+    var brx = bcast.subscribe()
+    var lbrx = lbcast.subscribe()
 
     var vals = 0
     var stops = 0
@@ -2478,6 +2556,45 @@ def test_sync_prim_zero_alloc_spy() raises:
         _ = op_lr
         _ = op_lsend
 
+        # 6. AsyncRwLock & LocalRwLock (concurrent readers + writer fairness + cancel)
+        var rw_op_r1 = rw.read().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        rw_op_r1.start(wh)
+        _ = rw_op_r1
+
+        assert_true(rw.try_write_raw())
+        var stop_rw = StopSource()
+        var rw_op_w = rw.write().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        var rw_op_rc = rw.read().connect(
+            _PrimZeroAllocRecv(vp, sp, lp, stop_rw.token())
+        )
+        var rw_op_r2 = rw.read().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        rw_op_w.start(wh)
+        rw_op_rc.start(wh)
+        rw_op_r2.start(wh)
+        _ = stop_rw.request_stop(wh)
+        rw.write_unlock()
+        _ = rw_op_w
+        _ = rw_op_rc
+        _ = rw_op_r2
+        _ = stop_rw
+
+        assert_true(lrw.try_write_raw())
+        var lrw_op_r = lrw.read().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        lrw_op_r.start(wh)
+        lrw.write_unlock()
+        _ = lrw_op_r
+
+        # 7. Broadcast & LocalBroadcast (parked recv + wake + send)
+        var brx_op = brx.recv().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        brx_op.start(wh)
+        _ = bcast.send(i)
+        _ = brx_op
+
+        var lbrx_op = lbrx.recv().connect(_PrimZeroAllocRecv(vp, sp, lp))
+        lbrx_op.start(wh)
+        _ = lbcast.send(i)
+        _ = lbrx_op
+
     if spy_active:
         var count_fn = dl.get_function[UInt64](
             "perno_alloc_spy_thread_count"
@@ -2492,8 +2609,14 @@ def test_sync_prim_zero_alloc_spy() raises:
             ),
         )
 
-    assert_equal(stops, 500)
-    assert_true(vals >= 500 * 12)
+    assert_equal(stops, 500 * 2)
+    assert_true(vals >= 500 * 17)
+    _ = lbrx
+    _ = brx
+    _ = lbcast
+    _ = bcast
+    _ = lrw
+    _ = rw
     _ = lch
     _ = ch
     _ = lwatch
@@ -2505,6 +2628,1092 @@ def test_sync_prim_zero_alloc_spy() raises:
     _ = lsem
     _ = sem
     _ = now_ns
+
+
+# ===-----------------------------------------------------------------------===#
+# Gap 3.1: AsyncRwLock / LocalRwLock & Broadcast / LocalBroadcast Tests
+# ===-----------------------------------------------------------------------===#
+
+
+def test_sync_prim_rwlock() raises:
+    comptime assert conforms_to(AsyncRwLock, Sync)
+    comptime assert not conforms_to(LocalRwLock, Sync)
+    comptime assert conforms_to(AsyncRwReadGuard, Send)
+    comptime assert conforms_to(AsyncRwWriteGuard, Send)
+    comptime assert not conforms_to(LocalRwReadGuard, Send)
+    comptime assert not conforms_to(LocalRwWriteGuard, Send)
+    comptime assert conforms_to(RwReadSender, ComposableSender)
+    comptime assert conforms_to(RwReadSender, StopAwareSender)
+    comptime assert conforms_to(RwReadSender, Send)
+    comptime assert conforms_to(RwWriteSender, ComposableSender)
+    comptime assert conforms_to(RwWriteSender, StopAwareSender)
+    comptime assert conforms_to(RwWriteSender, Send)
+    comptime assert conforms_to(RwReadRawSender, ComposableSender)
+    comptime assert conforms_to(RwWriteRawSender, ComposableSender)
+    comptime assert conforms_to(LocalRwReadSender, ComposableSender)
+    comptime assert conforms_to(LocalRwReadSender, StopAwareSender)
+    comptime assert not conforms_to(LocalRwReadSender, Send)
+    comptime assert conforms_to(LocalRwWriteSender, ComposableSender)
+    comptime assert conforms_to(LocalRwWriteSender, StopAwareSender)
+    comptime assert not conforms_to(LocalRwWriteSender, Send)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Concurrent shared readers, exclusive writer rejection, RAII drop
+    var rw = AsyncRwLock()
+    assert_false(rw.is_locked())
+    assert_false(rw.is_write_locked())
+    assert_equal(rw.reader_count(), 0)
+
+    if case .some(var r1) = rw.try_read():
+        if case .some(var r2) = rw.try_read():
+            if case .some(var r3) = rw.try_read():
+                assert_true(rw.is_locked())
+                assert_false(rw.is_write_locked())
+                assert_equal(rw.reader_count(), 3)
+                assert_true(rw.try_write() is None)
+                _ = r3^
+            assert_equal(rw.reader_count(), 2)
+            _ = r2^
+        assert_equal(rw.reader_count(), 1)
+        _ = r1^
+    assert_false(rw.is_locked())
+    assert_equal(rw.reader_count(), 0)
+
+    # 2. Writer-fairness: queued writer blocks incoming readers; batch wake of readers
+    assert_true(rw.try_read_raw())
+    assert_equal(rw.reader_count(), 1)
+
+    var op_w1 = rw.write_raw().connect(_PrimVoidRecv(st_ptr, tag=1))
+    op_w1.start(wh)
+    assert_equal(st.values, 0)
+    assert_equal(rw.waiter_count(), 1)
+
+    # New reader MUST NOT barge ahead of queued writer W1!
+    assert_true(rw.try_read() is None)
+    assert_false(rw.try_read_raw())
+
+    var op_r2 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=2))
+    var op_r3 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=3))
+    var op_w2 = rw.write_raw().connect(_PrimVoidRecv(st_ptr, tag=4))
+    op_r2.start(wh)
+    op_r3.start(wh)
+    op_w2.start(wh)
+    assert_equal(rw.waiter_count(), 4)
+
+    # Active reader releases -> W1 acquires exclusively; R2, R3, W2 remain parked
+    rw.read_unlock()
+    assert_equal(st.values, 1)
+    assert_equal(st.order_log[0], 1)
+    assert_true(rw.is_write_locked())
+    assert_equal(rw.waiter_count(), 3)
+
+    # W1 releases -> R2 and R3 BOTH wake concurrently, W2 remains blocked at head!
+    rw.write_unlock()
+    assert_equal(st.values, 3)
+    assert_equal(st.order_log[1], 2)
+    assert_equal(st.order_log[2], 3)
+    assert_false(rw.is_write_locked())
+    assert_equal(rw.reader_count(), 2)
+    assert_equal(rw.waiter_count(), 1)
+    assert_true(rw.try_read() is None)  # W2 still waiting
+
+    # R2 and R3 release -> W2 acquires exclusively
+    rw.read_unlock()
+    assert_true(rw.is_locked())
+    assert_false(rw.is_write_locked())
+    rw.read_unlock()
+    assert_equal(st.values, 4)
+    assert_equal(st.order_log[3], 4)
+    assert_true(rw.is_write_locked())
+    assert_equal(rw.waiter_count(), 0)
+    rw.write_unlock()
+    assert_false(rw.is_locked())
+    _ = op_w1
+    _ = op_r2
+    _ = op_r3
+    _ = op_w2
+
+    # 3. StopToken cancellation of queued writer unblocks readers queued behind it!
+    st.reset()
+    assert_true(rw.try_read_raw())
+    var stop_w = StopSource()
+    var op_wc = rw.write_raw().connect(
+        _PrimVoidRecv(st_ptr, tag=10, tok=stop_w.token())
+    )
+    var op_rb1 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=11))
+    var op_rb2 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=12))
+    op_wc.start(wh)
+    op_rb1.start(wh)
+    op_rb2.start(wh)
+    assert_equal(rw.waiter_count(), 3)
+
+    # Cancel blocking writer -> R11 and R12 immediately acquire shared read access!
+    assert_true(stop_w.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_equal(st.values, 2)
+    assert_equal(st.order_log[0], 11)
+    assert_equal(st.order_log[1], 12)
+    assert_equal(rw.reader_count(), 3)
+    assert_equal(rw.waiter_count(), 0)
+    rw.read_unlock()
+    rw.read_unlock()
+    rw.read_unlock()
+    assert_false(rw.is_locked())
+    _ = op_wc
+    _ = op_rb1
+    _ = op_rb2
+    _ = stop_w
+
+    # 4. AsyncRwWriteGuard.downgrade() wakes contiguous queued readers
+    st.reset()
+    if case .some(var wg) = rw.try_write():
+        assert_true(rw.is_write_locked())
+        var op_dr1 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=21))
+        var op_dr2 = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=22))
+        var op_dw = rw.write_raw().connect(_PrimVoidRecv(st_ptr, tag=23))
+        op_dr1.start(wh)
+        op_dr2.start(wh)
+        op_dw.start(wh)
+        assert_equal(st.values, 0)
+
+        var rg = wg^.downgrade()
+        assert_false(rw.is_write_locked())
+        assert_equal(rw.reader_count(), 3)
+        assert_equal(st.values, 2)
+        assert_equal(rw.waiter_count(), 1)
+        _ = rg^
+        rw.read_unlock()
+        rw.read_unlock()
+        assert_true(rw.is_write_locked())
+        assert_equal(st.values, 3)
+        rw.write_unlock()
+        _ = op_dr1
+        _ = op_dr2
+        _ = op_dw
+    assert_false(rw.is_locked())
+
+    # 5. Dropping queued writer OperationState unblocks queued readers
+    st.reset()
+    assert_true(rw.try_read_raw())
+    var op_rb_keep = rw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=31))
+    var drop_scope = True
+    if drop_scope:
+        var op_w_drop = rw.write_raw().connect(_PrimVoidRecv(st_ptr, tag=30))
+        op_w_drop.start(wh)
+        op_rb_keep.start(wh)
+        assert_equal(st.values, 0)
+        assert_equal(rw.waiter_count(), 2)
+        _ = op_w_drop  # dropped while queued!
+    assert_equal(st.values, 1)
+    assert_equal(rw.reader_count(), 2)
+    rw.read_unlock()
+    rw.read_unlock()
+    _ = op_rb_keep
+    _ = rw
+
+    # 6. LocalRwLock zero-atomic variant (readers, writer fairness, downgrade, cancel)
+    var lrw = LocalRwLock()
+    st.reset()
+    if case .some(var lw) = lrw.try_write():
+        assert_true(lrw.is_write_locked())
+        var stop_l = StopSource()
+        var lop_r1 = lrw.read_raw().connect(_PrimVoidRecv(st_ptr, tag=41))
+        var lop_rc = lrw.read_raw().connect(
+            _PrimVoidRecv(st_ptr, tag=42, tok=stop_l.token())
+        )
+        var lop_w = lrw.write_raw().connect(_PrimVoidRecv(st_ptr, tag=43))
+        lop_r1.start(wh)
+        lop_rc.start(wh)
+        lop_w.start(wh)
+        assert_true(stop_l.request_stop(wh))
+        assert_equal(st.stopped, 1)
+        var lrg = lw^.downgrade()
+        assert_equal(lrw.reader_count(), 2)
+        assert_equal(st.values, 1)
+        _ = lrg^
+        lrw.read_unlock()
+        assert_true(lrw.is_write_locked())
+        assert_equal(st.values, 2)
+        lrw.write_unlock()
+        _ = lop_r1
+        _ = lop_rc
+        _ = lop_w
+        _ = stop_l
+    assert_false(lrw.is_locked())
+    _ = lrw
+    _ = st
+    _ = now_ns
+
+
+def test_sync_prim_broadcast() raises:
+    comptime assert conforms_to(Broadcast[SendInt, 8], Sync)
+    comptime assert not conforms_to(LocalBroadcast[SendInt, 8], Sync)
+    comptime assert conforms_to(BroadcastReceiver[SendInt, 8], Send)
+    comptime assert not conforms_to(LocalBroadcastReceiver[SendInt, 8], Send)
+    comptime assert conforms_to(
+        BroadcastRecvSender[SendInt, 8], ComposableSender
+    )
+    comptime assert conforms_to(
+        BroadcastRecvSender[SendInt, 8], StopAwareSender
+    )
+    comptime assert conforms_to(BroadcastRecvSender[SendInt, 8], Send)
+    comptime assert conforms_to(
+        LocalBroadcastRecvSender[SendInt, 8], ComposableSender
+    )
+    comptime assert conforms_to(
+        LocalBroadcastRecvSender[SendInt, 8], StopAwareSender
+    )
+    comptime assert not conforms_to(LocalBroadcastRecvSender[SendInt, 8], Send)
+
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var st = _PrimOutcome()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. 1->N fan-out, independent cursors, resubscribe, subscribe_from_earliest
+    var bcast = Broadcast[Int, 4]()
+    assert_equal(bcast.capacity(), 4)
+    assert_true(bcast.is_empty())
+    assert_false(bcast.is_closed())
+
+    var rx1 = bcast.subscribe()
+    var rx2 = bcast.subscribe()
+    assert_true(rx1.is_empty())
+    assert_true(rx1.try_recv() is None)
+
+    assert_true(bcast.send(10))
+    assert_true(bcast.send(20))
+    assert_equal(bcast.tail_seq(), UInt64(2))
+    assert_equal(rx1.len(), 2)
+    assert_equal(rx2.len(), 2)
+
+    var rx_late_tail = rx1.resubscribe()
+    var rx_late_all = bcast.subscribe_from_earliest()
+    assert_equal(rx_late_tail.len(), 0)
+    assert_equal(rx_late_all.len(), 2)
+
+    assert_equal(
+        rx1.try_recv().or_else(BroadcastRecvResult[Int].closed()).take_value(),
+        10,
+    )
+    assert_equal(rx1.len(), 1)
+    assert_equal(rx2.len(), 2)
+    assert_equal(
+        rx1.try_recv().or_else(BroadcastRecvResult[Int].closed()).take_value(),
+        20,
+    )
+    assert_true(rx1.try_recv() is None)
+
+    assert_equal(
+        rx2.try_recv().or_else(BroadcastRecvResult[Int].closed()).take_value(),
+        10,
+    )
+    assert_equal(
+        rx2.try_recv().or_else(BroadcastRecvResult[Int].closed()).take_value(),
+        20,
+    )
+    assert_equal(
+        rx_late_all.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        10,
+    )
+    assert_equal(
+        rx_late_all.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        20,
+    )
+    assert_true(rx_late_tail.try_recv() is None)
+
+    # 2. Lag detection and automatic recovery (CAP=4)
+    # Current tail=2. rx_slow stays at 2; send 6 items (2..7) -> tail=8, oldest=4 -> lagged(2)!
+    var rx_slow = bcast.subscribe()
+    for v in range(100, 106):
+        assert_true(bcast.send(v))
+    assert_equal(bcast.tail_seq(), UInt64(8))
+    assert_equal(bcast.oldest_seq(), UInt64(4))
+
+    var lag_res = rx_slow.try_recv()
+    guard case .some(lr) = lag_res else:
+        raise Error("expected lagged result from BroadcastReceiver")
+    assert_true(lr.is_lagged())
+    assert_equal(lr.lagged_count(), 2)
+    assert_equal(rx_slow.next_seq(), UInt64(4))
+    # Subsequent receives recover seamlessly from oldest_seq (102, 103, 104, 105)
+    for expected_v in range(102, 106):
+        var vr = rx_slow.try_recv()
+        guard case .some(val_res) = vr else:
+            raise Error("expected recovered value after lag")
+        assert_true(val_res.is_value())
+        assert_equal(val_res.copy().take_value(), expected_v)
+    assert_true(rx_slow.try_recv() is None)
+
+    # 3. Async recv() fan-out + StopToken cancel + lag while parked
+    st.reset()
+    var rx_a = bcast.subscribe()
+    var rx_b = bcast.subscribe()
+    var stop_rx = StopSource()
+    var rx_c = bcast.subscribe()
+
+    var op_a = rx_a.recv().connect(_PrimVoidRecv(st_ptr, tag=1))
+    var op_b = rx_b.recv().connect(_PrimVoidRecv(st_ptr, tag=2))
+    var op_c = rx_c.recv().connect(
+        _PrimVoidRecv(st_ptr, tag=3, tok=stop_rx.token())
+    )
+    op_a.start(wh)
+    op_b.start(wh)
+    op_c.start(wh)
+    assert_equal(bcast.waiter_count(), 3)
+
+    assert_true(stop_rx.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_equal(bcast.waiter_count(), 2)
+    # Stopped recv did NOT advance rx_c's cursor!
+    assert_equal(rx_c.next_seq(), bcast.tail_seq())
+
+    assert_true(bcast.send(777))
+    assert_equal(st.values, 2)
+    assert_equal(st.last_int, 777)
+    assert_equal(
+        rx_c.try_recv().or_else(BroadcastRecvResult[Int].closed()).take_value(),
+        777,
+    )
+    _ = op_a
+    _ = op_b
+    _ = op_c
+    _ = stop_rx
+
+    # 4. Close draining & parked waiter close with non-trivial SendString
+    var sbcast = Broadcast[SendString, 3]()
+    var srx = sbcast.subscribe()
+    # Overwrite ring multiple times to verify old SendString elements are cleanly destroyed
+    for i in range(10):
+        assert_true(sbcast.send(SendString(String("msg_") + String(i))))
+    # Catch srx up via lag + drain remaining 3 after close
+    var srx_lag = srx.try_recv()
+    guard case .some(sl) = srx_lag else:
+        raise Error("expected lagged SendString result")
+    assert_true(sl.is_lagged())
+    assert_equal(sl.lagged_count(), 7)
+    sbcast.close()
+    assert_false(sbcast.send(SendString("after_close")))
+    for expected_i in range(7, 10):
+        var sr_opt = srx.try_recv()
+        guard case .some(sr) = sr_opt else:
+            raise Error("expected buffered SendString after close")
+        assert_equal(
+            sr.copy().take_value().value, String("msg_") + String(expected_i)
+        )
+    var sr_end = srx.try_recv()
+    guard case .some(sr_cl) = sr_end else:
+        raise Error("expected closed SendString result")
+    assert_true(sr_cl.is_closed())
+    _ = srx
+    _ = sbcast
+
+    # Close draining check on Broadcast[Int, 4] + parked waiter wake:
+    var cbcast = Broadcast[Int, 4]()
+    var crx_buffered = cbcast.subscribe()
+    var crx_parked = cbcast.subscribe()
+    assert_true(cbcast.send(501))
+    assert_true(cbcast.send(502))
+    # Drain crx_parked to tail=2, then park it
+    assert_equal(
+        crx_parked.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        501,
+    )
+    assert_equal(
+        crx_parked.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        502,
+    )
+
+    st.reset()
+    var op_wait_close = crx_parked.recv().connect(_PrimVoidRecv(st_ptr, tag=99))
+    op_wait_close.start(wh)
+    assert_equal(cbcast.waiter_count(), 1)
+    cbcast.close()
+    assert_true(cbcast.is_closed())
+    assert_false(cbcast.send(503))
+    assert_equal(st.values, 1)
+    assert_equal(st.last_int, -9999)  # BroadcastRecvResult.closed()
+
+    # crx_buffered still drains 501, 502 before seeing .closed()!
+    assert_equal(
+        crx_buffered.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        501,
+    )
+    assert_equal(
+        crx_buffered.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        502,
+    )
+    var closed_res = crx_buffered.try_recv()
+    guard case .some(cr_cl) = closed_res else:
+        raise Error("expected closed result")
+    assert_true(cr_cl.is_closed())
+    _ = op_wait_close
+    _ = cbcast
+    _ = bcast
+
+    # 5. LocalBroadcast zero-atomic variant: fan-out, lag recovery, SendString overwrite, close, StopToken
+    var lb = LocalBroadcast[SendString, 3]()
+    var lrx1 = lb.subscribe()
+    var lrx2 = lb.subscribe()
+    for i in range(6):
+        assert_true(lb.send(SendString(String("loc_") + String(i))))
+    var llag = lrx1.try_recv()
+    guard case .some(ll1) = llag else:
+        raise Error("expected lagged LocalBroadcast result")
+    assert_true(ll1.is_lagged())
+    assert_equal(ll1.lagged_count(), 3)
+    assert_equal(
+        lrx1.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_3",
+    )
+    assert_equal(
+        lrx1.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_4",
+    )
+    assert_equal(
+        lrx1.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_5",
+    )
+    assert_true(lrx1.try_recv() is None)
+
+    var llag2 = lrx2.try_recv()
+    guard case .some(ll2) = llag2 else:
+        raise Error("expected lagged LocalBroadcast result for lrx2")
+    assert_equal(ll2.lagged_count(), 3)
+    lb.close()
+    assert_false(lb.send(SendString("after_close")))
+    assert_equal(
+        lrx2.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_3",
+    )
+    assert_equal(
+        lrx2.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_4",
+    )
+    assert_equal(
+        lrx2.try_recv()
+        .or_else(BroadcastRecvResult[SendString].closed())
+        .take_value()
+        .value,
+        "loc_5",
+    )
+    assert_true(
+        lrx2.try_recv()
+        .or_else(BroadcastRecvResult[SendString].value(SendString()))
+        .is_closed()
+    )
+
+    var lb_stop = LocalBroadcast[Int, 4]()
+    var lrx_stop = lb_stop.subscribe()
+    var lstop_src = StopSource()
+    st.reset()
+    var lop_stop = lrx_stop.recv().connect(
+        _PrimVoidRecv(st_ptr, tag=77, tok=lstop_src.token())
+    )
+    lop_stop.start(wh)
+    assert_equal(lb_stop.waiter_count(), 1)
+    assert_true(lstop_src.request_stop(wh))
+    assert_equal(st.stopped, 1)
+    assert_equal(lb_stop.waiter_count(), 0)
+    assert_true(lb_stop.send(888))
+    assert_equal(
+        lrx_stop.try_recv()
+        .or_else(BroadcastRecvResult[Int].closed())
+        .take_value(),
+        888,
+    )
+    _ = lop_stop
+    _ = lstop_src
+    _ = lb_stop
+    _ = lb
+    _ = st
+    _ = now_ns
+
+
+struct _CrossShardRwBcastArgs:
+    var rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var bcast: MutPointer[Broadcast[SendInt, 4], MutUntrackedOrigin]
+    var stop_src: MutPointer[StopSource, MutUntrackedOrigin]
+    var step: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var done: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        bcast: MutPointer[Broadcast[SendInt, 4], MutUntrackedOrigin],
+        stop_src: MutPointer[StopSource, MutUntrackedOrigin],
+        step: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        done: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.rw = rw
+        self.bcast = bcast
+        self.stop_src = stop_src
+        self.step = step
+        self.done = done
+
+
+def _cross_shard_rw_bcast_waker(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_CrossShardRwBcastArgs]()
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+
+    # Step 1: write_unlock once waiter queued on AsyncRwLock.write()
+    while a[].rw[].waiter_count() == 0:
+        cpu_relax()
+    a[].rw[].write_unlock()
+
+    # Step 2: write_unlock once reader queued on AsyncRwLock.read()
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(2):
+        cpu_relax()
+    while a[].rw[].waiter_count() == 0:
+        cpu_relax()
+    a[].rw[].write_unlock()
+
+    # Step 3: broadcast.send once waiter queued on BroadcastReceiver.recv()
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(3):
+        cpu_relax()
+    while a[].bcast[].waiter_count() == 0:
+        cpu_relax()
+    _ = a[].bcast[].send(SendInt(9001))
+
+    # Step 4: cross-thread StopSource.request_stop on parked BroadcastReceiver.recv()
+    while a[].step[].load[ordering=Ordering.acquire]() < UInt8(4):
+        cpu_relax()
+    while a[].bcast[].waiter_count() == 0:
+        cpu_relax()
+    _ = a[].stop_src[].request_stop(wh)
+
+    a[].done[].store[ordering=Ordering.release](UInt8(1))
+    _ = now_ns
+    return arg
+
+
+struct _RwMtStressArgs:
+    var rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var shared_a: MutPointer[Int, MutUntrackedOrigin]
+    var shared_b: MutPointer[Int, MutUntrackedOrigin]
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var is_writer: Bool
+    var iters: Int
+
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        shared_a: MutPointer[Int, MutUntrackedOrigin],
+        shared_b: MutPointer[Int, MutUntrackedOrigin],
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        is_writer: Bool,
+        iters: Int,
+    ):
+        self.rw = rw
+        self.shared_a = shared_a
+        self.shared_b = shared_b
+        self.go = go
+        self.is_writer = is_writer
+        self.iters = iters
+
+
+def _rw_mt_stress_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_RwMtStressArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == UInt8(0):
+        cpu_relax()
+    for _ in range(a[].iters):
+        if a[].is_writer:
+            while True:
+                if case .some(var wg) = a[].rw[].try_write():
+                    a[].shared_a[] += 1
+                    a[].shared_b[] += 1
+                    wg^.unlock()
+                    break
+                cpu_relax()
+        else:
+            while True:
+                if case .some(var rg) = a[].rw[].try_read():
+                    if a[].shared_a[] != a[].shared_b[]:
+                        abort("AsyncRwLock torn read observed!")
+                    rg^.unlock()
+                    break
+                cpu_relax()
+    return arg
+
+
+struct _BcastMtProdArgs:
+    var bcast: MutPointer[Broadcast[SendInt, 16], MutUntrackedOrigin]
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var count: Int
+
+    def __init__(
+        out self,
+        bcast: MutPointer[Broadcast[SendInt, 16], MutUntrackedOrigin],
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        count: Int,
+    ):
+        self.bcast = bcast
+        self.go = go
+        self.count = count
+
+
+def _bcast_mt_prod_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_BcastMtProdArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == UInt8(0):
+        cpu_relax()
+    for i in range(a[].count):
+        _ = a[].bcast[].send(SendInt(i))
+    a[].bcast[].close()
+    return arg
+
+
+struct _BcastMtConsArgs:
+    var rx: BroadcastReceiver[SendInt, 16]
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var last_val: Int
+    var lagged_events: Int
+    var recv_count: Int
+
+    def __init__(
+        out self,
+        var rx: BroadcastReceiver[SendInt, 16],
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.rx = rx^
+        self.go = go
+        self.last_val = -1
+        self.lagged_events = 0
+        self.recv_count = 0
+
+
+def _bcast_mt_cons_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_BcastMtConsArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == UInt8(0):
+        cpu_relax()
+    while True:
+        if case .some(res) = a[].rx.try_recv():
+            if res.is_closed():
+                break
+            if res.is_lagged():
+                a[].lagged_events += 1
+            else:
+                var v = res.copy().take_value().value
+                if v <= a[].last_val:
+                    abort("Broadcast out-of-order value observed!")
+                a[].last_val = v
+                a[].recv_count += 1
+        else:
+            cpu_relax()
+    return arg
+
+
+def test_sync_prim_rwlock_broadcast_cross_shard_and_fibers() raises:
+    # 1. Cross-thread ShardWaker wakeups into CoreShard.block_on + with_timeout
+    var shard = CoreShard()
+    var waker = shard.waker()
+    var rw = AsyncRwLock()
+    var bcast = Broadcast[SendInt, 4]()
+    var rx = bcast.subscribe()
+    var stop_src = StopSource()
+    var step = Atomic[UInt8](UInt8(1))
+    var done = Atomic[UInt8](UInt8(0))
+
+    assert_true(rw.try_write_raw())
+    var args = _CrossShardRwBcastArgs(
+        Pointer(to=rw).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=bcast).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=step).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=done).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th = Thread.spawn(
+        _cross_shard_rw_bcast_waker,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    # Step 1: write lock woken by foreign thread
+    var wg = shard.block_on(rw.write().with_waker(waker))
+    assert_true(rw.is_write_locked())
+    wg^.forget()
+    step.store[ordering=Ordering.release](UInt8(2))
+
+    # Step 2: read lock woken by foreign thread
+    var rg = shard.block_on(rw.read().with_waker(waker))
+    assert_equal(rw.reader_count(), 1)
+    rg^.unlock()
+    assert_false(rw.is_locked())
+
+    # Step 3: broadcast recv woken by foreign thread
+    step.store[ordering=Ordering.release](UInt8(3))
+    var bres = shard.block_on(rx.recv().with_waker(waker))
+    assert_true(bres.is_value())
+    assert_equal(bres^.take_value().value, 9001)
+
+    # Step 4: cross-thread StopToken cancel on parked BroadcastReceiver.recv()
+    step.store[ordering=Ordering.release](UInt8(4))
+    var b_stopped = False
+    try:
+        _ = shard.block_on(
+            rx.recv().with_waker(waker) | with_stop_token(stop_src.token())
+        )
+    except err:
+        assert_true(String(err).find("STOPPED") != -1)
+        b_stopped = True
+    assert_true(b_stopped)
+
+    _ = th.join()
+    assert_equal(done.load[ordering=Ordering.acquire](), UInt8(1))
+    _pin_stack(args)
+
+    # 2. with_timeout on contended AsyncRwLock and idle BroadcastReceiver
+    var sim_shard = CoreShard[SimProactor](
+        shard_id=UInt16(0), config=ProactorConfig(seed=UInt64(99))
+    )
+    assert_true(rw.try_write_raw())
+    var rw_timed_out = False
+    try:
+        _ = sim_shard.block_on(rw.write() | with_timeout(Duration.ms(3)))
+    except:
+        rw_timed_out = True
+    assert_true(rw_timed_out)
+    assert_equal(rw.waiter_count(), 0)
+    rw.write_unlock()
+
+    var bcast_timed_out = False
+    try:
+        _ = sim_shard.block_on(rx.recv() | with_timeout(Duration.ms(3)))
+    except:
+        bcast_timed_out = True
+    assert_true(bcast_timed_out)
+    assert_equal(bcast.waiter_count(), 0)
+
+    # 3. Multi-fiber FiberIo.async_op & async_op_stoppable for RwLock & Broadcast
+    var exec = FiberExecutor(sim_shard)
+
+    def _fiber_rw_bcast_suite(mut io: FiberIo[SimProactor]) raises -> Int:
+        var frw = AsyncRwLock()
+        var flrw = LocalRwLock()
+        var fb = Broadcast[Int, 4]()
+        var flb = LocalBroadcast[Int, 4]()
+        var frx1 = fb.subscribe()
+        var frx2 = fb.subscribe()
+        var lrx1 = flb.subscribe()
+
+        var frw_p = Pointer(to=frw).unsafe_origin_cast[MutUntrackedOrigin]()
+        var flrw_p = Pointer(to=flrw).unsafe_origin_cast[MutUntrackedOrigin]()
+        var fb_p = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var flb_p = Pointer(to=flb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var frx1_p = Pointer(to=frx1).unsafe_origin_cast[MutUntrackedOrigin]()
+        var frx2_p = Pointer(to=frx2).unsafe_origin_cast[MutUntrackedOrigin]()
+        var lrx1_p = Pointer(to=lrx1).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        var shared_val = 0
+        var active_readers = 0
+        var max_concurrent_readers = 0
+        var sum_sub1 = 0
+        var sum_sub2 = 0
+        var sum_lsub = 0
+
+        var sv_p = Pointer(to=shared_val).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var ar_p = Pointer(to=active_readers).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var mcr_p = Pointer(to=max_concurrent_readers).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var s1_p = Pointer(to=sum_sub1).unsafe_origin_cast[MutUntrackedOrigin]()
+        var s2_p = Pointer(to=sum_sub2).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sl_p = Pointer(to=sum_lsub).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        var grp = IoGroup.for_io(io)
+
+        def _reader_fiber1(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var frw_p, var flrw_p, var ar_p, var mcr_p, var sv_p}:
+            for _ in range(5):
+                var g = fio.async_op(frw_p[].read())
+                ar_p[] += 1
+                if ar_p[] > mcr_p[]:
+                    mcr_p[] = ar_p[]
+                _ = sv_p[]
+                fio.yield_now()
+                ar_p[] -= 1
+                g^.unlock()
+
+                var lg = fio.async_op(flrw_p[].read())
+                lg^.unlock()
+
+        def _reader_fiber2(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var frw_p, var flrw_p, var ar_p, var mcr_p, var sv_p}:
+            for _ in range(5):
+                var g = fio.async_op(frw_p[].read())
+                ar_p[] += 1
+                if ar_p[] > mcr_p[]:
+                    mcr_p[] = ar_p[]
+                _ = sv_p[]
+                fio.yield_now()
+                ar_p[] -= 1
+                g^.unlock()
+
+                var lg = fio.async_op(flrw_p[].read())
+                lg^.unlock()
+
+        def _writer_fiber(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var frw_p, var flrw_p, var ar_p, var sv_p}:
+            for _ in range(4):
+                var g = fio.async_op(frw_p[].write())
+                assert_equal(ar_p[], 0)
+                sv_p[] += 10
+                fio.yield_now()
+                assert_equal(ar_p[], 0)
+                g^.unlock()
+
+                var lg = fio.async_op(flrw_p[].write())
+                lg^.unlock()
+
+        def _bcast_pub(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var fb_p, var flb_p}:
+            for i in range(1, 9):
+                _ = fb_p[].send(i)
+                _ = flb_p[].send(i * 10)
+                fio.yield_now()
+            fb_p[].close()
+            flb_p[].close()
+
+        def _bcast_sub1(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var frx1_p, var s1_p}:
+            while True:
+                var res = fio.async_op(frx1_p[].recv())
+                if res.is_closed():
+                    break
+                if res.is_value():
+                    s1_p[] += res^.take_value()
+
+        def _bcast_sub2(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var frx2_p, var s2_p}:
+            while True:
+                var res = fio.async_op(frx2_p[].recv())
+                if res.is_closed():
+                    break
+                if res.is_value():
+                    s2_p[] += res^.take_value()
+
+        def _lbcast_sub(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var lrx1_p, var sl_p}:
+            while True:
+                var res = fio.async_op(lrx1_p[].recv())
+                if res.is_closed():
+                    break
+                if res.is_value():
+                    sl_p[] += res^.take_value()
+
+        grp.spawn(io, _reader_fiber1)
+        grp.spawn(io, _reader_fiber2)
+        grp.spawn(io, _writer_fiber)
+        grp.spawn(io, _bcast_sub1)
+        grp.spawn(io, _bcast_sub2)
+        grp.spawn(io, _lbcast_sub)
+        grp.spawn(io, _bcast_pub)
+        grp^.wait_all_raising(io)
+
+        assert_equal(shared_val, 40)
+        assert_true(max_concurrent_readers >= 2)
+        assert_equal(sum_sub1, 36)
+        assert_equal(sum_sub2, 36)
+        assert_equal(sum_lsub, 360)
+
+        # Verify async_op_stoppable cancels parked AsyncRwLock.write()
+        assert_true(frw.try_write_raw())
+        var f_stop = StopSource()
+        var f_stop_p = Pointer(to=f_stop).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _rw_canceler(
+            mut fio: FiberIo[SimProactor],
+        ) raises {var f_stop_p, var frw_p}:
+            while frw_p[].waiter_count() == 0:
+                fio.yield_now()
+            _ = f_stop_p[].request_stop(fio.worker())
+
+        var grp2 = IoGroup.for_io(io)
+        grp2.spawn(io, _rw_canceler)
+        var rw_stopped = False
+        try:
+            _ = io.async_op_stoppable(frw.write(), f_stop.token())
+        except err:
+            if err == IoError.STOPPED:
+                rw_stopped = True
+            else:
+                raise err
+        grp2^.wait_all_raising(io)
+        assert_true(rw_stopped)
+        frw.write_unlock()
+        assert_false(frw.is_locked())
+
+        _pin_stack(active_readers)
+        _ = f_stop
+        _ = lrx1
+        _ = frx2
+        _ = frx1
+        _ = flb
+        _ = fb
+        _ = flrw
+        _ = frw
+        return shared_val + sum_sub1 + sum_sub2 + sum_lsub
+
+    var total_res = exec.run_fiber(_fiber_rw_bcast_suite)
+    assert_equal(total_res, 40 + 36 + 36 + 360)
+    _ = exec^
+    _ = sim_shard^
+    _ = stop_src
+    _ = rx
+    _ = bcast
+    _ = rw
+    _ = shard^
+
+
+def test_sync_prim_rwlock_broadcast_multithread_tsan() raises:
+    # 1. Multi-threaded AsyncRwLock stress (2 writers + 2 readers, invariant: shared_a == shared_b)
+    var rw = AsyncRwLock()
+    var shared_a = 0
+    var shared_b = 0
+    var go = Atomic[UInt8](UInt8(0))
+
+    var rw_p = Pointer(to=rw).unsafe_origin_cast[MutUntrackedOrigin]()
+    var a_p = Pointer(to=shared_a).unsafe_origin_cast[MutUntrackedOrigin]()
+    var b_p = Pointer(to=shared_b).unsafe_origin_cast[MutUntrackedOrigin]()
+    var go_p = Pointer(to=go).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var w1_args = _RwMtStressArgs(rw_p, a_p, b_p, go_p, True, 2000)
+    var w2_args = _RwMtStressArgs(rw_p, a_p, b_p, go_p, True, 2000)
+    var r1_args = _RwMtStressArgs(rw_p, a_p, b_p, go_p, False, 4000)
+    var r2_args = _RwMtStressArgs(rw_p, a_p, b_p, go_p, False, 4000)
+
+    var t_w1 = Thread.spawn(
+        _rw_mt_stress_entry,
+        Pointer(to=w1_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_w2 = Thread.spawn(
+        _rw_mt_stress_entry,
+        Pointer(to=w2_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_r1 = Thread.spawn(
+        _rw_mt_stress_entry,
+        Pointer(to=r1_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_r2 = Thread.spawn(
+        _rw_mt_stress_entry,
+        Pointer(to=r2_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go.store[ordering=Ordering.release](UInt8(1))
+    _ = t_w1.join()
+    _ = t_w2.join()
+    _ = t_r1.join()
+    _ = t_r2.join()
+    assert_equal(shared_a, 4000)
+    assert_equal(shared_b, 4000)
+    _pin_stack(w1_args)
+    _pin_stack(w2_args)
+    _pin_stack(r1_args)
+    _pin_stack(r2_args)
+
+    # 2. Multi-threaded Broadcast 1->2 stress (with ring wraparound & lag recovery)
+    var bcast = Broadcast[SendInt, 16]()
+    var b_go = Atomic[UInt8](UInt8(0))
+    var b_go_p = Pointer(to=b_go).unsafe_origin_cast[MutUntrackedOrigin]()
+    var prod_args = _BcastMtProdArgs(
+        Pointer(to=bcast).unsafe_origin_cast[MutUntrackedOrigin](),
+        b_go_p,
+        5000,
+    )
+    var c1_args = _BcastMtConsArgs(bcast.subscribe(), b_go_p)
+    var c2_args = _BcastMtConsArgs(bcast.subscribe(), b_go_p)
+
+    var t_prod = Thread.spawn(
+        _bcast_mt_prod_entry,
+        Pointer(to=prod_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_c1 = Thread.spawn(
+        _bcast_mt_cons_entry,
+        Pointer(to=c1_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var t_c2 = Thread.spawn(
+        _bcast_mt_cons_entry,
+        Pointer(to=c2_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    b_go.store[ordering=Ordering.release](UInt8(1))
+    _ = t_prod.join()
+    _ = t_c1.join()
+    _ = t_c2.join()
+    assert_true(c1_args.recv_count > 0)
+    assert_true(c2_args.recv_count > 0)
+    assert_equal(c1_args.last_val, 4999)
+    assert_equal(c2_args.last_val, 4999)
+    _pin_stack(prod_args)
+    _pin_stack(c1_args)
+    _pin_stack(c2_args)
+    _ = bcast
+    _ = rw
 
 
 def main() raises:

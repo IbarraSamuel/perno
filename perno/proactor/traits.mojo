@@ -1,14 +1,20 @@
 """Monomorphized `Proactor` trait, capability profile, configuration, and completion types."""
 
 from std.atomic import Atomic
-from std.memory import ImmOpaquePointer, ImmPointer, MutPointer
+from std.memory import (
+    ImmOpaquePointer,
+    ImmPointer,
+    MutOpaquePointer,
+    MutPointer,
+)
 
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
 from perno.core.traits import AsyncCancelSink, BufferRecycler
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle
-from perno.sys.socket import msghdr
+from perno.sys.linux_uring import statx_t
+from perno.sys.socket import iovec, msghdr
 
 
 comptime FAULT_SHORT_IO: UInt32 = 1 << 0
@@ -25,6 +31,7 @@ comptime FAULT_TAIL_SPIKE: UInt32 = 1 << 10
 comptime FAULT_ENOSPC: UInt32 = 1 << 11
 comptime FAULT_EIO: UInt32 = 1 << 12
 comptime FAULT_SCHED_SHUFFLE: UInt32 = 1 << 13
+comptime FAULT_DNS: UInt32 = 1 << 14
 comptime FAULT_ALL: UInt32 = 0xFFFF_FFFF
 
 
@@ -127,6 +134,9 @@ struct SimFaultConfig(Copyable, Movable):
     var eio_pct: UInt8
     var sched_shuffle_pct: UInt8
     var rx_buf_cap: Int
+    var dns_nxdomain_pct: UInt8
+    var dns_delay_ns: UInt64
+    var dns_failover_first_fail: Bool
     var fault_mask: UInt32
 
     def __init__(
@@ -150,6 +160,9 @@ struct SimFaultConfig(Copyable, Movable):
         sched_shuffle_pct: UInt8 = 0,
         rx_buf_cap: Int = 0,
         fault_mask: UInt32 = FAULT_ALL,
+        dns_nxdomain_pct: UInt8 = 0,
+        dns_delay_ns: UInt64 = 0,
+        dns_failover_first_fail: Bool = False,
     ):
         self.short_io_pct = short_io_pct
         self.reorder_pct = reorder_pct
@@ -169,6 +182,9 @@ struct SimFaultConfig(Copyable, Movable):
         self.eio_pct = eio_pct
         self.sched_shuffle_pct = sched_shuffle_pct
         self.rx_buf_cap = rx_buf_cap
+        self.dns_nxdomain_pct = dns_nxdomain_pct
+        self.dns_delay_ns = dns_delay_ns
+        self.dns_failover_first_fail = dns_failover_first_fail
         self.fault_mask = fault_mask
 
     @inline(.always)
@@ -207,6 +223,10 @@ struct SimFaultConfig(Copyable, Movable):
             out.eio_pct = 0
         if (mask & FAULT_SCHED_SHUFFLE) == 0:
             out.sched_shuffle_pct = 0
+        if (mask & FAULT_DNS) == 0:
+            out.dns_nxdomain_pct = 0
+            out.dns_delay_ns = 0
+            out.dns_failover_first_fail = False
         return out^
 
     @staticmethod
@@ -262,6 +282,35 @@ struct SimFaultConfig(Copyable, Movable):
         return cfg.with_mask(raw_mask)
 
 
+comptime DEFAULT_PBUF_RING_ENTRIES: UInt32 = 256
+comptime DEFAULT_PBUF_SIZE: UInt32 = 4096
+comptime URING_MAX_PBUF_RING_ENTRIES: UInt32 = 32768
+comptime SIM_MAX_PBUF_RING_ENTRIES: UInt32 = 65536
+
+
+@inline(.always)
+def round_up_pow2_pbuf_entries(
+    raw: UInt32,
+    default_entries: UInt32 = DEFAULT_PBUF_RING_ENTRIES,
+    max_entries: UInt32 = 0,
+) -> UInt32:
+    """Rounds positive `raw` up to a power-of-two ring count (clamped to `max_entries` if > 0).
+    """
+    var target = raw if raw > 0 else default_entries
+    if target == 0:
+        target = DEFAULT_PBUF_RING_ENTRIES
+    if max_entries > 0 and target > max_entries:
+        target = max_entries
+    var pow2: UInt32 = 1
+    while pow2 < target and pow2 <= (UInt32(1) << 30):
+        pow2 <<= 1
+    if max_entries > 0 and pow2 > max_entries:
+        pow2 >>= 1
+        if pow2 == 0:
+            pow2 = 1
+    return pow2
+
+
 struct ProactorConfig(Copyable, Movable):
     """Configuration for `Proactor` construction across Linux/macOS/Sim."""
 
@@ -303,6 +352,36 @@ struct ProactorConfig(Copyable, Movable):
         self.seed = seed
         self.sim_faults = sim_faults.copy()
 
+    @inline(.always)
+    def validated_pbuf_entries(self, max_entries: UInt32 = 0) -> Int:
+        """Returns positive power-of-two `pbuf_ring_entries` (optionally clamped).
+        """
+        return Int(
+            round_up_pow2_pbuf_entries(
+                self.pbuf_ring_entries, DEFAULT_PBUF_RING_ENTRIES, max_entries
+            )
+        )
+
+    @inline(.always)
+    def validated_uring_pbuf_entries(self) -> Int:
+        """Returns positive power-of-two `pbuf_ring_entries` clamped to Linux 32,768 limit.
+        """
+        return self.validated_pbuf_entries(URING_MAX_PBUF_RING_ENTRIES)
+
+    @inline(.always)
+    def validated_sim_pbuf_entries(self) -> Int:
+        """Returns positive power-of-two `pbuf_ring_entries` for `SimProactor` (up to `UInt16` bid space 65,536).
+        """
+        return self.validated_pbuf_entries(SIM_MAX_PBUF_RING_ENTRIES)
+
+    @inline(.always)
+    def validated_pbuf_size(self) -> Int:
+        """Returns positive per-buffer byte size (`DEFAULT_PBUF_SIZE` if zero).
+        """
+        return Int(self.pbuf_size) if self.pbuf_size > 0 else Int(
+            DEFAULT_PBUF_SIZE
+        )
+
 
 @fieldwise_init
 struct CompletionEvent(TrivialRegisterPassable):
@@ -321,7 +400,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     with zero extra poll syscalls.
     """
 
-    comptime Fd: TrivialRegisterPassable
+    comptime Fd = Int32
 
     def caps(self) -> KernelCaps:
         ...
@@ -340,7 +419,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_accept_multi(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        listen_fd: Self.Fd,
+        listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
         ...
@@ -348,7 +427,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_recv(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -358,7 +437,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_recv_buffered(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
     ):
@@ -367,7 +446,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_send(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -377,7 +456,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
@@ -387,7 +466,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_file_read(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
         offset: Int64,
@@ -398,7 +477,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_file_write(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         len: Int,
         offset: Int64,
@@ -409,7 +488,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_fsync(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
     ):
@@ -418,7 +497,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         mut worker: WorkerHandle,
     ):
         ...
@@ -426,7 +505,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_recv_from(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
@@ -437,7 +516,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_send_to(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
@@ -448,7 +527,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_pipe_read(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -460,7 +539,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def submit_pipe_write(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
@@ -468,3 +547,163 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
         """Submits an async non-blocking POSIX pipe `write` (default: `NOT_SUPPORTED`).
         """
         run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits a blocking work item onto a bounded offload pool (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `openat(AT_FDCWD, path_cstr, flags, mode)` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `statx`/`lstat` path query into `stat_buf` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `mkdirat(AT_FDCWD, path_cstr, mode)` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `unlinkat` (`unlink` or `rmdir`) (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `renameat(AT_FDCWD, src, AT_FDCWD, dst)` (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `ftruncate(fd, size)` (default: `NOT_SUPPORTED`)."""
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async vectored `writev` (default: `NOT_SUPPORTED`)."""
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async vectored `readv` (default: `NOT_SUPPORTED`)."""
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_proc_exit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        pid: Int32,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an event-driven wait for process `pid` exit (default: `NOT_SUPPORTED`).
+        """
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+
+comptime BlockingWorkFn = def(
+    MutOpaquePointer[MutUntrackedOrigin]
+) thin -> Int32
+
+
+@fieldwise_init
+struct ProactorFileStat(Defaultable, TrivialRegisterPassable):
+    """Normalized file status metadata produced across all `Proactor` backends.
+    """
+
+    var mode: UInt32
+    var size: Int64
+    var ino: UInt64
+    var mtime_sec: Int64
+    var mtime_nsec: Int64
+
+    def __init__(out self):
+        self.mode = 0
+        self.size = 0
+        self.ino = 0
+        self.mtime_sec = 0
+        self.mtime_nsec = 0
+
+
+struct ProactorStatBuf(Copyable, Defaultable, Movable):
+    """Stack-pinned result buffer bridging Linux `io_uring` `statx_t` and POSIX/Sim stat.
+    """
+
+    var statx: statx_t
+    var norm: ProactorFileStat
+    var has_norm: Bool
+
+    def __init__(out self):
+        self.statx = statx_t()
+        self.norm = ProactorFileStat()
+        self.has_norm = False
+
+    @inline(.always)
+    def to_file_stat(self) -> ProactorFileStat:
+        if self.has_norm:
+            return self.norm
+        return ProactorFileStat(
+            self.statx.mode(),
+            self.statx.size(),
+            self.statx.ino(),
+            self.statx.mtime_sec(),
+            self.statx.mtime_nsec(),
+        )

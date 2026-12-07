@@ -18,6 +18,7 @@ from std.sys import (
     inlined_assembly,
     size_of,
 )
+from std.sys.compile import SanitizeAddress
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
@@ -34,11 +35,23 @@ from perno.core.stop import StopSource, StopToken
 from perno.core.traits import SendInt
 from perno.core.waker import WaitNode
 from perno.fiber.context import (
+    PERNO_FIBER_DISABLE_NAKED_SWITCH,
+    PERNO_FIBER_FRAME_POINTER,
+    PERNO_FIBER_LINK_CALLER_FP,
+    PERNO_FIBER_PAC,
+    PERNO_FIBER_SAVE_FP_CTRL,
+    PERNO_SANITIZE_THREAD,
+    PERNO_SANITIZE_UNDEFINED,
+    USE_DIRECT_FIBER_ENTRY,
     FiberContext,
     FiberContextArm64,
     FiberContextX86_64,
     asan_fiber_hooks_enabled,
+    enter_new_fiber,
     init_context,
+    link_caller_fp_enabled,
+    naked_switch_enabled,
+    restore_context,
     set_context_stack_bounds,
     switch_context,
     use_asm_oracle,
@@ -71,6 +84,7 @@ from perno.fiber.stack_pool import (
 from perno.io.tcp import RecvSender
 from perno.io.traits import IoGroup
 from perno.mem.clock import CalibratedClock
+from perno.proactor import DefaultProactor
 from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
@@ -460,16 +474,22 @@ def _canary_fiber_entry(raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
 
 def test_fiber_context_abi_sizes() raises:
     verify_fiber_context_abi()
-    assert_equal(size_of[FiberContextX86_64](), 64)
+    comptime asan_extra = 32 if SanitizeAddress else 0
+    comptime link_fp_extra = 8 if PERNO_FIBER_LINK_CALLER_FP else 0
+    comptime expected_x86 = (
+        72 if PERNO_FIBER_SAVE_FP_CTRL else 64
+    ) + asan_extra + link_fp_extra
+    comptime expected_arm = 176 + asan_extra + link_fp_extra
+    assert_equal(size_of[FiberContextX86_64](), expected_x86)
     assert_equal(align_of[FiberContextX86_64](), 8)
     # AArch64 saves 21 8-byte callee-saved registers (x19..x28, fp, lr, sp, d8..d15)
-    # plus 8-byte alignment pad so d8..d15 align on 16B boundaries = 176 B.
-    assert_equal(size_of[FiberContextArm64](), 176)
+    # plus 8-byte alignment pad so d8..d15 align on 16B boundaries = 176 B (+32 B ASan meta).
+    assert_equal(size_of[FiberContextArm64](), expected_arm)
     assert_equal(align_of[FiberContextArm64](), 8)
     comptime if CompilationTarget.is_x86():
-        assert_equal(size_of[FiberContext](), 64)
+        assert_equal(size_of[FiberContext](), expected_x86)
     else:
-        assert_equal(size_of[FiberContext](), 176)
+        assert_equal(size_of[FiberContext](), expected_arm)
 
 
 def test_callee_saved_register_preservation_10k_switches() raises:
@@ -949,12 +969,9 @@ def test_fiber_io_suspend_resume_sim_proactor() raises:
     _ = shard
 
 
-def test_fiber_io_suspend_resume_kqueue_proactor() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-    var exec = FiberExecutor[KqueueProactor](shard)
+def test_fiber_io_suspend_resume_default_proactor() raises:
+    var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor[DefaultProactor](shard)
 
     # Set up loopback listener on ephemeral port
     var lfd = sys_socket(AF_INET, SOCK_STREAM, 0)
@@ -990,20 +1007,21 @@ def test_fiber_io_suspend_resume_kqueue_proactor() raises:
     var rsum_ptr = Pointer(to=received_sum).unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
-    var listen_i32 = Int32(lfd)
+    var listen_fd = Int32(lfd)
 
-    def _kq_fiber_app(
-        mut io: FiberIo[KqueueProactor],
-    ) raises IoError {imm listen_i32, imm rsum_ptr, imm port}:
-        var grp = IoGroup[FiberIo[KqueueProactor]]()
+    def _default_fiber_app(
+        mut io: FiberIo[DefaultProactor],
+    ) raises IoError {imm listen_fd, imm rsum_ptr, imm port}:
+        var grp = IoGroup[FiberIo[DefaultProactor]]()
 
         def _server(
-            mut sio: FiberIo[KqueueProactor],
-        ) raises IoError {imm listen_i32, imm rsum_ptr}:
-            var acc_fd = sio.io_accept(listen_i32)
-            _ = set_nonblocking(c_int(acc_fd))
-            _ = set_nosigpipe(c_int(acc_fd), True)
-            _ = set_tcp_nodelay(c_int(acc_fd), True)
+            mut sio: FiberIo[DefaultProactor],
+        ) raises IoError {imm listen_fd, imm rsum_ptr}:
+            var acc_fd = sio.io_accept(listen_fd)
+            var acc_c = rebind[c_int](acc_fd)
+            _ = set_nonblocking(acc_c)
+            _ = set_nosigpipe(acc_c, True)
+            _ = set_tcp_nodelay(acc_c, True)
             var rx = Array[UInt8, 16](fill=UInt8(0))
             var rx_ptr = rx.unsafe_ptr().unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -1023,13 +1041,16 @@ def test_fiber_io_suspend_resume_kqueue_proactor() raises:
             _ = sio.io_send(acc_fd, rx_ptr, 8)
             sio.io_close(acc_fd)
 
-        def _client(mut cio: FiberIo[KqueueProactor]) raises IoError {imm port}:
+        def _client(
+            mut cio: FiberIo[DefaultProactor],
+        ) raises IoError {imm port}:
             # Yield & sleep briefly so server fiber suspends on accept/recv first
             cio.io_yield()
-            var cfd = Int32(sys_socket(AF_INET, SOCK_STREAM, 0))
-            _ = set_nonblocking(c_int(cfd))
-            _ = set_nosigpipe(c_int(cfd), True)
-            _ = set_tcp_nodelay(c_int(cfd), True)
+            var cfd_c = sys_socket(AF_INET, SOCK_STREAM, 0)
+            var cfd = Int32(cfd_c)
+            _ = set_nonblocking(cfd_c)
+            _ = set_nosigpipe(cfd_c, True)
+            _ = set_tcp_nodelay(cfd_c, True)
             var peer = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
             cio.io_connect(
                 cfd,
@@ -1074,7 +1095,7 @@ def test_fiber_io_suspend_resume_kqueue_proactor() raises:
         grp^.wait_all(io)
 
     try:
-        exec.run_fiber(_kq_fiber_app)
+        exec.run_fiber(_default_fiber_app)
     finally:
         _ = sys_close(lfd)
 
@@ -2102,8 +2123,14 @@ def test_w1_1_5_stack_pool_multi_size_class_reuse() raises:
     pool.release(s256)
     pool.release(s1m)
     assert_equal(pool.cached_count(), 3)
-    assert_equal(pool.cached_count_for_size(FIBER_STACK_USABLE_BYTES), 1)
-    assert_equal(pool.cached_count_for_size(FIBER_STACK_MEDIUM_BYTES), 1)
+    comptime if FIBER_STACK_USABLE_BYTES == FIBER_STACK_MEDIUM_BYTES:
+        # Under ASan/TSan, default fiber stack class is raised to 256 KiB,
+        # coalescing default and medium stacks into the 256 KiB bucket.
+        assert_equal(pool.cached_count_for_size(FIBER_STACK_USABLE_BYTES), 2)
+        assert_equal(pool.cached_count_for_size(FIBER_STACK_MEDIUM_BYTES), 2)
+    else:
+        assert_equal(pool.cached_count_for_size(FIBER_STACK_USABLE_BYTES), 1)
+        assert_equal(pool.cached_count_for_size(FIBER_STACK_MEDIUM_BYTES), 1)
     assert_equal(pool.cached_count_for_size(FIBER_STACK_LARGE_BYTES), 1)
 
     # 2. 16 warm acquire/release rounds per class -> ZERO additional mmap allocations!
@@ -2528,7 +2555,11 @@ def test_w2_12_5_asan_fiber_hook_api_and_stack_bounds() raises:
     overhead in normal builds while preserving exact `FiberContext` ABI sizes.
     """
     verify_fiber_context_abi()
-    if not asan_fiber_hooks_enabled():
+    if (
+        not asan_fiber_hooks_enabled()
+        and not PERNO_FIBER_LINK_CALLER_FP
+        and not PERNO_FIBER_SAVE_FP_CTRL
+    ):
         assert_equal(size_of[FiberContextX86_64](), 64)
         assert_equal(size_of[FiberContextArm64](), 176)
 
@@ -2549,6 +2580,69 @@ def test_w2_12_5_asan_fiber_hook_api_and_stack_bounds() raises:
     set_context_stack_bounds(ctx, bot, UInt(65536))
     _ = dummy
     _ = stack
+
+
+@fieldwise_init
+struct _DirectEntryTestArg(TrivialRegisterPassable):
+    var main_ctx: MutPointer[FiberContext, MutUntrackedOrigin]
+    var fiber_ctx: MutPointer[FiberContext, MutUntrackedOrigin]
+    var step: Int
+
+
+def _direct_entry_test_fn(raw: MutOpaquePointer[MutUntrackedOrigin]):
+    var a = raw.unsafe_bitcast[_DirectEntryTestArg]()
+    a[].step = 1
+    switch_context(a[].fiber_ctx, a[].main_ctx)
+    a[].step = 2
+    restore_context(a[].main_ctx)
+
+
+def test_w1_9_8_naked_switch_guards_and_direct_entry_fallback() raises:
+    """Gap 9.8: verifies `_USE_NAKED_SWITCH` disables direct/naked switching
+    under sanitizer/FP/PAC/override flags and that both naked and frame-safe
+    fallback paths execute `enter_new_fiber`/`switch_context`/`restore_context`
+    cleanly.
+    """
+    var any_guard = (
+        PERNO_SANITIZE_THREAD
+        or PERNO_SANITIZE_UNDEFINED
+        or PERNO_FIBER_FRAME_POINTER
+        or PERNO_FIBER_PAC
+        or PERNO_FIBER_DISABLE_NAKED_SWITCH
+        or asan_fiber_hooks_enabled()
+    )
+    if any_guard:
+        assert_false(naked_switch_enabled())
+        assert_false(USE_DIRECT_FIBER_ENTRY)
+    if use_asm_oracle():
+        assert_false(USE_DIRECT_FIBER_ENTRY)
+
+    if not asan_fiber_hooks_enabled():
+        var stack = _AlignedStack(65536)
+        var main_ctx = FiberContext()
+        var fiber_ctx = FiberContext()
+        var m_ptr = Pointer(to=main_ctx).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var f_ptr = Pointer(to=fiber_ctx).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var arg = _DirectEntryTestArg(m_ptr, f_ptr, 0)
+        var arg_ptr = (
+            Pointer(to=arg)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        enter_new_fiber(
+            m_ptr, UInt64(stack.top()), _direct_entry_test_fn, arg_ptr
+        )
+        assert_equal(arg.step, 1)
+        switch_context(m_ptr, f_ptr)
+        assert_equal(arg.step, 2)
+        _ = stack
+        _ = arg
+        _ = main_ctx
+        _ = fiber_ctx
 
 
 def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
@@ -2690,6 +2784,394 @@ def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
 
     _ = exec^
     _ = shard^
+
+
+@inline(.always)
+def _read_current_fp() -> UInt:
+    comptime if CompilationTarget.is_arm():
+        return inlined_assembly[
+            "mov $0, x29",
+            UInt,
+            constraints="=r",
+            has_side_effect=True,
+        ]()
+    elif CompilationTarget.is_x86():
+        return inlined_assembly[
+            "movq %rbp, $0",
+            UInt,
+            constraints="=r",
+            has_side_effect=True,
+        ]()
+    else:
+        return UInt(0)
+
+
+@fieldwise_init
+struct _FpWalkResult(Defaultable, TrivialRegisterPassable):
+    var fiber_frames: Int
+    var caller_frames: Int
+    var hit_expected: Bool
+    var exit_fp: UInt
+    var exit_lr: UInt
+
+    def __init__(out self):
+        self.fiber_frames = 0
+        self.caller_frames = 0
+        self.hit_expected = False
+        self.exit_fp = 0
+        self.exit_lr = 0
+
+
+@inline(.never)
+def _walk_fp_chain(
+    fiber_bottom: UInt,
+    fiber_top: UInt,
+    caller_stack_lo: UInt,
+    caller_stack_hi: UInt,
+    expected_caller_fp: UInt,
+) -> _FpWalkResult:
+    """Walks the hardware frame-pointer chain from inside a running fiber.
+
+    Returns `(fiber_frames, caller_frames, hit_expected_caller_fp, exit_fp, exit_lr)`.
+    """
+    var cur_fp = _read_current_fp()
+    var fiber_frames = 0
+    var caller_frames = 0
+    var hit_expected = False
+    var exit_fp: UInt = 0
+    var exit_lr: UInt = 0
+    var in_fiber = True
+
+    for _ in range(64):
+        if cur_fp == 0 or (cur_fp & UInt(7)) != 0:
+            break
+        if in_fiber:
+            if cur_fp < fiber_bottom or cur_fp > fiber_top - UInt(16):
+                in_fiber = False
+            else:
+                var rec = MutPointer[UInt, MutUntrackedOrigin](
+                    unsafe_from_address=Int(cur_fp)
+                )
+                var next_fp = rec[unsafe_offset=0]
+                var ret_pc = rec[unsafe_offset=1]
+                if ret_pc == 0:
+                    break
+                fiber_frames += 1
+                if next_fp == 0:
+                    break
+                if next_fp < fiber_bottom or next_fp > fiber_top - UInt(16):
+                    exit_fp = next_fp
+                    exit_lr = ret_pc
+                    in_fiber = False
+                    cur_fp = next_fp
+                    continue
+                if next_fp <= cur_fp:
+                    break
+                cur_fp = next_fp
+                continue
+
+        if cur_fp == expected_caller_fp and expected_caller_fp != 0:
+            hit_expected = True
+        if cur_fp < caller_stack_lo or cur_fp > caller_stack_hi:
+            break
+        var rec = MutPointer[UInt, MutUntrackedOrigin](
+            unsafe_from_address=Int(cur_fp)
+        )
+        var next_fp = rec[unsafe_offset=0]
+        var ret_pc = rec[unsafe_offset=1]
+        if ret_pc == 0:
+            break
+        caller_frames += 1
+        if next_fp == expected_caller_fp and expected_caller_fp != 0:
+            hit_expected = True
+        if next_fp <= cur_fp:
+            break
+        cur_fp = next_fp
+
+    return _FpWalkResult(
+        fiber_frames, caller_frames, hit_expected, exit_fp, exit_lr
+    )
+
+
+struct _FpWalkState(Defaultable, Movable):
+    var wait_node_ptr: MutPointer[WaitNode, MutUntrackedOrigin]
+    var fiber_bottom: UInt
+    var fiber_top: UInt
+    var caller_lo_1: UInt
+    var caller_hi_1: UInt
+    var expected_fp_1: UInt
+    var caller_lo_2: UInt
+    var caller_hi_2: UInt
+    var expected_fp_2: UInt
+    var res1: _FpWalkResult
+    var res2: _FpWalkResult
+
+    def __init__(
+        out self,
+        wait_node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    ):
+        self.wait_node_ptr = wait_node_ptr
+        self.fiber_bottom = 0
+        self.fiber_top = 0
+        self.caller_lo_1 = 0
+        self.caller_hi_1 = 0
+        self.expected_fp_1 = 0
+        self.caller_lo_2 = 0
+        self.caller_hi_2 = 0
+        self.expected_fp_2 = 0
+        self.res1 = _FpWalkResult()
+        self.res2 = _FpWalkResult()
+
+    def __init__(out self):
+        self.wait_node_ptr = MutPointer[WaitNode, MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+        self.fiber_bottom = 0
+        self.fiber_top = 0
+        self.caller_lo_1 = 0
+        self.caller_hi_1 = 0
+        self.expected_fp_1 = 0
+        self.caller_lo_2 = 0
+        self.caller_hi_2 = 0
+        self.expected_fp_2 = 0
+        self.res1 = _FpWalkResult()
+        self.res2 = _FpWalkResult()
+
+
+def _fp_walk_resume_cb(
+    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
+    if case .some(f_raw) = node_ptr[].fiber_ctx:
+        var f = f_raw.unsafe_bitcast[Fiber]()
+        if f[].state == FIBER_SUSPENDED:
+            f[].state = FIBER_READY
+            worker.push_lifo(f[].header_ptr())
+
+
+def _fp_walk_fiber_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    raw_arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    var st = raw_arg.unsafe_bitcast[_FpWalkState]()
+    if case .some(fib) = io[]._fiber:
+        st[].fiber_bottom = fib[].stack[].stack_bottom()
+        st[].fiber_top = fib[].stack[].stack_top()
+    st[].res1 = _walk_fp_chain(
+        st[].fiber_bottom,
+        st[].fiber_top,
+        st[].caller_lo_1,
+        st[].caller_hi_1,
+        st[].expected_fp_1,
+    )
+    if case .some(f) = io[]._fiber:
+        st[].wait_node_ptr[].resume_fn = _fp_walk_resume_cb
+        st[].wait_node_ptr[].fiber_ctx = Optional(f.unsafe_bitcast[NoneType]())
+        fiber_suspend(f, st[].wait_node_ptr)
+    st[].res2 = _walk_fp_chain(
+        st[].fiber_bottom,
+        st[].fiber_top,
+        st[].caller_lo_2,
+        st[].caller_hi_2,
+        st[].expected_fp_2,
+    )
+
+
+@inline(.never)
+def _drive_tick_from_caller_a(
+    mut exec: FiberExecutor[SimProactor],
+    st_ptr: MutPointer[_FpWalkState, MutUntrackedOrigin],
+):
+    var anchor: UInt64 = 0
+    var anchor_addr = UInt(Int(Pointer(to=anchor)))
+    st_ptr[].caller_lo_1 = anchor_addr - UInt(65536) if anchor_addr > UInt(
+        65536
+    ) else UInt(4096)
+    st_ptr[].caller_hi_1 = anchor_addr + UInt(65536)
+    st_ptr[].expected_fp_1 = _read_current_fp()
+    _ = anchor
+    _ = exec.run_one_tick()
+
+
+@inline(.never)
+def _drive_tick_from_caller_b(
+    mut exec: FiberExecutor[SimProactor],
+    st_ptr: MutPointer[_FpWalkState, MutUntrackedOrigin],
+):
+    # Extra stack pad so caller B's FP is distinct from caller A's FP!
+    var pad = Array[UInt64, 16](fill=UInt64(0))
+    var anchor_addr = UInt(Int(Pointer(to=pad)))
+    st_ptr[].caller_lo_2 = anchor_addr - UInt(65536) if anchor_addr > UInt(
+        65536
+    ) else UInt(4096)
+    st_ptr[].caller_hi_2 = anchor_addr + UInt(65536)
+    st_ptr[].expected_fp_2 = _read_current_fp()
+    _ = pad
+    exec.run_until_idle()
+
+
+def test_w2_12_8_link_caller_fp_continuous_unwind_fiber_executor() raises:
+    """Gap 12.8: verifies `PERNO_FIBER_LINK_CALLER_FP` defaults to `False`
+    (preserving 0-sentinel termination) and, when `-D PERNO_FIBER_LINK_CALLER_FP=1`,
+    stitches the fiber's root frame record on both entry and resume so FP walks
+    traverse seamlessly from inside the fiber into the live caller stack."""
+    assert_equal(link_caller_fp_enabled(), PERNO_FIBER_LINK_CALLER_FP)
+
+    var sim = SimProactor(seed=UInt64(128))
+    var exec = FiberExecutor(sim)
+    var wn = WaitNode()
+    var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+    var st = _FpWalkState(wn_ptr)
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+    _ = exec.spawn_fiber(
+        _fp_walk_fiber_entry, st_ptr.unsafe_bitcast[NoneType]()
+    )
+
+    _drive_tick_from_caller_a(exec, st_ptr)
+    assert_equal(exec.active_fibers, 1)
+    wn.notify_done(exec._wh, Int64(1), Int32(0))
+    _drive_tick_from_caller_b(exec, st_ptr)
+    assert_equal(exec.active_fibers, 0)
+
+    comptime if PERNO_FIBER_LINK_CALLER_FP:
+        assert_true(st.res1.fiber_frames >= 1)
+        assert_true(st.res2.fiber_frames >= 1)
+        # Both initial entry (caller A) and post-yield resume (caller B) must
+        # stitch across the fiber boundary with a non-zero caller return PC!
+        assert_true(
+            st.res1.exit_fp != 0 and st.res1.exit_lr != 0,
+            "entry FP walk must cross into non-zero caller (fp, lr)",
+        )
+        assert_true(
+            st.res2.exit_fp != 0 and st.res2.exit_lr != 0,
+            "resumed FP walk must cross into non-zero caller (fp, lr)",
+        )
+        var fp_a_valid = (
+            st.expected_fp_1 >= st.caller_lo_1
+            and st.expected_fp_1 <= st.caller_hi_1
+        )
+        var fp_b_valid = (
+            st.expected_fp_2 >= st.caller_lo_2
+            and st.expected_fp_2 <= st.caller_hi_2
+        )
+        if fp_a_valid:
+            assert_true(
+                st.res1.hit_expected,
+                "entry FP walk must traverse caller A stack frame",
+            )
+        if fp_b_valid:
+            assert_true(
+                st.res2.hit_expected,
+                "resumed FP walk must traverse caller B stack frame",
+            )
+    else:
+        assert_equal(
+            st.res1.caller_frames,
+            0,
+            "default PERNO_FIBER_LINK_CALLER_FP=False must stop at 0-sentinel",
+        )
+        assert_equal(st.res1.exit_fp, UInt(0))
+        assert_equal(st.res2.caller_frames, 0)
+        assert_equal(st.res2.exit_fp, UInt(0))
+
+    _ = st
+    _ = wn
+    _ = exec^
+    _ = sim^
+
+
+@fieldwise_init
+struct _DirectFpWalkArg(TrivialRegisterPassable):
+    var main_ctx: MutPointer[FiberContext, MutUntrackedOrigin]
+    var fiber_bottom: UInt
+    var fiber_top: UInt
+    var caller_lo: UInt
+    var caller_hi: UInt
+    var expected_caller_fp: UInt
+    var res: _FpWalkResult
+
+
+def _direct_fp_walk_entry(raw: MutOpaquePointer[MutUntrackedOrigin]):
+    var a = raw.unsafe_bitcast[_DirectFpWalkArg]()
+    a[].res = _walk_fp_chain(
+        a[].fiber_bottom,
+        a[].fiber_top,
+        a[].caller_lo,
+        a[].caller_hi,
+        a[].expected_caller_fp,
+    )
+    restore_context(a[].main_ctx)
+
+
+@inline(.never)
+def _call_direct_fp_walk(
+    m_ptr: MutPointer[FiberContext, MutUntrackedOrigin],
+    stack_top: UInt,
+    mut arg: _DirectFpWalkArg,
+):
+    var anchor: UInt64 = 0
+    var anchor_addr = UInt(Int(Pointer(to=anchor)))
+    arg.caller_lo = anchor_addr - UInt(65536) if anchor_addr > UInt(
+        65536
+    ) else UInt(4096)
+    arg.caller_hi = anchor_addr + UInt(65536)
+    arg.expected_caller_fp = _read_current_fp()
+    _ = anchor
+    enter_new_fiber(
+        m_ptr,
+        UInt64(stack_top),
+        _direct_fp_walk_entry,
+        Pointer(to=arg)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+
+def test_w2_12_8_link_caller_fp_enter_new_fiber_direct() raises:
+    """Gap 12.8: verifies `enter_new_fiber` stitches `(caller_fp, caller_lr)`
+    under `-D PERNO_FIBER_LINK_CALLER_FP=1` (and preserves 0-sentinel by default).
+    """
+    if asan_fiber_hooks_enabled():
+        return
+
+    var stack = _AlignedStack(65536)
+    var main_ctx = FiberContext()
+    var m_ptr = Pointer(to=main_ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+    var f_bot = UInt(Int(stack._alloc.unsafe_ptr()))
+    var f_top = stack.top()
+    var arg = _DirectFpWalkArg(
+        m_ptr,
+        f_bot,
+        f_top,
+        UInt(0),
+        UInt(0),
+        UInt(0),
+        _FpWalkResult(),
+    )
+    _call_direct_fp_walk(m_ptr, f_top, arg)
+
+    comptime if PERNO_FIBER_LINK_CALLER_FP:
+        assert_true(arg.res.fiber_frames >= 1)
+        assert_true(
+            arg.res.exit_fp != 0 and arg.res.exit_lr != 0,
+            "enter_new_fiber FP walk must cross into non-zero caller (fp, lr)",
+        )
+        var fp_valid = (
+            arg.expected_caller_fp >= arg.caller_lo
+            and arg.expected_caller_fp <= arg.caller_hi
+        )
+        if fp_valid:
+            assert_true(
+                arg.res.hit_expected,
+                "enter_new_fiber FP walk must reach caller stack frame",
+            )
+    else:
+        assert_equal(arg.res.caller_frames, 0)
+        assert_equal(arg.res.exit_fp, UInt(0))
+    _ = stack
+    _ = arg
+    _ = main_ctx
 
 
 def main() raises:

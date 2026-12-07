@@ -46,7 +46,19 @@ from perno.sys.linux_uring import verify_linux_uring_abi
 from perno.sys.linux_epoll import verify_linux_epoll_abi
 from perno.sys.macos_kqueue import verify_macos_kqueue_abi
 from perno.core.duration import Duration, verify_duration_abi
-from perno.core.traits import SendBytes, SendInt, SendScalar, SendString
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    verify_header_abi,
+)
+from perno.core.traits import (
+    IoBufferDomain,
+    SendBytes,
+    SendInt,
+    SendScalar,
+    SendString,
+)
 from perno.mem.clock import CalibratedClock, SystemTime, verify_clock_abi
 from perno.mem.slab import verify_slab_abi
 from perno.sched.heartbeat import (
@@ -256,6 +268,7 @@ def test_calibrated_clock_uint128_edge_values() raises:
 
 def test_r3_ux_zero_cost_abi_layouts() raises:
     verify_duration_abi()
+    verify_header_abi()
     verify_clock_abi()
     verify_slab_abi()
     verify_worker_abi()
@@ -263,8 +276,14 @@ def test_r3_ux_zero_cost_abi_layouts() raises:
     comptime assert size_of[Duration]() == 8
     comptime assert size_of[Duration]() == size_of[UInt64]()
     comptime assert size_of[SystemTime]() == 8
+    comptime assert size_of[OpKind]() == 1
+    comptime assert size_of[OpStateCode]() == 1
+    comptime assert size_of[IoBufferDomain]() == 1
+    comptime assert size_of[IntrusiveOpHeader]() == 32
     comptime assert size_of[ParkState]() == 1
     comptime assert size_of[RuntimePhase]() == 1
+    assert_true(Duration.ms(1) != Duration.ms(2))
+    assert_true(not (Duration.ms(1) != Duration.ms(1)))
     comptime assert align_of[ComputeWorkerSlot]() == 128
     comptime assert size_of[ComputeWorkerSlot]() % 128 == 0
     comptime assert MAX_RUNTIME_SHARDS == 256

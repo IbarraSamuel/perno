@@ -94,7 +94,7 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         buf_ptr: MutPointer[UInt8, Self.buf_origin],
         buf_len: Int,
         fd: Int32,
-        op_kind: UInt8 = OpKind.RECV,
+        op_kind: OpKind = OpKind.RECV,
     ):
         self._header = IntrusiveOpHeader(op_kind, _inflight_complete_cb)
         self._header.state = OpStateCode.INIT
@@ -127,7 +127,7 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         )
 
     @inline(.always)
-    def state_code(self) -> UInt8:
+    def state_code(self) -> OpStateCode:
         if case .some(p) = self._pinned_hdr:
             return p[].state
         return self._header.state
@@ -152,7 +152,7 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         fd: Int32,
         ref[proactor_origin] proactor: Self.P,
         ref[worker_origin] worker: WorkerHandle,
-        op_kind: UInt8 = OpKind.RECV,
+        op_kind: OpKind = OpKind.RECV,
         out scoped: ScopedInFlightOp[
             proactor_origin=proactor_origin,
             worker_origin=worker_origin,
@@ -242,7 +242,7 @@ struct ScopedInFlightOp[
         fd: Int32,
         ref[Self.proactor_origin] proactor: Self.P,
         ref[Self.worker_origin] worker: WorkerHandle,
-        op_kind: UInt8 = OpKind.RECV,
+        op_kind: OpKind = OpKind.RECV,
     ):
         self._op = InFlightOp[Self.buf_origin, Self.P](
             buf_ptr, buf_len, fd, op_kind
@@ -267,7 +267,9 @@ struct ScopedInFlightOp[
     @inline(.always)
     def state_code(
         self,
-    ) -> UInt8 __accesses(none Self.proactor_origin, none Self.worker_origin):
+    ) -> OpStateCode __accesses(
+        none Self.proactor_origin, none Self.worker_origin
+    ):
         return self._op.state_code()
 
     @inline(.always)
@@ -339,7 +341,7 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
         buf_ptr: MutPointer[UInt8, MutUntrackedOrigin],
         buf_len: Int,
         fd: Int32,
-        op_kind: UInt8 = OpKind.RECV,
+        op_kind: OpKind = OpKind.RECV,
     ):
         def make_hdr() {imm op_kind} -> IntrusiveOpHeader:
             return IntrusiveOpHeader(op_kind, _inflight_complete_cb)

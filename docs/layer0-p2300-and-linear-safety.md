@@ -103,13 +103,12 @@ Perno's Layer-0 senders share a zero-overhead algebraic composition surface mode
 ### Runnable Example: `|`, Associative Flat `&`, `group(...)`, `when_all`, `with_timeout` & `with_stop_token`
 
 ```mojo
-from perno import (
+from perno import Duration, StopSource
+from perno.spi import (
     CoreShard,
-    Duration,
     Just,
     SimProactor,
     SleepSender,
-    StopSource,
     group,
     let_value,
     then,
@@ -187,18 +186,16 @@ Because `ComposableSender` and `SenderAdaptor` live in Level 2 (`perno.core`), h
 from std.builtin.rebind import downcast, rebind_var
 from std.memory import Pointer
 
-from perno import (
+from perno import Duration, IoError, StopToken
+from perno.spi import (
     ComposableSender,
     CoreShard,
-    Duration,
-    IoError,
     Just,
     JustError,
     Receiver,
     Sender,
     SenderAdaptor,
     SimProactor,
-    StopToken,
     StopTokenProvider,
     WorkerHandle,
     then,
@@ -207,7 +204,7 @@ from perno.resilience import fallback_to, recover_with, timeout_after
 
 
 # Custom SenderAdaptor multiplying an Int sender's output by a factor (0 B extra state)
-struct ScaleRecv[R: Receiver](Receiver, StopTokenProvider):
+struct ScaleRecv[R: Receiver](Deinitable, Receiver, StopTokenProvider):
     var _r: Self.R
     var _factor: Int
 
@@ -235,7 +232,10 @@ struct ScaleRecv[R: Receiver](Receiver, StopTokenProvider):
         return StopToken()
 
 
-struct ScaleSender[S: Sender](ComposableSender):
+struct ScaleSender[S: Sender](
+    ComposableSender,
+    Deinitable where conforms_to(S, Deinitable),
+):
     comptime Value = Int
     comptime Error = Self.S.Error
     comptime OpState[R: Receiver] = Self.S.OpState[ScaleRecv[R]]
@@ -332,6 +332,7 @@ Single-path combinators (`Just`, `Then`, `LetValue`, `WithStopToken`, `PipeSende
 
 Perno closes this loophole **at compile time** via `_AllValuesDeinitable[Ss]` in `perno/core/combinators.mojo`:
 
+<!-- doc-test: fragment -->
 ```mojo
 comptime _SenderValIsDeinitable[S: Sender] = conforms_to(S.Value, Deinitable)
 comptime _AllValuesDeinitable[Ss: TypeList[Trait=Sender, _]] = Ss.all[
@@ -348,6 +349,7 @@ struct WhenAllFlat[*Ss: Sender](
 ```
 
 Because `WithTimeout[S]` enforces:
+<!-- doc-test: fragment -->
 ```mojo
 comptime assert conforms_to(Self.S.Value, Deinitable) or conforms_to(
     Self.S, StopAwareSender
@@ -362,7 +364,7 @@ a multi-branch `WhenAllFlat` containing any non-`Deinitable` `BufLease` branch *
 from std.collections import Array
 from std.memory import Pointer
 
-from perno import (
+from perno.spi import (
     BufLease,
     BufferRecycler,
     CoreShard,

@@ -12,6 +12,7 @@ from perno.core.algebra import then, with_stop_token
 from perno.core.combinators import Just
 from perno.core.duration import Duration
 from perno.core.error import IoError
+from perno.core.header import WorkerHandle
 from perno.core.stop import StopSource, StopToken
 from perno.mem.clock import CalibratedClock
 from perno.proactor.macos_kqueue import KqueueProactor
@@ -36,6 +37,8 @@ from perno.pipeline import (
     Fn,
     HeartbeatExecutor,
     InlineExecutor,
+    TryMapReduce,
+    TryReduce,
     UnitFn,
     as_try,
     branch,
@@ -62,8 +65,10 @@ from perno.pipeline import (
     spread,
     stage,
     try_map_cancellable,
+    try_map_reduce_stage,
     try_map_stage,
     try_pipeline_sender,
+    try_reduce_stage,
     try_stage,
     zip_stages,
 )
@@ -77,6 +82,7 @@ from perno.pipeline.compt import (
 from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot
 from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
+from support.alloc_spy_guard import assert_alloc_spy_required
 
 
 # ===-----------------------------------------------------------------------===#
@@ -881,6 +887,7 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
     ) and dl.check_symbol("perno_alloc_spy_reset")
+    assert_alloc_spy_required(spy_active)
 
     var s_inc = fn_stage(_inc)
     var s_dbl = fn_stage(_dbl)
@@ -1060,6 +1067,44 @@ def _post_add1(var x: Int) -> Int:
     return x + 1
 
 
+def _try_combine_sum(a: Int, b: Int) raises IoError -> Int:
+    return a + b
+
+
+def _try_combine_limit(a: Int, b: Int) raises IoError -> Int:
+    var s = a + b
+    if s > 500:
+        raise IoError.AGAIN
+    return s
+
+
+def _try_combine_custom_err(a: Int, b: Int) raises Int -> Int:
+    if a == 99 or b == 99:
+        raise -42
+    return a + b
+
+
+@fieldwise_init
+struct _CancelProbe(Copyable, Deinitable, Movable):
+    var val: Int
+    var calls: Optional[MutPointer[Atomic[Int], MutUntrackedOrigin]]
+    var stop_src: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+    var wh: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
+
+
+def _probe_combine(a: _CancelProbe, b: _CancelProbe) -> _CancelProbe:
+    var calls_opt = a.calls if Bool(a.calls) else b.calls
+    var stop_opt = a.stop_src if Bool(a.stop_src) else b.stop_src
+    var wh_opt = a.wh if Bool(a.wh) else b.wh
+    if case .some(cp) = calls_opt:
+        var n = cp[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        if n >= 3:
+            if case .some(sp) = stop_opt:
+                if case .some(wp) = wh_opt:
+                    _ = sp[].request_stop(wp[])
+    return _CancelProbe(a.val + b.val, calls_opt, stop_opt, wh_opt)
+
+
 def test_wave3_fallible_cancellable_grouped_inferred_and_async_bridge_4_1_4_2_11_7() raises:
     """Wave 3 tests: `.grouped()`, inferred `stage(f)` (`11.7`), `TryStage` /
     `TryMapStage` / `CancellableExecutor` (`4.1`), and unified Layer-0
@@ -1212,6 +1257,7 @@ def test_wave3_fallible_cancellable_grouped_inferred_and_async_bridge_4_1_4_2_11
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         var rst = dl.get_function[NoneType](
             "perno_alloc_spy_thread_reset"
@@ -1231,6 +1277,379 @@ def test_wave3_fallible_cancellable_grouped_inferred_and_async_bridge_4_1_4_2_11
         assert_equal(cnt(), UInt64(0))
 
     _ = stop_src
+    _ = shard
+    _ = slot
+    _ = idle
+
+
+def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
+    """Gap 4.1: `TryReduce`, `TryMapReduce` (happy, map/combine errors, cancellation),
+    and `Reduce`/`MapReduce` chunk-level cooperative cancellation (`alloc_spy == 0`).
+    """
+    var slot = ComputeWorkerSlot()
+    var idle = Atomic[Int](0)
+    var ctx = ComputeCtx(
+        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        1,
+        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        UInt16(0),
+    )
+
+    # 1. TryReduce happy path (empty, single, multi-element, inline, ComputeCtx, Runtime)
+    var tred = try_reduce_stage(0, _try_combine_sum, min_chunk=8)
+    var empty = List[Int]()
+    var single: List[Int] = [7]
+    assert_equal(tred.try_run_inline(empty), 0)
+    assert_equal(tred.try_run_inline(single), 7)
+
+    var nums = List[Int](capacity=256)
+    var expected_sum = 0
+    for i in range(256):
+        nums.append(i)
+        expected_sum += i
+
+    assert_equal(tred.try_run_inline(nums), expected_sum)
+    assert_equal(tred.try_run(ctx, nums), expected_sum)
+
+    # TryReduce composition with TryMapStage via `|`
+    var tmap_then_red = try_map_stage(
+        _try_item_fn, min_chunk=8
+    ) | try_reduce_stage(0, _try_combine_sum, min_chunk=8)
+    var small: List[Int] = [1, 2, 3, 4]
+    assert_equal(tmap_then_red.try_run(ctx, small), 30)
+
+    # TryReduce combine error propagation (IoError + custom Int error)
+    var tred_lim = try_reduce_stage(0, _try_combine_limit, min_chunk=8)
+    var saw_again = False
+    try:
+        _ = tred_lim.try_run(ctx, nums)
+    except e:
+        saw_again = e == IoError.AGAIN
+    assert_true(saw_again)
+
+    var tred_custom = try_reduce_stage(0, _try_combine_custom_err, min_chunk=4)
+    var custom_bad: List[Int] = [1, 2, 3, 4, 5, 99, 7, 8, 9, 10]
+    var saw_custom = False
+    try:
+        _ = tred_custom.try_run(ctx, custom_bad)
+    except e:
+        saw_custom = e == -42
+    assert_true(saw_custom)
+
+    # 2. TryMapReduce happy paths (TryStage overload, fn overload, pure & raising combine)
+    var tmred1 = try_map_reduce_stage(
+        try_stage(_try_item_fn), 0, _try_combine_sum, min_chunk=8
+    )
+    var tmred2 = try_map_reduce_stage(_try_item_fn, 0, _add2, min_chunk=8)
+    var tmred_pipe = try_map_reduce_stage(
+        try_stage(_try_check_pos) | try_stage(_try_add7),
+        0,
+        _try_combine_sum,
+        min_chunk=8,
+    )
+
+    var ok_list = List[Int](capacity=128)
+    var exp_3x = 0
+    for i in range(128):
+        var v = i if i != 42 else 41
+        ok_list.append(v)
+        exp_3x += v * 3
+    assert_equal(tmred1.try_run_inline(empty), 0)
+    assert_equal(tmred1.try_run_inline(single), 21)
+    assert_equal(tmred1.try_run(ctx, ok_list), exp_3x)
+    assert_equal(tmred2.try_run(ctx, ok_list), exp_3x)
+    assert_equal(
+        tmred_pipe.try_run(ctx, small), (2 + 7) + (4 + 7) + (6 + 7) + (8 + 7)
+    )
+
+    # TryMapReduce map failure propagation (and short-circuiting remaining chunks)
+    var map_calls = Atomic[Int](0)
+    var mc_ptr = Pointer(to=map_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _map_fail_at_20(x: Int) raises IoError {imm mc_ptr} -> Int:
+        _ = mc_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+        if x == 20:
+            raise IoError.INVAL
+        return x * 2
+
+    var tmred_map_fail = try_map_reduce_stage(
+        _map_fail_at_20, 0, _try_combine_sum, min_chunk=8
+    )
+    var saw_map_inval = False
+    try:
+        _ = tmred_map_fail.try_run(ctx, nums)
+    except e:
+        saw_map_inval = e == IoError.INVAL
+    assert_true(saw_map_inval)
+    assert_true(map_calls.load[ordering=Ordering.acquire]() < len(nums))
+
+    # TryMapReduce combine failure propagation
+    var tmred_comb_fail = try_map_reduce_stage(
+        _try_check_pos, 0, _try_combine_limit, min_chunk=8
+    )
+    var saw_comb_again = False
+    try:
+        _ = tmred_comb_fail.try_run(ctx, ok_list)
+    except e:
+        saw_comb_again = e == IoError.AGAIN
+    assert_true(saw_comb_again)
+
+    # 3. TryReduce & TryMapReduce cancellation (pre-cancelled + mid-execution)
+    var shard = CoreShard[SimProactor]()
+    var wh = shard.worker_handle()
+    var pre_stop = StopSource()
+    _ = pre_stop.request_stop(wh)
+
+    var tred_pre_stopped = False
+    try:
+        _ = tred.try_run_cancellable(ctx, nums, pre_stop.token())
+    except e:
+        tred_pre_stopped = e == IoError.STOPPED
+    assert_true(tred_pre_stopped)
+
+    var tmred_pre_stopped = False
+    try:
+        _ = tmred1.try_run_cancellable(ctx, ok_list, pre_stop.token())
+    except e:
+        tmred_pre_stopped = e == IoError.STOPPED
+    assert_true(tmred_pre_stopped)
+
+    # Mid-execution cancellation in TryReduce
+    var mid_stop1 = StopSource()
+    var ms1_ptr = Pointer(to=mid_stop1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var red_calls = Atomic[Int](0)
+    var rc_ptr = Pointer(to=red_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _try_comb_cancel_mid(
+        a: Int, b: Int
+    ) raises IoError {imm rc_ptr, imm ms1_ptr, imm wh_ptr} -> Int:
+        var n = rc_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        if n >= 3:
+            _ = ms1_ptr[].request_stop(wh_ptr[])
+        return a + b
+
+    var tred_mid = try_reduce_stage(0, _try_comb_cancel_mid, min_chunk=8)
+    var tred_mid_stopped = False
+    try:
+        _ = tred_mid.try_run_cancellable(ctx, nums, mid_stop1.token())
+    except e:
+        tred_mid_stopped = e == IoError.STOPPED
+    assert_true(tred_mid_stopped)
+    assert_true(red_calls.load[ordering=Ordering.acquire]() < len(nums) - 1)
+
+    # Mid-execution cancellation in TryMapReduce
+    var mid_stop2 = StopSource()
+    var ms2_ptr = Pointer(to=mid_stop2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var mr_calls = Atomic[Int](0)
+    var mrc_ptr = Pointer(to=mr_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _try_map_cancel_mid(
+        x: Int,
+    ) raises IoError {imm mrc_ptr, imm ms2_ptr, imm wh_ptr} -> Int:
+        var n = mrc_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        if n >= 5:
+            _ = ms2_ptr[].request_stop(wh_ptr[])
+        return x * 2
+
+    var tmred_mid = try_map_reduce_stage(
+        _try_map_cancel_mid, 0, _try_combine_sum, min_chunk=8
+    )
+    var tmred_mid_stopped = False
+    try:
+        _ = tmred_mid.try_run_cancellable(ctx, nums, mid_stop2.token())
+    except e:
+        tmred_mid_stopped = e == IoError.STOPPED
+    assert_true(tmred_mid_stopped)
+    assert_true(mr_calls.load[ordering=Ordering.acquire]() < len(nums))
+
+    # 4. Reduce & MapReduce chunk-level cooperative cancellation (`CancellableExecutor`)
+    var r_calls = Atomic[Int](0)
+    var r_calls_ptr = Pointer(to=r_calls).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var r_stop = StopSource()
+    var r_stop_ptr = Pointer(to=r_stop).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var probe_list = List[_CancelProbe](capacity=256)
+    for i in range(256):
+        probe_list.append(
+            _CancelProbe(
+                i, Optional(r_calls_ptr), Optional(r_stop_ptr), Optional(wh_ptr)
+            )
+        )
+    var probe_red = reduce_stage(
+        _CancelProbe(-999, None, None, None), _probe_combine, min_chunk=8
+    )
+
+    # Pre-cancelled inline & parallel Reduce
+    var c_inl = cancellable(InlineExecutor(), pre_stop.token())
+    assert_equal(probe_red.run_with(c_inl, probe_list).val, -999)
+    assert_equal(r_calls.load[ordering=Ordering.acquire](), 0)
+
+    var c_par_pre = cancellable(HeartbeatExecutor(ctx), pre_stop.token())
+    assert_equal(probe_red.run_with(c_par_pre, probe_list).val, -999)
+    assert_equal(r_calls.load[ordering=Ordering.acquire](), 0)
+
+    # Mid-execution cancelled parallel Reduce
+    var c_par_mid = cancellable(HeartbeatExecutor(ctx), r_stop.token())
+    _ = probe_red.run_with(c_par_mid, probe_list)
+    assert_true(r_stop.stop_requested())
+    assert_true(r_calls.load[ordering=Ordering.acquire]() < 255)
+
+    # MapReduce pre-cancelled & mid-execution cancelled
+    var mr_inf_calls = Atomic[Int](0)
+    var mr_inf_ptr = Pointer(to=mr_inf_calls).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var mr_stop = StopSource()
+    var mr_stop_ptr = Pointer(to=mr_stop).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _inf_map_cancel(
+        x: Int,
+    ) {imm mr_inf_ptr, imm mr_stop_ptr, imm wh_ptr} -> Int:
+        var n = mr_inf_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        if n >= 5:
+            _ = mr_stop_ptr[].request_stop(wh_ptr[])
+        return x + 1
+
+    var stg_inf = stage[Int, Int](_inf_map_cancel)
+    var mred_cancel = map_reduce_stage(stg_inf, -777, _add2, min_chunk=8)
+
+    var c_mr_pre = cancellable(HeartbeatExecutor(ctx), pre_stop.token())
+    assert_equal(mred_cancel.run_with(c_mr_pre, nums), -777)
+    assert_equal(mr_inf_calls.load[ordering=Ordering.acquire](), 0)
+
+    var c_mr_mid = cancellable(HeartbeatExecutor(ctx), mr_stop.token())
+    _ = mred_cancel.run_with(c_mr_mid, nums)
+    assert_true(mr_stop.stop_requested())
+    assert_true(mr_inf_calls.load[ordering=Ordering.acquire]() < 256)
+
+    # 5. Multi-shard Runtime + try_pipeline_sender + alloc_spy == 0 verification
+    with Runtime(RuntimeConfig(num_p_shards=4, num_e_workers=0)) as rt:
+        var startup_spins = 0
+        while (
+            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+            or rt[]._hb_monitor[].loop_wakeups() < UInt64(1)
+        ) and startup_spins < 2000:
+            sleep(0.0005)
+            startup_spins += 1
+
+        assert_equal(rt_try_run(rt[], tred, nums), expected_sum)
+        assert_equal(rt_try_run(rt[], tmred1, ok_list), exp_3x)
+        assert_equal(rt_try_run(rt[], tmred2, ok_list), exp_3x)
+
+        var sender_res = shard.block_on(
+            try_pipeline_sender(
+                try_map_reduce_stage(
+                    _try_item_fn, 0, _try_combine_sum, min_chunk=8
+                ),
+                ok_list.copy(),
+                shard,
+            )
+        )
+        assert_equal(sender_res, exp_3x)
+
+        var idle_spins = 0
+        while rt[].global_idle_workers() < 4 and idle_spins < 1000:
+            sleep(0.0005)
+            idle_spins += 1
+
+        var dl = OwnedDLHandle()
+        var thread_spy = dl.check_symbol(
+            "perno_alloc_spy_thread_count"
+        ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+        var spy_active = thread_spy or (
+            dl.check_symbol("perno_alloc_spy_count")
+            and dl.check_symbol("perno_alloc_spy_reset")
+        )
+        assert_alloc_spy_required(spy_active)
+        if spy_active:
+            var t_rst = dl.get_function[NoneType](
+                "perno_alloc_spy_thread_reset"
+            ) if thread_spy else dl.get_function[NoneType](
+                "perno_alloc_spy_reset"
+            )
+            var t_cnt = dl.get_function[UInt64](
+                "perno_alloc_spy_thread_count"
+            ) if thread_spy else dl.get_function[UInt64](
+                "perno_alloc_spy_count"
+            )
+            var g_rst = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            var g_cnt = dl.get_function[UInt64]("perno_alloc_spy_count")
+
+            # Single-thread ComputeCtx hot loop: 0 allocs across happy, error, and cancelled paths
+            t_rst()
+            var acc = 0
+            for _ in range(20):
+                acc += tred.try_run(ctx, nums)
+                acc += tmred1.try_run(ctx, ok_list)
+                acc += tmred2.try_run(ctx, ok_list)
+                try:
+                    _ = tred_lim.try_run(ctx, nums)
+                except _:
+                    pass
+                try:
+                    _ = tmred_map_fail.try_run(ctx, nums)
+                except _:
+                    pass
+                try:
+                    _ = tred.try_run_cancellable(ctx, nums, pre_stop.token())
+                except _:
+                    pass
+                try:
+                    _ = tmred1.try_run_cancellable(
+                        ctx, ok_list, pre_stop.token()
+                    )
+                except _:
+                    pass
+                _ = probe_red.run_with(c_par_pre, probe_list)
+                _ = mred_cancel.run_with(c_mr_pre, nums)
+            assert_true(acc > 0)
+            assert_equal(t_cnt(), UInt64(0))
+
+            # Multi-shard Runtime hot loop: 0 global allocs
+            for _ in range(20):
+                g_rst()
+                sleep(0.001)
+                if g_cnt() == UInt64(0):
+                    break
+            g_rst()
+            var rt_acc = 0
+            for _ in range(10):
+                rt_acc += rt_try_run(rt[], tred, nums)
+                rt_acc += rt_try_run(rt[], tmred1, ok_list)
+                try:
+                    _ = rt_try_run(rt[], tred_lim, nums)
+                except _:
+                    pass
+                try:
+                    _ = rt_try_run(
+                        rt[], tmred1, ok_list, stop_token=pre_stop.token()
+                    )
+                except _:
+                    pass
+            assert_true(rt_acc > 0)
+            var rt_allocs = g_cnt()
+            if rt_allocs != UInt64(0) and dl.check_symbol(
+                "perno_alloc_spy_dump_recent"
+            ):
+                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
+            assert_equal(rt_allocs, UInt64(0))
+
+    _ = pre_stop
+    _ = mid_stop1
+    _ = mid_stop2
+    _ = r_stop
+    _ = mr_stop
+    _ = map_calls
+    _ = red_calls
+    _ = mr_calls
+    _ = r_calls
+    _ = mr_inf_calls
     _ = shard
     _ = slot
     _ = idle

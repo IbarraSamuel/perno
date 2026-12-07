@@ -992,9 +992,9 @@ def test_kqueue_with_timeout_cancels_recv_and_buffered_lease() raises:
     var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
     var pio = ProactorIo[KqueueProactor](shard)
 
-    var listener = TcpListener[Int32].bind(SockAddr.loopback(0))
+    var listener = TcpListener.bind(SockAddr.loopback(0))
     var addr = listener.local_addr()
-    var cli = TcpStream[Int32].connect(pio, addr)
+    var cli = TcpStream.connect(pio, addr)
     var srv = listener.accept(pio)
 
     var rpc_buf = Array[UInt8, 64](fill=UInt8(0))
@@ -1858,20 +1858,41 @@ def test_wave1_readiness_o1_cancel_pool_emfile_and_ring() raises:
         noop_db^,
     )
     var shared = _BlockingPoolShared(waker)
+    var dummy_hdr = IntrusiveOpHeader()
+    var dummy_hdr_ptr = Pointer(to=dummy_hdr).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
     var total_cap = FILE_POOL_QUEUE_CAP + FILE_POOL_MAX_OVERFLOW_CAP
     for i in range(total_cap):
         var ok = shared.push_job(
-            _FileJob(_FileJobKind.FSYNC, None, Int32(i), None, None, 0, 0, True)
+            _FileJob(
+                _FileJobKind.FSYNC,
+                dummy_hdr_ptr,
+                Int32(i),
+                None,
+                None,
+                0,
+                0,
+                True,
+            )
         )
         assert_true(ok)
     # Overflow cap enforced cleanly (no unbounded heap growth)
     assert_false(
         shared.push_job(
             _FileJob(
-                _FileJobKind.FSYNC, None, Int32(-1), None, None, 0, 0, True
+                _FileJobKind.FSYNC,
+                dummy_hdr_ptr,
+                Int32(-1),
+                None,
+                None,
+                0,
+                0,
+                True,
             )
         )
     )
+    _ = dummy_hdr
     # Strictly FIFO drain across primary ring + overflow ring
     for i in range(total_cap):
         assert_true(shared._has_jobs())

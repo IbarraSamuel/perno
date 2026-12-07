@@ -237,5 +237,131 @@ def test_fail_drop_fallback_stage_buf_lease() raises:
     )
 
 
+def test_fail_drop_closing_stream() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_stream.mojo",
+        "/tmp/perno_cf_drop_closing_stream",
+        "abandoned without being explicitly destroyed",
+        "ClosingStream / ClosingTcpStream must be consumed",
+    )
+
+
+def test_fail_drop_closing_listener() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_listener.mojo",
+        "/tmp/perno_cf_drop_closing_listener",
+        "abandoned without being explicitly destroyed",
+        "ClosingListener / ClosingTcpListener must be consumed",
+    )
+
+
+def test_fail_drop_closing_file() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_file.mojo",
+        "/tmp/perno_cf_drop_closing_file",
+        "abandoned without being explicitly destroyed",
+        "ClosingFile must be consumed",
+    )
+
+
+def test_fail_drop_closing_udp_socket() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_udp_socket.mojo",
+        "/tmp/perno_cf_drop_closing_udp_socket",
+        "abandoned without being explicitly destroyed",
+        "ClosingUdpSocket must be consumed",
+    )
+
+
+def test_fail_drop_closing_unix_stream() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_unix_stream.mojo",
+        "/tmp/perno_cf_drop_closing_unix_stream",
+        "abandoned without being explicitly destroyed",
+        "ClosingUnixStream must be consumed",
+    )
+
+
+def test_fail_drop_closing_unix_listener() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_unix_listener.mojo",
+        "/tmp/perno_cf_drop_closing_unix_listener",
+        "abandoned without being explicitly destroyed",
+        "ClosingUnixListener must be consumed",
+    )
+
+
+def test_fail_drop_closing_pipe() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_pipe.mojo",
+        "/tmp/perno_cf_drop_closing_pipe",
+        "abandoned without being explicitly destroyed",
+        "ClosingPipe must be consumed",
+    )
+
+
+def test_fail_raise_over_closing_stream() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_raise_over_closing_stream.mojo",
+        "/tmp/perno_cf_raise_over_closing_stream",
+        "abandoned without being explicitly destroyed",
+        "value was not consumed when an error is thrown",
+    )
+
+
+def test_fail_raise_over_closing_file() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_raise_over_closing_file.mojo",
+        "/tmp/perno_cf_raise_over_closing_file",
+        "abandoned without being explicitly destroyed",
+        "value was not consumed when an error is thrown",
+    )
+
+
+def test_fail_raise_over_closing_udp_socket() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_raise_over_closing_udp_socket.mojo",
+        "/tmp/perno_cf_raise_over_closing_udp_socket",
+        "abandoned without being explicitly destroyed",
+        "value was not consumed when an error is thrown",
+    )
+
+
+def test_fail_escape_proactor_fiber_executor() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_escape_proactor_fiber_executor.mojo",
+        "/tmp/perno_cf_escape_proactor_fiber_executor",
+        "value 'shard' cannot be consumed, because it is used later",
+        "deinit(shard^)",
+    )
+
+
+def test_fail_escape_proactor_fiber_executor_sim() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_escape_proactor_fiber_executor_sim.mojo",
+        "/tmp/perno_cf_escape_proactor_fiber_executor_sim",
+        "value 'sim' cannot be consumed, because it is used later",
+        "deinit(sim^)",
+    )
+
+
+def test_fail_escape_proactor_io() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_escape_proactor_io.mojo",
+        "/tmp/perno_cf_escape_proactor_io",
+        "value 'sim' cannot be consumed, because it is used later",
+        "deinit(sim^)",
+    )
+
+
+def test_fail_escape_proactor_io_shard() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_escape_proactor_io_shard.mojo",
+        "/tmp/perno_cf_escape_proactor_io_shard",
+        "value 'shard' cannot be consumed, because it is used later",
+        "deinit(shard^)",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -63,8 +63,10 @@ from perno.pipeline.fallible import (
     TryComputeStageSender,
     TryFn,
     TryLiftStage,
+    TryMapReduce,
     TryMapStage,
     TryParallel,
+    TryReduce,
     TrySequence,
     TryStage,
     as_try,
@@ -73,8 +75,10 @@ from perno.pipeline.fallible import (
     rt_try_run,
     run_cancellable,
     try_map_cancellable,
+    try_map_reduce_stage,
     try_map_stage,
     try_pipeline_sender,
+    try_reduce_stage,
     try_stage,
 )
 from perno.pipeline.introspect import GraphBuilder, GraphStats

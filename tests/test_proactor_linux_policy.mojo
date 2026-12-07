@@ -34,6 +34,7 @@ from perno.io.tcp import SockAddr, TcpListener, TcpStream
 from perno.io.traits import IoGroup
 from perno.mem.clock import CalibratedClock
 from perno.proactor.traits import KernelCaps, ProactorConfig, RingProfile
+from perno.proactor.sim import SimProactor
 from perno.proactor.readiness import PendingIo, ReadinessArmMask
 from perno.proactor.linux_epoll import (
     EpollProactor,
@@ -46,11 +47,14 @@ from perno.proactor.linux_uring import (
     IoUringProactor,
     LinuxKernelVersion,
     URING_DOORBELL_USER_DATA,
+    URING_MAX_PBUF_ENTRIES,
     UringBufRingState,
     UringRingProfile,
     UringTier,
     apply_send_zc_cqe,
     build_uring_probe_plan,
+    cqe_has_sock_nonempty,
+    cqe_sock_nonempty_needs_immediate_rearm,
     format_uring_fallback_diagnostic,
     handle_uring_init_failure,
     is_cancel_cqe_user_data,
@@ -59,6 +63,7 @@ from perno.proactor.linux_uring import (
     should_allow_epoll_fallback,
     step_down_tier,
     uring_fsync_op_flags,
+    uring_prep_recv_buffered,
     verify_linux_uring_proactor_abi,
 )
 from perno.sched.heartbeat import ComputeCtx
@@ -122,6 +127,7 @@ from perno.sys.linux_uring import (
     IORING_CQE_F_BUF_MORE,
     IORING_CQE_F_MORE,
     IORING_CQE_F_NOTIF,
+    IORING_CQE_F_SOCK_NONEMPTY,
     IORING_FEAT_EXT_ARG,
     IORING_FEAT_FAST_POLL,
     IORING_FEAT_NODROP,
@@ -138,6 +144,7 @@ from perno.sys.linux_uring import (
     IORING_OP_SEND,
     IORING_OP_SEND_ZC,
     IORING_OP_WRITE,
+    IORING_RECVSEND_BUNDLE,
     IORING_SETUP_COOP_TASKRUN,
     IORING_SETUP_CQE32,
     IORING_SETUP_DEFER_TASKRUN,
@@ -146,9 +153,11 @@ from perno.sys.linux_uring import (
     IORING_SETUP_SQE128,
     IORING_SETUP_SQPOLL,
     IORING_SETUP_TASKRUN_FLAG,
+    IOSQE_BUFFER_SELECT,
     IO_URING_OP_SUPPORTED,
     io_uring_params,
     io_uring_probe_64,
+    io_uring_sqe,
     verify_linux_uring_abi,
 )
 
@@ -393,6 +402,19 @@ def _std_policy_cb(
     op[].res = res
     op[].flags = flags
     op[].state = OpStateCode.DONE
+
+
+def _multishot_policy_cb(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut w: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    w.shard_ptr.unsafe_bitcast[Int]()[] += 1
+    op[].res = res
+    op[].flags = flags
+    if (flags & IORING_CQE_F_MORE) == 0:
+        op[].state = OpStateCode.DONE
 
 
 def _make_policy_wh(
@@ -1621,7 +1643,7 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
                 var conn_grp = IoGroup.for_io(sio)
                 var accept_err = IoError.OK
                 while True:
-                    var stream: TcpStream[Int32]
+                    var stream: TcpStream
                     try:
                         stream = listener[].accept_stoppable(sio, tok)
                     except err:
@@ -1632,7 +1654,7 @@ def test_live_linux_io_uring_core_shard_tcp_and_fs() raises:
 
                     def _echo_conn(
                         mut cio: FiberIo[IoUringProactor],
-                        var conn: TcpStream[Int32],
+                        var conn: TcpStream,
                     ) raises {mut total_echoed}:
                         with conn^.closing(cio) as c:
                             var rstream = c[].recv_stream()
@@ -1809,7 +1831,7 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
                 def _srv(
                     mut sio: FiberIo[IoUringProactor], var tok: StopToken
                 ) raises {var listener, mut got}:
-                    var stream: TcpStream[Int32]
+                    var stream: TcpStream
                     try:
                         stream = listener[].accept_stoppable(sio, tok)
                     except err:
@@ -2289,6 +2311,416 @@ def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
     _ = msg
     _ = buf
     _pin_stack(cb_hits)
+    _pin_stack(now_ns)
+
+
+def test_p2_m3_sim_proactor_configurable_pbuf_pool() raises:
+    """Gap 2.8: `SimProactor` honors `ProactorConfig.pbuf_ring_entries` & `pbuf_size`
+    with List-backed storage sized once in `__init__` (surpassing legacy 64-buf limit).
+    """
+    # 1. ProactorConfig power-of-two rounding & clamping validation
+    assert_equal(
+        ProactorConfig(
+            pbuf_ring_entries=UInt32(100), pbuf_size=UInt32(512)
+        ).validated_sim_pbuf_entries(),
+        128,
+    )
+    assert_equal(
+        ProactorConfig(
+            pbuf_ring_entries=UInt32(256), pbuf_size=UInt32(2048)
+        ).validated_sim_pbuf_entries(),
+        256,
+    )
+    assert_equal(
+        ProactorConfig(
+            pbuf_ring_entries=UInt32(32768), pbuf_size=UInt32(64)
+        ).validated_uring_pbuf_entries(),
+        32768,
+    )
+    assert_equal(
+        ProactorConfig(
+            pbuf_ring_entries=UInt32(50000), pbuf_size=UInt32(64)
+        ).validated_uring_pbuf_entries(),
+        32768,
+    )
+    assert_equal(
+        ProactorConfig(
+            pbuf_ring_entries=UInt32(0), pbuf_size=UInt32(0)
+        ).validated_pbuf_size(),
+        4096,
+    )
+
+    # 2. Custom SimProactor(pbuf_ring_entries=256, pbuf_size=2048): hold > 64 concurrent leases
+    var cfg = ProactorConfig(
+        pbuf_ring_entries=UInt32(256), pbuf_size=UInt32(2048)
+    )
+    var sim = SimProactor(seed=UInt64(2028), config=cfg)
+    assert_equal(sim.buf_count(), 256)
+    assert_equal(sim.buf_size(), 2048)
+
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var pair = sim.create_socket_pair()
+    var fd_a = pair[0]
+    var fd_b = pair[1]
+
+    var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var leases = List[BufLease](capacity=256)
+    var msg = Array[UInt8, 16](fill=UInt8(0))
+    var msg_ptr = msg.unsafe_ptr()
+
+    def _drop_sim_lease(var l: BufLease) {mut sim}:
+        l^.release(sim)
+
+    var got_257_nobufs: Bool
+    var active_peak: Int
+    var alloc_peak: Int
+    try:
+        # Acquire 256 concurrent BufLeases (> legacy SIM_BUF_COUNT=64!) without exhaustion
+        for i in range(256):
+            msg_ptr[unsafe_offset=0] = UInt8(i & 0xFF)
+            msg_ptr[unsafe_offset=1] = UInt8((i >> 4) & 0xFF)
+            sim.push_rx_bytes(fd_b, msg_ptr, 16)
+            hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+            sim.submit_recv_buffered(hp, fd_b, UInt16(0), wh)
+            while hdr.state != OpStateCode.DONE:
+                _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), wh)
+            var lease = sim.take_lease_or_raise(UInt16(0), hdr.res, hdr.flags)
+            var l_len = lease.len
+            var l_b0 = lease.ptr[unsafe_offset=0]
+            leases.append(lease^)
+            assert_equal(l_len, 16)
+            assert_equal(l_b0, UInt8(i & 0xFF))
+
+        active_peak = sim.active_lease_total()
+        alloc_peak = sim.allocated_slabs
+
+        # 257th concurrent buffered recv must report IoError.NO_BUFS
+        sim.push_rx_bytes(fd_b, msg_ptr, 16)
+        hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+        sim.submit_recv_buffered(hp, fd_b, UInt16(0), wh)
+        while hdr.state != OpStateCode.DONE:
+            _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), wh)
+        got_257_nobufs = hdr.res == IoError.NO_BUFS.code
+    finally:
+        leases^.deinit_with(_drop_sim_lease)
+
+    assert_equal(active_peak, 256)
+    assert_equal(alloc_peak, 256)
+    assert_true(got_257_nobufs)
+    assert_equal(sim.active_lease_total(), 0)
+    assert_true(sim.verify_zero_leaks())
+
+    # Pool must immediately serve the remaining queued 16B after recycling
+    hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    sim.submit_recv_buffered(hp, fd_b, UInt16(0), wh)
+    while hdr.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), wh)
+    var recovered = sim.take_lease_or_raise(UInt16(0), hdr.res, hdr.flags)
+    with recovered^.scope(sim) as rec_span:
+        assert_equal(len(rec_span), 16)
+
+    sim.close_fd(fd_a)
+    sim.close_fd(fd_b)
+    assert_true(sim.verify_invariants())
+
+    # 3. Non-power-of-2 SimProactor config rounds up & clamps buffered recv to custom pbuf_size
+    var odd_sim = SimProactor(
+        seed=UInt64(77),
+        config=ProactorConfig(
+            pbuf_ring_entries=UInt32(100), pbuf_size=UInt32(512)
+        ),
+    )
+    assert_equal(odd_sim.buf_count(), 128)
+    assert_equal(odd_sim.buf_size(), 512)
+    var odd_pair = odd_sim.create_socket_pair()
+    var big_tx = List[UInt8](length=1024, fill=UInt8(0x5A))
+    odd_sim.push_rx_bytes(odd_pair[1], big_tx.unsafe_ptr(), 1024)
+    hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    odd_sim.submit_recv_buffered(hp, odd_pair[1], UInt16(0), wh)
+    while hdr.state != OpStateCode.DONE:
+        _ = odd_sim.poll_and_wait(Optional(UInt64(1_000_000)), wh)
+    var odd_lease = odd_sim.take_lease_or_raise(UInt16(0), hdr.res, hdr.flags)
+    with odd_lease^.scope(odd_sim) as odd_span:
+        assert_equal(len(odd_span), 512)
+    odd_sim.close_fd(odd_pair[0])
+    odd_sim.close_fd(odd_pair[1])
+    assert_true(odd_sim.verify_invariants())
+
+    _pin_stack(hdr)
+    _pin_stack(msg)
+    _pin_stack(hits)
+    _pin_stack(now_ns)
+
+
+def test_p2_m3_uring_pbuf_ring_32768_cap_and_footprint() raises:
+    """Gap 2.8: `IoUringProactor` / `UringBufRingState` supports up to 32,768 entries
+    with power-of-two clamping and small default footprints."""
+    assert_equal(URING_MAX_PBUF_ENTRIES, 32768)
+
+    # 1. Power-of-two rounding & 32,768 cap clamping
+    var p_round = UringBufRingState(
+        bgid=0, ring_entries=20000, buf_size=64, incremental=True
+    )
+    assert_equal(p_round.ring_entries, 32768)
+    assert_equal(p_round._ring_mask, 32767)
+
+    var p_clamp = UringBufRingState(
+        bgid=0, ring_entries=65536, buf_size=64, incremental=True
+    )
+    assert_equal(p_clamp.ring_entries, 32768)
+
+    # 2. Small config keeps tiny buffer footprint
+    var p_small = IoUringProactor(
+        ProactorConfig(pbuf_ring_entries=UInt32(16), pbuf_size=UInt32(64))
+    )
+    p_small.init_synthetic_plan()
+    assert_equal(p_small.pbuf_pool.ring_entries, 16)
+    assert_equal(p_small.pbuf_pool.buf_size, 64)
+    assert_true(p_small.verify_zero_leaks())
+
+    # 3. Full 32,768-entry IoUringProactor ring exercises high BIDs cleanly
+    var p_32k = IoUringProactor(
+        ProactorConfig(pbuf_ring_entries=UInt32(32768), pbuf_size=UInt32(64))
+    )
+    p_32k.init_synthetic_plan()
+    assert_equal(p_32k.pbuf_pool.ring_entries, 32768)
+    assert_equal(p_32k.pbuf_pool._ring_mask, 32767)
+
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var high_bids: List[UInt16] = [UInt16(0), UInt16(10000), UInt16(32767)]
+    for i in range(len(high_bids)):
+        var bid = high_bids[i]
+        var bptr = p_32k.pbuf_pool.buf_ptr(bid)
+        bptr[unsafe_offset=0] = UInt8(0xA0 + i)
+        var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+        var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+        var flags = IORING_CQE_F_BUFFER | (
+            UInt32(bid) << IORING_CQE_BUFFER_SHIFT
+        )
+        assert_true(p_32k.process_cqe(UInt64(Int(hp)), Int32(32), flags, wh))
+        var lease = p_32k.take_lease_or_raise(UInt16(0), hdr.res, hdr.flags)
+        var l_bid = lease.bid
+        with lease^.scope(p_32k) as l_span:
+            assert_equal(l_bid, bid)
+            assert_equal(len(l_span), 32)
+            assert_equal(l_span[0], UInt8(0xA0 + i))
+        _pin_stack(hdr)
+
+    assert_equal(p_32k.pbuf_pool.recycled_count(), 3)
+    assert_true(p_32k.verify_zero_leaks())
+    _pin_stack(hits)
+    _pin_stack(now_ns)
+
+
+def test_p2_m3_uring_recvsend_bundle_and_sock_nonempty() raises:
+    """Gap 10.4: `IORING_RECVSEND_BUNDLE` SQE `ioprio` emission & `IORING_CQE_F_SOCK_NONEMPTY`
+    propagation in `process_cqe` (pure cross-platform unit verification)."""
+    assert_equal(IORING_RECVSEND_BUNDLE, UInt16(1 << 4))
+    assert_equal(IORING_RECVSEND_BUNDLE, UInt16(16))
+
+    # 1. Probe plan gating + SQE ioprio emission for IORING_RECVSEND_BUNDLE
+    var plan612 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 12, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    var plan610 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 10, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    var plan66 = build_uring_probe_plan(
+        LinuxKernelVersion(6, 6, 0), ProactorConfig(), UringRingProfile.DEFAULT
+    )
+    assert_true(plan612.use_recvsend_bundle)
+    assert_true(plan610.use_recvsend_bundle)
+    assert_false(plan66.use_recvsend_bundle)
+
+    var sqe_bundle = io_uring_sqe()
+    uring_prep_recv_buffered(
+        sqe_bundle,
+        fd=Int32(7),
+        bgid=UInt16(2),
+        buf_len=UInt32(4096),
+        fixed_slot=-1,
+        use_recvsend_bundle=plan612.use_recvsend_bundle,
+        user_data=UInt64(0x1234),
+    )
+    assert_equal(sqe_bundle.opcode, IORING_OP_RECV)
+    assert_true((sqe_bundle.flags & IOSQE_BUFFER_SELECT) != 0)
+    assert_equal(sqe_bundle.buf_index, UInt16(2))
+    assert_equal(sqe_bundle.len, UInt32(4096))
+    assert_equal(sqe_bundle.user_data, UInt64(0x1234))
+    assert_true((sqe_bundle.ioprio & IORING_RECVSEND_BUNDLE) != UInt16(0))
+
+    var sqe_plain = io_uring_sqe()
+    uring_prep_recv_buffered(
+        sqe_plain,
+        fd=Int32(7),
+        bgid=UInt16(2),
+        buf_len=UInt32(4096),
+        fixed_slot=-1,
+        use_recvsend_bundle=plan66.use_recvsend_bundle,
+        user_data=UInt64(0x5678),
+    )
+    assert_equal(sqe_plain.ioprio & IORING_RECVSEND_BUNDLE, UInt16(0))
+
+    # should_use_recvsend_bundle gates on both plan.use_recvsend_bundle and registered_on_kernel
+    var uring = IoUringProactor(ProactorConfig())
+    uring.init_synthetic_plan(LinuxKernelVersion(6, 12, 0))
+    assert_false(uring.should_use_recvsend_bundle())
+    uring.pbuf_pool.registered_on_kernel = True
+    assert_true(uring.should_use_recvsend_bundle())
+    uring.plan.use_recvsend_bundle = False
+    assert_false(uring.should_use_recvsend_bundle())
+    uring.pbuf_pool.registered_on_kernel = False
+
+    # 2. Pure CQE non-empty helpers
+    assert_true(cqe_has_sock_nonempty(IORING_CQE_F_SOCK_NONEMPTY))
+    assert_false(cqe_has_sock_nonempty(IORING_CQE_F_BUFFER))
+    assert_true(
+        cqe_sock_nonempty_needs_immediate_rearm(
+            OpKind.RECV_BUFFERED,
+            OpStateCode.SUBMITTED,
+            Int32(128),
+            IORING_CQE_F_BUFFER | IORING_CQE_F_SOCK_NONEMPTY,
+        )
+    )
+    assert_false(
+        cqe_sock_nonempty_needs_immediate_rearm(
+            OpKind.RECV_BUFFERED,
+            OpStateCode.SUBMITTED,
+            Int32(128),
+            IORING_CQE_F_BUFFER
+            | IORING_CQE_F_MORE
+            | IORING_CQE_F_SOCK_NONEMPTY,
+        )
+    )
+    assert_false(
+        cqe_sock_nonempty_needs_immediate_rearm(
+            OpKind.RECV,
+            OpStateCode.CANCEL_PENDING,
+            Int32(128),
+            IORING_CQE_F_SOCK_NONEMPTY,
+        )
+    )
+    assert_false(
+        cqe_sock_nonempty_needs_immediate_rearm(
+            OpKind.SEND_ZC,
+            OpStateCode.SUBMITTED,
+            Int32(4096),
+            IORING_CQE_F_SOCK_NONEMPTY,
+        )
+    )
+
+    # 3. process_cqe propagates IORING_CQE_F_SOCK_NONEMPTY & preserves F_MORE / WAIT_NOTIF / F_NOTIF
+    var now_ns: UInt64 = 0
+    var hits = 0
+    var wh = _make_policy_wh(
+        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    # 3a. Single-shot buffered recv with IORING_CQE_F_SOCK_NONEMPTY
+    var h_single = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
+    var p_single = Pointer(to=h_single).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_recv_buffered(p_single, Int32(5), UInt16(0), wh)
+    assert_equal(uring._inflight_ops, 1)
+    var f_nonempty = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_SOCK_NONEMPTY
+        | (UInt32(1) << IORING_CQE_BUFFER_SHIFT)
+    )
+    assert_true(
+        uring.process_cqe(UInt64(Int(p_single)), Int32(256), f_nonempty, wh)
+    )
+    assert_equal(h_single.state, OpStateCode.DONE)
+    assert_true((h_single.flags & IORING_CQE_F_SOCK_NONEMPTY) != 0)
+    assert_equal(uring._inflight_ops, 0)
+    assert_equal(uring.sock_nonempty_hints(), 1)
+    assert_equal(uring.sock_nonempty_rearm_hints(), 1)
+    var l_single = uring.take_lease_or_raise(
+        UInt16(0), h_single.res, h_single.flags
+    )
+    var s_flags = l_single.flags
+    with l_single^.scope(uring) as s_span:
+        assert_true((s_flags & IORING_CQE_F_SOCK_NONEMPTY) != 0)
+        assert_equal(len(s_span), 256)
+
+    # 3b. Multishot incremental buffered recv with F_MORE | F_BUF_MORE | F_SOCK_NONEMPTY
+    var h_multi = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _multishot_policy_cb)
+    var p_multi = Pointer(to=h_multi).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_recv_multishot_persistent(p_multi, Int32(5), UInt16(0), wh)
+    assert_equal(uring._inflight_ops, 1)
+    var f_multi = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_MORE
+        | IORING_CQE_F_BUF_MORE
+        | IORING_CQE_F_SOCK_NONEMPTY
+        | (UInt32(2) << IORING_CQE_BUFFER_SHIFT)
+    )
+    assert_true(uring.process_cqe(UInt64(Int(p_multi)), Int32(64), f_multi, wh))
+    assert_equal(uring._inflight_ops, 1)
+    assert_equal(uring.sock_nonempty_hints(), 2)
+    assert_equal(uring.sock_nonempty_rearm_hints(), 1)
+    assert_true((h_multi.flags & IORING_CQE_F_SOCK_NONEMPTY) != 0)
+    assert_true((h_multi.flags & IORING_CQE_F_MORE) != 0)
+    var l_multi = uring.take_lease_or_raise(
+        UInt16(0), h_multi.res, h_multi.flags
+    )
+    var m_flags = l_multi.flags
+    with l_multi^.scope(uring) as m_span:
+        assert_true((m_flags & IORING_CQE_F_SOCK_NONEMPTY) != 0)
+        assert_equal(len(m_span), 64)
+
+    # Final multishot CQE clears F_MORE & F_BUF_MORE -> inflight decrements to 0
+    var f_multi_end = (
+        IORING_CQE_F_BUFFER
+        | IORING_CQE_F_SOCK_NONEMPTY
+        | (UInt32(2) << IORING_CQE_BUFFER_SHIFT)
+    )
+    assert_true(
+        uring.process_cqe(UInt64(Int(p_multi)), Int32(32), f_multi_end, wh)
+    )
+    assert_equal(uring._inflight_ops, 0)
+    assert_equal(uring.sock_nonempty_hints(), 3)
+    assert_equal(uring.sock_nonempty_rearm_hints(), 2)
+    var l_multi_end = uring.take_lease_or_raise(
+        UInt16(0), h_multi.res, h_multi.flags
+    )
+    l_multi_end^.release(uring)
+
+    # 3c. SEND_ZC WAIT_NOTIF -> F_NOTIF semantics remain intact
+    var zc_buf = _TestBuf[UInt8](4096)
+    var h_zc = IntrusiveOpHeader(OpKind.SEND_ZC, _std_policy_cb)
+    var p_zc = Pointer(to=h_zc).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_send(p_zc, Int32(5), zc_buf.ptr(), 4096, wh)
+    assert_equal(uring._inflight_ops, 1)
+    assert_true(
+        uring.process_cqe(UInt64(Int(p_zc)), Int32(4096), IORING_CQE_F_MORE, wh)
+    )
+    assert_equal(h_zc.state, OpStateCode.WAIT_NOTIF)
+    assert_equal(uring._inflight_ops, 1)
+    assert_true(
+        uring.process_cqe(UInt64(Int(p_zc)), Int32(0), IORING_CQE_F_NOTIF, wh)
+    )
+    assert_equal(h_zc.state, OpStateCode.DONE)
+    assert_equal(h_zc.res, Int32(4096))
+    assert_equal(uring._inflight_ops, 0)
+    assert_true(uring.verify_zero_leaks())
+
+    zc_buf.keep_alive()
+    _pin_stack(h_single)
+    _pin_stack(h_multi)
+    _pin_stack(h_zc)
+    _pin_stack(hits)
     _pin_stack(now_ns)
 
 

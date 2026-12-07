@@ -13,9 +13,7 @@ from std.os.path import exists
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     File,
     IoError,
@@ -23,6 +21,7 @@ from perno import (
     SockAddr,
     UdpSocket,
 )
+from perno.spi import CoreShard, FiberExecutor
 
 
 def _udp_and_fs_demo(

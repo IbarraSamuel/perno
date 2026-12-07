@@ -11,7 +11,7 @@ Validates all Phase 2 gates:
 """
 
 from std.atomic import Atomic, Ordering
-from std.collections import Array
+from std.collections import Array, List
 from std.ffi import OwnedDLHandle, c_int, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -26,7 +26,9 @@ from std.memory import (
     dealloc,
     forget_deinit,
 )
+from std.os import getenv
 from std.sys import CompilationTarget, size_of
+from std.sys.arg import argv
 
 from perno.core.combinators import LetValue, PinnedSlot, Then
 from perno.core.error import IoError
@@ -40,10 +42,21 @@ from perno.core.header import (
 )
 from perno.core.linear import BufLease
 from perno.core.traits import OperationState, Receiver, Sender
+from perno.introspect.metrics import HdrLatencyHistogram, snapshot_proactor
 from perno.mem.clock import CalibratedClock
+from perno.proactor import DefaultProactor
+from perno.proactor.linux_epoll import (
+    EpollProactor,
+    LinuxProactorKind,
+    probe_linux_proactor_kind,
+)
+from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
+from perno.sched.worker import CoreShard
 from perno.sys.arch import cpu_relax
+from perno.sys.posix import RUSAGE_SELF, getrusage, rusage_t
 from perno.sys.socket import (
     AF_INET,
     AF_UNIX,
@@ -65,6 +78,7 @@ from perno.sys.socket import (
 from perno.sys.thread import (
     QOS_CLASS_USER_INTERACTIVE,
     Thread,
+    set_current_thread_affinity,
     set_current_thread_qos,
 )
 
@@ -75,6 +89,10 @@ comptime MAX_PIPELINE_DEPTH: Int = 16
 comptime WARMUP_ITERS: Int = 2_000
 comptime RTT_SAMPLES: Int = 10_000
 comptime PIPELINE_BATCHES: Int = 5_000
+comptime OPEN_LOOP_CONNS: Int = 8
+comptime OPEN_LOOP_TARGET_QPS: Int = 50_000
+comptime OPEN_LOOP_WARMUP: Int = 500
+comptime OPEN_LOOP_REQS: Int = 10_000
 
 comptime HTTP_REQ_STR: StaticString = (
     "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -188,7 +206,7 @@ struct SendAck(Copyable, Movable):
 struct SendBytesOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
@@ -198,7 +216,7 @@ struct SendBytesOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         ctx: MutOpaquePointer[MutUntrackedOrigin],
@@ -252,7 +270,7 @@ struct SendBytesSender[P: Proactor](Sender):
     comptime OpState[R: Receiver] = SendBytesOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
@@ -260,7 +278,7 @@ struct SendBytesSender[P: Proactor](Sender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         ctx: MutOpaquePointer[MutUntrackedOrigin],
@@ -282,6 +300,111 @@ struct SendBytesSender[P: Proactor](Sender):
             self.ctx,
             receiver^,
         )
+
+
+def _init_bench_proactor[P: Proactor](mut proactor: P) raises:
+    comptime if P == IoUringProactor:
+        Pointer(to=proactor).unsafe_bitcast[IoUringProactor]()[].init_for_shard(
+            0
+        )
+    elif P == EpollProactor:
+        Pointer(to=proactor).unsafe_bitcast[
+            EpollProactor
+        ]()[].ensure_initialized()
+    elif P == KqueueProactor:
+        Pointer(to=proactor).unsafe_bitcast[
+            KqueueProactor
+        ]()[].ensure_initialized()
+
+
+def _register_bench_fd[
+    P: Proactor
+](mut proactor: P, fd: Int32, is_listener: Bool = False):
+    comptime if P == KqueueProactor:
+        var kp = Pointer(to=proactor).unsafe_bitcast[KqueueProactor]()
+        _ = kp[].adapter.fd_table.ensure_slot(fd, is_listener=is_listener)
+    elif P == EpollProactor:
+        var ep = Pointer(to=proactor).unsafe_bitcast[EpollProactor]()
+        _ = ep[].adapter.fd_table.ensure_slot(fd, is_listener=is_listener)
+
+
+def _inline_write_completions[P: Proactor](ref proactor: P) -> Int:
+    comptime if P == KqueueProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[KqueueProactor]()[]
+            .inline_write_completions
+        )
+    elif P == EpollProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[EpollProactor]()[]
+            .inline_write_completions
+        )
+    else:
+        return Int(snapshot_proactor(proactor).inline_completions)
+
+
+def _take_lease_or_raise[
+    P: Proactor
+](
+    mut proactor: P, bgid: UInt16, res: Int32, flags: UInt32
+) raises IoError -> BufLease:
+    comptime if P == KqueueProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[KqueueProactor]()[]
+            .take_lease_or_raise(bgid, res, flags)
+        )
+    elif P == EpollProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[EpollProactor]()[]
+            .take_lease_or_raise(bgid, res, flags)
+        )
+    elif P == IoUringProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[IoUringProactor]()[]
+            .take_lease_or_raise(bgid, res, flags)
+        )
+    elif P == SimProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[SimProactor]()[]
+            .take_lease_or_raise(bgid, res, flags)
+        )
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _verify_zero_leaks[P: Proactor](ref proactor: P) -> Bool:
+    comptime if P == KqueueProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[KqueueProactor]()[]
+            .verify_zero_leaks()
+        )
+    elif P == EpollProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[EpollProactor]()[]
+            .verify_zero_leaks()
+        )
+    elif P == IoUringProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[IoUringProactor]()[]
+            .verify_zero_leaks()
+        )
+    elif P == SimProactor:
+        return (
+            Pointer(to=proactor)
+            .unsafe_bitcast[SimProactor]()[]
+            .verify_zero_leaks()
+        )
+    else:
+        return True
 
 
 struct LeaseFrame(
@@ -307,17 +430,17 @@ struct LeaseFrame(
         self.ctx = move.ctx
 
     @inline(.always)
-    def release_ctx(
-        deinit self, mut proactor: KqueueProactor
-    ) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def release_ctx[
+        P: Proactor
+    ](deinit self, mut proactor: P) -> MutOpaquePointer[MutUntrackedOrigin]:
         var c = self.ctx
         self.lease^.release(proactor)
         return c
 
 
-struct RecvBufferedOp[R: Receiver](not Movable, OperationState):
+struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
@@ -326,7 +449,7 @@ struct RecvBufferedOp[R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         ctx: MutOpaquePointer[MutUntrackedOrigin],
@@ -366,10 +489,8 @@ struct RecvBufferedOp[R: Receiver](not Movable, OperationState):
                 r^.set_error(worker, IoError(res))
                 return
             try:
-                var lease = (
-                    self_ptr[]
-                    .proactor[]
-                    .take_lease_or_raise(self_ptr[].bgid, res, flags)
+                var lease = _take_lease_or_raise[Self.P](
+                    self_ptr[].proactor[], self_ptr[].bgid, res, flags
                 )
                 r^.set_value(worker, LeaseFrame(lease^, self_ptr[].ctx))
             except err:
@@ -381,19 +502,19 @@ struct RecvBufferedOp[R: Receiver](not Movable, OperationState):
         forget_deinit(self.recv^)
 
 
-struct RecvBufferedSender(Sender):
+struct RecvBufferedSender[P: Proactor](Sender):
     comptime Value = LeaseFrame
     comptime Error = IoError
-    comptime OpState[R: Receiver] = RecvBufferedOp[R]
+    comptime OpState[R: Receiver] = RecvBufferedOp[Self.P, R]
 
-    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
 
     def __init__(
         out self,
-        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         ctx: MutOpaquePointer[MutUntrackedOrigin],
@@ -498,12 +619,12 @@ struct _ServerSendSpec(TrivialRegisterPassable):
         self.req_count = req_count
 
 
-struct _ServerConnPin(not Movable):
+struct _ServerConnPin[P: Proactor](not Movable):
     """Pinned server connection with `rearm_hdr` at offset 0 for zero-alloc LIFO re-arm.
     """
 
     var rearm_hdr: IntrusiveOpHeader
-    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Int32
     var proto: UInt8
     var resp_buf: ImmPointer[UInt8, MutUntrackedOrigin]
@@ -511,12 +632,12 @@ struct _ServerConnPin(not Movable):
     var rx_carry: Int
     var total_reqs_served: Int
     var stop: Bool
-    var op_slot: PinnedSlot[_ServerPipePinOp]
+    var op_slot: PinnedSlot[_ServerPipePinOp[Self.P]]
     var has_op: Bool
 
     def __init__(
         out self,
-        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
         fd: Int32,
         proto: UInt8,
         resp_buf: ImmPointer[UInt8, MutUntrackedOrigin],
@@ -531,7 +652,7 @@ struct _ServerConnPin(not Movable):
         self.rx_carry = 0
         self.total_reqs_served = 0
         self.stop = False
-        self.op_slot = PinnedSlot[_ServerPipePinOp]()
+        self.op_slot = PinnedSlot[_ServerPipePinOp[Self.P]]()
         self.has_op = False
 
     def __deinit__(deinit self):
@@ -565,29 +686,33 @@ struct _ServerConnPin(not Movable):
 
         def _mk_op() {
             imm proactor_ptr, imm fd_val, imm self_ctx
-        } -> _ServerPipePinOp:
+        } -> _ServerPipePinOp[Self.P]:
             var s = LetValue(
                 Then(
-                    RecvBufferedSender(proactor_ptr, fd_val, 0, self_ctx),
-                    _srv_pin_parse_and_release,
+                    RecvBufferedSender[Self.P](
+                        proactor_ptr, fd_val, 0, self_ctx
+                    ),
+                    _srv_pin_parse_and_release[Self.P],
                 ),
-                _srv_pin_make_send,
+                _srv_pin_make_send[Self.P],
             )
             var s2 = (
                 Pointer(to=s)
-                .unsafe_bitcast[_ServerPipePinSender]()
+                .unsafe_bitcast[_ServerPipePinSender[Self.P]]()
                 .unsafe_take_pointee()
             )
             forget_deinit(s^)
-            return s2^.connect(_ServerPinReceiver(self_ctx))
+            return s2^.connect(_ServerPinReceiver[Self.P](self_ctx))
 
         self.op_slot.unsafe_write(init_with=_mk_op)
         self.has_op = True
         self.op_slot.unsafe_assume_init().start(worker)
 
 
-def _srv_pin_parse_and_release(var frame: LeaseFrame) -> _ServerSendSpec:
-    var srv_ptr = frame.ctx.unsafe_bitcast[_ServerConnPin]()
+def _srv_pin_parse_and_release[
+    P: Proactor
+](var frame: LeaseFrame) -> _ServerSendSpec:
+    var srv_ptr = frame.ctx.unsafe_bitcast[_ServerConnPin[P]]()
     var span = frame.lease.as_span()
     var req_count: Int
     if srv_ptr[].proto == PROTO_HTTP:
@@ -598,13 +723,13 @@ def _srv_pin_parse_and_release(var frame: LeaseFrame) -> _ServerSendSpec:
     return _ServerSendSpec(ctx_out, req_count)
 
 
-def _srv_pin_make_send(
-    var spec: _ServerSendSpec,
-) -> SendBytesSender[KqueueProactor]:
-    var srv_ptr = spec.ctx.unsafe_bitcast[_ServerConnPin]()
+def _srv_pin_make_send[
+    P: Proactor
+](var spec: _ServerSendSpec) -> SendBytesSender[P]:
+    var srv_ptr = spec.ctx.unsafe_bitcast[_ServerConnPin[P]]()
     var send_len = spec.req_count * srv_ptr[].single_resp_len
     srv_ptr[].total_reqs_served += spec.req_count
-    return SendBytesSender[KqueueProactor](
+    return SendBytesSender[P](
         srv_ptr[].proactor,
         srv_ptr[].fd,
         srv_ptr[].resp_buf,
@@ -613,7 +738,7 @@ def _srv_pin_make_send(
     )
 
 
-struct _ServerPinReceiver(Receiver):
+struct _ServerPinReceiver[P: Proactor](Receiver):
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
 
     def __init__(out self, ctx: MutOpaquePointer[MutUntrackedOrigin]):
@@ -627,7 +752,7 @@ struct _ServerPinReceiver(Receiver):
         )
         forget_deinit(value^)
         _ = ack
-        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin]()
+        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin[Self.P]]()
         if not srv_ptr[].stop:
             var hdr_ptr = Pointer(to=srv_ptr[].rearm_hdr).unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -637,31 +762,31 @@ struct _ServerPinReceiver(Receiver):
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
-        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin]()
+        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin[Self.P]]()
         srv_ptr[].stop = True
 
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin]()
+        var srv_ptr = self.ctx.unsafe_bitcast[_ServerConnPin[Self.P]]()
         srv_ptr[].stop = True
 
 
-comptime _ServerPipePinSender = type_of(
+comptime _ServerPipePinSender[P: Proactor] = type_of(
     LetValue(
         Then(
-            RecvBufferedSender(
-                MutPointer[KqueueProactor, MutUntrackedOrigin](
-                    unsafe_from_address=8
-                ),
+            RecvBufferedSender[P](
+                MutPointer[P, MutUntrackedOrigin](unsafe_from_address=8),
                 Int32(0),
                 UInt16(0),
                 MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8),
             ),
-            _srv_pin_parse_and_release,
+            _srv_pin_parse_and_release[P],
         ),
-        _srv_pin_make_send,
+        _srv_pin_make_send[P],
     )
 )
-comptime _ServerPipePinOp = _ServerPipePinSender.OpState[_ServerPinReceiver]
+comptime _ServerPipePinOp[P: Proactor] = _ServerPipePinSender[P].OpState[
+    _ServerPinReceiver[P]
+]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -680,13 +805,13 @@ struct _ClientAck(TrivialRegisterPassable):
         self.replies = replies
 
 
-def _client_make_recv(var ack: SendAck) -> RecvBufferedSender:
-    var cli_ptr = ack.ctx.unsafe_bitcast[_ClientConnPin]()
-    return RecvBufferedSender(cli_ptr[].proactor, cli_ptr[].fd, 0, ack.ctx)
+def _client_make_recv[P: Proactor](var ack: SendAck) -> RecvBufferedSender[P]:
+    var cli_ptr = ack.ctx.unsafe_bitcast[_ClientConnPin[P]]()
+    return RecvBufferedSender[P](cli_ptr[].proactor, cli_ptr[].fd, 0, ack.ctx)
 
 
-def _client_parse_and_release(var frame: LeaseFrame) -> _ClientAck:
-    var cli_ptr = frame.ctx.unsafe_bitcast[_ClientConnPin]()
+def _client_parse_and_release[P: Proactor](var frame: LeaseFrame) -> _ClientAck:
+    var cli_ptr = frame.ctx.unsafe_bitcast[_ClientConnPin[P]]()
     var span = frame.lease.as_span()
     var replies: Int
     if cli_ptr[].proto == PROTO_HTTP:
@@ -697,7 +822,7 @@ def _client_parse_and_release(var frame: LeaseFrame) -> _ClientAck:
     return _ClientAck(ctx_out, replies)
 
 
-struct _ClientRoundReceiver(Receiver):
+struct _ClientRoundReceiver[P: Proactor](Receiver):
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
 
     def __init__(out self, ctx: MutOpaquePointer[MutUntrackedOrigin]):
@@ -710,7 +835,7 @@ struct _ClientRoundReceiver(Receiver):
             Pointer(to=value).unsafe_bitcast[_ClientAck]().unsafe_take_pointee()
         )
         forget_deinit(value^)
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].replies_in_batch += ack.replies
         if cli_ptr[].replies_in_batch >= cli_ptr[].target_batch:
             cli_ptr[].batch_done = True
@@ -723,17 +848,17 @@ struct _ClientRoundReceiver(Receiver):
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].failed = True
         cli_ptr[].batch_done = True
 
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].failed = True
         cli_ptr[].batch_done = True
 
 
-struct _ClientContRecvReceiver(Receiver):
+struct _ClientContRecvReceiver[P: Proactor](Receiver):
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
 
     def __init__(out self, ctx: MutOpaquePointer[MutUntrackedOrigin]):
@@ -746,7 +871,7 @@ struct _ClientContRecvReceiver(Receiver):
             Pointer(to=value).unsafe_bitcast[_ClientAck]().unsafe_take_pointee()
         )
         forget_deinit(value^)
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].replies_in_batch += ack.replies
         if cli_ptr[].replies_in_batch >= cli_ptr[].target_batch:
             cli_ptr[].batch_done = True
@@ -759,55 +884,53 @@ struct _ClientContRecvReceiver(Receiver):
     def set_error[
         E: Movable & Deinitable
     ](deinit self, mut worker: WorkerHandle, var err: E):
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].failed = True
         cli_ptr[].batch_done = True
 
     def set_stopped(deinit self, mut worker: WorkerHandle):
-        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin]()
+        var cli_ptr = self.ctx.unsafe_bitcast[_ClientConnPin[Self.P]]()
         cli_ptr[].failed = True
         cli_ptr[].batch_done = True
 
 
-comptime _ClientPipeSender = type_of(
+comptime _ClientPipeSender[P: Proactor] = type_of(
     Then(
         LetValue(
-            SendBytesSender[KqueueProactor](
-                MutPointer[KqueueProactor, MutUntrackedOrigin](
-                    unsafe_from_address=8
-                ),
+            SendBytesSender[P](
+                MutPointer[P, MutUntrackedOrigin](unsafe_from_address=8),
                 Int32(0),
                 ImmPointer[UInt8, MutUntrackedOrigin](unsafe_from_address=8),
                 0,
                 MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8),
             ),
-            _client_make_recv,
+            _client_make_recv[P],
         ),
-        _client_parse_and_release,
+        _client_parse_and_release[P],
     )
 )
-comptime _ClientPipeOp = _ClientPipeSender.OpState[_ClientRoundReceiver]
-comptime _ClientContRecvSender = type_of(
+comptime _ClientPipeOp[P: Proactor] = _ClientPipeSender[P].OpState[
+    _ClientRoundReceiver[P]
+]
+comptime _ClientContRecvSender[P: Proactor] = type_of(
     Then(
-        RecvBufferedSender(
-            MutPointer[KqueueProactor, MutUntrackedOrigin](
-                unsafe_from_address=8
-            ),
+        RecvBufferedSender[P](
+            MutPointer[P, MutUntrackedOrigin](unsafe_from_address=8),
             Int32(0),
             UInt16(0),
             MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8),
         ),
-        _client_parse_and_release,
+        _client_parse_and_release[P],
     )
 )
-comptime _ClientContRecvOp = _ClientContRecvSender.OpState[
-    _ClientContRecvReceiver
+comptime _ClientContRecvOp[P: Proactor] = _ClientContRecvSender[P].OpState[
+    _ClientContRecvReceiver[P]
 ]
 
 
-struct _ClientConnPin(not Movable):
+struct _ClientConnPin[P: Proactor](not Movable):
     var cont_recv_hdr: IntrusiveOpHeader
-    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Int32
     var proto: UInt8
     var req_buf: ImmPointer[UInt8, MutUntrackedOrigin]
@@ -817,14 +940,14 @@ struct _ClientConnPin(not Movable):
     var replies_in_batch: Int
     var batch_done: Bool
     var failed: Bool
-    var op_slot: PinnedSlot[_ClientPipeOp]
+    var op_slot: PinnedSlot[_ClientPipeOp[Self.P]]
     var has_op: Bool
-    var cont_slot: PinnedSlot[_ClientContRecvOp]
+    var cont_slot: PinnedSlot[_ClientContRecvOp[Self.P]]
     var has_cont: Bool
 
     def __init__(
         out self,
-        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
         fd: Int32,
         proto: UInt8,
         req_buf: ImmPointer[UInt8, MutUntrackedOrigin],
@@ -841,9 +964,9 @@ struct _ClientConnPin(not Movable):
         self.replies_in_batch = 0
         self.batch_done = False
         self.failed = False
-        self.op_slot = PinnedSlot[_ClientPipeOp]()
+        self.op_slot = PinnedSlot[_ClientPipeOp[Self.P]]()
         self.has_op = False
-        self.cont_slot = PinnedSlot[_ClientContRecvOp]()
+        self.cont_slot = PinnedSlot[_ClientContRecvOp[Self.P]]()
         self.has_cont = False
 
     def __deinit__(deinit self):
@@ -880,18 +1003,18 @@ struct _ClientConnPin(not Movable):
 
         def _mk_cont() {
             imm proactor_ptr, imm fd_val, imm self_ctx
-        } -> _ClientContRecvOp:
+        } -> _ClientContRecvOp[Self.P]:
             var s = Then(
-                RecvBufferedSender(proactor_ptr, fd_val, 0, self_ctx),
-                _client_parse_and_release,
+                RecvBufferedSender[Self.P](proactor_ptr, fd_val, 0, self_ctx),
+                _client_parse_and_release[Self.P],
             )
             var s2 = (
                 Pointer(to=s)
-                .unsafe_bitcast[_ClientContRecvSender]()
+                .unsafe_bitcast[_ClientContRecvSender[Self.P]]()
                 .unsafe_take_pointee()
             )
             forget_deinit(s^)
-            return s2^.connect(_ClientContRecvReceiver(self_ctx))
+            return s2^.connect(_ClientContRecvReceiver[Self.P](self_ctx))
 
         self.cont_slot.unsafe_write(init_with=_mk_cont)
         self.has_cont = True
@@ -922,23 +1045,23 @@ struct _ClientConnPin(not Movable):
             imm req_ptr,
             imm send_len,
             imm self_ctx,
-        } -> _ClientPipeOp:
+        } -> _ClientPipeOp[Self.P]:
             var s = Then(
                 LetValue(
-                    SendBytesSender[KqueueProactor](
+                    SendBytesSender[Self.P](
                         proactor_ptr, fd_val, req_ptr, send_len, self_ctx
                     ),
-                    _client_make_recv,
+                    _client_make_recv[Self.P],
                 ),
-                _client_parse_and_release,
+                _client_parse_and_release[Self.P],
             )
             var s2 = (
                 Pointer(to=s)
-                .unsafe_bitcast[_ClientPipeSender]()
+                .unsafe_bitcast[_ClientPipeSender[Self.P]]()
                 .unsafe_take_pointee()
             )
             forget_deinit(s^)
-            return s2^.connect(_ClientRoundReceiver(self_ctx))
+            return s2^.connect(_ClientRoundReceiver[Self.P](self_ctx))
 
         self.op_slot.unsafe_write(init_with=_mk_op)
         self.has_op = True
@@ -963,10 +1086,12 @@ def _fill_repeated(
             dst[unsafe_offset=r * slen + i] = sp[unsafe_offset=i]
 
 
-def _setup_loopback_pair(
-    mut proactor: KqueueProactor, mut env: _L0LoopEnv, mut worker: WorkerHandle
+def _setup_loopback_pair[
+    P: Proactor
+](
+    mut proactor: P, mut env: _L0LoopEnv, mut worker: WorkerHandle
 ) raises -> Tuple[Int32, Int32, Int32]:
-    """Creates non-blocking TCP loopback `(listen_fd, server_fd, client_fd)` via `KqueueProactor`.
+    """Creates non-blocking TCP loopback `(listen_fd, server_fd, client_fd)` via `P`.
     """
     var lfd = Int32(socket(AF_INET, SOCK_STREAM, 0))
     if lfd < 0:
@@ -974,6 +1099,7 @@ def _setup_loopback_pair(
     _ = set_reuseaddr(lfd, True)
     _ = set_nonblocking(lfd)
     _ = set_nosigpipe(lfd, True)
+    _register_bench_fd(proactor, lfd, is_listener=True)
 
     var bind_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(0))
     var rc_bind = bind(
@@ -1010,6 +1136,7 @@ def _setup_loopback_pair(
     _ = set_nonblocking(cfd)
     _ = set_nosigpipe(cfd, True)
     _ = set_tcp_nodelay(cfd, True)
+    _register_bench_fd(proactor, cfd, is_listener=False)
 
     var conn_hdr = IntrusiveOpHeader()
     var peer_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
@@ -1031,6 +1158,7 @@ def _setup_loopback_pair(
         lfd,
         worker,
     )
+    _ = proactor.flush_sq()
 
     while not conn_hdr.is_done() or not acc_hdr.is_done():
         _drain_l0_queues(env, worker)
@@ -1045,12 +1173,16 @@ def _setup_loopback_pair(
         raise Error("connect/accept handshake failed")
 
     var sfd = acc_hdr.res
+    _ = set_nonblocking(sfd)
+    _ = set_nosigpipe(sfd, True)
+    _ = set_tcp_nodelay(sfd, True)
+    _register_bench_fd(proactor, sfd, is_listener=False)
     return (lfd, sfd, cfd)
 
 
-def _setup_unix_pair(
-    mut proactor: KqueueProactor,
-) raises -> Tuple[Int32, Int32, Int32]:
+def _setup_unix_pair[
+    P: Proactor
+](mut proactor: P) raises -> Tuple[Int32, Int32, Int32]:
     """Creates non-blocking `AF_UNIX` stream socketpair `(-1, sfd, cfd)`."""
     var sv = Array[c_int, 2](fill=-1)
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -1067,8 +1199,8 @@ def _setup_unix_pair(
     _ = set_nosigpipe(sfd, True)
     _ = set_nonblocking(cfd)
     _ = set_nosigpipe(cfd, True)
-    _ = proactor.adapter.fd_table.ensure_slot(sfd, is_listener=False)
-    _ = proactor.adapter.fd_table.ensure_slot(cfd, is_listener=False)
+    _register_bench_fd(proactor, sfd, is_listener=False)
+    _register_bench_fd(proactor, cfd, is_listener=False)
     return (Int32(-1), sfd, cfd)
 
 
@@ -1110,17 +1242,27 @@ def _sort_u64(ptr: MutPointer[UInt64, MutUntrackedOrigin], n: Int):
 
 @fieldwise_init
 struct _BenchMetrics(Copyable, Movable):
+    var suite: String
+    var variant: String
     var median_ns: UInt64
     var p99_ns: UInt64
+    var p999_ns: UInt64
+    var p9999_ns: UInt64
     var qps: Float64
+    var wall_ms: Float64
     var total_reqs: Int
     var write_arms: Int
     var inline_writes: Int
-    var kqueue_syscalls: Int
+    var syscalls: Int
     var alloc_count: UInt64
+    var extra: String
 
 
-def _run_protocol_bench(
+def _run_protocol_bench[
+    P: Proactor
+](
+    suite: String,
+    variant: String,
     proto: UInt8,
     batch_size: Int,
     warmup_iters: Int,
@@ -1130,13 +1272,17 @@ def _run_protocol_bench(
     spy_active: Bool,
     use_unix: Bool = False,
 ) raises -> _BenchMetrics:
-    var proactor = KqueueProactor(ProactorConfig())
+    var shard = CoreShard[P](
+        shard_id=UInt16(0), config=ProactorConfig(allow_epoll_fallback=True)
+    )
+    var proactor_ptr = shard.proactor_ptr()
+    _init_bench_proactor(proactor_ptr[])
     var env = _L0LoopEnv()
     var worker = _make_l0_worker(env)
 
-    var pair = _setup_unix_pair(proactor) if use_unix else _setup_loopback_pair(
-        proactor, env, worker
-    )
+    var pair = _setup_unix_pair(
+        proactor_ptr[]
+    ) if use_unix else _setup_loopback_pair(proactor_ptr[], env, worker)
     var lfd = pair[0]
     var sfd = pair[1]
     var cfd = pair[2]
@@ -1179,15 +1325,13 @@ def _run_protocol_bench(
     var syscalls: Int
     var t_start_all: UInt64
     var t_end_all: UInt64
+    var hist = HdrLatencyHistogram()
 
     try:
-        var proactor_ptr = Pointer(to=proactor).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var srv = _ServerConnPin(
+        var srv = _ServerConnPin[P](
             proactor_ptr, sfd, proto, resp_ptr, single_resp_len
         )
-        var cli = _ClientConnPin(
+        var cli = _ClientConnPin[P](
             proactor_ptr, cfd, proto, req_ptr, single_req_len
         )
 
@@ -1195,22 +1339,21 @@ def _run_protocol_bench(
         srv.start_next(worker)
         _drain_l0_queues(env, worker)
 
-        # Warmup (populates kqueue EVFILT_READ filters once before timed measurement)
+        # Warmup (populates readiness/ring state once before timed measurement)
         for _ in range(warmup_iters):
             cli.start_batch(batch_size, worker)
             while not cli.batch_done:
                 _drain_l0_queues(env, worker)
                 if cli.batch_done:
                     break
-                _ = proactor.poll_and_wait(None, worker)
+                _ = proactor_ptr[].poll_and_wait(None, worker)
                 _drain_l0_queues(env, worker)
             if cli.failed:
                 raise Error("client failed during warmup")
 
         # Reset steady-state counters & alloc_spy right before timed region
-        var write_arms_before = proactor.kqueue_write_arm_count
-        var inline_writes_before = proactor.inline_write_completions
-        var syscalls_before = proactor.kqueue_syscalls
+        var snap0 = snapshot_proactor(proactor_ptr[])
+        var iw0 = _inline_write_completions(proactor_ptr[])
 
         if spy_active:
             var dl = OwnedDLHandle()
@@ -1225,12 +1368,14 @@ def _run_protocol_bench(
                 _drain_l0_queues(env, worker)
                 if cli.batch_done:
                     break
-                _ = proactor.poll_and_wait(None, worker)
+                _ = proactor_ptr[].poll_and_wait(None, worker)
                 _drain_l0_queues(env, worker)
             var t1 = clock.now_raw()
             if cli.failed:
                 raise Error("client failed during measured run")
-            samples_ptr[unsafe_offset=iter_idx] = clock.elapsed_ns(t0, t1)
+            var dt = clock.elapsed_ns(t0, t1)
+            samples_ptr[unsafe_offset=iter_idx] = dt
+            hist.record_ns(dt)
         t_end_all = clock.now_raw()
 
         if spy_active:
@@ -1238,32 +1383,34 @@ def _run_protocol_bench(
             var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
             allocs = count_fn()
 
-        write_arms = proactor.kqueue_write_arm_count - write_arms_before
-        inline_writes = proactor.inline_write_completions - inline_writes_before
-        syscalls = proactor.kqueue_syscalls - syscalls_before
+        var snap1 = snapshot_proactor(proactor_ptr[])
+        write_arms = Int(snap1.write_arms - snap0.write_arms)
+        inline_writes = _inline_write_completions(proactor_ptr[]) - iw0
+        syscalls = Int(snap1.poll_syscalls - snap0.poll_syscalls)
 
         # Clean teardown outside timed region
         srv.stop = True
         var c_close = IntrusiveOpHeader()
         var s_close = IntrusiveOpHeader()
         var l_close = IntrusiveOpHeader()
-        proactor.submit_close(
+        proactor_ptr[].submit_close(
             Pointer(to=c_close).unsafe_origin_cast[MutUntrackedOrigin](),
             cfd,
             worker,
         )
-        proactor.submit_close(
+        proactor_ptr[].submit_close(
             Pointer(to=s_close).unsafe_origin_cast[MutUntrackedOrigin](),
             sfd,
             worker,
         )
         if lfd >= 0:
-            proactor.submit_close(
+            proactor_ptr[].submit_close(
                 Pointer(to=l_close).unsafe_origin_cast[MutUntrackedOrigin](),
                 lfd,
                 worker,
             )
-        _ = proactor.harvest_completions(64, worker)
+        _ = proactor_ptr[].flush_sq()
+        _ = proactor_ptr[].harvest_completions(64, worker)
         _drain_l0_queues(env, worker)
         _ = c_close
         _ = s_close
@@ -1271,9 +1418,10 @@ def _run_protocol_bench(
         _ = srv
         _ = cli
 
-        if not proactor.verify_zero_leaks():
-            raise Error("BufLease leak detected in KqueueProactor")
+        if not _verify_zero_leaks(proactor_ptr[]):
+            raise Error("BufLease leak detected in proactor")
     finally:
+        _ = shard^
         dealloc(req_alloc^)
         dealloc(resp_alloc^)
 
@@ -1292,14 +1440,20 @@ def _run_protocol_bench(
     )
 
     return _BenchMetrics(
+        suite,
+        variant,
         med_ns,
         p99_ns,
+        hist.percentile_ns(99.9),
+        hist.percentile_ns(99.99),
         qps,
+        Float64(total_ns) / 1_000_000.0,
         total_reqs,
         write_arms,
         inline_writes,
         syscalls,
         allocs,
+        String(t"batch={batch_size}"),
     )
 
 
@@ -1374,6 +1528,86 @@ def _setup_tcp_pair_2t() raises -> Tuple[Int32, Int32, Int32]:
     return (lfd, sfd, cfd)
 
 
+def _setup_tcp_multi_2t(
+    conns: Int,
+    sfds: MutPointer[Int32, MutUntrackedOrigin],
+    cfds: MutPointer[Int32, MutUntrackedOrigin],
+) raises -> Int32:
+    """Creates `conns` connected non-blocking TCP loopback pairs for 2T open-loop runs.
+    """
+    var lfd = Int32(socket(AF_INET, SOCK_STREAM, 0))
+    if lfd < 0:
+        raise Error("socket(listen) failed")
+    _ = set_reuseaddr(lfd, True)
+    _ = set_nosigpipe(lfd, True)
+
+    var bind_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(0))
+    var rc_bind = bind(
+        lfd,
+        Pointer(to=bind_sa).unsafe_bitcast[NoneType](),
+        c_uint(size_of[sockaddr_in]()),
+    )
+    _ = bind_sa
+    if rc_bind != 0:
+        _ = close(lfd)
+        raise Error("bind(127.0.0.1:0) failed")
+    if listen(lfd, c_int(conns + 16)) != 0:
+        _ = close(lfd)
+        raise Error("listen failed")
+
+    var bound_sa = sockaddr_in()
+    var bound_len = c_uint(size_of[sockaddr_in]())
+    if (
+        getsockname(
+            lfd,
+            Pointer(to=bound_sa).unsafe_bitcast[NoneType](),
+            Pointer(to=bound_len),
+        )
+        != 0
+    ):
+        _ = close(lfd)
+        raise Error("getsockname failed")
+    var port = sockaddr_in_port(bound_sa)
+
+    for i in range(conns):
+        var cfd = Int32(socket(AF_INET, SOCK_STREAM, 0))
+        if cfd < 0:
+            _ = close(lfd)
+            raise Error("socket(client) failed")
+        _ = set_nosigpipe(cfd, True)
+        _ = set_tcp_nodelay(cfd, True)
+        var peer_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+        if (
+            connect(
+                cfd,
+                Pointer(to=peer_sa).unsafe_bitcast[NoneType](),
+                c_uint(size_of[sockaddr_in]()),
+            )
+            != 0
+        ):
+            _ = close(cfd)
+            _ = close(lfd)
+            raise Error("connect failed")
+        _ = peer_sa
+
+        var null_a = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_l = Optional[MutPointer[c_uint, MutUntrackedOrigin]]()
+        var sfd = Int32(
+            external_call["accept", c_int](c_int(lfd), null_a, null_l)
+        )
+        if sfd < 0:
+            _ = close(cfd)
+            _ = close(lfd)
+            raise Error("accept failed")
+        _ = set_nosigpipe(sfd, True)
+        _ = set_tcp_nodelay(sfd, True)
+        _ = set_nonblocking(sfd)
+        _ = set_nonblocking(cfd)
+        sfds[unsafe_offset=i] = sfd
+        cfds[unsafe_offset=i] = cfd
+    return lfd
+
+
 @fieldwise_init
 struct _L0SrvThreadArgs(Copyable, Movable):
     var sfd: Int32
@@ -1389,25 +1623,37 @@ struct _L0SrvThreadArgs(Copyable, Movable):
     var leak_ok: MutPointer[Bool, MutUntrackedOrigin]
 
 
-def _l0_srv_thread_entry(
+def _l0_srv_thread_entry[
+    P: Proactor
+](
     arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
     comptime if CompilationTarget.is_macos():
         _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
+    elif CompilationTarget.is_linux():
+        _ = set_current_thread_affinity(1)
     var a = arg.unsafe_bitcast[_L0SrvThreadArgs]()
-    var proactor = KqueueProactor(ProactorConfig())
+    var shard = CoreShard[P](
+        shard_id=UInt16(1), config=ProactorConfig(allow_epoll_fallback=True)
+    )
+    var proactor_ptr = shard.proactor_ptr()
+    try:
+        _init_bench_proactor(proactor_ptr[])
+    except:
+        a[].ready[].store[ordering=Ordering.release](UInt8(2))
+        _ = shard^
+        return arg
     var env = _L0LoopEnv()
     var worker = _make_l0_worker(env)
-    _ = proactor.adapter.fd_table.ensure_slot(a[].sfd, is_listener=False)
-    var proactor_ptr = Pointer(to=proactor).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-    var srv = _ServerConnPin(
+    _register_bench_fd(proactor_ptr[], a[].sfd, is_listener=False)
+    var srv = _ServerConnPin[P](
         proactor_ptr, a[].sfd, a[].proto, a[].resp_ptr, a[].single_resp_len
     )
     srv.start_next(worker)
     _drain_l0_queues(env, worker)
-    _ = proactor.flush_sq()
+    _ = proactor_ptr[].flush_sq()
     a[].ready[].store[ordering=Ordering.release](UInt8(1))
 
     var snapped = False
@@ -1417,35 +1663,159 @@ def _l0_srv_thread_entry(
     while a[].stop[].load[ordering=Ordering.acquire]() == 0 and not srv.stop:
         _drain_l0_queues(env, worker)
         if not snapped and srv.total_reqs_served >= a[].warmup_reqs:
-            wa0 = proactor.kqueue_write_arm_count
-            iw0 = proactor.inline_write_completions
-            sc0 = proactor.kqueue_syscalls
+            var s0 = snapshot_proactor(proactor_ptr[])
+            wa0 = Int(s0.write_arms)
+            iw0 = _inline_write_completions(proactor_ptr[])
+            sc0 = Int(s0.poll_syscalls)
             snapped = True
         if a[].stop[].load[ordering=Ordering.acquire]() != 0 or srv.stop:
             break
-        _ = proactor.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+        _ = proactor_ptr[].poll_and_wait(Optional(UInt64(1_000_000)), worker)
         _drain_l0_queues(env, worker)
 
-    a[].srv_write_arms[] = proactor.kqueue_write_arm_count - wa0
-    a[].srv_inline_writes[] = proactor.inline_write_completions - iw0
-    a[].srv_syscalls[] = proactor.kqueue_syscalls - sc0
+    var s1 = snapshot_proactor(proactor_ptr[])
+    a[].srv_write_arms[] = Int(s1.write_arms) - wa0
+    a[].srv_inline_writes[] = _inline_write_completions(proactor_ptr[]) - iw0
+    a[].srv_syscalls[] = Int(s1.poll_syscalls) - sc0
 
     srv.stop = True
     var s_close = IntrusiveOpHeader()
-    proactor.submit_close(
+    proactor_ptr[].submit_close(
         Pointer(to=s_close).unsafe_origin_cast[MutUntrackedOrigin](),
         a[].sfd,
         worker,
     )
-    _ = proactor.harvest_completions(64, worker)
+    _ = proactor_ptr[].flush_sq()
+    _ = proactor_ptr[].harvest_completions(64, worker)
     _drain_l0_queues(env, worker)
     _ = s_close
     _ = srv
-    a[].leak_ok[] = proactor.verify_zero_leaks()
+    a[].leak_ok[] = _verify_zero_leaks(proactor_ptr[])
+    _ = shard^
     return arg
 
 
-def _run_protocol_bench_2thread(
+@fieldwise_init
+struct _L0SrvMultiThreadArgs(Copyable, Movable):
+    var sfds: MutPointer[Int32, MutUntrackedOrigin]
+    var num_conns: Int
+    var proto: UInt8
+    var resp_ptr: ImmPointer[UInt8, MutUntrackedOrigin]
+    var single_resp_len: Int
+    var warmup_reqs: Int
+    var ready: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var stop: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var srv_write_arms: MutPointer[Int, MutUntrackedOrigin]
+    var srv_inline_writes: MutPointer[Int, MutUntrackedOrigin]
+    var srv_syscalls: MutPointer[Int, MutUntrackedOrigin]
+    var leak_ok: MutPointer[Bool, MutUntrackedOrigin]
+
+
+def _l0_srv_multi_thread_entry[
+    P: Proactor
+](
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[
+    MutUntrackedOrigin
+]:
+    comptime if CompilationTarget.is_macos():
+        _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
+    elif CompilationTarget.is_linux():
+        _ = set_current_thread_affinity(1)
+    var a = arg.unsafe_bitcast[_L0SrvMultiThreadArgs]()
+    var n = a[].num_conns
+    var shard = CoreShard[P](
+        shard_id=UInt16(1), config=ProactorConfig(allow_epoll_fallback=True)
+    )
+    var proactor_ptr = shard.proactor_ptr()
+    try:
+        _init_bench_proactor(proactor_ptr[])
+    except:
+        a[].ready[].store[ordering=Ordering.release](UInt8(2))
+        _ = shard^
+        return arg
+    var env = _L0LoopEnv()
+    var worker = _make_l0_worker(env)
+
+    var srvs_alloc = alloc(Layout[_ServerConnPin[P]](length=n))
+    var srvs = srvs_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var proto = a[].proto
+    var resp_ptr = a[].resp_ptr
+    var single_resp_len = a[].single_resp_len
+
+    for i in range(n):
+        var sfd = a[].sfds[unsafe_offset=i]
+        _register_bench_fd(proactor_ptr[], sfd, is_listener=False)
+
+        def _mk_srv() {
+            imm proactor_ptr,
+            imm sfd,
+            imm proto,
+            imm resp_ptr,
+            imm single_resp_len,
+        } -> _ServerConnPin[P]:
+            return _ServerConnPin[P](
+                proactor_ptr, sfd, proto, resp_ptr, single_resp_len
+            )
+
+        srvs.unsafe_offset(i).unsafe_write(init_with=_mk_srv)
+        srvs.unsafe_offset(i)[].start_next(worker)
+
+    _drain_l0_queues(env, worker)
+    _ = proactor_ptr[].flush_sq()
+    a[].ready[].store[ordering=Ordering.release](UInt8(1))
+
+    var snapped = False
+    var wa0 = 0
+    var iw0 = 0
+    var sc0 = 0
+    while a[].stop[].load[ordering=Ordering.acquire]() == 0:
+        _drain_l0_queues(env, worker)
+        if not snapped:
+            var total_srv = 0
+            for i in range(n):
+                total_srv += srvs.unsafe_offset(i)[].total_reqs_served
+            if total_srv >= a[].warmup_reqs:
+                var s0 = snapshot_proactor(proactor_ptr[])
+                wa0 = Int(s0.write_arms)
+                iw0 = _inline_write_completions(proactor_ptr[])
+                sc0 = Int(s0.poll_syscalls)
+                snapped = True
+        if a[].stop[].load[ordering=Ordering.acquire]() != 0:
+            break
+        _ = proactor_ptr[].poll_and_wait(Optional(UInt64(1_000_000)), worker)
+        _drain_l0_queues(env, worker)
+
+    var s1 = snapshot_proactor(proactor_ptr[])
+    a[].srv_write_arms[] = Int(s1.write_arms) - wa0
+    a[].srv_inline_writes[] = _inline_write_completions(proactor_ptr[]) - iw0
+    a[].srv_syscalls[] = Int(s1.poll_syscalls) - sc0
+
+    for i in range(n):
+        srvs.unsafe_offset(i)[].stop = True
+        var c_hdr = IntrusiveOpHeader()
+        proactor_ptr[].submit_close(
+            Pointer(to=c_hdr).unsafe_origin_cast[MutUntrackedOrigin](),
+            a[].sfds[unsafe_offset=i],
+            worker,
+        )
+        _ = proactor_ptr[].flush_sq()
+        _ = proactor_ptr[].harvest_completions(64, worker)
+        _drain_l0_queues(env, worker)
+        _ = c_hdr
+    for i in range(n):
+        srvs.unsafe_offset(i).unsafe_deinit_pointee()
+    dealloc(srvs_alloc^)
+    a[].leak_ok[] = _verify_zero_leaks(proactor_ptr[])
+    _ = shard^
+    return arg
+
+
+def _run_protocol_bench_2thread[
+    P: Proactor
+](
+    suite: String,
+    variant: String,
     proto: UInt8,
     batch_size: Int,
     warmup_iters: Int,
@@ -1454,8 +1824,7 @@ def _run_protocol_bench_2thread(
     clock: CalibratedClock,
     spy_active: Bool,
 ) raises -> _BenchMetrics:
-    """Honest 2-thread separate server+client KqueueProactor Layer-0 benchmark.
-    """
+    """Honest 2-thread separate server+client Layer-0 benchmark over `P`."""
     var pair = _setup_tcp_pair_2t()
     var lfd = pair[0]
     var sfd = pair[1]
@@ -1521,10 +1890,11 @@ def _run_protocol_bench_2thread(
     var t_end_all: UInt64
     var srv_th = Thread()
     var spawned = False
+    var hist = HdrLatencyHistogram()
 
     try:
         srv_th = Thread.spawn(
-            _l0_srv_thread_entry,
+            _l0_srv_thread_entry[P],
             Pointer(to=sargs)
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin](),
@@ -1532,16 +1902,19 @@ def _run_protocol_bench_2thread(
         spawned = True
         while ready.load[ordering=Ordering.acquire]() == 0:
             cpu_relax()
+        if ready.load[ordering=Ordering.acquire]() != 1:
+            raise Error("2T server proactor failed to initialize")
 
-        var proactor = KqueueProactor(ProactorConfig())
+        var shard = CoreShard[P](
+            shard_id=UInt16(0), config=ProactorConfig(allow_epoll_fallback=True)
+        )
+        var proactor_ptr = shard.proactor_ptr()
+        _init_bench_proactor(proactor_ptr[])
         var env = _L0LoopEnv()
         var worker = _make_l0_worker(env)
-        _ = proactor.adapter.fd_table.ensure_slot(cfd, is_listener=False)
+        _register_bench_fd(proactor_ptr[], cfd, is_listener=False)
 
-        var proactor_ptr = Pointer(to=proactor).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var cli = _ClientConnPin(
+        var cli = _ClientConnPin[P](
             proactor_ptr, cfd, proto, req_ptr, single_req_len
         )
 
@@ -1551,14 +1924,13 @@ def _run_protocol_bench_2thread(
                 _drain_l0_queues(env, worker)
                 if cli.batch_done:
                     break
-                _ = proactor.poll_and_wait(None, worker)
+                _ = proactor_ptr[].poll_and_wait(None, worker)
                 _drain_l0_queues(env, worker)
             if cli.failed:
                 raise Error("2T client failed during warmup")
 
-        var cli_wa0 = proactor.kqueue_write_arm_count
-        var cli_iw0 = proactor.inline_write_completions
-        var cli_sc0 = proactor.kqueue_syscalls
+        var cli_snap0 = snapshot_proactor(proactor_ptr[])
+        var cli_iw0 = _inline_write_completions(proactor_ptr[])
 
         if spy_active:
             var dl = OwnedDLHandle()
@@ -1573,12 +1945,14 @@ def _run_protocol_bench_2thread(
                 _drain_l0_queues(env, worker)
                 if cli.batch_done:
                     break
-                _ = proactor.poll_and_wait(None, worker)
+                _ = proactor_ptr[].poll_and_wait(None, worker)
                 _drain_l0_queues(env, worker)
             var t1 = clock.now_raw()
             if cli.failed:
                 raise Error("2T client failed during measured run")
-            samples_ptr[unsafe_offset=iter_idx] = clock.elapsed_ns(t0, t1)
+            var dt = clock.elapsed_ns(t0, t1)
+            samples_ptr[unsafe_offset=iter_idx] = dt
+            hist.record_ns(dt)
         t_end_all = clock.now_raw()
 
         if spy_active:
@@ -1586,19 +1960,21 @@ def _run_protocol_bench_2thread(
             var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
             allocs = count_fn()
 
-        var cli_wa = proactor.kqueue_write_arm_count - cli_wa0
-        var cli_iw = proactor.inline_write_completions - cli_iw0
-        var cli_sc = proactor.kqueue_syscalls - cli_sc0
+        var cli_snap1 = snapshot_proactor(proactor_ptr[])
+        var cli_wa = Int(cli_snap1.write_arms - cli_snap0.write_arms)
+        var cli_iw = _inline_write_completions(proactor_ptr[]) - cli_iw0
+        var cli_sc = Int(cli_snap1.poll_syscalls - cli_snap0.poll_syscalls)
 
         # Stop server thread cleanly outside timed + alloc_spy window
         stop.store[ordering=Ordering.release](UInt8(1))
         var c_close = IntrusiveOpHeader()
-        proactor.submit_close(
+        proactor_ptr[].submit_close(
             Pointer(to=c_close).unsafe_origin_cast[MutUntrackedOrigin](),
             cfd,
             worker,
         )
-        _ = proactor.harvest_completions(64, worker)
+        _ = proactor_ptr[].flush_sq()
+        _ = proactor_ptr[].harvest_completions(64, worker)
         _drain_l0_queues(env, worker)
         _ = c_close
         _ = cli
@@ -1613,8 +1989,9 @@ def _run_protocol_bench_2thread(
         inline_writes = cli_iw + srv_iw
         syscalls = cli_sc + srv_sc
 
-        if not proactor.verify_zero_leaks() or not srv_leak_ok:
-            raise Error("BufLease leak detected in 2T KqueueProactor")
+        if not _verify_zero_leaks(proactor_ptr[]) or not srv_leak_ok:
+            raise Error("BufLease leak detected in 2T proactor")
+        _ = shard^
     finally:
         if spawned:
             stop.store[ordering=Ordering.release](UInt8(1))
@@ -1642,211 +2019,640 @@ def _run_protocol_bench_2thread(
     )
 
     return _BenchMetrics(
+        suite,
+        variant,
         med_ns,
         p99_ns,
+        hist.percentile_ns(99.9),
+        hist.percentile_ns(99.99),
         qps,
+        Float64(total_ns) / 1_000_000.0,
         total_reqs,
         write_arms,
         inline_writes,
         syscalls,
         allocs,
+        String(t"2T;batch={batch_size}"),
     )
 
 
-def main() raises:
-    comptime if not CompilationTarget.is_macos():
-        print(
-            "bench_l0_pipelined: macOS kqueue target not active; skipping"
-            " live execution."
-        )
-        return
+def _run_open_loop_bench_2thread[
+    P: Proactor
+](
+    suite: String,
+    variant: String,
+    proto: UInt8,
+    num_conns: Int,
+    target_qps: Int,
+    warmup_reqs: Int,
+    total_reqs: Int,
+    clock: CalibratedClock,
+    spy_active: Bool,
+) raises -> _BenchMetrics:
+    """Open-loop rate-paced HDR benchmark (`t_done - t_scheduled`) eliminating coordinated omission.
+    """
+    var sfds_alloc = alloc(Layout[Int32](length=num_conns))
+    var cfds_alloc = alloc(Layout[Int32](length=num_conns))
+    var sfds = sfds_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var cfds = cfds_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var req_str = HTTP_REQ_STR if proto == PROTO_HTTP else RESP_REQ_STR
+    var resp_str = HTTP_RESP_STR if proto == PROTO_HTTP else RESP_RESP_STR
+    var single_req_len = String(req_str).byte_length()
+    var single_resp_len = String(resp_str).byte_length()
 
-    _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
+    var req_alloc = alloc(Layout[UInt8](length=single_req_len))
+    var resp_alloc = alloc(Layout[UInt8](length=single_resp_len))
+    var req_ptr = (
+        req_alloc.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var resp_ptr = (
+        resp_alloc.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _fill_repeated(
+        req_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        req_str,
+        1,
+    )
+    _fill_repeated(
+        resp_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        resp_str,
+        1,
+    )
+
+    var ready = Atomic[UInt8](0)
+    var stop = Atomic[UInt8](0)
+    var srv_wa = 0
+    var srv_iw = 0
+    var srv_sc = 0
+    var srv_leak_ok = False
+    var sargs = _L0SrvMultiThreadArgs(
+        sfds,
+        num_conns,
+        proto,
+        resp_ptr,
+        single_resp_len,
+        warmup_reqs,
+        Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=stop).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=srv_wa).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=srv_iw).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=srv_sc).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=srv_leak_ok).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var lfd: Int32 = -1
+    var allocs: UInt64 = 0
+    var write_arms: Int
+    var inline_writes: Int
+    var syscalls: Int
+    var t_start_all: UInt64
+    var t_end_all: UInt64
+    var srv_th = Thread()
+    var spawned = False
+    var hist = HdrLatencyHistogram()
+
+    var clis_alloc = alloc(Layout[_ClientConnPin[P]](length=num_conns))
+    var clis = clis_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var busy_alloc = alloc(Layout[Bool](length=num_conns))
+    var sched_alloc = alloc(Layout[UInt64](length=num_conns))
+    var busy_ptr = busy_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var sched_ptr = sched_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    try:
+        lfd = _setup_tcp_multi_2t(num_conns, sfds, cfds)
+        srv_th = Thread.spawn(
+            _l0_srv_multi_thread_entry[P],
+            Pointer(to=sargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        spawned = True
+        while ready.load[ordering=Ordering.acquire]() == 0:
+            cpu_relax()
+        if ready.load[ordering=Ordering.acquire]() != 1:
+            raise Error("2T open-loop server proactor failed to initialize")
+
+        var shard = CoreShard[P](
+            shard_id=UInt16(0), config=ProactorConfig(allow_epoll_fallback=True)
+        )
+        var proactor_ptr = shard.proactor_ptr()
+        _init_bench_proactor(proactor_ptr[])
+        var env = _L0LoopEnv()
+        var worker = _make_l0_worker(env)
+
+        for i in range(num_conns):
+            var cfd = cfds[unsafe_offset=i]
+            _register_bench_fd(proactor_ptr[], cfd, is_listener=False)
+
+            def _mk_cli() {
+                imm proactor_ptr,
+                imm cfd,
+                imm proto,
+                imm req_ptr,
+                imm single_req_len,
+            } -> _ClientConnPin[P]:
+                return _ClientConnPin[P](
+                    proactor_ptr, cfd, proto, req_ptr, single_req_len
+                )
+
+            clis.unsafe_offset(i).unsafe_write(init_with=_mk_cli)
+            busy_ptr[unsafe_offset=i] = False
+            sched_ptr[unsafe_offset=i] = UInt64(0)
+
+        # Warmup across all connections
+        for w in range(warmup_reqs):
+            var idx = w % num_conns
+            var cp = clis.unsafe_offset(idx)
+            cp[].start_batch(1, worker)
+            while not cp[].batch_done:
+                _drain_l0_queues(env, worker)
+                if cp[].batch_done:
+                    break
+                _ = proactor_ptr[].poll_and_wait(None, worker)
+                _drain_l0_queues(env, worker)
+            if cp[].failed:
+                raise Error("2T open-loop client failed during warmup")
+
+        var cli_snap0 = snapshot_proactor(proactor_ptr[])
+        var cli_iw0 = _inline_write_completions(proactor_ptr[])
+        if spy_active:
+            var dl = OwnedDLHandle()
+            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+            reset_fn()
+
+        var interval_ns = UInt64(1_000_000_000 // target_qps)
+        var next_issue = 0
+        var completed = 0
+        var in_flight = 0
+
+        t_start_all = clock.now_raw()
+        var base_ns = clock.now_ns()
+        while completed < total_reqs:
+            var now_ns = clock.now_ns()
+            for k in range(num_conns):
+                if not busy_ptr[unsafe_offset=k] and next_issue < total_reqs:
+                    var sched_ns = base_ns + UInt64(next_issue) * interval_ns
+                    if now_ns >= sched_ns:
+                        sched_ptr[unsafe_offset=k] = sched_ns
+                        busy_ptr[unsafe_offset=k] = True
+                        in_flight += 1
+                        next_issue += 1
+                        clis.unsafe_offset(k)[].start_batch(1, worker)
+                    else:
+                        break
+            if proactor_ptr[].should_flush_sq():
+                _ = proactor_ptr[].flush_sq()
+            _ = proactor_ptr[].harvest_completions(64, worker)
+            _drain_l0_queues(env, worker)
+
+            var done_ns = clock.now_ns()
+            for k in range(num_conns):
+                if busy_ptr[unsafe_offset=k]:
+                    var cp = clis.unsafe_offset(k)
+                    if cp[].batch_done:
+                        if cp[].failed:
+                            raise Error("2T open-loop client failed")
+                        hist.record_open_loop(
+                            sched_ptr[unsafe_offset=k], done_ns
+                        )
+                        busy_ptr[unsafe_offset=k] = False
+                        in_flight -= 1
+                        completed += 1
+
+            if completed < total_reqs and in_flight == num_conns:
+                _ = proactor_ptr[].poll_and_wait(
+                    Optional(UInt64(50_000)), worker
+                )
+                _drain_l0_queues(env, worker)
+            elif next_issue >= total_reqs and in_flight > 0:
+                _ = proactor_ptr[].poll_and_wait(
+                    Optional(UInt64(50_000)), worker
+                )
+                _drain_l0_queues(env, worker)
+        t_end_all = clock.now_raw()
+
+        if spy_active:
+            var dl = OwnedDLHandle()
+            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+            allocs = count_fn()
+
+        var cli_snap1 = snapshot_proactor(proactor_ptr[])
+        var cli_wa = Int(cli_snap1.write_arms - cli_snap0.write_arms)
+        var cli_iw = _inline_write_completions(proactor_ptr[]) - cli_iw0
+        var cli_sc = Int(cli_snap1.poll_syscalls - cli_snap0.poll_syscalls)
+
+        stop.store[ordering=Ordering.release](UInt8(1))
+        for k in range(num_conns):
+            var c_close = IntrusiveOpHeader()
+            proactor_ptr[].submit_close(
+                Pointer(to=c_close).unsafe_origin_cast[MutUntrackedOrigin](),
+                cfds[unsafe_offset=k],
+                worker,
+            )
+            _ = proactor_ptr[].flush_sq()
+            _ = proactor_ptr[].harvest_completions(64, worker)
+            _drain_l0_queues(env, worker)
+            _ = c_close
+            clis.unsafe_offset(k).unsafe_deinit_pointee()
+
+        _ = srv_th.join()
+        spawned = False
+        _ = close(lfd)
+
+        write_arms = cli_wa + srv_wa
+        inline_writes = cli_iw + srv_iw
+        syscalls = cli_sc + srv_sc
+
+        if not _verify_zero_leaks(proactor_ptr[]) or not srv_leak_ok:
+            raise Error("BufLease leak detected in 2T open-loop proactor")
+        _ = shard^
+    finally:
+        if spawned:
+            stop.store[ordering=Ordering.release](UInt8(1))
+            for k in range(num_conns):
+                _ = close(cfds[unsafe_offset=k])
+            _ = srv_th.join()
+            if lfd >= 0:
+                _ = close(lfd)
+        _ = sargs
+        _ = ready
+        _ = stop
+        dealloc(clis_alloc^)
+        dealloc(busy_alloc^)
+        dealloc(sched_alloc^)
+        dealloc(sfds_alloc^)
+        dealloc(cfds_alloc^)
+        dealloc(req_alloc^)
+        dealloc(resp_alloc^)
+
+    var total_ns = clock.elapsed_ns(t_start_all, t_end_all)
+    var qps = (
+        Float64(total_reqs) * 1_000_000_000.0 / Float64(total_ns) if total_ns
+        > 0 else 0.0
+    )
+    return _BenchMetrics(
+        suite,
+        variant,
+        hist.percentile_ns(50.0),
+        hist.percentile_ns(99.0),
+        hist.percentile_ns(99.9),
+        hist.percentile_ns(99.99),
+        qps,
+        Float64(total_ns) / 1_000_000.0,
+        total_reqs,
+        write_arms,
+        inline_writes,
+        syscalls,
+        allocs,
+        String(t"open_loop;conns={num_conns};target_qps={target_qps}"),
+    )
+
+
+def _current_rss_kb() -> Int64:
+    var ru = rusage_t()
+    if getrusage(RUSAGE_SELF, Pointer(to=ru)) != 0:
+        return 0
+    comptime if CompilationTarget.is_macos():
+        return ru.ru_maxrss // 1024
+    else:
+        return ru.ru_maxrss
+
+
+def _parse_proactor_override() raises -> String:
+    var args = argv()
+    var i = 1
+    while i < len(args):
+        var a = String(args[i])
+        if a.startswith("--proactor="):
+            return String(a.removeprefix("--proactor="))
+        if a == "--proactor" and (i + 1) < len(args):
+            return String(args[i + 1])
+        i += 1
+    return String("auto")
+
+
+def _print_l0_json(ref rows: List[_BenchMetrics], rss_kb: Int64):
+    print("\nJSON_BEGIN")
+    print("[")
+    for i in range(len(rows)):
+        ref r = rows[i]
+        var comma = "," if i + 1 < len(rows) else ""
+        print(
+            t'  {{"suite": "{r.suite}", "variant": "{r.variant}",'
+            t' "qps": {Int(r.qps)}, "p50_us": {Float64(r.median_ns) / 1000.0},'
+            t' "p99_us": {Float64(r.p99_ns) / 1000.0},'
+            t' "p999_us": {Float64(r.p999_ns) / 1000.0},'
+            t' "p9999_us": {Float64(r.p9999_ns) / 1000.0},'
+            t' "wall_ms": {r.wall_ms}, "rss_kb": {rss_kb},'
+            t' "syscalls": {r.syscalls}, "write_arms": {r.write_arms},'
+            t' "inline_writes": {r.inline_writes}, "allocs": {r.alloc_count},'
+            t' "extra": "{r.extra}"}}{comma}'
+        )
+    print("]")
+    print("JSON_END")
+
+
+def _run_l0_suite[
+    P: Proactor
+](
+    backend_name: StaticString,
+    clock: CalibratedClock,
+    spy_active: Bool,
+    samples_ptr: MutPointer[UInt64, MutUntrackedOrigin],
+) raises:
+    print(
+        t"=== Perno Phase 2 Pure Layer-0 Loopback Benchmark ({backend_name}, 0"
+        t" fibers, 2-Thread TCP + Open-Loop HDR) ==="
+    )
+    print("alloc_spy_active:", spy_active)
+
+    var all_rows = List[_BenchMetrics]()
+
+    # 1. TCP 127.0.0.1 HTTP/1.1 Pipelined (depth=16, 2-thread separate proactors)
+    var http_pipe = _run_protocol_bench_2thread[P](
+        "TCP 2T HTTP/1.1 P16",
+        String(backend_name),
+        PROTO_HTTP,
+        MAX_PIPELINE_DEPTH,
+        WARMUP_ITERS // 2,
+        PIPELINE_BATCHES,
+        samples_ptr,
+        clock,
+        spy_active,
+    )
+    var http_pipe_per_req_ns = http_pipe.median_ns // UInt64(MAX_PIPELINE_DEPTH)
+    print(
+        t"[TCP 2T HTTP/1.1 P16]"
+        t" batch_p50={Float64(http_pipe.median_ns) / 1000.0} us"
+        t" batch_p99={Float64(http_pipe.p99_ns) / 1000.0} us"
+        t" (amort_per_req={Float64(http_pipe_per_req_ns) / 1000.0} us)"
+        t" qps={Int(http_pipe.qps)} write_arms={http_pipe.write_arms}"
+        t" inline_writes={http_pipe.inline_writes}"
+        t" syscalls={http_pipe.syscalls}"
+        t" allocs={http_pipe.alloc_count}"
+    )
+
+    # 2. TCP 127.0.0.1 RESP Pipelined (depth=16, 2-thread separate proactors)
+    var resp_pipe = _run_protocol_bench_2thread[P](
+        "TCP 2T RESP P16",
+        String(backend_name),
+        PROTO_RESP,
+        MAX_PIPELINE_DEPTH,
+        WARMUP_ITERS // 2,
+        PIPELINE_BATCHES,
+        samples_ptr,
+        clock,
+        spy_active,
+    )
+    var resp_pipe_per_req_ns = resp_pipe.median_ns // UInt64(MAX_PIPELINE_DEPTH)
+    print(
+        t"[TCP 2T RESP     P16]"
+        t" batch_p50={Float64(resp_pipe.median_ns) / 1000.0} us"
+        t" batch_p99={Float64(resp_pipe.p99_ns) / 1000.0} us"
+        t" (amort_per_req={Float64(resp_pipe_per_req_ns) / 1000.0} us)"
+        t" qps={Int(resp_pipe.qps)} write_arms={resp_pipe.write_arms}"
+        t" inline_writes={resp_pipe.inline_writes}"
+        t" syscalls={resp_pipe.syscalls}"
+        t" allocs={resp_pipe.alloc_count}"
+    )
+
+    # 3. TCP 127.0.0.1 Unpipelined 1-in-flight RTT (2-thread loopback)
+    var http_tcp_rtt = _run_protocol_bench_2thread[P](
+        "TCP 2T HTTP/1.1 RTT",
+        String(backend_name),
+        PROTO_HTTP,
+        1,
+        WARMUP_ITERS,
+        RTT_SAMPLES,
+        samples_ptr,
+        clock,
+        spy_active,
+    )
+    print(
+        t"[TCP 2T HTTP/1.1 RTT]"
+        t" p50={Float64(http_tcp_rtt.median_ns) / 1000.0} us"
+        t" p99={Float64(http_tcp_rtt.p99_ns) / 1000.0} us"
+        t" qps={Int(http_tcp_rtt.qps)} write_arms={http_tcp_rtt.write_arms}"
+        t" inline_writes={http_tcp_rtt.inline_writes}"
+        t" syscalls={http_tcp_rtt.syscalls}"
+        t" allocs={http_tcp_rtt.alloc_count}"
+    )
+
+    var resp_tcp_rtt = _run_protocol_bench_2thread[P](
+        "TCP 2T RESP RTT",
+        String(backend_name),
+        PROTO_RESP,
+        1,
+        WARMUP_ITERS,
+        RTT_SAMPLES,
+        samples_ptr,
+        clock,
+        spy_active,
+    )
+    print(
+        t"[TCP 2T RESP     RTT]"
+        t" p50={Float64(resp_tcp_rtt.median_ns) / 1000.0} us"
+        t" p99={Float64(resp_tcp_rtt.p99_ns) / 1000.0} us"
+        t" qps={Int(resp_tcp_rtt.qps)} write_arms={resp_tcp_rtt.write_arms}"
+        t" inline_writes={resp_tcp_rtt.inline_writes}"
+        t" syscalls={resp_tcp_rtt.syscalls}"
+        t" allocs={resp_tcp_rtt.alloc_count}"
+    )
+
+    # 4. AF_UNIX Loopback Hot 1-in-flight RTT (1T same-proactor)
+    var http_unix_rtt = _run_protocol_bench[P](
+        "UNIX 1T HTTP/1.1 RTT",
+        String(backend_name),
+        PROTO_HTTP,
+        1,
+        WARMUP_ITERS,
+        RTT_SAMPLES,
+        samples_ptr,
+        clock,
+        spy_active,
+        True,
+    )
+    print(
+        t"[UNIX 1T HTTP/1.1 RTT]"
+        t" p50={Float64(http_unix_rtt.median_ns) / 1000.0} us"
+        t" p99={Float64(http_unix_rtt.p99_ns) / 1000.0} us"
+        t" qps={Int(http_unix_rtt.qps)} write_arms={http_unix_rtt.write_arms}"
+        t" inline_writes={http_unix_rtt.inline_writes}"
+        t" syscalls={http_unix_rtt.syscalls}"
+        t" allocs={http_unix_rtt.alloc_count}"
+    )
+
+    var resp_unix_rtt = _run_protocol_bench[P](
+        "UNIX 1T RESP RTT",
+        String(backend_name),
+        PROTO_RESP,
+        1,
+        WARMUP_ITERS,
+        RTT_SAMPLES,
+        samples_ptr,
+        clock,
+        spy_active,
+        True,
+    )
+    print(
+        t"[UNIX 1T RESP     RTT]"
+        t" p50={Float64(resp_unix_rtt.median_ns) / 1000.0} us"
+        t" p99={Float64(resp_unix_rtt.p99_ns) / 1000.0} us"
+        t" qps={Int(resp_unix_rtt.qps)} write_arms={resp_unix_rtt.write_arms}"
+        t" inline_writes={resp_unix_rtt.inline_writes}"
+        t" syscalls={resp_unix_rtt.syscalls}"
+        t" allocs={resp_unix_rtt.alloc_count}"
+    )
+
+    # 5. Open-Loop Rate-Paced HDR Benchmarks (`t_done - t_scheduled`, zero coordinated omission)
+    var http_ol = _run_open_loop_bench_2thread[P](
+        "TCP 2T HTTP/1.1 Open-Loop HDR",
+        String(backend_name),
+        PROTO_HTTP,
+        OPEN_LOOP_CONNS,
+        OPEN_LOOP_TARGET_QPS,
+        OPEN_LOOP_WARMUP,
+        OPEN_LOOP_REQS,
+        clock,
+        spy_active,
+    )
+    print(
+        t"[TCP 2T HTTP/1.1 OL ]"
+        t" p50={Float64(http_ol.median_ns) / 1000.0} us"
+        t" p99={Float64(http_ol.p99_ns) / 1000.0} us"
+        t" p999={Float64(http_ol.p999_ns) / 1000.0} us"
+        t" qps={Int(http_ol.qps)} write_arms={http_ol.write_arms}"
+        t" syscalls={http_ol.syscalls} allocs={http_ol.alloc_count}"
+    )
+
+    var resp_ol = _run_open_loop_bench_2thread[P](
+        "TCP 2T RESP Open-Loop HDR",
+        String(backend_name),
+        PROTO_RESP,
+        OPEN_LOOP_CONNS,
+        OPEN_LOOP_TARGET_QPS,
+        OPEN_LOOP_WARMUP,
+        OPEN_LOOP_REQS,
+        clock,
+        spy_active,
+    )
+    print(
+        t"[TCP 2T RESP     OL ]"
+        t" p50={Float64(resp_ol.median_ns) / 1000.0} us"
+        t" p99={Float64(resp_ol.p99_ns) / 1000.0} us"
+        t" p999={Float64(resp_ol.p999_ns) / 1000.0} us"
+        t" qps={Int(resp_ol.qps)} write_arms={resp_ol.write_arms}"
+        t" syscalls={resp_ol.syscalls} allocs={resp_ol.alloc_count}"
+    )
+
+    all_rows.append(http_pipe.copy())
+    all_rows.append(resp_pipe.copy())
+    all_rows.append(http_tcp_rtt.copy())
+    all_rows.append(resp_tcp_rtt.copy())
+    all_rows.append(http_unix_rtt.copy())
+    all_rows.append(resp_unix_rtt.copy())
+    all_rows.append(http_ol.copy())
+    all_rows.append(resp_ol.copy())
+    _print_l0_json(all_rows, _current_rss_kb())
+
+    # Phase 2 Gate Assertions
+    if spy_active:
+        if (
+            http_pipe.alloc_count != 0
+            or resp_pipe.alloc_count != 0
+            or http_tcp_rtt.alloc_count != 0
+            or resp_tcp_rtt.alloc_count != 0
+            or http_unix_rtt.alloc_count != 0
+            or resp_unix_rtt.alloc_count != 0
+            or http_ol.alloc_count != 0
+            or resp_ol.alloc_count != 0
+        ):
+            raise Error("Phase 2 gate FAILED: non-zero steady-state allocs")
+    if (
+        http_pipe.write_arms != 0
+        or resp_pipe.write_arms != 0
+        or http_tcp_rtt.write_arms != 0
+        or resp_tcp_rtt.write_arms != 0
+        or http_unix_rtt.write_arms != 0
+        or resp_unix_rtt.write_arms != 0
+        or http_ol.write_arms != 0
+        or resp_ol.write_arms != 0
+    ):
+        raise Error("Phase 2 gate FAILED: write arm count != 0 on ready writes")
+    if http_pipe_per_req_ns >= 10_000 or resp_pipe_per_req_ns >= 10_000:
+        raise Error(
+            t"Phase 2 gate FAILED: TCP pipelined per-req RTT >= 10 us"
+            t" (http={http_pipe_per_req_ns} ns,"
+            t" resp={resp_pipe_per_req_ns} ns)"
+        )
+    if http_unix_rtt.median_ns >= 10_000 or resp_unix_rtt.median_ns >= 10_000:
+        raise Error(
+            t"Phase 2 gate FAILED: AF_UNIX 1-in-flight RTT >= 10 us"
+            t" (http={http_unix_rtt.median_ns} ns,"
+            t" resp={resp_unix_rtt.median_ns} ns)"
+        )
+
+    print("ALL PHASE 2 GATES PASSED!")
+
+
+def main() raises:
+    comptime if CompilationTarget.is_macos():
+        _ = set_current_thread_qos(QOS_CLASS_USER_INTERACTIVE)
+    elif CompilationTarget.is_linux():
+        _ = set_current_thread_affinity(0)
+
     var clock = CalibratedClock()
     var dl = OwnedDLHandle()
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
     ) and dl.check_symbol("perno_alloc_spy_reset")
+    if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1" and not spy_active:
+        raise Error(
+            "PERNO_REQUIRE_ALLOC_SPY=1 requires alloc_spy interposition, "
+            "but alloc_spy symbols are not loaded"
+        )
 
+    var proactor_arg = _parse_proactor_override()
     var samples_alloc = alloc(Layout[UInt64](length=RTT_SAMPLES))
     var samples_ptr = samples_alloc.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
 
     try:
-        print(
-            "=== Perno Phase 2 Pure Layer-0 Loopback Benchmark (kqueue, 0"
-            " fibers, 2-Thread TCP) ==="
-        )
-        print("alloc_spy_active:", spy_active)
-
-        # 1. TCP 127.0.0.1 HTTP/1.1 Pipelined (depth=16, 2-thread separate proactors)
-        var http_pipe = _run_protocol_bench_2thread(
-            PROTO_HTTP,
-            MAX_PIPELINE_DEPTH,
-            WARMUP_ITERS // 2,
-            PIPELINE_BATCHES,
-            samples_ptr,
-            clock,
-            spy_active,
-        )
-        var http_pipe_per_req_ns = http_pipe.median_ns // UInt64(
-            MAX_PIPELINE_DEPTH
-        )
-        print(
-            t"[TCP 2T HTTP/1.1 P16]"
-            t" batch_p50={Float64(http_pipe.median_ns) / 1000.0} us"
-            t" batch_p99={Float64(http_pipe.p99_ns) / 1000.0} us"
-            t" (amort_per_req={Float64(http_pipe_per_req_ns) / 1000.0} us)"
-            t" qps={Int(http_pipe.qps)} write_arms={http_pipe.write_arms}"
-            t" inline_writes={http_pipe.inline_writes}"
-            t" kq_syscalls={http_pipe.kqueue_syscalls}"
-            t" allocs={http_pipe.alloc_count}"
-        )
-
-        # 2. TCP 127.0.0.1 RESP Pipelined (depth=16, 2-thread separate proactors)
-        var resp_pipe = _run_protocol_bench_2thread(
-            PROTO_RESP,
-            MAX_PIPELINE_DEPTH,
-            WARMUP_ITERS // 2,
-            PIPELINE_BATCHES,
-            samples_ptr,
-            clock,
-            spy_active,
-        )
-        var resp_pipe_per_req_ns = resp_pipe.median_ns // UInt64(
-            MAX_PIPELINE_DEPTH
-        )
-        print(
-            t"[TCP 2T RESP     P16]"
-            t" batch_p50={Float64(resp_pipe.median_ns) / 1000.0} us"
-            t" batch_p99={Float64(resp_pipe.p99_ns) / 1000.0} us"
-            t" (amort_per_req={Float64(resp_pipe_per_req_ns) / 1000.0} us)"
-            t" qps={Int(resp_pipe.qps)} write_arms={resp_pipe.write_arms}"
-            t" inline_writes={resp_pipe.inline_writes}"
-            t" kq_syscalls={resp_pipe.kqueue_syscalls}"
-            t" allocs={resp_pipe.alloc_count}"
-        )
-
-        # 3. TCP 127.0.0.1 Unpipelined 1-in-flight RTT (2-thread XNU netisr baseline)
-        var http_tcp_rtt = _run_protocol_bench_2thread(
-            PROTO_HTTP,
-            1,
-            WARMUP_ITERS,
-            RTT_SAMPLES,
-            samples_ptr,
-            clock,
-            spy_active,
-        )
-        print(
-            t"[TCP 2T HTTP/1.1 RTT]"
-            t" p50={Float64(http_tcp_rtt.median_ns) / 1000.0} us"
-            t" p99={Float64(http_tcp_rtt.p99_ns) / 1000.0} us"
-            t" qps={Int(http_tcp_rtt.qps)} write_arms={http_tcp_rtt.write_arms}"
-            t" inline_writes={http_tcp_rtt.inline_writes}"
-            t" kq_syscalls={http_tcp_rtt.kqueue_syscalls}"
-            t" allocs={http_tcp_rtt.alloc_count}"
-        )
-
-        var resp_tcp_rtt = _run_protocol_bench_2thread(
-            PROTO_RESP,
-            1,
-            WARMUP_ITERS,
-            RTT_SAMPLES,
-            samples_ptr,
-            clock,
-            spy_active,
-        )
-        print(
-            t"[TCP 2T RESP     RTT]"
-            t" p50={Float64(resp_tcp_rtt.median_ns) / 1000.0} us"
-            t" p99={Float64(resp_tcp_rtt.p99_ns) / 1000.0} us"
-            t" qps={Int(resp_tcp_rtt.qps)} write_arms={resp_tcp_rtt.write_arms}"
-            t" inline_writes={resp_tcp_rtt.inline_writes}"
-            t" kq_syscalls={resp_tcp_rtt.kqueue_syscalls}"
-            t" allocs={resp_tcp_rtt.alloc_count}"
-        )
-
-        # 4. AF_UNIX Loopback Hot 1-in-flight RTT (1T same-proactor, bypassing XNU netisr)
-        var http_unix_rtt = _run_protocol_bench(
-            PROTO_HTTP,
-            1,
-            WARMUP_ITERS,
-            RTT_SAMPLES,
-            samples_ptr,
-            clock,
-            spy_active,
-            True,
-        )
-        print(
-            t"[UNIX 1T HTTP/1.1 RTT]"
-            t" p50={Float64(http_unix_rtt.median_ns) / 1000.0} us"
-            t" p99={Float64(http_unix_rtt.p99_ns) / 1000.0} us"
-            t" qps={Int(http_unix_rtt.qps)} write_arms={http_unix_rtt.write_arms}"
-            t" inline_writes={http_unix_rtt.inline_writes}"
-            t" kq_syscalls={http_unix_rtt.kqueue_syscalls}"
-            t" allocs={http_unix_rtt.alloc_count}"
-        )
-
-        var resp_unix_rtt = _run_protocol_bench(
-            PROTO_RESP,
-            1,
-            WARMUP_ITERS,
-            RTT_SAMPLES,
-            samples_ptr,
-            clock,
-            spy_active,
-            True,
-        )
-        print(
-            t"[UNIX 1T RESP     RTT]"
-            t" p50={Float64(resp_unix_rtt.median_ns) / 1000.0} us"
-            t" p99={Float64(resp_unix_rtt.p99_ns) / 1000.0} us"
-            t" qps={Int(resp_unix_rtt.qps)} write_arms={resp_unix_rtt.write_arms}"
-            t" inline_writes={resp_unix_rtt.inline_writes}"
-            t" kq_syscalls={resp_unix_rtt.kqueue_syscalls}"
-            t" allocs={resp_unix_rtt.alloc_count}"
-        )
-
-        # Phase 2 Gate Assertions
-        if spy_active:
-            if (
-                http_pipe.alloc_count != 0
-                or resp_pipe.alloc_count != 0
-                or http_tcp_rtt.alloc_count != 0
-                or resp_tcp_rtt.alloc_count != 0
-                or http_unix_rtt.alloc_count != 0
-                or resp_unix_rtt.alloc_count != 0
-            ):
-                raise Error("Phase 2 gate FAILED: non-zero steady-state allocs")
-        if (
-            http_pipe.write_arms != 0
-            or resp_pipe.write_arms != 0
-            or http_tcp_rtt.write_arms != 0
-            or resp_tcp_rtt.write_arms != 0
-            or http_unix_rtt.write_arms != 0
-            or resp_unix_rtt.write_arms != 0
-        ):
-            raise Error(
-                "Phase 2 gate FAILED: kevent64 write arm count != 0 on ready"
-                " writes"
+        comptime if CompilationTarget.is_macos():
+            _run_l0_suite[KqueueProactor](
+                "kqueue", clock, spy_active, samples_ptr
             )
-        if http_pipe_per_req_ns >= 10_000 or resp_pipe_per_req_ns >= 10_000:
-            raise Error(
-                t"Phase 2 gate FAILED: TCP pipelined per-req RTT >= 10 us"
-                t" (http={http_pipe_per_req_ns} ns,"
-                t" resp={resp_pipe_per_req_ns} ns)"
+        elif CompilationTarget.is_linux():
+            if proactor_arg == "epoll":
+                _run_l0_suite[EpollProactor](
+                    "epoll", clock, spy_active, samples_ptr
+                )
+            elif proactor_arg == "uring":
+                _run_l0_suite[IoUringProactor](
+                    "io_uring", clock, spy_active, samples_ptr
+                )
+            else:
+                var kind = probe_linux_proactor_kind(ProactorConfig())
+                if kind == LinuxProactorKind.IO_URING:
+                    _run_l0_suite[IoUringProactor](
+                        "io_uring", clock, spy_active, samples_ptr
+                    )
+                else:
+                    _run_l0_suite[EpollProactor](
+                        "epoll", clock, spy_active, samples_ptr
+                    )
+        else:
+            _run_l0_suite[DefaultProactor](
+                "default", clock, spy_active, samples_ptr
             )
-        if (
-            http_unix_rtt.median_ns >= 10_000
-            or resp_unix_rtt.median_ns >= 10_000
-        ):
-            raise Error(
-                t"Phase 2 gate FAILED: AF_UNIX 1-in-flight RTT >= 10 us"
-                t" (http={http_unix_rtt.median_ns} ns,"
-                t" resp={resp_unix_rtt.median_ns} ns)"
-            )
-
-        print("ALL PHASE 2 GATES PASSED!")
     finally:
         dealloc(samples_alloc^)

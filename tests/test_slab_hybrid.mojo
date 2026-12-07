@@ -17,6 +17,7 @@ from perno.mem import (
 )
 from perno.mem.slab import verify_slab_abi
 from perno.sync.channels import CoreMpscChannel
+from support.alloc_spy_guard import assert_alloc_spy_required
 
 
 struct _Block256(Defaultable):
@@ -377,6 +378,7 @@ def test_hot_alloc_free_zero_heap_allocs_via_alloc_spy() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         if thread_spy:
             dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()

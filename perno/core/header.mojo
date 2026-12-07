@@ -15,37 +15,97 @@ from perno.sync.mpsc import VyukovMpscNode
 comptime CANCEL_TAG_BIT: UInt64 = 1
 
 
-struct OpKind:
+__enum OpKind(Equatable, TrivialRegisterPassable, Writable):
     """Operation kind discriminant stored in `IntrusiveOpHeader.op_kind`."""
 
-    comptime NOP: UInt8 = 0
-    comptime ACCEPT: UInt8 = 1
-    comptime RECV: UInt8 = 2
-    comptime RECV_BUFFERED: UInt8 = 3
-    comptime SEND: UInt8 = 4
-    comptime SEND_ZC: UInt8 = 5
-    comptime CONNECT: UInt8 = 6
-    comptime READ_AT: UInt8 = 7
-    comptime WRITE_AT: UInt8 = 8
-    comptime FSYNC: UInt8 = 9
-    comptime TIMEOUT: UInt8 = 10
-    comptime CANCEL: UInt8 = 11
-    comptime TASK: UInt8 = 12
-    comptime CLOSE: UInt8 = 13
-    comptime RECV_FROM: UInt8 = 14
-    comptime SEND_TO: UInt8 = 15
-    comptime POLL: UInt8 = 16
+    case NOP
+    case ACCEPT
+    case RECV
+    case RECV_BUFFERED
+    case SEND
+    case SEND_ZC
+    case CONNECT
+    case READ_AT
+    case WRITE_AT
+    case FSYNC
+    case TIMEOUT
+    case CANCEL
+    case TASK
+    case CLOSE
+    case RECV_FROM
+    case SEND_TO
+    case POLL
+
+    @inline(.always)
+    def raw_value(self) -> UInt8:
+        return UInt8(self._get_enum_discriminant())
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .NOP:
+                writer.write("OpKind.NOP")
+            case .ACCEPT:
+                writer.write("OpKind.ACCEPT")
+            case .RECV:
+                writer.write("OpKind.RECV")
+            case .RECV_BUFFERED:
+                writer.write("OpKind.RECV_BUFFERED")
+            case .SEND:
+                writer.write("OpKind.SEND")
+            case .SEND_ZC:
+                writer.write("OpKind.SEND_ZC")
+            case .CONNECT:
+                writer.write("OpKind.CONNECT")
+            case .READ_AT:
+                writer.write("OpKind.READ_AT")
+            case .WRITE_AT:
+                writer.write("OpKind.WRITE_AT")
+            case .FSYNC:
+                writer.write("OpKind.FSYNC")
+            case .TIMEOUT:
+                writer.write("OpKind.TIMEOUT")
+            case .CANCEL:
+                writer.write("OpKind.CANCEL")
+            case .TASK:
+                writer.write("OpKind.TASK")
+            case .CLOSE:
+                writer.write("OpKind.CLOSE")
+            case .RECV_FROM:
+                writer.write("OpKind.RECV_FROM")
+            case .SEND_TO:
+                writer.write("OpKind.SEND_TO")
+            case .POLL:
+                writer.write("OpKind.POLL")
 
 
-struct OpStateCode:
+__enum OpStateCode(Equatable, TrivialRegisterPassable, Writable):
     """State-machine discriminant stored in `IntrusiveOpHeader.state`."""
 
-    comptime INIT: UInt8 = 0
-    comptime SUBMITTED: UInt8 = 1
-    comptime CANCEL_PENDING: UInt8 = 2
-    comptime DONE: UInt8 = 3
-    comptime WAIT_NOTIF: UInt8 = 4
-    comptime DRAINING: UInt8 = 5
+    case INIT
+    case SUBMITTED
+    case CANCEL_PENDING
+    case DONE
+    case WAIT_NOTIF
+    case DRAINING
+
+    @inline(.always)
+    def raw_value(self) -> UInt8:
+        return UInt8(self._get_enum_discriminant())
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .INIT:
+                writer.write("OpStateCode.INIT")
+            case .SUBMITTED:
+                writer.write("OpStateCode.SUBMITTED")
+            case .CANCEL_PENDING:
+                writer.write("OpStateCode.CANCEL_PENDING")
+            case .DONE:
+                writer.write("OpStateCode.DONE")
+            case .WAIT_NOTIF:
+                writer.write("OpStateCode.WAIT_NOTIF")
+            case .DRAINING:
+                writer.write("OpStateCode.DRAINING")
 
 
 comptime CompleteFn = def(
@@ -101,8 +161,8 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
     var complete_fn: CompleteFn
     var res: Int32
     var flags: UInt32
-    var op_kind: UInt8
-    var state: UInt8
+    var op_kind: OpKind
+    var state: OpStateCode
     var _pad: UInt16
     var user_tag: UInt32
 
@@ -118,7 +178,7 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
 
     def __init__(
         out self,
-        op_kind: UInt8,
+        op_kind: OpKind,
         complete_fn: CompleteFn = _noop_complete_fn,
         user_tag: UInt32 = 0,
     ):
@@ -134,7 +194,7 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
     @inline(.always)
     def reset(
         mut self,
-        op_kind: UInt8 = OpKind.NOP,
+        op_kind: OpKind = OpKind.NOP,
         complete_fn: CompleteFn = _noop_complete_fn,
         user_tag: UInt32 = 0,
     ):
@@ -395,6 +455,8 @@ struct WorkerHandle(TrivialRegisterPassable):
 def verify_header_abi():
     """Compile-time assertions verifying 32B `IntrusiveOpHeader` & MPSC overlay ABI.
     """
+    comptime assert size_of[OpKind]() == 1
+    comptime assert size_of[OpStateCode]() == 1
     comptime assert size_of[IntrusiveOpHeader]() == 32
     comptime assert align_of[IntrusiveOpHeader]() == 8
     comptime assert size_of[VyukovMpscNode]() == 8

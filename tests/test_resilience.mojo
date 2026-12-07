@@ -1840,7 +1840,7 @@ def _live_tcp_resilience_demo[I: Io](mut io: I) raises -> Tuple[Int, Int, Bool]:
         ) raises {var listener, mut req_count}:
             var conn_grp = IoGroup.for_io(sio)
             while True:
-                var stream: TcpStream[I.Fd]
+                var stream: TcpStream
                 try:
                     stream = listener[].accept_stoppable(sio, tok)
                 except err:
@@ -1853,7 +1853,7 @@ def _live_tcp_resilience_demo[I: Io](mut io: I) raises -> Tuple[Int, Int, Bool]:
 
                 def _handle(
                     mut cio: I,
-                    var conn_and_id: Tuple[TcpStream[I.Fd], Int],
+                    var conn_and_id: Tuple[TcpStream, Int],
                 ) raises:
                     var conn, my_req = conn_and_id^
                     with conn^.closing(cio) as c:
@@ -1878,7 +1878,7 @@ def _live_tcp_resilience_demo[I: Io](mut io: I) raises -> Tuple[Int, Int, Bool]:
                             _ = c[].send_all(cio, "FAST")
 
                 conn_grp.spawn(
-                    sio, Tuple[TcpStream[I.Fd], Int](stream^, my_req), _handle
+                    sio, Tuple[TcpStream, Int](stream^, my_req), _handle
                 )
             conn_grp^.wait_all_raising(sio)
 

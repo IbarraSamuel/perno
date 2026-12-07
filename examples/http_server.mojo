@@ -14,11 +14,7 @@ from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    BytesMut,
-    CoreShard,
-    DefaultProactor,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoGroup,
     Runtime,
@@ -27,7 +23,9 @@ from perno import (
     StopToken,
     TcpStream,
 )
+from perno.bytes import BytesMut
 from perno.simd import find_crlf_crlf
+from perno.spi import CoreShard, FiberExecutor
 
 
 def _route_response(req_line: StringSpan) -> StaticString:
@@ -72,7 +70,7 @@ def main() raises:
 
         def _serve_conn(
             mut cio: FiberIo[],
-            var conn: TcpStream[DefaultProactor.Fd],
+            var conn: TcpStream,
             shard_idx: Int,
             tok: StopToken,
         ) raises {imm served_ptr, imm s0_ptr, imm s1_ptr}:

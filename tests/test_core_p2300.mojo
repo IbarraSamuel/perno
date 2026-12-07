@@ -67,6 +67,7 @@ from perno.core.traits import (
     AsyncCancelSink,
     BufferRecycler,
     IoBuffer,
+    IoBufferDomain,
     OperationState,
     Receiver,
     Send,
@@ -111,6 +112,7 @@ from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.random import fill_random, random_u64
 from perno.sys.socket import iovec
 from perno.sys.thread import Thread
+from support.alloc_spy_guard import assert_alloc_spy_required
 
 
 # ===-----------------------------------------------------------------------===#
@@ -495,14 +497,14 @@ struct _ManualSender(Sender):
 struct _MockIoBuffer(IoBuffer):
     var ptr_val: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
-    var domain: UInt8
+    var domain: IoBufferDomain
     var reg_idx: Int32
 
     def __init__(
         out self,
         ptr_val: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
-        domain: UInt8 = UInt8(0),
+        domain: IoBufferDomain = IoBufferDomain.HOST,
         reg_idx: Int32 = Int32(-1),
     ):
         self.ptr_val = ptr_val
@@ -516,7 +518,7 @@ struct _MockIoBuffer(IoBuffer):
     def io_len(self) -> Int:
         return self.length
 
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         return self.domain
 
     def io_reg_index(self) -> Int32:
@@ -541,12 +543,17 @@ def test_header_and_error_abi() raises:
     assert_equal(UInt(Int(hdr_ptr)), UInt(Int(mpsc_node)))
     assert_equal(mpsc_node[].next.load[ordering=Ordering.relaxed](), UInt(0))
 
-    assert_equal(OpStateCode.INIT, UInt8(0))
-    assert_equal(OpStateCode.SUBMITTED, UInt8(1))
-    assert_equal(OpStateCode.CANCEL_PENDING, UInt8(2))
-    assert_equal(OpStateCode.DONE, UInt8(3))
-    assert_equal(OpStateCode.WAIT_NOTIF, UInt8(4))
-    assert_equal(OpStateCode.DRAINING, UInt8(5))
+    assert_equal(size_of[OpKind](), 1)
+    assert_equal(size_of[OpStateCode](), 1)
+    assert_equal(size_of[IoBufferDomain](), 1)
+    assert_equal(OpStateCode.INIT.raw_value(), UInt8(0))
+    assert_equal(OpStateCode.SUBMITTED.raw_value(), UInt8(1))
+    assert_equal(OpStateCode.CANCEL_PENDING.raw_value(), UInt8(2))
+    assert_equal(OpStateCode.DONE.raw_value(), UInt8(3))
+    assert_equal(OpStateCode.WAIT_NOTIF.raw_value(), UInt8(4))
+    assert_equal(OpStateCode.DRAINING.raw_value(), UInt8(5))
+    assert_equal(String(OpStateCode.DONE), "OpStateCode.DONE")
+    assert_equal(String(OpKind.RECV), "OpKind.RECV")
 
     assert_true(IoError.AGAIN.is_would_block())
     assert_false(IoError.OK.is_would_block())
@@ -940,11 +947,12 @@ def test_waker_doorbell_wait_node_tick_poll_and_iobuffer() raises:
     var buf = _MockIoBuffer(
         Pointer(to=byte_val).unsafe_origin_cast[MutUntrackedOrigin](),
         128,
-        UInt8(3),
+        IoBufferDomain.GPU_PINNED,
         Int32(5),
     )
     assert_equal(buf.io_len(), 128)
-    assert_equal(buf.io_domain_kind(), UInt8(3))
+    assert_equal(buf.io_domain_kind(), IoBufferDomain.GPU_PINNED)
+    assert_equal(buf.io_domain_kind().raw_value(), UInt8(3))
     assert_equal(buf.io_reg_index(), Int32(5))
     _ = byte_val
     _ = env
@@ -959,6 +967,7 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
 
     var env = _LocalWorkerEnv()
     var worker = _make_worker(env)
@@ -1426,6 +1435,7 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         var reset_fn = dl.get_function[NoneType](
             "perno_alloc_spy_thread_reset"
@@ -1854,6 +1864,7 @@ def test_r3_ux_duration_ioerror_and_with_stop_token_zero_alloc() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         if thread_spy:
             dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
@@ -2618,6 +2629,7 @@ def test_interval_drift_free_missed_ticks_stop_and_zero_alloc_3_3() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     var iv_fast = Interval(Duration.ms(1))
     if spy_active:
         if thread_spy:
@@ -2692,6 +2704,7 @@ def test_perno_bytes_zero_copy_slice_mut_and_buf_chain_13_3() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     var owned = Bytes.copy_from("0123456789abcdef")
     assert_false(owned.is_static())
     assert_true(owned.is_unique())
@@ -2907,6 +2920,7 @@ def test_perno_service_zero_vtable_composition_and_zero_alloc_13_4() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
     if spy_active:
         if thread_spy:
             dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()

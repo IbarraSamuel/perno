@@ -45,12 +45,12 @@ Key architectural invariants in `perno/fiber/executor.mojo`:
 | :--- | :--- |
 | **`IoGroup.for_io(io)`** (`TaskTracker`) & **`ScopedIoGroup`** (`with io.scope() as grp:`) | Infers `IoGroup[I]` automatically, moves `Arg: Movable & Deinitable` inline via `grp.spawn(io, arg^, handler)`, **reaps completed task slots in O(1)** (`reap_completed`, keeping memory O(active connections)), supports `set_max_concurrency(limit)` & `wait_one(io)`, and `ScopedIoGroup` cancels + drains all child fibers automatically on scope exit. Join manually with `grp^.wait_all(io)` / `close_and_wait(io)` / `wait_all_raising(io)`. |
 | **`Deadline`** & **`IdleTracker` / `IdleEntry`** | Monotonic deadline calculations (`Deadline.after(io, dur)`) and O(1) intrusive LRU idle-connection eviction on `TimingWheel` (`register`, `touch`, `evict_expired`). |
-| **`ClosingListener` (`ClosingTcpListener`)**, **`ClosingStream` (`ClosingTcpStream`)**, **`ClosingFile`**, **`ClosingUdpSocket`**, **`ClosingUnixListener`/`Stream`**, **`ClosingPipe`** | Linear `not Deinitable` `with` guards created via `.closing(io)`. `__enter__` returns a `MutPointer` (`__accesses(none io_origin)`) and `__exit__(deinit self)` unconditionally closes the FD on normal return, `break`, or `raise`. |
+| **`ClosingListener` (`ClosingTcpListener`)**, **`ClosingStream` (`ClosingTcpStream`)**, **`ClosingFile`**, **`ClosingUdpSocket`**, **`ClosingUnixListener`/`Stream`**, **`ClosingPipe`** | Linear `not Deinitable` `with` guards created via `.closing(io)`. `__enter__` returns a zero-cost `[]`-free forwarding view (`ListenerHandle`, `StreamHandle`, `FileHandle`, `UdpHandle`, `UnixStreamHandle`, `UnixListenerHandle`, `PipeHandle`) and `__exit__(deinit self)` unconditionally closes the FD on normal return, `break`, or `raise`. |
 | **`RecvStream.next_scoped(io)`**, **`TcpStream.into_split()`**, **`accept_resilient`**, **`recv_timeout`**, **`SendTimeoutSender`** | `next_scoped(io)` yields `Optional[ScopedIoLease]` for zero-leak buffered loops; `into_split()` splits full-duplex TCP into `OwnedReadHalf` + `OwnedWriteHalf` (`ClosingReadHalf`/`ClosingWriteHalf`); `accept_resilient(io, tok)` auto-retries transient `ECONNABORTED`/`EINTR` errors (`IoError.is_transient_accept_error()`); `recv_timeout` / `SendTimeoutSender` bound operations on `TimingWheel`. |
 | **Streams, Wire Buffers & Middleware** (`perno.io.stream`, `perno.bytes`, `perno.service`) | Monomorphized `AsyncRead`/`AsyncWrite`/`AsyncBufRead` + `BufReader`/`BufWriter`/`MemStream`; zero-copy atomic-refcounted `Bytes`/`BytesMut`/`BufChain` (`iovec`-ready); zero-vtable, zero-TLS `Service`/`Layer`/`ServiceBuilder` (`svc \| map_request(...) \| stop_check()`). |
 | **IPv6, Unix Sockets, Async DNS, Proactor UDP, Async FS & Subprocesses** | `SockAddr` supports IPv4, IPv6 (`ipv6`, `ipv6_loopback`, `parse("[::1]:8080")`), and `AF_UNIX` (`SockAddr.unix`); `UnixListener`/`UnixStream`; off-reactor `perno.io.dns.{resolve_host, connect_host}`; native proactor `UdpSocket` (`RecvFromSender`, `RecvFromTimeoutSender`, `SendToSender`, multicast/broadcast, zero polling); `File` + async `metadata`/`read_dir`/`create_dir`/`remove_file`/`rename`/`sendfile_to`; async subprocesses (`perno.io.process`: `Command`, `Child`, `AsyncPipe`, native `__enum Stdio`). |
 | **Async Sync Primitives & `Interval`** (`perno.sync`, `perno.core.timer`) | Cross-shard & fiber-aware `AsyncSemaphore`, `AsyncMutex`, `Notify`, `Watch`, `BoundedChannel`, `OneshotChannel` plus zero-atomic single-shard `LocalSemaphore`/`LocalMutex`/`LocalNotify`/`LocalWatch`/`LocalBoundedChannel`/`local_oneshot_channel`; drift-free `Interval` with native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`). |
-| **Multi-Shard Servers, OS Signals, Limits & Graceful Drain** (`perno.sched`) | `rt[].start_serving_all_shards` / `serve_all_shards` (`MultiShardServer`: Linux `SO_REUSEPORT` / macOS FD handoff), `MultiShardStopSource`, native `SignalWatcher` (`EVFILT_SIGNAL` on macOS / `signalfd` on Linux, `RuntimeConfig(enable_signal_handler=True)`), `RuntimeLimits` admission caps, `liveness_report`/`liveness_check`, two-phase `rt[].drain(readiness_delay, drain_timeout) -> DrainOutcome`, and `SpawnBlocking*Sender` / `AsyncCompute*Sender` / `perno.io.run_blocking`. |
+| **Multi-Shard Servers, OS Signals, Limits & Graceful Drain** (`perno.sched`) | `rt[].start_serving_all_shards` / `serve_all_shards` (`MultiShardServer`: Linux `SO_REUSEPORT` / macOS FD handoff), `MultiShardStopSource`, native `SignalWatcher` (`EVFILT_SIGNAL` on macOS / `signalfd` on Linux, `RuntimeConfig(enable_signal_handler=True)`), `RuntimeLimits` admission caps, `liveness_report`/`liveness_check`, two-phase `rt[].drain(readiness_delay, drain_timeout) -> DrainOutcome`, and `SpawnBlocking*Sender` / `AsyncCompute*Sender` / `Io.submit_blocking` (`BlockingPoolHandle`). |
 
 ### 1.4 `StackPool` Guard Pages, Lazy `madvise` & `sigaltstack` Diagnostics (`perno/fiber/stack_pool.mojo`)
 
@@ -86,9 +86,7 @@ Perno enforces Locked Decision 2 (`LD-2`) in `perno/fiber/context.mojo` and `per
 from std.testing import assert_equal
 
 from perno import (
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoError,
     IoGroup,
@@ -98,6 +96,7 @@ from perno import (
     TcpListener,
     TcpStream,
 )
+from perno.spi import CoreShard, FiberExecutor
 
 
 def main() raises:
@@ -120,7 +119,7 @@ def main() raises:
                 # are canceled + drained automatically on scope exit.
                 with sio.scope() as conn_grp:
                     while True:
-                        var stream: TcpStream[FiberIo[].Fd]
+                        var stream: TcpStream
                         try:
                             stream = listener[].accept_stoppable(sio, tok)
                         except err:
@@ -133,7 +132,7 @@ def main() raises:
 
                         def _handle_conn(
                             mut cio: FiberIo[],
-                            var conn: TcpStream[FiberIo[].Fd],
+                            var conn: TcpStream,
                         ) raises {mut echoed}:
                             with conn^.closing(cio) as c:
                                 var rstream = c[].recv_stream()
@@ -241,10 +240,9 @@ All Layer-0 resilience senders conform to `ComposableSender` (plugging straight 
 ```mojo
 from std.testing import assert_equal, assert_true
 
-from perno import (
+from perno import Duration, IoError
+from perno.spi import (
     CoreShard,
-    Duration,
-    IoError,
     Just,
     JustError,
     ProactorConfig,
@@ -398,21 +396,23 @@ When all fibers on a `SimProactor` shard are suspended waiting for I/O or timers
 from std.testing import assert_equal, assert_false, assert_true
 
 from perno import (
-    CalibratedClock,
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
-    Io,
     IoError,
     IoGroup,
-    ProactorConfig,
-    SimFaultConfig,
-    SimProactor,
     SockAddr,
     StopToken,
     TcpListener,
     TcpStream,
+)
+from perno.spi import (
+    CalibratedClock,
+    CoreShard,
+    FiberExecutor,
+    Io,
+    ProactorConfig,
+    SimFaultConfig,
+    SimProactor,
 )
 from perno.resilience import (
     RetryPolicy,

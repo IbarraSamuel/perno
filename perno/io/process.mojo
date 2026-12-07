@@ -22,6 +22,9 @@ from perno.io.stream import AsyncRead, AsyncWrite
 from perno.io.traits import Io
 from perno.sys.posix import errno_val
 from perno.sys.socket import (
+    F_GETFL,
+    F_SETFL,
+    O_NONBLOCK,
     O_RDONLY,
     O_WRONLY,
     close as sys_close,
@@ -270,35 +273,56 @@ struct Output(Copyable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
-# `AsyncPipe[Fd]` & Linear `ClosingPipe`
+# `AsyncPipe`, `PipeHandle`, & Linear `ClosingPipe`
 # ===-----------------------------------------------------------------------===#
 
 
-struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
-    AsyncRead, AsyncWrite, Movable
-):
-    """Non-blocking proactor-backed POSIX pipe conforming to `AsyncRead` & `AsyncWrite`.
+struct AsyncPipe(AsyncRead, AsyncWrite, Movable):
+    """Non-blocking proactor-backed POSIX pipe (`Int32` FDs) conforming to `AsyncRead` & `AsyncWrite`.
     """
 
-    var fd: Self.Fd
+    var fd: Int32
     var _closed: Bool
+    var _owns_fd: Bool
+    var _saved_flags: Optional[c_int]
 
-    def __init__(out self, fd: Self.Fd):
+    def __init__(out self, fd: Int32):
         self.fd = fd
         self._closed = False
+        self._owns_fd = True
+        self._saved_flags = None
 
     def __init__(out self, *, deinit move: Self):
         self.fd = move.fd
         self._closed = move._closed
+        self._owns_fd = move._owns_fd
+        self._saved_flags = move._saved_flags
 
     @staticmethod
-    def from_fd(fd: Self.Fd) -> Self:
+    def from_fd(fd: Int32) -> Self:
         return Self(fd)
 
     @staticmethod
-    def pair[
-        I: Io
-    ](mut io: I) raises IoError -> Tuple[AsyncPipe[I.Fd], AsyncPipe[I.Fd]]:
+    def _borrow_stdio(raw_fd: c_int) raises IoError -> AsyncPipe:
+        """Wraps a borrowed stdio FD (0/1/2) in `AsyncPipe`, preserving original `O_NONBLOCK` flags.
+        """
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            _ignore_sigpipe_once()
+            var orig_fl = fcntl(raw_fd, F_GETFL, 0)
+            if orig_fl < 0:
+                raise IoError.from_errno(errno_val())
+            if (orig_fl & O_NONBLOCK) == 0:
+                if fcntl(raw_fd, F_SETFL, orig_fl | O_NONBLOCK) < 0:
+                    raise IoError.from_errno(errno_val())
+            var p = AsyncPipe(Int32(raw_fd))
+            p._owns_fd = False
+            p._saved_flags = Optional(orig_fl)
+            return p^
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    @staticmethod
+    def pair[I: Io](mut io: I) raises IoError -> Tuple[AsyncPipe, AsyncPipe]:
         """Creates a non-blocking, `FD_CLOEXEC` `(reader, writer)` pipe pair."""
         if io.io_is_simulated():
             raise IoError.NOT_SUPPORTED
@@ -319,10 +343,7 @@ struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
                 _ = sys_close(rfd)
                 _ = sys_close(wfd)
                 raise err
-            return (
-                AsyncPipe[I.Fd](rebind[I.Fd](Int32(rfd))),
-                AsyncPipe[I.Fd](rebind[I.Fd](Int32(wfd))),
-            )
+            return (AsyncPipe(Int32(rfd)), AsyncPipe(Int32(wfd)))
         else:
             raise IoError.NOT_SUPPORTED
 
@@ -333,13 +354,12 @@ struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
     def read[
         I: Io
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
-        comptime assert I.Fd == Self.Fd, "AsyncPipe.read Fd type mismatch"
         if self._closed:
             raise IoError.BADF
         if len(buf) == 0:
             return 0
         return io.io_pipe_read(
-            rebind[I.Fd](self.fd),
+            self.fd,
             buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
             len(buf),
         )
@@ -347,29 +367,23 @@ struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
     def write[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
-        comptime assert I.Fd == Self.Fd, "AsyncPipe.write Fd type mismatch"
         if self._closed:
             raise IoError.BADF
         if len(data) == 0:
             return 0
         return io.io_pipe_write(
-            rebind[I.Fd](self.fd),
+            self.fd,
             data.unsafe_ptr().unsafe_mut_cast[False](),
             len(data),
         )
 
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         """Closes the pipe write end so the reader observes EOF."""
-        comptime assert (
-            I.Fd == Self.Fd
-        ), "AsyncPipe.shutdown_write Fd type mismatch"
         self.close(io)
 
     def write_all[
         I: Io
-    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError:
         """Writes all bytes in `data`, looping over short pipe writes."""
         var off = 0
         var total = len(data)
@@ -380,18 +394,12 @@ struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
             off += n
 
     @inline(.always)
-    def write_all[
-        I: Io
-    ](mut self, mut io: I, data: StringSpan) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    def write_all[I: Io](mut self, mut io: I, data: StringSpan) raises IoError:
         self.write_all(io, data.as_bytes())
 
     def read_to_end[
         I: Io
-    ](mut self, mut io: I, mut out: List[UInt8]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, mut out: List[UInt8]) raises IoError -> Int:
         """Reads all bytes until EOF, appending to `out` and returning bytes added.
         """
         var chunk = List[UInt8]()
@@ -406,21 +414,85 @@ struct AsyncPipe[Fd: TrivialRegisterPassable = Int32](
             total += n
         return total
 
-    def close[I: Io](mut self, mut io: I) raises IoError where I.Fd == Self.Fd:
-        """Closes the pipe descriptor cleanly through `io` (idempotent)."""
+    def close[I: Io](mut self, mut io: I) raises IoError:
+        """Closes owned pipe FDs through `io`, or restores original flags for borrowed stdio FDs.
+        """
         if not self._closed:
             self._closed = True
-            io.io_close(rebind[I.Fd](self.fd))
+            comptime if (
+                CompilationTarget.is_macos() or CompilationTarget.is_linux()
+            ):
+                if case .some(orig_fl) = self._saved_flags:
+                    _ = fcntl(c_int(self.fd), F_SETFL, orig_fl)
+                    self._saved_flags = None
+            if self._owns_fd:
+                io.io_close(self.fd)
 
     @inline(.always)
     def closing[
         io_origin: MutOrigin, //, I: Io
-    ](var self, ref[io_origin] io: I) -> ClosingPipe[
-        io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
-        var p = AsyncPipe[I.Fd](rebind[I.Fd](self.fd))
+    ](var self, ref[io_origin] io: I) -> ClosingPipe[io_origin=io_origin, I=I]:
+        var p = AsyncPipe(self.fd)
         p._closed = self._closed
+        p._owns_fd = self._owns_fd
+        p._saved_flags = self._saved_flags
         return ClosingPipe[io_origin=io_origin, I=I](p^, io)
+
+
+struct PipeHandle[origin: MutOrigin](TrivialRegisterPassable):
+    """Zero-cost 8-byte `[]`-free forwarding view over a guarded `AsyncPipe` (`11.4`).
+
+    Supports both `pipe.read(io, ...)` (zero `[]` derefs!) and legacy
+    `pipe[].read(io, ...)` via `__getitem__` with identical register ABI.
+    """
+
+    var _ptr: MutPointer[AsyncPipe, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[AsyncPipe, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] AsyncPipe:
+        return self._ptr[]
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._ptr[].fd
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._ptr[].is_closed()
+
+    @inline(.always)
+    def read[
+        I: Io
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self._ptr[].read(io, buf)
+
+    @inline(.always)
+    def write[
+        I: Io
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def shutdown_write[I: Io](self, mut io: I) raises IoError:
+        self._ptr[].shutdown_write(io)
+
+    @inline(.always)
+    def write_all[I: Io](self, mut io: I, data: Span[UInt8, _]) raises IoError:
+        self._ptr[].write_all(io, data)
+
+    @inline(.always)
+    def write_all[I: Io](self, mut io: I, data: StringSpan) raises IoError:
+        self._ptr[].write_all(io, data)
+
+    @inline(.always)
+    def read_to_end[
+        I: Io
+    ](self, mut io: I, mut out: List[UInt8]) raises IoError -> Int:
+        return self._ptr[].read_to_end(io, out)
 
 
 struct ClosingPipe[io_origin: MutOrigin, //, I: Io](
@@ -434,61 +506,82 @@ struct ClosingPipe[io_origin: MutOrigin, //, I: Io](
     """Linear, origin-tracked `with` guard closing `AsyncPipe` on normal or `raise` exit.
     """
 
-    var pipe: AsyncPipe[Self.I.Fd]
+    var pipe: AsyncPipe
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var pipe: AsyncPipe[Fd],
+        var pipe: AsyncPipe,
         ref[Self.io_origin] io: Self.I,
-    ) where (Self.I.Fd == Fd):
-        var p = AsyncPipe[Self.I.Fd](rebind[Self.I.Fd](pipe.fd))
+    ):
+        var p = AsyncPipe(pipe.fd)
         p._closed = pipe._closed
+        p._owns_fd = pipe._owns_fd
+        p._saved_flags = pipe._saved_flags
         self.pipe = p^
         self._io = Pointer(to=io)
 
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> MutPointer[AsyncPipe[Self.I.Fd], origin_of(self.pipe)] __accesses(
-        none Self.io_origin
-    ):
-        return Pointer(to=self.pipe)
+    ) -> PipeHandle[origin_of(self.pipe)] __accesses(none Self.io_origin):
+        return PipeHandle[origin_of(self.pipe)](Pointer(to=self.pipe))
 
     @inline(.always)
     def __exit__(deinit self):
         if not self.pipe._closed:
-            var fd = self.pipe.fd
             try:
-                self._io[].io_close(fd)
+                self.pipe.close(self._io[])
             except:
                 pass
 
+    @inline(.always)
+    def close(deinit self) raises IoError:
+        """Explicitly consumes and closes this linear pipe handle."""
+        if not self.pipe._closed:
+            self.pipe.close(self._io[])
+
+
+def async_stdin() raises IoError -> AsyncPipe:
+    """Wraps current-process `stdin` (FD 0) in an `AsyncPipe`, saving `O_NONBLOCK` flags to restore on `close()`.
+    """
+    return AsyncPipe._borrow_stdio(_STDIN_FILENO)
+
+
+def async_stdout() raises IoError -> AsyncPipe:
+    """Wraps current-process `stdout` (FD 1) in an `AsyncPipe`, saving `O_NONBLOCK` flags to restore on `close()`.
+    """
+    return AsyncPipe._borrow_stdio(_STDOUT_FILENO)
+
+
+def async_stderr() raises IoError -> AsyncPipe:
+    """Wraps current-process `stderr` (FD 2) in an `AsyncPipe`, saving `O_NONBLOCK` flags to restore on `close()`.
+    """
+    return AsyncPipe._borrow_stdio(_STDERR_FILENO)
+
 
 # ===-----------------------------------------------------------------------===#
-# `Child[Fd]` & `Command`
+# `Child` & `Command`
 # ===-----------------------------------------------------------------------===#
 
 
-struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
+struct Child(Movable):
     """Handle to a spawned child process with optional non-blocking stdio pipes.
     """
 
     var pid: Int32
-    var stdin: Optional[AsyncPipe[Self.Fd]]
-    var stdout: Optional[AsyncPipe[Self.Fd]]
-    var stderr: Optional[AsyncPipe[Self.Fd]]
+    var stdin: Optional[AsyncPipe]
+    var stdout: Optional[AsyncPipe]
+    var stderr: Optional[AsyncPipe]
     var _exited: Optional[ExitStatus]
 
     def __init__(
         out self,
         pid: Int32,
-        var stdin: Optional[AsyncPipe[Self.Fd]] = None,
-        var stdout: Optional[AsyncPipe[Self.Fd]] = None,
-        var stderr: Optional[AsyncPipe[Self.Fd]] = None,
+        var stdin: Optional[AsyncPipe] = None,
+        var stdout: Optional[AsyncPipe] = None,
+        var stderr: Optional[AsyncPipe] = None,
     ):
         self.pid = pid
         self.stdin = stdin^
@@ -508,7 +601,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
         """Returns the OS process ID of the child."""
         return self.pid
 
-    def take_stdin(mut self) -> Optional[AsyncPipe[Self.Fd]]:
+    def take_stdin(mut self) -> Optional[AsyncPipe]:
         """Takes ownership of the child's stdin pipe (if `Stdio.PIPED`)."""
         if Bool(self.stdin):
             var p = self.stdin.unsafe_take()
@@ -516,7 +609,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
             return Optional(p^)
         return None
 
-    def take_stdout(mut self) -> Optional[AsyncPipe[Self.Fd]]:
+    def take_stdout(mut self) -> Optional[AsyncPipe]:
         """Takes ownership of the child's stdout pipe (if `Stdio.PIPED`)."""
         if Bool(self.stdout):
             var p = self.stdout.unsafe_take()
@@ -524,7 +617,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
             return Optional(p^)
         return None
 
-    def take_stderr(mut self) -> Optional[AsyncPipe[Self.Fd]]:
+    def take_stderr(mut self) -> Optional[AsyncPipe]:
         """Takes ownership of the child's stderr pipe (if `Stdio.PIPED`)."""
         if Bool(self.stderr):
             var p = self.stderr.unsafe_take()
@@ -595,7 +688,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
         else:
             raise IoError.NOT_SUPPORTED
 
-    def close_pipes[I: Io](mut self, mut io: I) where I.Fd == Self.Fd:
+    def close_pipes[I: Io](mut self, mut io: I):
         """Best-effort closes any remaining un-taken stdio pipes through `io`.
         """
         if case .some(var p) = self.take_stdin():
@@ -614,9 +707,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
             except:
                 pass
 
-    def wait[
-        I: Io
-    ](mut self, mut io: I) raises IoError -> ExitStatus where I.Fd == Self.Fd:
+    def wait[I: Io](mut self, mut io: I) raises IoError -> ExitStatus:
         """Asynchronously waits for the child to exit and reaps it cleanly."""
         if case .some(st) = self._exited:
             return st
@@ -628,6 +719,17 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
                 pass
         if not io.supports_concurrency():
             return self._reap_blocking()
+        while True:
+            if case .some(st) = self.try_wait():
+                return st
+            try:
+                io.io_wait_pid(self.pid)
+            except err:
+                if err == IoError.NOSYS or err == IoError.NOT_SUPPORTED:
+                    break
+                if case .some(st) = self.try_wait():
+                    return st
+                raise err
         var sleep_ns = UInt64(100_000)
         var polls = 0
         while True:
@@ -643,9 +745,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
 
     def wait_stoppable[
         I: Io
-    ](
-        mut self, mut io: I, stop_token: StopToken
-    ) raises IoError -> ExitStatus where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, stop_token: StopToken) raises IoError -> ExitStatus:
         """Awaits child exit; if `stop_token` fires, sends `SIGKILL`, reaps child, and raises `IoError.STOPPED`.
         """
         if case .some(st) = self._exited:
@@ -664,6 +764,44 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
 
         if not io.supports_concurrency():
             return self._reap_blocking()
+
+        while True:
+            if case .some(st) = self.try_wait():
+                return st
+            if stop_token.stop_requested():
+                self.close_pipes(io)
+                try:
+                    self.kill(Int32(_SIGKILL))
+                except:
+                    pass
+                try:
+                    _ = self._reap_blocking()
+                except:
+                    pass
+                raise IoError.STOPPED
+            try:
+                io.io_wait_pid_stoppable(self.pid, stop_token)
+            except err:
+                if (
+                    err == IoError.STOPPED
+                    or err == IoError.CANCELED
+                    or stop_token.stop_requested()
+                ):
+                    self.close_pipes(io)
+                    try:
+                        self.kill(Int32(_SIGKILL))
+                    except:
+                        pass
+                    try:
+                        _ = self._reap_blocking()
+                    except:
+                        pass
+                    raise IoError.STOPPED
+                if err == IoError.NOSYS or err == IoError.NOT_SUPPORTED:
+                    break
+                if case .some(st) = self.try_wait():
+                    return st
+                raise err
 
         var sleep_ns = UInt64(100_000)
         var polls = 0
@@ -689,9 +827,7 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
                     sleep_ns *= 2
             polls += 1
 
-    def wait_with_output[
-        I: Io
-    ](mut self, mut io: I) raises IoError -> Output where I.Fd == Self.Fd:
+    def wait_with_output[I: Io](mut self, mut io: I) raises IoError -> Output:
         """Closes stdin, drains piped stdout & stderr without deadlocking, and awaits child exit.
         """
         if case .some(var inp) = self.take_stdin():
@@ -740,8 +876,8 @@ struct Child[Fd: TrivialRegisterPassable = Int32](Movable):
             var tmp_ptr = tmp.unsafe_ptr().unsafe_origin_cast[
                 MutUntrackedOrigin
             ]()
-            var out_raw = c_int(rebind[Int32](out_pipe.fd))
-            var err_raw = c_int(rebind[Int32](err_pipe.fd))
+            var out_raw = c_int(out_pipe.fd)
+            var err_raw = c_int(err_pipe.fd)
             var spins = 0
             try:
                 while out_open and err_open:
@@ -876,7 +1012,7 @@ struct Command(Copyable, Movable):
         self._stderr = cfg
         return self^
 
-    def spawn[I: Io](self, mut io: I) raises IoError -> Child[I.Fd]:
+    def spawn[I: Io](self, mut io: I) raises IoError -> Child:
         """Spawns the configured child process using `posix_spawnp` + non-blocking pipes.
         """
         if io.io_is_simulated():
@@ -1107,22 +1243,16 @@ struct Command(Copyable, Movable):
                 _close_if_open(stderr_parent)
                 raise IoError.from_errno(Int32(spawn_rc))
 
-            var in_opt: Optional[AsyncPipe[I.Fd]] = None
-            var out_opt: Optional[AsyncPipe[I.Fd]] = None
-            var err_opt: Optional[AsyncPipe[I.Fd]] = None
+            var in_opt: Optional[AsyncPipe] = None
+            var out_opt: Optional[AsyncPipe] = None
+            var err_opt: Optional[AsyncPipe] = None
             if stdin_parent >= 0:
-                in_opt = Optional(
-                    AsyncPipe[I.Fd](rebind[I.Fd](Int32(stdin_parent)))
-                )
+                in_opt = Optional(AsyncPipe(Int32(stdin_parent)))
             if stdout_parent >= 0:
-                out_opt = Optional(
-                    AsyncPipe[I.Fd](rebind[I.Fd](Int32(stdout_parent)))
-                )
+                out_opt = Optional(AsyncPipe(Int32(stdout_parent)))
             if stderr_parent >= 0:
-                err_opt = Optional(
-                    AsyncPipe[I.Fd](rebind[I.Fd](Int32(stderr_parent)))
-                )
-            return Child[I.Fd](Int32(child_pid), in_opt^, out_opt^, err_opt^)
+                err_opt = Optional(AsyncPipe(Int32(stderr_parent)))
+            return Child(Int32(child_pid), in_opt^, out_opt^, err_opt^)
         else:
             raise IoError.NOT_SUPPORTED
 

@@ -12,20 +12,22 @@ Demonstrates:
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CalibratedClock,
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     File,
-    Io,
     IoGroup,
-    SimFaultConfig,
-    SimProactor,
     SockAddr,
     TcpListener,
     TcpStream,
     sim_run,
+)
+from perno.spi import (
+    CalibratedClock,
+    CoreShard,
+    FiberExecutor,
+    Io,
+    SimFaultConfig,
+    SimProactor,
 )
 
 

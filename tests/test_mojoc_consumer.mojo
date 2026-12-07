@@ -15,6 +15,23 @@ from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 from std.time import sleep
 
 from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    IoGroup,
+    Runtime,
+    RuntimeConfig,
+    SockAddr,
+    StopSource,
+    StopToken,
+    TcpListener,
+    TcpStream,
+    run,
+    sim_run,
+)
+from perno._compat import PERNO_VERSION, TESTED_MOJO_MIN_VERSION
+from perno.experimental import UringTier as ExpUringTier
+from perno.spi import (
     BufLease,
     BufferRecycler,
     ComputeCtx,
@@ -22,42 +39,27 @@ from perno import (
     CoreShard,
     DEFAULT_SLAB_STATS,
     DefaultProactor,
-    Duration,
     FiberExecutor,
-    FiberIo,
-    IoError,
-    IoGroup,
+    IoBufferDomain as SpiIoBufferDomain,
     Just,
     JustError,
-    Runtime,
-    RuntimeConfig,
+    NoopProactor as SpiNoopProactor,
+    Proactor,
     SendInt,
     SimProactor,
     SlabAllocator,
     SleepSender,
-    SockAddr,
     StatsSlabAllocator,
-    StopSource,
-    StopToken,
-    TcpListener,
-    TcpStream,
     Then,
+    TickPollHook as SpiTickPollHook,
     WithStopToken,
     group,
     let_value,
     pipe,
-    run,
     run_fiber,
-    sim_run,
     then,
+    with_default_runtime,
     with_stop_token,
-)
-from perno._compat import PERNO_VERSION, TESTED_MOJO_MIN_VERSION
-from perno.experimental import UringTier as ExpUringTier
-from perno.spi import (
-    IoBufferDomain as SpiIoBufferDomain,
-    NoopProactor as SpiNoopProactor,
-    TickPollHook as SpiTickPollHook,
 )
 from perno.introspect import (
     GraphStats,
@@ -175,13 +177,8 @@ def _forward_lease_sender(var lease: BufLease) -> Just[BufLease]:
     return Just[BufLease](lease^)
 
 
-def test_mojoc_prelude_tcp_echo() raises:
-    """Verify top-level prelude TCP echo with `FiberExecutor` + `Closing*` on `DefaultProactor`.
-    """
-    var shard = CoreShard[DefaultProactor]()
-    var exec = FiberExecutor(shard)
-
-    def _echo_demo(mut io: FiberIo[DefaultProactor]) raises -> Int:
+def _run_prelude_tcp_echo[P: Proactor](mut rt: Runtime[P]) raises -> Int:
+    def _echo_demo(mut io: FiberIo[P]) raises -> Int:
         with TcpListener.bind(io, SockAddr.localhost(0)).closing(
             io
         ) as listener:
@@ -190,7 +187,7 @@ def test_mojoc_prelude_tcp_echo() raises:
             var echoed = 0
 
             def _server(
-                mut sio: FiberIo[DefaultProactor],
+                mut sio: FiberIo[P],
             ) raises {var listener, mut echoed}:
                 with listener[].accept(sio).closing(sio) as conn:
                     var rstream = conn[].recv_stream()
@@ -211,42 +208,57 @@ def test_mojoc_prelude_tcp_echo() raises:
             grp^.wait_all_raising(io)
             return echoed
 
-    assert_equal(exec.run_fiber(_echo_demo), 11)
+    return rt.run_fiber(_echo_demo)
+
+
+def test_mojoc_prelude_tcp_echo() raises:
+    """Verify top-level prelude TCP echo via `with_default_runtime` (`io_uring` / `epoll` / `kqueue`) + `Closing*`.
+    """
+    assert_equal(
+        with_default_runtime[Int, _run_prelude_tcp_echo](
+            RuntimeConfig(num_p_shards=1)
+        ),
+        11,
+    )
+
+
+def _run_prelude_runtime_compute[
+    P: Proactor
+](mut rt: Runtime[P]) raises -> Tuple[Int, Int]:
+    def _sum_chunk(lo: Int, hi: Int) -> Int:
+        var acc = 0
+        for i in range(lo, hi):
+            acc += i
+        return acc
+
+    def _add(a: Int, b: Int) -> Int:
+        return a + b
+
+    var total = rt.parallel_reduce(0, 10_000, 0, _sum_chunk, _add)
+
+    def _fork_join(mut ctx: ComputeCtx) {imm total} -> Int:
+        def _left(mut c: ComputeCtx) {imm total} -> Int:
+            return total // 2
+
+        def _right(mut c: ComputeCtx) {imm total} -> Int:
+            return total - total // 2
+
+        var pair = ctx.join_pure(_left, _right)
+        return pair[0] + pair[1]
+
+    var checked = rt.compute(_fork_join)
+    return (total, checked)
 
 
 def test_mojoc_prelude_runtime_compute() raises:
-    """Verify `with Runtime`, `parallel_reduce`, and `Runtime.compute` via `perno.mojoc`.
+    """Verify `with_default_runtime`, `parallel_reduce`, and `Runtime.compute` via `perno.mojoc`.
     """
-    var total: Int
-    var checked: Int
-    with Runtime(RuntimeConfig(num_p_shards=2)) as rt:
-
-        def _sum_chunk(lo: Int, hi: Int) -> Int:
-            var acc = 0
-            for i in range(lo, hi):
-                acc += i
-            return acc
-
-        def _add(a: Int, b: Int) -> Int:
-            return a + b
-
-        total = rt[].parallel_reduce(0, 10_000, 0, _sum_chunk, _add)
-
-        def _fork_join(mut ctx: ComputeCtx) {imm total} -> Int:
-            def _left(mut c: ComputeCtx) {imm total} -> Int:
-                return total // 2
-
-            def _right(mut c: ComputeCtx) {imm total} -> Int:
-                return total - total // 2
-
-            var pair = ctx.join_pure(_left, _right)
-            return pair[0] + pair[1]
-
-        checked = rt[].compute(_fork_join)
-
+    var res = with_default_runtime[
+        Tuple[Int, Int], _run_prelude_runtime_compute
+    ](RuntimeConfig(num_p_shards=2))
     var expected = (10_000 * 9_999) // 2
-    assert_equal(total, expected)
-    assert_equal(checked, expected)
+    assert_equal(res[0], expected)
+    assert_equal(res[1], expected)
 
 
 def test_mojoc_prelude_sim_proactor_dst() raises:
@@ -266,9 +278,7 @@ def test_mojoc_prelude_sim_proactor_dst() raises:
     assert_true(sim_shard.proactor_ref().verify_zero_leaks())
 
 
-def test_mojoc_zero_alloc_hot_paths() raises:
-    """Verify `alloc_spy == 0` across Layer-0, `SlabAllocator`, and `FiberExecutor` via `.mojoc`.
-    """
+def _run_zero_alloc_hot_paths[P: Proactor](mut rt: Runtime[P]) raises -> Int:
     var dl = OwnedDLHandle()
     var thread_spy = dl.check_symbol(
         "perno_alloc_spy_thread_count"
@@ -288,7 +298,7 @@ def test_mojoc_zero_alloc_hot_paths() raises:
         )
 
     # 1. Warm Layer-0 CoreShard.block_on + SlabAllocator + FiberExecutor before arming spy.
-    var shard = CoreShard[DefaultProactor]()
+    var shard = CoreShard[P]()
     assert_equal(shard.block_on(Then(Just[Int](41), _inc)), 42)
 
     var slab = SlabAllocator(UInt16(0))
@@ -297,7 +307,7 @@ def test_mojoc_zero_alloc_hot_paths() raises:
 
     var exec = FiberExecutor(shard)
 
-    def _noop_fiber(mut io: FiberIo[DefaultProactor]) -> Int:
+    def _noop_fiber(mut io: FiberIo[P]) -> Int:
         return 1
 
     assert_equal(exec.run_fiber(_noop_fiber), 1)
@@ -374,11 +384,24 @@ def test_mojoc_zero_alloc_hot_paths() raises:
             UInt64(0),
             String(t"FiberExecutor via .mojoc allocated {fiber_allocs} times!"),
         )
+        return fiber_sum
     else:
         assert_equal(shard.block_on(Then(Just[Int](41), _inc)), 42)
         if case .some(p) = slab.alloc_class(0):
             slab.free_class(0, p)
         assert_equal(exec.run_fiber(_noop_fiber), 1)
+        return 256
+
+
+def test_mojoc_zero_alloc_hot_paths() raises:
+    """Verify `alloc_spy == 0` across Layer-0, `SlabAllocator`, and `FiberExecutor` via `.mojoc` under `with_default_runtime`.
+    """
+    assert_equal(
+        with_default_runtime[Int, _run_zero_alloc_hot_paths](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ),
+        256,
+    )
 
 
 def test_mojoc_hybrid_slab_allocator() raises:
@@ -442,9 +465,7 @@ def test_mojoc_hybrid_slab_allocator() raises:
     assert_equal(stats_slab.local_frees(), 2)
 
 
-def test_mojoc_optin_simd() raises:
-    """Verify opt-in `perno.simd` (`FusedSimd` + `par_span`) via `.mojoc` with `alloc_spy == 0`.
-    """
+def _run_optin_simd[P: Proactor](mut rt: Runtime[P]) raises -> Int:
     var dl = OwnedDLHandle()
     var spy_active = dl.check_symbol(
         "perno_alloc_spy_count"
@@ -473,54 +494,51 @@ def test_mojoc_optin_simd() raises:
     var stage_oop = par_span(fused, tile_size=256)
     var stage_ip = par_span(ip_kernel, tile_size=256)
 
-    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt:
-        assert_true(rt[].is_ready())
-        # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
-        # to complete their first tick before arming process-wide `alloc_spy`.
-        var startup_spins = 0
-        while (
-            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
-            and startup_spins < 2000
-        ):
-            sleep(0.0005)
-            startup_spins += 1
-        assert_true(
-            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
-            "Runtime P-shards did not finish startup before alloc_spy check",
-        )
+    assert_true(rt.is_ready())
+    # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
+    # to complete their first tick before arming process-wide `alloc_spy`.
+    var startup_spins = 0
+    while (
+        rt.liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+        and startup_spins < 2000
+    ):
+        sleep(0.0005)
+        startup_spins += 1
+    assert_true(
+        rt.liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+        "Runtime P-shards did not finish startup before alloc_spy check",
+    )
 
-        # Warm once before arming alloc_spy.
-        stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
-        var idle_spins = 0
-        while rt[].global_idle_workers() < 2 and idle_spins < 1000:
-            sleep(0.0005)
-            idle_spins += 1
-        if spy_active:
-            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
-            for _ in range(20):
-                reset_fn()
-                sleep(0.001)
-                if count_fn() == UInt64(0):
-                    break
+    # Warm once before arming alloc_spy.
+    stage_oop.run_spans(rt, Span(inp), MutSpan(out))
+    var idle_spins = 0
+    while rt.global_idle_workers() < 2 and idle_spins < 1000:
+        sleep(0.0005)
+        idle_spins += 1
+    if spy_active:
+        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        for _ in range(20):
             reset_fn()
+            sleep(0.001)
+            if count_fn() == UInt64(0):
+                break
+        reset_fn()
 
-        stage_oop.run_spans(rt[], Span(inp), MutSpan(out))
-        stage_ip.run_inplace(rt[], MutSpan(ip_buf))
+    stage_oop.run_spans(rt, Span(inp), MutSpan(out))
+    stage_ip.run_inplace(rt, MutSpan(ip_buf))
 
-        if spy_active:
-            var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
-            if allocs != UInt64(0) and dl.check_symbol(
-                "perno_alloc_spy_dump_recent"
-            ):
-                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
-            assert_equal(
-                allocs,
-                UInt64(0),
-                String(
-                    t"perno.simd par_span via .mojoc allocated {allocs} times!"
-                ),
-            )
+    if spy_active:
+        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        if allocs != UInt64(0) and dl.check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"perno.simd par_span via .mojoc allocated {allocs} times!"),
+        )
 
     for i in range(n):
         var y = inp[i] * Float32(2.0) - Float32(1.0)
@@ -533,11 +551,21 @@ def test_mojoc_optin_simd() raises:
             abs(ip_buf[i] - (inp[i] * Float32(2.0) + Float32(0.5)))
             <= Float32(1e-5)
         )
+    return n
 
 
-def test_mojoc_layer0_algebra_and_linear_buflease() raises:
-    """Verify Layer-0 `|`/`&`/`group` operator algebra + linear `BufLease` via `.mojoc` with `alloc_spy == 0`.
+def test_mojoc_optin_simd() raises:
+    """Verify opt-in `perno.simd` (`FusedSimd` + `par_span`) via `.mojoc` with `alloc_spy == 0`.
     """
+    assert_equal(
+        with_default_runtime[Int, _run_optin_simd](
+            RuntimeConfig(num_p_shards=2, num_e_workers=0)
+        ),
+        1023,
+    )
+
+
+def _run_layer0_algebra[P: Proactor](mut rt: Runtime[P]) raises -> Int:
     var dl = OwnedDLHandle()
     var thread_spy = dl.check_symbol(
         "perno_alloc_spy_thread_count"
@@ -550,7 +578,7 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
     if require_spy:
         assert_true(spy_active, "alloc_spy required for Layer-0 algebra check")
 
-    var shard = CoreShard[DefaultProactor]()
+    var shard = CoreShard[P]()
     var stop_src = StopSource()
 
     var backing: Array[UInt8, 4] = [0xAA, 0xBB, 0xCC, 0xDD]
@@ -689,6 +717,107 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
     assert_equal(rec.count, 128 * 4)
     assert_equal(rec.sum_bids, 128 * (11 + 12 + 13 + 14))
     _ = backing[0]
+    return rec.count
+
+
+def test_mojoc_layer0_algebra_and_linear_buflease() raises:
+    """Verify Layer-0 `|`/`&`/`group` operator algebra + linear `BufLease` via `.mojoc` with `alloc_spy == 0` under `with_default_runtime`.
+    """
+    assert_equal(
+        with_default_runtime[Int, _run_layer0_algebra](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ),
+        128 * 4,
+    )
+
+
+def _run_optin_pipeline[P: Proactor](mut rt: Runtime[P]) raises -> Int:
+    comptime cpipe = (
+        ComptF[_p_inc]
+        | (ComptF[_p_dbl] & ComptF[_p_sq] & ComptF[_p_add10])
+        | ComptSpread[_p_sum3]
+    )
+    comptime CT_VAL = cpipe.comptime_run[3]
+
+    var s_in = named["prep"](fn_stage(_p_inc))
+    var s_a = named["dbl"](fn_stage(_p_dbl))
+    var s_b = named["sq"](fn_stage(_p_sq))
+    var s_c = named["add10"](fn_stage(_p_add10))
+    var s_out = named["sum3"](spread(_p_sum3))
+    var dag = s_in | (s_a & s_b & s_c) | s_out
+
+    var g_inner = s_a & s_b
+    var grouped_dag = (
+        s_in | (pipe_group(g_inner) & s_c) | fn_stage(_p_sum_grouped)
+    )
+
+    var dl = OwnedDLHandle()
+    var spy_active = dl.check_symbol(
+        "perno_alloc_spy_count"
+    ) and dl.check_symbol("perno_alloc_spy_reset")
+    var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
+    if require_spy:
+        assert_true(spy_active, "alloc_spy required for pipeline check")
+
+    assert_true(rt.is_ready())
+    var startup_spins = 0
+    while (
+        rt.liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
+        and startup_spins < 2000
+    ):
+        sleep(0.0005)
+        startup_spins += 1
+    assert_true(
+        rt.liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
+        "Runtime P-shards did not finish startup before alloc_spy check",
+    )
+
+    # Warm once before arming alloc_spy.
+    assert_equal(dag.run(rt, 3), 38)
+    assert_equal(cpipe.run(rt, 3), CT_VAL)
+    assert_equal(grouped_dag.run(rt, 3), 38)
+
+    var idle_spins = 0
+    while rt.global_idle_workers() < 2 and idle_spins < 1000:
+        sleep(0.0005)
+        idle_spins += 1
+
+    if spy_active:
+        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
+        for _ in range(20):
+            reset_fn()
+            sleep(0.001)
+            if count_fn() == UInt64(0):
+                break
+        reset_fn()
+    var acc = 0
+    for _ in range(64):
+        acc += dag.run(rt, 3)
+        acc += grouped_dag.run(rt, 3)
+        acc += cpipe.run(rt, 3)
+    assert_equal(acc, 64 * 3 * 38)
+    if spy_active:
+        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
+        if allocs != UInt64(0) and dl.check_symbol(
+            "perno_alloc_spy_dump_recent"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
+        assert_equal(
+            allocs,
+            UInt64(0),
+            String(t"perno.pipeline via .mojoc allocated {allocs} times!"),
+        )
+
+    # Traced execution via lock-free per-branch capture.
+    var traced = rt_run_traced(rt, dag, 3)
+    assert_equal(traced[0], 38)
+    ref rep = traced[1]
+    assert_equal(rep.span_count(), 5)
+    assert_equal(String(rep.spans[0].stage), "prep")
+    assert_equal(String(rep.spans[4].stage), "sum3")
+    assert_true("PipelineTrace(spans=5" in rep.format_trace())
+    return acc
 
 
 def test_mojoc_optin_pipeline_introspect_and_tracing() raises:
@@ -730,74 +859,13 @@ def test_mojoc_optin_pipeline_introspect_and_tracing() raises:
     assert_equal(graph_stats(grouped_dag), GraphStats(5, 3, 3, 1))
     assert_true("subgraph g0" in to_mermaid(grouped_dag))
 
-    # 3. Heartbeat `Runtime` execution (zero-alloc untraced + lock-free traced spans).
-    var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
-    var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
-    if require_spy:
-        assert_true(spy_active, "alloc_spy required for pipeline check")
-
-    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt:
-        assert_true(rt[].is_ready())
-        var startup_spins = 0
-        while (
-            rt[].liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
-            and startup_spins < 2000
-        ):
-            sleep(0.0005)
-            startup_spins += 1
-        assert_true(
-            rt[].liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
-            "Runtime P-shards did not finish startup before alloc_spy check",
-        )
-
-        # Warm once before arming alloc_spy.
-        assert_equal(dag.run(rt[], 3), 38)
-        assert_equal(cpipe.run(rt[], 3), CT_VAL)
-        assert_equal(grouped_dag.run(rt[], 3), 38)
-
-        var idle_spins = 0
-        while rt[].global_idle_workers() < 2 and idle_spins < 1000:
-            sleep(0.0005)
-            idle_spins += 1
-
-        if spy_active:
-            var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-            var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
-            for _ in range(20):
-                reset_fn()
-                sleep(0.001)
-                if count_fn() == UInt64(0):
-                    break
-            reset_fn()
-        var acc = 0
-        for _ in range(64):
-            acc += dag.run(rt[], 3)
-            acc += grouped_dag.run(rt[], 3)
-            acc += cpipe.run(rt[], 3)
-        assert_equal(acc, 64 * 3 * 38)
-        if spy_active:
-            var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
-            if allocs != UInt64(0) and dl.check_symbol(
-                "perno_alloc_spy_dump_recent"
-            ):
-                dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
-            assert_equal(
-                allocs,
-                UInt64(0),
-                String(t"perno.pipeline via .mojoc allocated {allocs} times!"),
-            )
-
-        # Traced execution via lock-free per-branch capture.
-        var traced = rt_run_traced(rt[], dag, 3)
-        assert_equal(traced[0], 38)
-        ref rep = traced[1]
-        assert_equal(rep.span_count(), 5)
-        assert_equal(String(rep.spans[0].stage), "prep")
-        assert_equal(String(rep.spans[4].stage), "sum3")
-        assert_true("PipelineTrace(spans=5" in rep.format_trace())
+    # 3. Heartbeat `Runtime` execution via `with_default_runtime` (zero-alloc untraced + lock-free traced spans).
+    assert_equal(
+        with_default_runtime[Int, _run_optin_pipeline](
+            RuntimeConfig(num_p_shards=2, num_e_workers=0)
+        ),
+        64 * 3 * 38,
+    )
 
 
 def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
@@ -968,7 +1036,7 @@ def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
     """
     assert_equal(String(PERNO_VERSION), "0.1.0")
     assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
-    assert_equal(SpiIoBufferDomain.GPU_PINNED, UInt8(3))
+    assert_equal(SpiIoBufferDomain.GPU_PINNED.raw_value(), UInt8(3))
     assert_equal(ExpUringTier.TIER3_5_15, ExpUringTier.TIER3_5_15)
     var h = SpiTickPollHook()
     assert_true(not Bool(h.pending_poll_deadline_ns()))

@@ -79,13 +79,8 @@ In `tests/test_pipeline.mojo`, an 11-stage nested DAG (`phase1 | phase2` contain
 ```mojo
 from std.testing import assert_equal, assert_true
 
-from perno import (
-    ComputeCtx,
-    DisjointSpan,
-    Runtime,
-    RuntimeConfig,
-    join_recurse,
-)
+from perno import Runtime, RuntimeConfig
+from perno.spi import ComputeCtx, DisjointSpan, join_recurse
 
 
 def _parallel_qsort(mut ctx: ComputeCtx, span: DisjointSpan[Int]) -> NoneType:
@@ -633,6 +628,7 @@ Every unary kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declarin
 
 For the 5-stage cross-dtype chain:
 
+<!-- doc-test: fragment -->
 ```mojo
 var deep_k = (
     ScaleSimd[DType.float32](2.5)

@@ -1,5 +1,5 @@
 from std.collections import Array, List
-from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.memory import MutOpaquePointer, MutPointer, OwnedPointer, Pointer
 from std.os import getenv
 from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
@@ -15,6 +15,7 @@ from perno.core.header import (
 )
 from perno.core.linear import BufLease, InFlightOp, OwnedInFlightOp
 from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.io.dns import connect_host, resolve_host
 from perno.io.fs import File
 from perno.io.tcp import SockAddr, TcpListener, TcpStream
 from perno.io.traits import Io, IoGroup, ProactorIo
@@ -37,14 +38,21 @@ from perno.proactor.sim import (
 )
 from perno.proactor.traits import (
     FAULT_ALL,
+    FAULT_DNS,
     FAULT_ENOBUFS,
     FAULT_REORDER,
     FAULT_SHORT_IO,
     FAULT_TAIL_SPIKE,
     ProactorConfig,
 )
-from perno.sys.socket import O_CREAT, O_RDWR
+from perno.sys.socket import AF_INET, AF_INET6, AF_UNSPEC, O_CREAT, O_RDWR
 from perno.sched.worker import CoreShard
+from perno.spi import (
+    ComputeCtx,
+    SimShardWorld,
+    SimShardWorldConfig,
+    TaskPriority,
+)
 
 
 comptime NUM_DST_SEEDS: Int = 10_240
@@ -1165,6 +1173,411 @@ def test_wave3_sim_world_swarm_flight_and_shrinker() raises:
     _ = rx2
     _ = rh1
     _ = rh2
+
+
+struct _ShardTaskRec(Defaultable, not Movable):
+    var header: IntrusiveOpHeader
+    var task_id: Int
+    var ran_shard: Int
+    var ran_time_ns: UInt64
+    var trace_ptr: MutPointer[String, MutUntrackedOrigin]
+
+    def __init__(out self):
+        self.header = IntrusiveOpHeader()
+        self.task_id = 0
+        self.ran_shard = -1
+        self.ran_time_ns = 0
+        self.trace_ptr = MutPointer[String, MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+
+    def __init__(
+        out self,
+        task_id: Int,
+        trace_ptr: MutPointer[String, MutUntrackedOrigin],
+    ):
+        self.header = IntrusiveOpHeader(OpKind.TASK, _sim_shard_task_cb)
+        self.task_id = task_id
+        self.ran_shard = -1
+        self.ran_time_ns = 0
+        self.trace_ptr = trace_ptr
+
+
+def _sim_shard_task_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    var rec = hdr.unsafe_bitcast[_ShardTaskRec]()
+    rec[].ran_shard = Int(worker.shard_id)
+    rec[].ran_time_ns = worker.now_ns()
+    rec[].trace_ptr[].write(rec[].task_id, ":")
+    hdr[].state = OpStateCode.DONE
+
+
+def test_sim_shard_world_spsc_mpsc_latency_and_virtual_heartbeat() raises:
+    """Gap 12.1: Full `CoreShard[SimProactor]` `SimShardWorld` on 1 OS thread with
+    virtual SPSC/MPSC transit latency, virtual `HeartbeatMonitor` ticks, and steal.
+    """
+    assert_equal(TaskPriority.LATENCY.raw_value(), UInt8(0))
+    assert_equal(TaskPriority.BACKGROUND.raw_value(), UInt8(1))
+
+    var cfg = SimShardWorldConfig(
+        num_shards=3,
+        seed=UInt64(0x1234_5678_9ABC_DEF0),
+        faults=SimFaultConfig(min_delay_ns=500, max_delay_ns=2_000),
+        spsc_min_delay_ns=UInt64(20_000),
+        spsc_max_delay_ns=UInt64(20_000),
+        mpsc_min_delay_ns=UInt64(50_000),
+        mpsc_max_delay_ns=UInt64(50_000),
+        heartbeat_interval_ns=UInt64(150_000),
+    )
+    var world = SimShardWorld(cfg^)
+    assert_equal(world.shard_count(), 3)
+
+    var trace = OwnedPointer[String](init_with=lambda () -> String: String())
+    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    # 1. Virtual SPSC transit latency (20_000 ns): Shard 0 -> peer 0 (Shard 1)
+    var spsc_rec = OwnedPointer[_ShardTaskRec](
+        init_with=lambda () {imm trace_ptr} -> _ShardTaskRec: _ShardTaskRec(
+            1, trace_ptr
+        )
+    )
+    var spsc_hdr = (
+        Pointer(to=spsc_rec[])
+        .unsafe_bitcast[IntrusiveOpHeader]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    assert_true(world.shard_ptr(0)[].send_to_peer_spsc(0, spsc_hdr))
+    assert_equal(world.spsc_sent_count(), 1)
+    assert_equal(world.spsc_delivered_count(), 0)
+    assert_equal(world.pending_envelope_count(), 1)
+
+    _ = world.step(UInt64(10_000))
+    assert_equal(world.spsc_delivered_count(), 0)
+    assert_true(spsc_rec[].header.state != OpStateCode.DONE)
+
+    _ = world.step(UInt64(10_000))
+    assert_equal(world.spsc_delivered_count(), 1)
+    assert_equal(spsc_rec[].header.state, OpStateCode.DONE)
+    assert_equal(spsc_rec[].ran_shard, 1)
+    assert_true(spsc_rec[].ran_time_ns >= UInt64(20_000))
+
+    # 2. Virtual MPSC transit latency (50_000 ns) -> Shard 2 at t = 20_000 + 50_000 = 70_000
+    var mpsc_rec = OwnedPointer[_ShardTaskRec](
+        init_with=lambda () {imm trace_ptr} -> _ShardTaskRec: _ShardTaskRec(
+            2, trace_ptr
+        )
+    )
+    var mpsc_hdr = (
+        Pointer(to=mpsc_rec[])
+        .unsafe_bitcast[IntrusiveOpHeader]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    assert_true(world.send_mpsc(2, mpsc_hdr))
+    assert_equal(world.mpsc_sent_count(), 1)
+    assert_equal(world.mpsc_delivered_count(), 0)
+
+    _ = world.step(UInt64(30_000))  # global_now_ns == 50_000
+    assert_equal(world.mpsc_delivered_count(), 0)
+    assert_true(mpsc_rec[].header.state != OpStateCode.DONE)
+
+    _ = world.step(UInt64(20_000))  # global_now_ns == 70_000
+    assert_equal(world.mpsc_delivered_count(), 1)
+    assert_equal(mpsc_rec[].header.state, OpStateCode.DONE)
+    assert_equal(mpsc_rec[].ran_shard, 2)
+    assert_true(mpsc_rec[].ran_time_ns >= UInt64(70_000))
+
+    # 3. Deterministic virtual HeartbeatMonitor ticks & ComputeWorkerSlot promotion
+    assert_equal(world.virtual_heartbeat_ticks, 0)
+    _ = world.step(
+        UInt64(80_000)
+    )  # global_now_ns == 150_000 -> crosses 150_000 ns
+    assert_equal(world.virtual_heartbeat_ticks, 1)
+    assert_equal(
+        world.shard_ptr(0)[].heartbeat_ptr()[].load[ordering=.acquire](),
+        UInt8(1),
+    )
+
+    var ctx = world.shard_ptr(0)[].make_compute_ctx()
+
+    def _left(mut c: ComputeCtx) -> Int:
+        return 19
+
+    def _right(mut c: ComputeCtx) -> Int:
+        return 23
+
+    var pair_res = ctx.join_pure(_left, _right)
+    assert_equal(pair_res[0] + pair_res[1], 42)
+    assert_true(ctx.promoted_count() >= 1)
+
+    # 4. Cross-shard push_send stealable task executed deterministically on 1 OS thread
+    var steal_rec = OwnedPointer[_ShardTaskRec](
+        init_with=lambda () {imm trace_ptr} -> _ShardTaskRec: _ShardTaskRec(
+            3, trace_ptr
+        )
+    )
+    world.shard_ptr(0)[].push_send(
+        Pointer(to=steal_rec[])
+        .unsafe_bitcast[IntrusiveOpHeader]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    _ = world.run_until_idle()
+    assert_equal(steal_rec[].header.state, OpStateCode.DONE)
+    assert_true(trace[].byte_length() > 0)
+    world.assert_all_invariants(strict_fds=True)
+
+    _ = spsc_rec^
+    _ = mpsc_rec^
+    _ = steal_rec^
+    _ = trace^
+
+
+def _run_sim_shard_world_trace(seed: UInt64) raises -> Tuple[UInt64, String]:
+    var cfg = SimShardWorldConfig(
+        num_shards=3,
+        seed=seed,
+        faults=SimFaultConfig(
+            min_delay_ns=UInt64(500),
+            max_delay_ns=UInt64(5_000),
+            sched_shuffle_pct=UInt8(90),
+        ),
+        spsc_min_delay_ns=UInt64(1_000),
+        spsc_max_delay_ns=UInt64(8_000),
+        mpsc_min_delay_ns=UInt64(1_000),
+        mpsc_max_delay_ns=UInt64(8_000),
+        heartbeat_interval_ns=UInt64(50_000),
+    )
+    var world = SimShardWorld(cfg^)
+    var trace = OwnedPointer[String](init_with=lambda () -> String: String())
+    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[MutUntrackedOrigin]()
+
+    var recs = List[OwnedPointer[_ShardTaskRec]](capacity=18)
+    for i in range(18):
+        var tid = i
+
+        def _mk_rec() {imm tid, imm trace_ptr} -> _ShardTaskRec:
+            return _ShardTaskRec(tid, trace_ptr)
+
+        recs.append(OwnedPointer[_ShardTaskRec](init_with=_mk_rec))
+
+    # Enqueue 12 local tasks on Shard 0 (10 FIFO + 2 LIFO) to exercise ready-queue shuffle
+    for i in range(10):
+        world.shard_ptr(0)[].push_fifo(
+            Pointer(to=recs[i][])
+            .unsafe_bitcast[IntrusiveOpHeader]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    world.shard_ptr(0)[].push_lifo(
+        Pointer(to=recs[10][])
+        .unsafe_bitcast[IntrusiveOpHeader]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    world.shard_ptr(0)[].push_lifo(
+        Pointer(to=recs[11][])
+        .unsafe_bitcast[IntrusiveOpHeader]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+
+    # Enqueue 6 delayed cross-shard SPSC / MPSC tasks across shards
+    for i in range(12, 18):
+        var hdr_p = (
+            Pointer(to=recs[i][])
+            .unsafe_bitcast[IntrusiveOpHeader]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        if (i & 1) == 0:
+            assert_true(world.send_spsc(i % 3, (i + 1) % 3, hdr_p))
+        else:
+            assert_true(world.send_mpsc(i % 3, hdr_p))
+
+    _ = world.run_until_idle()
+    for i in range(18):
+        assert_equal(recs[i][].header.state, OpStateCode.DONE)
+    world.assert_all_invariants(strict_fds=True)
+    var dig = world.trace_digest
+    var out_trace = trace[].copy()
+    _ = recs^
+    _ = trace^
+    return (dig, out_trace^)
+
+
+def test_sim_shard_world_seed_determinism_and_divergence() raises:
+    """Gap 12.1: Identical seeds yield bit-identical traces; distinct seeds diverge.
+    """
+    var r1 = _run_sim_shard_world_trace(UInt64(0xCAFE_1001))
+    var r2 = _run_sim_shard_world_trace(UInt64(0xCAFE_1001))
+    assert_equal(r1[0], r2[0])
+    assert_equal(r1[1], r2[1])
+
+    var saw_diff_trace = False
+    var saw_diff_digest = False
+    for s in range(1, 16):
+        var rn = _run_sim_shard_world_trace(UInt64(0xCAFE_1001 + s))
+        if rn[0] != r1[0]:
+            saw_diff_digest = True
+        if rn[1] != r1[1]:
+            saw_diff_trace = True
+    assert_true(saw_diff_digest)
+    assert_true(saw_diff_trace)
+
+
+def test_dst_sim_virtual_dns_records_ttl_nxdomain_delay_and_failover() raises:
+    """Gap 6.3: Virtual DNS records, TTL expiry, NXDOMAIN fault injection, lookup delay, and multi-record connect_host failover.
+    """
+    # 1. Custom records, localhost default, family filter, TTL expiry, remove/clear
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    var sim = shard.proactor_ptr()
+
+    var lo_all = resolve_host(pio, "localhost", UInt16(8080), Int32(AF_UNSPEC))
+    assert_equal(len(lo_all), 2)
+    assert_equal(lo_all[0], SockAddr.loopback(8080))
+    assert_equal(lo_all[1], SockAddr.ipv6_loopback(8080))
+
+    var lo_v4 = resolve_host(pio, "localhost", UInt16(8080), Int32(AF_INET))
+    assert_equal(len(lo_v4), 1)
+    assert_equal(lo_v4[0], SockAddr.loopback(8080))
+
+    var lo_v6 = resolve_host(pio, "localhost", UInt16(8080), Int32(AF_INET6))
+    assert_equal(len(lo_v6), 1)
+    assert_equal(lo_v6[0], SockAddr.ipv6_loopback(8080))
+
+    var missing_err = False
+    try:
+        _ = resolve_host(pio, "unknown.sim", UInt16(80))
+    except err:
+        missing_err = err == IoError.NOENT
+    assert_true(missing_err)
+
+    var multi: List[String] = ["10.1.2.3", "10.1.2.4"]
+    sim[].add_dns_record("api.sim", multi, ttl_ns=UInt64(5_000_000))
+    var api_addrs = resolve_host(pio, "api.sim", UInt16(443))
+    assert_equal(len(api_addrs), 2)
+    assert_equal(
+        api_addrs[0], SockAddr.from_ipv4_octets(10, 1, 2, 3, UInt16(443))
+    )
+    assert_equal(
+        api_addrs[1], SockAddr.from_ipv4_octets(10, 1, 2, 4, UInt16(443))
+    )
+
+    # Advance virtual clock past 5ms TTL -> record expires -> NOENT
+    pio.io_sleep_ns(UInt64(6_000_000))
+    var expired_err = False
+    try:
+        _ = resolve_host(pio, "api.sim", UInt16(443))
+    except err:
+        expired_err = err == IoError.NOENT
+    assert_true(expired_err)
+
+    # Record-level default port + explicit port override + remove_dns_record
+    sim[].add_dns_record("svc.sim", "10.9.9.1", port=UInt16(7070), ttl_ns=0)
+    var svc_def = resolve_host(pio, "svc.sim", UInt16(0))
+    assert_equal(
+        svc_def[0], SockAddr.from_ipv4_octets(10, 9, 9, 1, UInt16(7070))
+    )
+    var svc_ov = resolve_host(pio, "svc.sim", UInt16(9090))
+    assert_equal(
+        svc_ov[0], SockAddr.from_ipv4_octets(10, 9, 9, 1, UInt16(9090))
+    )
+    assert_true(sim[].remove_dns_record("svc.sim"))
+    assert_false(sim[].remove_dns_record("svc.sim"))
+    sim[].assert_invariants(strict_fds=True)
+    _ = pio
+    _ = shard^
+
+    # 2. Simulated lookup delay (dns_delay_ns) & NXDOMAIN fault injection (dns_nxdomain_pct)
+    var nx_cfg = ProactorConfig(
+        seed=UInt64(0x6301),
+        sim_faults=SimFaultConfig(
+            dns_nxdomain_pct=UInt8(100),
+            dns_delay_ns=UInt64(2_500_000),
+        ),
+    )
+    var nx_shard = CoreShard[SimProactor](shard_id=UInt16(0), config=nx_cfg)
+    var nx_pio = ProactorIo(nx_shard)
+    var nx_sim = nx_shard.proactor_ptr()
+    nx_sim[].add_dns_record("delayed.sim", "10.2.3.4")
+
+    var t0 = nx_pio.io_now_ns()
+    var nx_err = False
+    try:
+        _ = resolve_host(nx_pio, "delayed.sim", UInt16(80))
+    except err:
+        nx_err = err == IoError.NOENT
+    assert_true(nx_err)
+    assert_equal(nx_sim[].dns_lookup_count(), 1)
+    assert_equal(nx_sim[].dns_nxdomain_count(), 1)
+    assert_equal(nx_pio.io_now_ns() - t0, UInt64(2_500_000))
+
+    # FAULT_DNS mask clearing suppresses NXDOMAIN and delay
+    var unmasked = SimFaultConfig(
+        dns_nxdomain_pct=UInt8(100), dns_delay_ns=UInt64(1_000_000)
+    ).with_mask(UInt32(0))
+    assert_equal(unmasked.dns_nxdomain_pct, UInt8(0))
+    assert_equal(unmasked.dns_delay_ns, UInt64(0))
+    assert_false(unmasked.dns_failover_first_fail)
+    nx_sim[].assert_invariants(strict_fds=True)
+    _ = nx_pio
+    _ = nx_shard^
+
+    # 3. Multi-record connect_host failover when primary IP fails with CONNREFUSED
+    var fo_cfg = ProactorConfig(
+        seed=UInt64(0x6302),
+        sim_faults=SimFaultConfig(
+            min_delay_ns=UInt64(500),
+            max_delay_ns=UInt64(2_000),
+            dns_delay_ns=UInt64(500_000),
+            dns_failover_first_fail=True,
+        ),
+    )
+    var fo_shard = CoreShard[SimProactor](shard_id=UInt16(0), config=fo_cfg)
+    var fo_exec = FiberExecutor(fo_shard)
+    var fo_sim = fo_shard.proactor_ptr()
+    var fo_addrs: List[String] = ["10.0.0.1", "127.0.0.1"]
+    fo_sim[].add_dns_record("failover.sim", fo_addrs)
+
+    def _failover_test(
+        mut io: FiberIo[SimProactor],
+    ) raises {imm fo_sim} -> Int:
+        var t_start = io.io_now_ns()
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as lst:
+            var port = lst[].local_addr().port()
+            var echoed = 0
+            var grp = IoGroup.for_io(io)
+
+            def _srv(
+                mut sio: FiberIo[SimProactor],
+            ) raises {var lst, mut echoed}:
+                with lst[].accept(sio).closing(sio) as conn:
+                    var buf = Array[UInt8, 4](fill=UInt8(0))
+                    conn.recv_exact(sio, Span(buf))
+                    echoed = conn.send_all(sio, Span(buf))
+
+            def _cli(mut cio: FiberIo[SimProactor]) raises {imm port}:
+                cio.yield_now()
+                with connect_host(cio, "failover.sim", port).closing(
+                    cio
+                ) as conn:
+                    _ = conn.send_all(cio, StaticString("ping"))
+                    var reply = Array[UInt8, 4](fill=UInt8(0))
+                    conn.recv_exact(cio, Span(reply))
+                    assert_equal(reply[0], UInt8(ord("p")))
+                    assert_equal(reply[3], UInt8(ord("g")))
+
+            grp.spawn(io, _srv)
+            grp.spawn(io, _cli)
+            grp^.wait_all_raising(io)
+            assert_true(io.io_now_ns() - t_start >= UInt64(500_000))
+            assert_equal(fo_sim[].dns_failover_count(), 1)
+            return echoed
+
+    assert_equal(fo_exec.run_fiber(_failover_test), 4)
+    fo_sim[].assert_invariants(strict_fds=True)
+    _ = fo_exec^
+    _ = fo_shard^
 
 
 def main() raises:

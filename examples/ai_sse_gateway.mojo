@@ -20,9 +20,7 @@ from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CoreShard,
     Duration,
-    FiberExecutor,
     FiberIo,
     SockAddr,
     StopSource,
@@ -31,8 +29,8 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import BytesMut
-from perno.proactor import DefaultProactor
 from perno.simd import LinearSimd, find_crlf_crlf
+from perno.spi import CoreShard, DefaultProactor, FiberExecutor
 from perno_gpu import (
     DynamicBatcher,
     GpuBackendKind,
@@ -254,7 +252,7 @@ def main() raises:
 
                             def _handle_http_sse(
                                 mut cio: FiberIo[DefaultProactor],
-                                var stream: TcpStream[DefaultProactor.Fd],
+                                var stream: TcpStream,
                             ) raises {imm batcher_ptr}:
                                 with stream^.closing(cio) as c:
                                     var req = BytesMut(capacity=256)

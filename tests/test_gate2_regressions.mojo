@@ -50,8 +50,9 @@ from perno.io import (
     io_select,
 )
 from perno.mem.clock import CalibratedClock
+from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
-from perno.proactor.traits import ProactorConfig
+from perno.proactor.traits import Proactor, ProactorConfig
 from perno.sched.worker import CoreShard
 from perno.sys.posix import getpid
 from perno.sys.socket import (
@@ -77,9 +78,15 @@ from perno.sys.socket import (
 )
 
 
-comptime _SO_LINGER: c_int = c_int(0x0080)
-comptime _SO_SNDBUF: c_int = c_int(0x1001)
-comptime _SO_RCVBUF: c_int = c_int(0x1002)
+comptime _SO_LINGER: c_int = (
+    c_int(0x0080) if CompilationTarget.is_macos() else c_int(13)
+)
+comptime _SO_SNDBUF: c_int = (
+    c_int(0x1001) if CompilationTarget.is_macos() else c_int(7)
+)
+comptime _SO_RCVBUF: c_int = (
+    c_int(0x1002) if CompilationTarget.is_macos() else c_int(8)
+)
 comptime _WNOHANG: c_int = c_int(1)
 comptime _SIGKILL: c_int = c_int(9)
 
@@ -96,6 +103,16 @@ def _unlink(path: String):
         _ = external_call["unlink", c_int](p.as_c_string_span())
 
 
+def _proactor_verify_zero_leaks[P: Proactor](p: P) -> Bool:
+    comptime match P:
+        case == KqueueProactor:
+            return rebind[KqueueProactor](p).verify_zero_leaks()
+        case == IoUringProactor:
+            return rebind[IoUringProactor](p).verify_zero_leaks()
+        case _:
+            return True
+
+
 # ===-----------------------------------------------------------------------===#
 # Bug 1 Regression: EagerIo.io_connect EINPROGRESS sign inversion
 # ===-----------------------------------------------------------------------===#
@@ -107,12 +124,12 @@ def test_regression_eager_io_tcp_connect_einprogress() raises:
     ):
         return
 
-    var listener = TcpListener[Int32].bind(SockAddr.loopback(0))
+    var listener = TcpListener.bind(SockAddr.loopback(0))
     var open_addr = listener.local_addr()
 
     var eager = EagerIo()
     try:
-        var cli = TcpStream[Int32].connect(eager, open_addr)
+        var cli = TcpStream.connect(eager, open_addr)
         var srv = listener.accept(eager)
         cli^.close(eager)
         srv^.close(eager)
@@ -120,13 +137,13 @@ def test_regression_eager_io_tcp_connect_einprogress() raises:
         listener^.close(eager)
 
     # Closed port must raise CONNREFUSED, not EINPROGRESS
-    var tmp_l = TcpListener[Int32].bind(SockAddr.loopback(0))
+    var tmp_l = TcpListener.bind(SockAddr.loopback(0))
     var closed_addr = tmp_l.local_addr()
     tmp_l^.close(eager)
 
     var got_refused = False
     try:
-        var bad = TcpStream[Int32].connect(eager, closed_addr)
+        var bad = TcpStream.connect(eager, closed_addr)
         bad^.close(eager)
     except err:
         assert_equal(err, IoError.CONNREFUSED)
@@ -140,30 +157,27 @@ def test_regression_eager_io_tcp_connect_einprogress() raises:
 # ===-----------------------------------------------------------------------===#
 
 
-def test_regression_tcp_connect_error_stale_fd_table_reuse() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-
+def _run_tcp_connect_error_stale_fd_table_reuse[P: Proactor]() raises:
     # Run inside a forked child with a tight 2s wall-clock guard so a stale-FdSlot
-    # kqueue hang fails fast instead of stalling the test suite.
+    # proactor hang fails fast instead of stalling the test suite.
     var pid = external_call["fork", c_int]()
     assert_true(pid >= c_int(0), "fork() failed")
 
     if pid == c_int(0):
         try:
-            var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-            var pio = ProactorIo[KqueueProactor](shard)
-            var tmp_l = TcpListener[Int32].bind(SockAddr.loopback(0))
+            var shard = CoreShard[P](shard_id=UInt16(0))
+            var pio = ProactorIo[P](shard)
+            var tmp_l = TcpListener.bind(SockAddr.loopback(0))
             var closed_addr = tmp_l.local_addr()
             tmp_l^.close(pio)
 
-            var exec = FiberExecutor[KqueueProactor](shard)
+            var exec = FiberExecutor[P](shard)
 
             def _connect_closed(
-                mut fio: FiberIo[KqueueProactor],
+                mut fio: FiberIo[P],
             ) raises IoError {imm closed_addr}:
                 try:
-                    var s = TcpStream[Int32].connect(fio, closed_addr)
+                    var s = TcpStream.connect(fio, closed_addr)
                     s^.close(fio)
                     raise IoError.IO
                 except err:
@@ -204,18 +218,22 @@ def test_regression_tcp_connect_error_stale_fd_table_reuse() raises:
     assert_equal(exit_code, 0, "child connect FD-reuse check failed")
 
 
+def test_regression_tcp_connect_error_stale_fd_table_reuse() raises:
+    comptime if CompilationTarget.is_macos():
+        _run_tcp_connect_error_stale_fd_table_reuse[KqueueProactor]()
+    else:
+        _run_tcp_connect_error_stale_fd_table_reuse[IoUringProactor]()
+
+
 # ===-----------------------------------------------------------------------===#
 # Bug 3 Regression: IoGroup drop before wait_all -> dangling fiber_ctx UAF
 # ===-----------------------------------------------------------------------===#
 
 
-def test_regression_iogroup_drop_unfinished_fiber_uaf() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-
+def _run_iogroup_drop_unfinished_fiber_uaf[P: Proactor]() raises:
     var clock = CalibratedClock()
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-    var exec = FiberExecutor[KqueueProactor](shard)
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    var exec = FiberExecutor[P](shard)
 
     var parent_addr = 0
     var p_ptr = Pointer(to=parent_addr).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -226,20 +244,20 @@ def test_regression_iogroup_drop_unfinished_fiber_uaf() raises:
     var clk_ptr = Pointer(to=clock).unsafe_origin_cast[MutUntrackedOrigin]()
 
     def _parent(
-        mut io: FiberIo[KqueueProactor],
+        mut io: FiberIo[P],
     ) raises IoError {imm p_ptr, imm g_ptr, imm ge_ptr, imm clk_ptr}:
         if case .some(fp) = io._fiber:
             p_ptr[] = Int(fp)
-        var grp = IoGroup[FiberIo[KqueueProactor]]()
+        var grp = IoGroup[FiberIo[P]]()
 
         def _child(
-            mut cio: FiberIo[KqueueProactor],
+            mut cio: FiberIo[P],
         ) raises IoError {imm g_ptr, imm ge_ptr, imm clk_ptr}:
             cio.io_yield()
-            var g2 = IoGroup[FiberIo[KqueueProactor]]()
+            var g2 = IoGroup[FiberIo[P]]()
 
             def _grandchild(
-                mut gio: FiberIo[KqueueProactor],
+                mut gio: FiberIo[P],
             ) raises IoError {imm g_ptr, imm ge_ptr, imm clk_ptr}:
                 if case .some(gp) = gio._fiber:
                     g_ptr[] = Int(gp)
@@ -276,17 +294,22 @@ def test_regression_iogroup_drop_unfinished_fiber_uaf() raises:
     _ = clock
 
 
+def test_regression_iogroup_drop_unfinished_fiber_uaf() raises:
+    comptime if CompilationTarget.is_macos():
+        _run_iogroup_drop_unfinished_fiber_uaf[KqueueProactor]()
+    else:
+        _run_iogroup_drop_unfinished_fiber_uaf[IoUringProactor]()
+
+
 # ===-----------------------------------------------------------------------===#
 # Passing Edge-Case Regressions (Deep Stack, Partial Writes, RST/EOF, FilePool, IoSelect)
 # ===-----------------------------------------------------------------------===#
 
 
 @inline(.never)
-def _deep_stack_helper(
-    mut io: FiberIo[KqueueProactor],
-    depth: Int,
-    should_raise: Bool,
-) raises IoError -> UInt64:
+def _deep_stack_helper[
+    P: Proactor
+](mut io: FiberIo[P], depth: Int, should_raise: Bool,) raises IoError -> UInt64:
     var frame_buf = Array[UInt8, 512](fill=UInt8(depth & 0xFF))
     var ptr = frame_buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     inlined_assembly[
@@ -306,22 +329,20 @@ def _deep_stack_helper(
     return child + UInt64(frame_buf[0])
 
 
-def test_fiber_deep_stack_and_raise_across_suspend() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-    var exec = FiberExecutor[KqueueProactor](shard)
+def _run_fiber_deep_stack_and_raise_across_suspend[P: Proactor]() raises:
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    var exec = FiberExecutor[P](shard)
 
     var out_sum: UInt64 = 0
     var sum_ptr = Pointer(to=out_sum).unsafe_origin_cast[MutUntrackedOrigin]()
 
-    def _ok(mut io: FiberIo[KqueueProactor]) raises IoError {imm sum_ptr}:
+    def _ok(mut io: FiberIo[P]) raises IoError {imm sum_ptr}:
         sum_ptr[] = _deep_stack_helper(io, 4, False)
 
     exec.run_fiber(_ok)
     assert_true(out_sum > 0)
 
-    def _err(mut io: FiberIo[KqueueProactor]) raises IoError:
+    def _err(mut io: FiberIo[P]) raises IoError:
         _ = _deep_stack_helper(io, 4, True)
 
     var saw = False
@@ -335,11 +356,16 @@ def test_fiber_deep_stack_and_raise_across_suspend() raises:
     _ = shard
 
 
-def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-    var exec = FiberExecutor[KqueueProactor](shard)
+def test_fiber_deep_stack_and_raise_across_suspend() raises:
+    comptime if CompilationTarget.is_macos():
+        _run_fiber_deep_stack_and_raise_across_suspend[KqueueProactor]()
+    else:
+        _run_fiber_deep_stack_and_raise_across_suspend[IoUringProactor]()
+
+
+def _run_partial_writes_and_peer_rst[P: Proactor]() raises:
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    var exec = FiberExecutor[P](shard)
 
     var lfd = sys_socket(AF_INET, SOCK_STREAM, 0)
     _ = set_reuseaddr(lfd, True)
@@ -376,7 +402,7 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
     var lfd_closed = False
 
     def _app(
-        mut io: FiberIo[KqueueProactor],
+        mut io: FiberIo[P],
     ) raises IoError {
         imm lfd_i32,
         mut lfd_closed,
@@ -386,10 +412,10 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
         imm total,
     }:
         try:
-            var grp = IoGroup[FiberIo[KqueueProactor]]()
+            var grp = IoGroup[FiberIo[P]]()
 
             def _writer(
-                mut wio: FiberIo[KqueueProactor],
+                mut wio: FiberIo[P],
             ) raises IoError {imm port, imm tx_ptr, imm total}:
                 var cfd = Int32(sys_socket(AF_INET, SOCK_STREAM, 0))
                 _ = set_nonblocking(c_int(cfd))
@@ -402,9 +428,10 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
                     Pointer(to=sndbuf).unsafe_bitcast[NoneType](),
                     c_uint(size_of[c_int]()),
                 )
+                var cfd_p = cfd
                 var peer = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
                 wio.io_connect(
-                    cfd,
+                    cfd_p,
                     Pointer(to=peer)
                     .unsafe_bitcast[NoneType]()
                     .unsafe_origin_cast[MutUntrackedOrigin](),
@@ -414,17 +441,17 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
                 var sent = 0
                 while sent < total:
                     var n = wio.io_send(
-                        cfd,
+                        cfd_p,
                         tx_ptr.unsafe_offset(sent).unsafe_mut_cast[False](),
                         total - sent,
                     )
                     if n <= 0:
                         raise IoError.IO
                     sent += n
-                wio.io_close(cfd)
+                wio.io_close(cfd_p)
 
             def _reader(
-                mut rio: FiberIo[KqueueProactor],
+                mut rio: FiberIo[P],
             ) raises IoError {imm lfd_i32, imm rx_ptr, imm total}:
                 var afd = rio.io_accept(lfd_i32)
                 _ = set_nonblocking(c_int(afd))
@@ -461,7 +488,9 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
 
     try:
         exec.run_fiber(_app)
-        assert_true(shard.proactor_ref().kqueue_write_arm_count >= 1)
+        comptime if P == KqueueProactor:
+            var kp = shard.proactor_ptr().unsafe_bitcast[KqueueProactor]()
+            assert_true(kp[].kqueue_write_arm_count >= 1)
         for i in range(total):
             assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
     finally:
@@ -471,10 +500,10 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
         dealloc(rx_alloc^)
 
     # Also verify peer RST on RecvStream leaves 0 leaked leases
-    var pio = ProactorIo[KqueueProactor](shard)
-    var listener = TcpListener[Int32].bind(SockAddr.loopback(0))
+    var pio = ProactorIo[P](shard)
+    var listener = TcpListener.bind(SockAddr.loopback(0))
     var addr = listener.local_addr()
-    var cli = TcpStream[Int32].connect(pio, addr)
+    var cli = TcpStream.connect(pio, addr)
     var srv = listener.accept(pio)
     var ling = _LingerOpt(c_int(1), c_int(0))
     _ = setsockopt(
@@ -499,17 +528,22 @@ def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
     rs^.cancel_and_drain(pio)
     srv^.close(pio)
     listener^.close(pio)
-    assert_true(shard.proactor_ref().verify_zero_leaks())
+    assert_true(_proactor_verify_zero_leaks(shard.proactor_ref()))
     _ = exec
     _ = pio
     _ = shard
 
 
-def test_io_select_simultaneous_errors() raises:
-    comptime if not CompilationTarget.is_macos():
-        return
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
-    var pio = ProactorIo[KqueueProactor](shard)
+def test_kqueue_partial_writes_evfilt_write_and_peer_rst() raises:
+    comptime if CompilationTarget.is_macos():
+        _run_partial_writes_and_peer_rst[KqueueProactor]()
+    else:
+        _run_partial_writes_and_peer_rst[IoUringProactor]()
+
+
+def _run_io_select_simultaneous_errors[P: Proactor]() raises:
+    var shard = CoreShard[P](shard_id=UInt16(0))
+    var pio = ProactorIo[P](shard)
     var saw = False
     try:
         _ = io_select(
@@ -523,6 +557,13 @@ def test_io_select_simultaneous_errors() raises:
     assert_true(saw)
     _ = pio
     _ = shard
+
+
+def test_io_select_simultaneous_errors() raises:
+    comptime if CompilationTarget.is_macos():
+        _run_io_select_simultaneous_errors[KqueueProactor]()
+    else:
+        _run_io_select_simultaneous_errors[IoUringProactor]()
 
 
 def main() raises:

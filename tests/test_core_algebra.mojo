@@ -78,6 +78,7 @@ from perno.core.traits import (
 )
 from perno.core.trampoline import dispatch_deferred
 from perno.mem.wheel import TimingWheel
+from support.alloc_spy_guard import assert_alloc_spy_required
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1583,6 +1584,7 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    assert_alloc_spy_required(spy_active)
 
     var env = _LocalEnv(UInt64(1_000_000))
     var wh = _make_worker(env)
@@ -1662,6 +1664,15 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
         _drain(wh)
         _ = op_c
 
+        # 2c-2. Method `.grouped()` on `ComposableSender` (`Gap 11.7`, 0 ns / 0 alloc)
+        var op_c2 = (
+            (Just(Int(1)) & Just(Int(2))).grouped() & Just(Int(3))
+            | then(_encode_left_group)
+        ).connect(_OutcomeRecv(out_ptr))
+        op_c2.start(wh)
+        _drain(wh)
+        _ = op_c2
+
         # 2d. Linear `BufLease` flowing through `&` and `|` (`then` + `then_spread`)
         var l1 = BufLease(UInt16(0), UInt16(1), raw, 32, UInt32(0))
         var l2 = BufLease(UInt16(0), UInt16(2), raw, 64, UInt32(0))
@@ -1726,7 +1737,7 @@ def test_opstate_size_parity_and_zero_heap_allocations_alloc_spy() raises:
             ),
         )
 
-    assert_equal(out.values, 2500)
+    assert_equal(out.values, 3000)
     assert_equal(out.stopped, 500)
     assert_equal(out.errors, 500)
     assert_equal(rec.count, 2000)
@@ -2036,6 +2047,105 @@ def test_wave3_reflect_send_value_field_offset_abi_and_std_io_error_11_2_11_3() 
     _drain(wh)
     _ = op
     assert_equal(out.last_val, 8)
+
+    # 5. `.grouped()` method on `ComposableSender` (`Gap 11.7`): exact OpState parity & linear support
+    comptime _ViaFnGroup = type_of(
+        group(Just(Int(1)) & Just(Int(2))) & Just(Int(3))
+        | then(_encode_left_group)
+    )
+    comptime _ViaMethodGroup = type_of(
+        (Just(Int(1)) & Just(Int(2))).grouped() & Just(Int(3))
+        | then(_encode_left_group)
+    )
+    comptime assert (
+        size_of[_ViaMethodGroup.OpState[_OutcomeRecv]]()
+        == size_of[_ViaFnGroup.OpState[_OutcomeRecv]]()
+    )
+
+    var out_grp = _Outcome()
+    var op_grp = (
+        (Just(Int(4)) & Just(Int(5))).grouped() & Just(Int(6))
+        | then(_encode_left_group)
+    ).connect(
+        _OutcomeRecv(
+            Pointer(to=out_grp).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    )
+    op_grp.start(wh)
+    _drain(wh)
+    _ = op_grp
+    assert_equal(out_grp.last_val, 456)
+
+    var out_grp2 = _Outcome()
+    var op_grp2 = (
+        (Just(Int(7)).grouped() | then(_double_var))
+        .grouped()
+        .connect(
+            _OutcomeRecv(
+                Pointer(to=out_grp2).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+        )
+    )
+    op_grp2.start(wh)
+    _drain(wh)
+    _ = op_grp2
+    assert_equal(out_grp2.last_val, 14)
+
+    var grp_byte = UInt8(0xCD)
+    var grp_raw = Pointer(to=grp_byte).unsafe_origin_cast[MutUntrackedOrigin]()
+    var grp_rec = _MockRecycler()
+    var grp_rec_ptr = Pointer(to=grp_rec).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _consume_grouped_lease(
+        var tup: Tuple[Tuple[BufLease, Int], BufLease]
+    ) {imm grp_rec_ptr} -> Int:
+        var total = 0
+        var total_ptr = Pointer(to=total).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _h[idx: Int](var elt: tup.Ts[idx]) {imm grp_rec_ptr, imm total_ptr}:
+            comptime if idx == 0:
+                var inner = rebind_var[Tuple[BufLease, Int]](elt^)
+
+                def _hi[
+                    j: Int
+                ](var sub: inner.Ts[j]) {imm grp_rec_ptr, imm total_ptr}:
+                    comptime if j == 0:
+                        var ls = rebind_var[BufLease](sub^)
+                        total_ptr[] += ls.len
+                        ls^.release(grp_rec_ptr[])
+                    else:
+                        total_ptr[] += rebind_var[Int](sub^)
+
+                inner^.consume_elements(_hi)
+            else:
+                var ls = rebind_var[BufLease](elt^)
+                total_ptr[] += ls.len
+                ls^.release(grp_rec_ptr[])
+
+        tup^.consume_elements(_h)
+        return total
+
+    var gl1 = BufLease(UInt16(0), UInt16(1), grp_raw, 10, UInt32(0))
+    var gl2 = BufLease(UInt16(0), UInt16(2), grp_raw, 20, UInt32(0))
+    var out_gl = _Outcome()
+    var op_gl = (
+        (Just(gl1^) & Just(Int(5))).grouped() & Just(gl2^)
+        | then(_consume_grouped_lease)
+    ).connect(
+        _OutcomeRecv(
+            Pointer(to=out_gl).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+    )
+    op_gl.start(wh)
+    _drain(wh)
+    _ = op_gl
+    assert_equal(out_gl.last_val, 35)
+    assert_equal(grp_rec.count, 2)
+    _ = grp_byte
     _ = env
 
 

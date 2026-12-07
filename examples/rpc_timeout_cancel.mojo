@@ -12,20 +12,21 @@ Demonstrates:
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CalibratedClock,
-    CoreShard,
-    DefaultProactor,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoError,
     IoGroup,
-    SleepSender,
     SockAddr,
     StopSource,
     StopToken,
     TcpListener,
     TcpStream,
+)
+from perno.spi import (
+    CalibratedClock,
+    CoreShard,
+    FiberExecutor,
+    SleepSender,
     WithStopToken,
 )
 
@@ -41,7 +42,7 @@ def _rpc_demo(mut io: FiberIo[]) raises -> Tuple[Int, Bool, Bool]:
         ) raises {var listener}:
             var conn_grp = IoGroup.for_io(sio)
             while True:
-                var stream: TcpStream[DefaultProactor.Fd]
+                var stream: TcpStream
                 try:
                     stream = listener[].accept_resilient(sio, tok)
                 except err:
@@ -51,7 +52,7 @@ def _rpc_demo(mut io: FiberIo[]) raises -> Tuple[Int, Bool, Bool]:
 
                 def _serve_rpc(
                     mut cio: FiberIo[],
-                    var conn: TcpStream[DefaultProactor.Fd],
+                    var conn: TcpStream,
                 ) raises:
                     with conn^.closing(cio) as c:
                         var req = List[UInt8](length=4, fill=UInt8(0))

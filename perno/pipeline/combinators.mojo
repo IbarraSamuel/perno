@@ -713,17 +713,39 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
             acc = self.combine(acc, arg[i])
         return acc^
 
+    def _run_sequential_cancellable[
+        E: PipelineExecutor
+    ](self, mut exec: E, arg: Self.I) -> Self.O:
+        var n = len(arg)
+        if n == 0 or exec.is_cancelled():
+            return self.identity_val.copy()
+        var acc = arg[0].copy()
+        for i in range(1, n):
+            if exec.is_cancelled():
+                return self.identity_val.copy()
+            acc = self.combine(acc, arg[i])
+        return acc^
+
     def _run_with_exec[
         E: PipelineExecutor
     ](self, mut exec: E, arg: Self.I) -> Self.O:
         var n = len(arg)
         if n == 0:
             return self.identity_val.copy()
+        comptime if E.IS_CANCELLABLE:
+            if exec.is_cancelled():
+                return self.identity_val.copy()
         comptime if not E.IS_PARALLEL:
-            return self._run_sequential(arg)
+            comptime if E.IS_CANCELLABLE:
+                return self._run_sequential_cancellable(exec, arg)
+            else:
+                return self._run_sequential(arg)
         else:
             if n <= self.min_chunk:
-                return self._run_sequential(arg)
+                comptime if E.IS_CANCELLABLE:
+                    return self._run_sequential_cancellable(exec, arg)
+                else:
+                    return self._run_sequential(arg)
             var base = (
                 arg.unsafe_ptr()
                 .as_imm()
@@ -733,23 +755,66 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
                 ImmUntrackedOrigin
             ]()
             var comb = self.combine
+            var res: Self.T
 
-            def _map_chunk(
-                lo: Int, hi: Int
-            ) {imm base, imm id_ptr, imm comb} -> Self.T:
-                if hi <= lo:
-                    return id_ptr[].copy()
-                var acc = base[unsafe_offset=lo].copy()
-                for i in range(lo + 1, hi):
-                    acc = comb(acc, base[unsafe_offset=i])
-                return acc^
+            comptime if E.IS_CANCELLABLE:
+                var exec_ptr = (
+                    Pointer(to=exec)
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
 
-            def _comb(a: Self.T, b: Self.T) {imm comb} -> Self.T:
-                return comb(a, b)
+                def _map_chunk_cancel(
+                    lo: Int, hi: Int
+                ) {imm base, imm id_ptr, imm comb, imm exec_ptr} -> Self.T:
+                    if hi <= lo or exec_ptr[].is_cancelled():
+                        return id_ptr[].copy()
+                    var acc = base[unsafe_offset=lo].copy()
+                    for i in range(lo + 1, hi):
+                        if exec_ptr[].is_cancelled():
+                            return id_ptr[].copy()
+                        acc = comb(acc, base[unsafe_offset=i])
+                    return acc^
 
-            var res = exec.parallel_reduce(
-                0, n, self.min_chunk, self.identity_val, _map_chunk, _comb
-            )
+                def _comb_cancel(
+                    a: Self.T, b: Self.T
+                ) {imm comb, imm id_ptr, imm exec_ptr} -> Self.T:
+                    if exec_ptr[].is_cancelled():
+                        return id_ptr[].copy()
+                    return comb(a, b)
+
+                res = exec.parallel_reduce(
+                    0,
+                    n,
+                    self.min_chunk,
+                    self.identity_val,
+                    _map_chunk_cancel,
+                    _comb_cancel,
+                )
+                _pin_keep_alive(
+                    exec_ptr.unsafe_bitcast[NoneType]()
+                    .unsafe_mut_cast[True]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            else:
+
+                def _map_chunk(
+                    lo: Int, hi: Int
+                ) {imm base, imm id_ptr, imm comb} -> Self.T:
+                    if hi <= lo:
+                        return id_ptr[].copy()
+                    var acc = base[unsafe_offset=lo].copy()
+                    for i in range(lo + 1, hi):
+                        acc = comb(acc, base[unsafe_offset=i])
+                    return acc^
+
+                def _comb(a: Self.T, b: Self.T) {imm comb} -> Self.T:
+                    return comb(a, b)
+
+                res = exec.parallel_reduce(
+                    0, n, self.min_chunk, self.identity_val, _map_chunk, _comb
+                )
+
             _pin_keep_alive(
                 base.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
@@ -848,17 +913,41 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
             acc = self.combine(acc, rebind_var[Self._ElemOut](v^))
         return acc^
 
+    def _run_sequential_cancellable[
+        E: PipelineExecutor
+    ](self, mut exec: E, arg: Self.I) -> Self.O:
+        var n = len(arg)
+        if n == 0 or exec.is_cancelled():
+            return self.identity_val.copy()
+        var first = self.inner[](rebind[Self.Inner.I](arg[0]))
+        var acc = rebind_var[Self._ElemOut](first^)
+        for i in range(1, n):
+            if exec.is_cancelled():
+                return self.identity_val.copy()
+            var v = self.inner[](rebind[Self.Inner.I](arg[i]))
+            acc = self.combine(acc, rebind_var[Self._ElemOut](v^))
+        return acc^
+
     def _run_with_exec[
         E: PipelineExecutor
     ](self, mut exec: E, arg: Self.I) -> Self.O:
         var n = len(arg)
         if n == 0:
             return self.identity_val.copy()
+        comptime if E.IS_CANCELLABLE:
+            if exec.is_cancelled():
+                return self.identity_val.copy()
         comptime if not E.IS_PARALLEL:
-            return self._run_sequential(arg)
+            comptime if E.IS_CANCELLABLE:
+                return self._run_sequential_cancellable(exec, arg)
+            else:
+                return self._run_sequential(arg)
         else:
             if n <= self.min_chunk:
-                return self._run_sequential(arg)
+                comptime if E.IS_CANCELLABLE:
+                    return self._run_sequential_cancellable(exec, arg)
+                else:
+                    return self._run_sequential(arg)
             var base = (
                 arg.unsafe_ptr()
                 .as_imm()
@@ -869,31 +958,91 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
                 ImmUntrackedOrigin
             ]()
             var comb = self.combine
+            var res: Self._ElemOut
 
-            def _map_chunk(
-                lo: Int, hi: Int
-            ) {imm base, imm stage_ptr, imm id_ptr, imm comb} -> Self._ElemOut:
-                if hi <= lo:
-                    return id_ptr[].copy()
-                var first = stage_ptr[](
-                    rebind[Self.Inner.I](base[unsafe_offset=lo])
+            comptime if E.IS_CANCELLABLE:
+                var exec_ptr = (
+                    Pointer(to=exec)
+                    .as_imm()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
                 )
-                var acc = rebind_var[Self._ElemOut](first^)
-                for i in range(lo + 1, hi):
-                    var v = stage_ptr[](
-                        rebind[Self.Inner.I](base[unsafe_offset=i])
+
+                def _map_chunk_cancel(
+                    lo: Int, hi: Int
+                ) {
+                    imm base,
+                    imm stage_ptr,
+                    imm id_ptr,
+                    imm comb,
+                    imm exec_ptr,
+                } -> Self._ElemOut:
+                    if hi <= lo or exec_ptr[].is_cancelled():
+                        return id_ptr[].copy()
+                    var first = stage_ptr[](
+                        rebind[Self.Inner.I](base[unsafe_offset=lo])
                     )
-                    acc = comb(acc, rebind_var[Self._ElemOut](v^))
-                return acc^
+                    var acc = rebind_var[Self._ElemOut](first^)
+                    for i in range(lo + 1, hi):
+                        if exec_ptr[].is_cancelled():
+                            return id_ptr[].copy()
+                        var v = stage_ptr[](
+                            rebind[Self.Inner.I](base[unsafe_offset=i])
+                        )
+                        acc = comb(acc, rebind_var[Self._ElemOut](v^))
+                    return acc^
 
-            def _comb(
-                a: Self._ElemOut, b: Self._ElemOut
-            ) {imm comb} -> Self._ElemOut:
-                return comb(a, b)
+                def _comb_cancel(
+                    a: Self._ElemOut, b: Self._ElemOut
+                ) {imm comb, imm id_ptr, imm exec_ptr} -> Self._ElemOut:
+                    if exec_ptr[].is_cancelled():
+                        return id_ptr[].copy()
+                    return comb(a, b)
 
-            var res = exec.parallel_reduce(
-                0, n, self.min_chunk, self.identity_val, _map_chunk, _comb
-            )
+                res = exec.parallel_reduce(
+                    0,
+                    n,
+                    self.min_chunk,
+                    self.identity_val,
+                    _map_chunk_cancel,
+                    _comb_cancel,
+                )
+                _pin_keep_alive(
+                    exec_ptr.unsafe_bitcast[NoneType]()
+                    .unsafe_mut_cast[True]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            else:
+
+                def _map_chunk(
+                    lo: Int, hi: Int
+                ) {
+                    imm base,
+                    imm stage_ptr,
+                    imm id_ptr,
+                    imm comb,
+                } -> Self._ElemOut:
+                    if hi <= lo:
+                        return id_ptr[].copy()
+                    var first = stage_ptr[](
+                        rebind[Self.Inner.I](base[unsafe_offset=lo])
+                    )
+                    var acc = rebind_var[Self._ElemOut](first^)
+                    for i in range(lo + 1, hi):
+                        var v = stage_ptr[](
+                            rebind[Self.Inner.I](base[unsafe_offset=i])
+                        )
+                        acc = comb(acc, rebind_var[Self._ElemOut](v^))
+                    return acc^
+
+                def _comb(
+                    a: Self._ElemOut, b: Self._ElemOut
+                ) {imm comb} -> Self._ElemOut:
+                    return comb(a, b)
+
+                res = exec.parallel_reduce(
+                    0, n, self.min_chunk, self.identity_val, _map_chunk, _comb
+                )
+
             _pin_keep_alive(
                 base.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()

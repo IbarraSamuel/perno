@@ -645,20 +645,35 @@ trait IoBuffer(Movable):
     def io_len(self) -> Int:
         ...
 
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         ...
 
     def io_reg_index(self) -> Int32:
         ...
 
 
-struct IoBufferDomain:
+__enum IoBufferDomain(Equatable, TrivialRegisterPassable, Writable):
     """Domain kind constants returned by `IoBuffer.io_domain_kind()`."""
 
-    comptime HOST: UInt8 = 0
-    comptime REGISTERED: UInt8 = 1
-    comptime SLAB: UInt8 = 2
-    comptime GPU_PINNED: UInt8 = 3
+    case HOST
+    case REGISTERED
+    case SLAB
+    case GPU_PINNED
+
+    @inline(.always)
+    def raw_value(self) -> UInt8:
+        return UInt8(self._get_enum_discriminant())
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .HOST:
+                writer.write("IoBufferDomain.HOST")
+            case .REGISTERED:
+                writer.write("IoBufferDomain.REGISTERED")
+            case .SLAB:
+                writer.write("IoBufferDomain.SLAB")
+            case .GPU_PINNED:
+                writer.write("IoBufferDomain.GPU_PINNED")
 
 
 struct RawIoBuffer(IoBuffer):
@@ -666,14 +681,14 @@ struct RawIoBuffer(IoBuffer):
 
     var ptr: MutPointer[UInt8, MutUntrackedOrigin]
     var len: Int
-    var domain_kind: UInt8
+    var domain_kind: IoBufferDomain
     var reg_index: Int32
 
     def __init__(
         out self,
         ptr: MutPointer[UInt8, MutUntrackedOrigin],
         len: Int,
-        domain_kind: UInt8 = IoBufferDomain.HOST,
+        domain_kind: IoBufferDomain = IoBufferDomain.HOST,
         reg_index: Int32 = -1,
     ):
         self.ptr = ptr
@@ -690,7 +705,7 @@ struct RawIoBuffer(IoBuffer):
         return self.len
 
     @inline(.always)
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         return self.domain_kind
 
     @inline(.always)

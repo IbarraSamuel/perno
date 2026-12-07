@@ -52,12 +52,24 @@ comptime COMPUTE_PUBLISH_DEPTH: Int = 8
 comptime ForkWorkFn = def(
     MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
 ) thin -> None
+comptime WakeSiblingsFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime HeartbeatIoPollFn = def(
+    MutOpaquePointer[MutUntrackedOrigin]
+) thin -> Int
 
 
 def _noop_fork_work(
     ctx: MutOpaquePointer[MutUntrackedOrigin], mut compute: ComputeCtx
 ):
     pass
+
+
+def _noop_wake_siblings(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    pass
+
+
+def _noop_heartbeat_io_poll(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+    return 0
 
 
 # ===-----------------------------------------------------------------------===#
@@ -93,7 +105,9 @@ struct ComputeWorkerSlot(Defaultable, not Movable):
     # Line 1+ (128B-aligned): owner-written bottom + ring
     var bottom: Atomic[Int64]
     var q_buf: Array[_AtomicUIntSlot, COMPUTE_DEQUE_CAP]
-    var _pad1: Array[UInt64, 15]
+    var _wake_fn: WakeSiblingsFn
+    var _wake_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pad1: Array[UInt64, 13]
 
     def __init__(out self):
         self.top = Atomic[Int64](Int64(0))
@@ -102,7 +116,25 @@ struct ComputeWorkerSlot(Defaultable, not Movable):
         self._pad0 = Array[UInt64, 13](fill=UInt64(0))
         self.bottom = Atomic[Int64](Int64(0))
         self.q_buf = Array[_AtomicUIntSlot, COMPUTE_DEQUE_CAP]()
-        self._pad1 = Array[UInt64, 15](fill=UInt64(0))
+        self._wake_fn = _noop_wake_siblings
+        self._wake_ctx = None
+        self._pad1 = Array[UInt64, 13](fill=UInt64(0))
+
+    @inline(.always)
+    def set_wake_siblings_hook(
+        mut self,
+        wake_fn: WakeSiblingsFn,
+        wake_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ):
+        """Registers an on-demand sibling wake callback for `push_tail` (`10.7`).
+        """
+        self._wake_fn = wake_fn
+        self._wake_ctx = Optional(wake_ctx)
+
+    @inline(.always)
+    def clear_wake_siblings_hook(mut self):
+        self._wake_fn = _noop_wake_siblings
+        self._wake_ctx = None
 
     @inline(.always)
     def has_work(self) -> Bool:
@@ -122,6 +154,9 @@ struct ComputeWorkerSlot(Defaultable, not Movable):
             ordering=Ordering.relaxed
         ](faddr)
         self.bottom.store[ordering=Ordering.release](b + Int64(1))
+        if b == t:
+            if case .some(wctx) = self._wake_ctx:
+                self._wake_fn(wctx)
         return True
 
     @inline(.always)
@@ -414,6 +449,9 @@ struct ComputeCtx(Copyable, Movable):
     var worker_id: UInt16
     var _promoted_count: Int
     var _stolen_count: Int
+    var _rng_state: UInt64
+    var _io_poll_fn: HeartbeatIoPollFn
+    var _io_poll_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -435,6 +473,13 @@ struct ComputeCtx(Copyable, Movable):
         self.worker_id = worker_id
         self._promoted_count = 0
         self._stolen_count = 0
+        self._rng_state = (UInt64(worker_id) + UInt64(1)) * UInt64(
+            0x9E3779B97F4A7C15
+        ) ^ UInt64(0xBF58476D1CE4E5B9)
+        if self._rng_state == 0:
+            self._rng_state = UInt64(0x9E3779B97F4A7C15)
+        self._io_poll_fn = _noop_heartbeat_io_poll
+        self._io_poll_ctx = None
 
     def __init__(
         out self,
@@ -455,6 +500,13 @@ struct ComputeCtx(Copyable, Movable):
         self.worker_id = worker_id
         self._promoted_count = 0
         self._stolen_count = 0
+        self._rng_state = (UInt64(worker_id) + UInt64(1)) * UInt64(
+            0x9E3779B97F4A7C15
+        ) ^ UInt64(0xBF58476D1CE4E5B9)
+        if self._rng_state == 0:
+            self._rng_state = UInt64(0x9E3779B97F4A7C15)
+        self._io_poll_fn = _noop_heartbeat_io_poll
+        self._io_poll_ctx = None
 
     def __init__(
         out self,
@@ -483,6 +535,13 @@ struct ComputeCtx(Copyable, Movable):
         self.worker_id = worker_id
         self._promoted_count = 0
         self._stolen_count = 0
+        self._rng_state = (UInt64(worker_id) + UInt64(1)) * UInt64(
+            0x9E3779B97F4A7C15
+        ) ^ UInt64(0xBF58476D1CE4E5B9)
+        if self._rng_state == 0:
+            self._rng_state = UInt64(0x9E3779B97F4A7C15)
+        self._io_poll_fn = _noop_heartbeat_io_poll
+        self._io_poll_ctx = None
 
     def __init__(
         out self,
@@ -516,6 +575,13 @@ struct ComputeCtx(Copyable, Movable):
         self.worker_id = worker_id
         self._promoted_count = 0
         self._stolen_count = 0
+        self._rng_state = (UInt64(worker_id) + UInt64(1)) * UInt64(
+            0x9E3779B97F4A7C15
+        ) ^ UInt64(0xBF58476D1CE4E5B9)
+        if self._rng_state == 0:
+            self._rng_state = UInt64(0x9E3779B97F4A7C15)
+        self._io_poll_fn = _noop_heartbeat_io_poll
+        self._io_poll_ctx = None
 
     @inline(.always)
     def promoted_count(self) -> Int:
@@ -524,6 +590,58 @@ struct ComputeCtx(Copyable, Movable):
     @inline(.always)
     def stolen_count(self) -> Int:
         return self._stolen_count
+
+    @inline(.always)
+    def _next_rand(mut self) -> UInt64:
+        var x = self._rng_state
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        self._rng_state = x
+        return x
+
+    @inline(.always)
+    def next_steal_start(mut self, n: Int) -> Int:
+        """Returns a shard-local `xorshift64`-randomized start index in `[0, n)`.
+        """
+        if n <= 1:
+            return 0
+        return Int(self._next_rand() % UInt64(n))
+
+    @inline(.always)
+    def set_io_poll_hook(
+        mut self,
+        poll_fn: HeartbeatIoPollFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ):
+        """Registers an opt-in heartbeat-boundary I/O `harvest_completions` callback (`10.7`).
+        """
+        self._io_poll_fn = poll_fn
+        self._io_poll_ctx = Optional(ctx)
+
+    @inline(.always)
+    def clear_io_poll_hook(mut self):
+        self._io_poll_fn = _noop_heartbeat_io_poll
+        self._io_poll_ctx = None
+
+    @inline(.always)
+    def has_io_poll_hook(self) -> Bool:
+        return Bool(self._io_poll_ctx)
+
+    @inline(.always)
+    def _maybe_poll_io_on_heartbeat(mut self):
+        if case .some(ctx) = self._io_poll_ctx:
+            _ = self._io_poll_fn(ctx)
+
+    @inline(.always)
+    def poll_io_on_heartbeat(mut self) -> Int:
+        """Polls the opt-in I/O hook if a heartbeat tick fired; `0 ns` when unset.
+        """
+        if self.heartbeat[].load[ordering=Ordering.relaxed]() != UInt8(0):
+            self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+            if case .some(ctx) = self._io_poll_ctx:
+                return self._io_poll_fn(ctx)
+        return 0
 
     @inline(.always)
     def _should_publish(self) -> Bool:
@@ -574,6 +692,7 @@ struct ComputeCtx(Copyable, Movable):
     @inline(.never)
     def _promote_oldest(mut self):
         self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+        self._maybe_poll_io_on_heartbeat()
         if case .some(oldest) = self.oldest_frame:
             if (
                 oldest[].state.load[ordering=Ordering.relaxed]() == FRAME_LOCAL
@@ -624,7 +743,9 @@ struct ComputeCtx(Copyable, Movable):
         var n = self.num_workers
         if n <= 0:
             return False
-        var start = (Int(self.worker_id) + 1) % n
+        var start = self.next_steal_start(n)
+        if n > 1 and Bool(self.all_slots) and start == Int(self.worker_id):
+            start = (start + 1) % n
         var all_opt = self.all_slots
         if case .some(base) = all_opt:
             for off in range(n):
@@ -751,6 +872,7 @@ struct ComputeCtx(Copyable, Movable):
         if case .some(slot) = slot_opt:
             if self.heartbeat[].load[ordering=Ordering.relaxed]() != UInt8(0):
                 self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+                self._maybe_poll_io_on_heartbeat()
             var faddr = UInt(Int(frame_ptr))
             if not slot[].push_tail(faddr):
                 var saved_full = self._depth_to_fast
@@ -1011,6 +1133,7 @@ struct ComputeCtx(Copyable, Movable):
         if case .some(slot) = slot_opt:
             if self.heartbeat[].load[ordering=Ordering.relaxed]() != UInt8(0):
                 self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+                self._maybe_poll_io_on_heartbeat()
             var faddr = UInt(Int(frame_ptr))
             if not slot[].push_tail(faddr):
                 var saved_full = self._depth_to_fast
@@ -1176,6 +1299,7 @@ struct ComputeCtx(Copyable, Movable):
         if case .some(slot) = slot_opt:
             if self.heartbeat[].load[ordering=Ordering.relaxed]() != UInt8(0):
                 self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+                self._maybe_poll_io_on_heartbeat()
             var faddr = UInt(Int(fp))
             if not slot[].push_tail(faddr):
                 var saved_full = self._depth_to_fast
@@ -1322,6 +1446,7 @@ struct ComputeCtx(Copyable, Movable):
         if case .some(slot) = slot_opt:
             if self.heartbeat[].load[ordering=Ordering.relaxed]() != UInt8(0):
                 self.heartbeat[].store[ordering=Ordering.relaxed](UInt8(0))
+                self._maybe_poll_io_on_heartbeat()
             var faddr = UInt(Int(fp))
             if not slot[].push_tail(faddr):
                 var saved_full = self._depth_to_fast

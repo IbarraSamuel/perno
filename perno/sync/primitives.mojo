@@ -8,20 +8,25 @@ Locked Decision 5 (LD-5):
 Cross-shard primitives (atomic / spinlock-guarded, `ShardWaker` wakeups):
   - `AsyncSemaphore` / `SemaphorePermit`
   - `AsyncMutex` / `AsyncMutexGuard`
+  - `AsyncRwLock` / `AsyncRwReadGuard` / `AsyncRwWriteGuard`
   - `Notify`
   - `Watch[T]` / `WatchReceiver[T]`
   - `BoundedChannel[T]`
+  - `Broadcast[T, CAP]` / `BroadcastReceiver[T, CAP]` / `BroadcastRecvResult[T]`
 
 Shard-local zero-atomic fast-path variants (`!Send`, `!Sync`, zero atomics):
   - `LocalSemaphore` / `LocalSemaphorePermit`
   - `LocalMutex` / `LocalMutexGuard`
+  - `LocalRwLock` / `LocalRwReadGuard` / `LocalRwWriteGuard`
   - `LocalNotify`
   - `LocalWatch[T]` / `LocalWatchReceiver[T]`
   - `LocalBoundedChannel[T]`
+  - `LocalBroadcast[T, CAP]` / `LocalBroadcastReceiver[T, CAP]`
 """
 
 from std.atomic import Atomic, Ordering
 from std.builtin.rebind import downcast
+from std.collections import Array
 from std.memory import (
     Allocation,
     Layout,
@@ -31,7 +36,9 @@ from std.memory import (
     Pointer,
     alloc,
     dealloc,
+    forget_deinit,
 )
+from std.os import abort
 
 from perno.core.combinators import ComposableSender
 from perno.core.error import IoError
@@ -4127,3 +4134,2029 @@ struct LocalBoundedChannel[T: Movable & Deinitable](Deinitable, not Movable):
             if idx == self._cap:
                 idx = 0
         dealloc(self._buf^)
+
+
+# ===-----------------------------------------------------------------------===#
+# AsyncRwLock & LocalRwLock (Writer-Fair Reader/Writer Lock, StopToken-Aware)
+# ===-----------------------------------------------------------------------===#
+
+comptime _RW_READER: Int = 1
+comptime _RW_WRITER: Int = -1
+
+
+struct AsyncRwReadGuard(Deinitable, Movable, Send):
+    """RAII shared-read guard automatically releasing `AsyncRwLock` on drop."""
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _active: Bool
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+        self._active = True
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._rw = move._rw
+        self._active = move._active
+
+    @inline(.always)
+    def unlock(deinit self):
+        """Explicitly releases the shared read lock."""
+        if self._active:
+            self._rw[].read_unlock()
+
+    @inline(.always)
+    def forget(deinit self):
+        """Disarms the guard without unlocking (caller owns `read_unlock()`)."""
+        pass
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._active:
+            self._rw[].read_unlock()
+
+
+struct AsyncRwWriteGuard(Deinitable, Movable, Send):
+    """RAII exclusive-write guard automatically releasing `AsyncRwLock` on drop.
+    """
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _active: Bool
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+        self._active = True
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._rw = move._rw
+        self._active = move._active
+
+    @inline(.always)
+    def unlock(deinit self):
+        """Explicitly releases the exclusive write lock."""
+        if self._active:
+            self._rw[].write_unlock()
+
+    @inline(.always)
+    def downgrade(deinit self) -> AsyncRwReadGuard:
+        """Atomically downgrades this write lock into a shared read lock.
+
+        Any readers waiting immediately behind this writer (ahead of the next
+        queued writer) are woken concurrently.
+        """
+        self._rw[].downgrade_writer_to_reader()
+        return AsyncRwReadGuard(self._rw)
+
+    @inline(.always)
+    def forget(deinit self):
+        """Disarms the guard without unlocking (caller owns `write_unlock()`).
+        """
+        pass
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._active:
+            self._rw[].write_unlock()
+
+
+struct _AsyncRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
+    not Movable, OperationState
+):
+    """Pinned zero-alloc `OperationState` for `AsyncRwLock.read`/`write`."""
+
+    var _waiter: _SyncWaiterNode
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _waker: Optional[ShardWaker]
+    var _recv: MaybeUninit[Self.R]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _has_recv: Bool
+    var _enqueued: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        var waker: Optional[ShardWaker],
+        var recv: Self.R,
+    ):
+        self._waiter = _SyncWaiterNode()
+        self._rw = rw
+        self._waker = waker^
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._has_recv = True
+        self._enqueued = False
+
+    @inline(.always)
+    def _complete_acquired(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        comptime if Self.RETURN_GUARD:
+            comptime if Self.IS_WRITE:
+                r^.set_value(worker, AsyncRwWriteGuard(self._rw))
+            else:
+                r^.set_value(worker, AsyncRwReadGuard(self._rw))
+        else:
+            r^.set_value(worker, NoneType())
+
+    @inline(.always)
+    def _complete_stopped(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        if res == Int32(0):
+            sp[]._complete_acquired(worker)
+        else:
+            sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        var rw = sp[]._rw
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var to_wake = _SyncWaiterList()
+
+        rw[]._lock.lock()
+        if w_ptr[].state != _WAITER_QUEUED:
+            rw[]._lock.unlock()
+            return
+        rw[]._waiters.remove(w_ptr)
+        w_ptr[].state = _WAITER_STOPPED
+        # Removing a blocked writer may unblock readers queued behind it.
+        rw[]._drain_waiters_locked(to_wake)
+        var owner_tid = w_ptr[].owner_tid
+        var wk_opt = w_ptr[].waker.copy()
+        var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        rw[]._lock.unlock()
+
+        _wake_all_detached(to_wake)
+
+        if owner_tid == pthread_self():
+            sp[]._complete_stopped(worker)
+        elif case .some(wk) = wk_opt:
+            hdr_ptr[].res = IoError.STOPPED.code
+            hdr_ptr[].state = OpStateCode.SUBMITTED
+            wk.wake_header(hdr_ptr)
+        else:
+            sp[]._complete_stopped(worker)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if not self_ptr[]._has_recv:
+            return
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(self_ptr[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    self_ptr[]._complete_stopped(worker)
+                    return
+                self_ptr[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+
+        var rw = self_ptr[]._rw
+        rw[]._lock.lock()
+        comptime if Self.IS_WRITE:
+            if rw[]._state_val == 0 and rw[]._waiters.is_empty():
+                rw[]._state_val = -1
+                rw[]._state_atomic.store[ordering=.release](-1)
+                rw[]._lock.unlock()
+                self_ptr[]._complete_acquired(worker)
+                return
+        else:
+            if rw[]._state_val >= 0 and rw[]._waiters.is_empty():
+                rw[]._state_val += 1
+                rw[]._state_atomic.store[ordering=.release](rw[]._state_val)
+                rw[]._lock.unlock()
+                self_ptr[]._complete_acquired(worker)
+                return
+
+        var w_ptr = Pointer(to=self_ptr[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(
+            Self._on_wake,
+            worker,
+            self_ptr[]._waker,
+            permits_needed=_RW_WRITER if Self.IS_WRITE else _RW_READER,
+            record_tid=True,
+        )
+        rw[]._waiters.push_back(w_ptr)
+        self_ptr[]._enqueued = True
+        rw[]._lock.unlock()
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = self_ptr[]._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self._enqueued and self._has_recv:
+            var rw = self._rw
+            var w_ptr = Pointer(to=self._waiter).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var to_wake = _SyncWaiterList()
+            rw[]._lock.lock()
+            if w_ptr[].state == _WAITER_QUEUED:
+                rw[]._waiters.remove(w_ptr)
+                w_ptr[].state = _WAITER_DROPPED
+                rw[]._drain_waiters_locked(to_wake)
+            rw[]._lock.unlock()
+            _wake_all_detached(to_wake)
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+comptime RwReadOp[R: Receiver] = _AsyncRwLockOp[R, False, True]
+comptime RwReadRawOp[R: Receiver] = _AsyncRwLockOp[R, False, False]
+comptime RwWriteOp[R: Receiver] = _AsyncRwLockOp[R, True, True]
+comptime RwWriteRawOp[R: Receiver] = _AsyncRwLockOp[R, True, False]
+
+
+struct RwReadSender(ComposableSender, Deinitable, Send, StopAwareSender):
+    """P2300 `Sender` acquiring shared read access (`Value = AsyncRwReadGuard`).
+    """
+
+    comptime Value = AsyncRwReadGuard
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _AsyncRwLockOp[R, False, True]
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _waker: Optional[ShardWaker]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        var waker: Optional[ShardWaker] = None,
+    ):
+        self._rw = rw
+        self._waker = waker^
+
+    @inline(.always)
+    def with_waker(var self, waker: ShardWaker) -> Self:
+        self._waker = Optional(waker.copy())
+        return self^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, self._waker^, receiver^)
+
+
+struct RwReadRawSender(ComposableSender, Deinitable, Send, StopAwareSender):
+    """P2300 `Sender` acquiring shared read access (`Value = NoneType`)."""
+
+    comptime Value = NoneType
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _AsyncRwLockOp[R, False, False]
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _waker: Optional[ShardWaker]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        var waker: Optional[ShardWaker] = None,
+    ):
+        self._rw = rw
+        self._waker = waker^
+
+    @inline(.always)
+    def with_waker(var self, waker: ShardWaker) -> Self:
+        self._waker = Optional(waker.copy())
+        return self^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, self._waker^, receiver^)
+
+
+struct RwWriteSender(ComposableSender, Deinitable, Send, StopAwareSender):
+    """P2300 `Sender` acquiring exclusive write access (`Value = AsyncRwWriteGuard`).
+    """
+
+    comptime Value = AsyncRwWriteGuard
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _AsyncRwLockOp[R, True, True]
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _waker: Optional[ShardWaker]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        var waker: Optional[ShardWaker] = None,
+    ):
+        self._rw = rw
+        self._waker = waker^
+
+    @inline(.always)
+    def with_waker(var self, waker: ShardWaker) -> Self:
+        self._waker = Optional(waker.copy())
+        return self^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, self._waker^, receiver^)
+
+
+struct RwWriteRawSender(ComposableSender, Deinitable, Send, StopAwareSender):
+    """P2300 `Sender` acquiring exclusive write access (`Value = NoneType`)."""
+
+    comptime Value = NoneType
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _AsyncRwLockOp[R, True, False]
+
+    var _rw: MutPointer[AsyncRwLock, MutUntrackedOrigin]
+    var _waker: Optional[ShardWaker]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[AsyncRwLock, MutUntrackedOrigin],
+        var waker: Optional[ShardWaker] = None,
+    ):
+        self._rw = rw
+        self._waker = waker^
+
+    @inline(.always)
+    def with_waker(var self, waker: ShardWaker) -> Self:
+        self._waker = Optional(waker.copy())
+        return self^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, self._waker^, receiver^)
+
+
+struct AsyncRwLock(Defaultable, Deinitable, not Movable, Sync):
+    """Cross-shard writer-fair async reader/writer lock with intrusive waiter queue.
+
+    Multiple readers run concurrently when no writer is active or queued; queued
+    writers block subsequent incoming readers to prevent writer starvation.
+    """
+
+    var _lock: _SpinLock
+    var _state_val: Int
+    var _state_atomic: Atomic[Int]
+    var _waiters: _SyncWaiterList
+
+    def __init__(out self):
+        self._lock = _SpinLock()
+        self._state_val = 0
+        self._state_atomic = Atomic[Int](0)
+        self._waiters = _SyncWaiterList()
+
+    @inline(.always)
+    def is_locked(self) -> Bool:
+        return self._state_atomic.load[ordering=.acquire]() != 0
+
+    @inline(.always)
+    def is_write_locked(self) -> Bool:
+        return self._state_atomic.load[ordering=.acquire]() == -1
+
+    @inline(.always)
+    def reader_count(self) -> Int:
+        var s = self._state_atomic.load[ordering=.acquire]()
+        return s if s > 0 else 0
+
+    def waiter_count(mut self) -> Int:
+        self._lock.lock()
+        var c = self._waiters.count
+        self._lock.unlock()
+        return c
+
+    def _drain_waiters_locked(mut self, mut to_wake: _SyncWaiterList):
+        while case .some(head) = self._waiters.peek_front():
+            if head[].permits_needed == _RW_WRITER:
+                if self._state_val != 0:
+                    break
+                _ = self._waiters.pop_front()
+                self._state_val = -1
+                head[].state = _WAITER_WOKEN
+                head[].wake_hdr.res = Int32(0)
+                to_wake.push_back(head)
+                break
+            else:
+                if self._state_val < 0:
+                    break
+                _ = self._waiters.pop_front()
+                self._state_val += 1
+                head[].state = _WAITER_WOKEN
+                head[].wake_hdr.res = Int32(0)
+                to_wake.push_back(head)
+        self._state_atomic.store[ordering=.release](self._state_val)
+
+    @inline(.always)
+    def try_read_raw(mut self) -> Bool:
+        """Non-blocking writer-fair shared read acquisition (pair with `read_unlock()`).
+        """
+        self._lock.lock()
+        if self._state_val >= 0 and self._waiters.is_empty():
+            self._state_val += 1
+            self._state_atomic.store[ordering=.release](self._state_val)
+            self._lock.unlock()
+            return True
+        self._lock.unlock()
+        return False
+
+    @inline(.always)
+    def try_read(mut self) -> Optional[AsyncRwReadGuard]:
+        """Non-blocking writer-fair read lock returning an RAII `AsyncRwReadGuard`.
+        """
+        if self.try_read_raw():
+            return Optional(
+                AsyncRwReadGuard(
+                    Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            )
+        return None
+
+    @inline(.always)
+    def try_write_raw(mut self) -> Bool:
+        """Non-blocking exclusive write acquisition (pair with `write_unlock()`).
+        """
+        self._lock.lock()
+        if self._state_val == 0 and self._waiters.is_empty():
+            self._state_val = -1
+            self._state_atomic.store[ordering=.release](-1)
+            self._lock.unlock()
+            return True
+        self._lock.unlock()
+        return False
+
+    @inline(.always)
+    def try_write(mut self) -> Optional[AsyncRwWriteGuard]:
+        """Non-blocking exclusive write lock returning an RAII `AsyncRwWriteGuard`.
+        """
+        if self.try_write_raw():
+            return Optional(
+                AsyncRwWriteGuard(
+                    Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            )
+        return None
+
+    @inline(.always)
+    def read(mut self, var waker: Optional[ShardWaker] = None) -> RwReadSender:
+        """Returns a P2300 `Sender` completing with an RAII `AsyncRwReadGuard`.
+        """
+        return RwReadSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), waker^
+        )
+
+    @inline(.always)
+    def write(
+        mut self, var waker: Optional[ShardWaker] = None
+    ) -> RwWriteSender:
+        """Returns a P2300 `Sender` completing with an RAII `AsyncRwWriteGuard`.
+        """
+        return RwWriteSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), waker^
+        )
+
+    @inline(.always)
+    def read_raw(
+        mut self, var waker: Optional[ShardWaker] = None
+    ) -> RwReadRawSender:
+        """Returns a P2300 `Sender` (`Value = NoneType`) paired with `read_unlock()`.
+        """
+        return RwReadRawSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), waker^
+        )
+
+    @inline(.always)
+    def write_raw(
+        mut self, var waker: Optional[ShardWaker] = None
+    ) -> RwWriteRawSender:
+        """Returns a P2300 `Sender` (`Value = NoneType`) paired with `write_unlock()`.
+        """
+        return RwWriteRawSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), waker^
+        )
+
+    def read_unlock(mut self):
+        """Releases one shared reader; wakes the oldest waiting writer if count hits 0.
+        """
+        var to_wake = _SyncWaiterList()
+        self._lock.lock()
+        if self._state_val > 0:
+            self._state_val -= 1
+            if self._state_val == 0:
+                self._drain_waiters_locked(to_wake)
+            else:
+                self._state_atomic.store[ordering=.release](self._state_val)
+        self._lock.unlock()
+        _wake_all_detached(to_wake)
+
+    def write_unlock(mut self):
+        """Releases the exclusive writer and wakes eligible queued waiters in FIFO order.
+        """
+        var to_wake = _SyncWaiterList()
+        self._lock.lock()
+        if self._state_val == -1:
+            self._state_val = 0
+            self._drain_waiters_locked(to_wake)
+        self._lock.unlock()
+        _wake_all_detached(to_wake)
+
+    def downgrade_writer_to_reader(mut self):
+        """Converts the active write lock into a single shared read lock."""
+        var to_wake = _SyncWaiterList()
+        self._lock.lock()
+        if self._state_val == -1:
+            self._state_val = 1
+            self._drain_waiters_locked(to_wake)
+        self._lock.unlock()
+        _wake_all_detached(to_wake)
+
+
+# ===-----------------------------------------------------------------------===#
+# LocalRwLock (Shard-Local, Zero Atomics, Writer-Fair, !Send)
+# ===-----------------------------------------------------------------------===#
+
+
+struct LocalRwReadGuard(Deinitable, Movable):
+    """RAII shared-read guard for shard-local `LocalRwLock` (explicitly `!Send`).
+    """
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+    var _active: Bool
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+        self._active = True
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._rw = move._rw
+        self._active = move._active
+
+    @inline(.always)
+    def unlock(deinit self):
+        if self._active:
+            self._rw[].read_unlock()
+
+    @inline(.always)
+    def forget(deinit self):
+        pass
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._active:
+            self._rw[].read_unlock()
+
+
+struct LocalRwWriteGuard(Deinitable, Movable):
+    """RAII exclusive-write guard for shard-local `LocalRwLock` (explicitly `!Send`).
+    """
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+    var _active: Bool
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+        self._active = True
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._rw = move._rw
+        self._active = move._active
+
+    @inline(.always)
+    def unlock(deinit self):
+        if self._active:
+            self._rw[].write_unlock()
+
+    @inline(.always)
+    def downgrade(deinit self) -> LocalRwReadGuard:
+        self._rw[].downgrade_writer_to_reader()
+        return LocalRwReadGuard(self._rw)
+
+    @inline(.always)
+    def forget(deinit self):
+        pass
+
+    @inline(.always)
+    def __deinit__(deinit self):
+        if self._active:
+            self._rw[].write_unlock()
+
+
+struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
+    not Movable, OperationState
+):
+    """Zero-atomic pinned `OperationState` for `LocalRwLock`."""
+
+    var _waiter: _SyncWaiterNode
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+    var _recv: MaybeUninit[Self.R]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _has_recv: Bool
+    var _enqueued: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        rw: MutPointer[LocalRwLock, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self._waiter = _SyncWaiterNode()
+        self._rw = rw
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._has_recv = True
+        self._enqueued = False
+
+    @inline(.always)
+    def _complete_acquired(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        comptime if Self.RETURN_GUARD:
+            comptime if Self.IS_WRITE:
+                r^.set_value(worker, LocalRwWriteGuard(self._rw))
+            else:
+                r^.set_value(worker, LocalRwReadGuard(self._rw))
+        else:
+            r^.set_value(worker, NoneType())
+
+    @inline(.always)
+    def _complete_stopped(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        if res == Int32(0):
+            sp[]._complete_acquired(worker)
+        else:
+            sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        if w_ptr[].state != _WAITER_QUEUED:
+            return
+        var rw = sp[]._rw
+        rw[]._waiters.remove(w_ptr)
+        w_ptr[].state = _WAITER_STOPPED
+        var to_wake = _SyncWaiterList()
+        rw[]._drain_waiters(to_wake)
+        _wake_all_local_detached(to_wake)
+        sp[]._complete_stopped(worker)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if not self_ptr[]._has_recv:
+            return
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(self_ptr[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    self_ptr[]._complete_stopped(worker)
+                    return
+                self_ptr[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+
+        var rw = self_ptr[]._rw
+        comptime if Self.IS_WRITE:
+            if rw[]._state == 0 and rw[]._waiters.is_empty():
+                rw[]._state = -1
+                self_ptr[]._complete_acquired(worker)
+                return
+        else:
+            if rw[]._state >= 0 and rw[]._waiters.is_empty():
+                rw[]._state += 1
+                self_ptr[]._complete_acquired(worker)
+                return
+
+        var w_ptr = Pointer(to=self_ptr[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(
+            Self._on_wake,
+            worker,
+            None,
+            permits_needed=_RW_WRITER if Self.IS_WRITE else _RW_READER,
+            record_tid=False,
+        )
+        rw[]._waiters.push_back(w_ptr)
+        self_ptr[]._enqueued = True
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = self_ptr[]._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self._enqueued and self._has_recv:
+            var w_ptr = Pointer(to=self._waiter).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            if w_ptr[].state == _WAITER_QUEUED:
+                var rw = self._rw
+                rw[]._waiters.remove(w_ptr)
+                w_ptr[].state = _WAITER_DROPPED
+                var to_wake = _SyncWaiterList()
+                rw[]._drain_waiters(to_wake)
+                _wake_all_local_detached(to_wake)
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+comptime LocalRwReadOp[R: Receiver] = _LocalRwLockOp[R, False, True]
+comptime LocalRwReadRawOp[R: Receiver] = _LocalRwLockOp[R, False, False]
+comptime LocalRwWriteOp[R: Receiver] = _LocalRwLockOp[R, True, True]
+comptime LocalRwWriteRawOp[R: Receiver] = _LocalRwLockOp[R, True, False]
+
+
+struct LocalRwReadSender(ComposableSender, Deinitable, StopAwareSender):
+    """Zero-atomic shard-local `LocalRwLock.read()` `Sender`."""
+
+    comptime Value = LocalRwReadGuard
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _LocalRwLockOp[R, False, True]
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, receiver^)
+
+
+struct LocalRwReadRawSender(ComposableSender, Deinitable, StopAwareSender):
+    """Zero-atomic shard-local `LocalRwLock.read_raw()` `Sender`."""
+
+    comptime Value = NoneType
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _LocalRwLockOp[R, False, False]
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, receiver^)
+
+
+struct LocalRwWriteSender(ComposableSender, Deinitable, StopAwareSender):
+    """Zero-atomic shard-local `LocalRwLock.write()` `Sender`."""
+
+    comptime Value = LocalRwWriteGuard
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _LocalRwLockOp[R, True, True]
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, receiver^)
+
+
+struct LocalRwWriteRawSender(ComposableSender, Deinitable, StopAwareSender):
+    """Zero-atomic shard-local `LocalRwLock.write_raw()` `Sender`."""
+
+    comptime Value = NoneType
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _LocalRwLockOp[R, True, False]
+
+    var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self, rw: MutPointer[LocalRwLock, MutUntrackedOrigin]):
+        self._rw = rw
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._rw, receiver^)
+
+
+struct LocalRwLock(Defaultable, Deinitable, not Movable):
+    """Shard-local zero-atomic writer-fair reader/writer lock (`!Send`, `!Sync`).
+    """
+
+    var _state: Int
+    var _waiters: _SyncWaiterList
+
+    @inline(.always)
+    def __init__(out self):
+        self._state = 0
+        self._waiters = _SyncWaiterList()
+
+    @inline(.always)
+    def is_locked(self) -> Bool:
+        return self._state != 0
+
+    @inline(.always)
+    def is_write_locked(self) -> Bool:
+        return self._state == -1
+
+    @inline(.always)
+    def reader_count(self) -> Int:
+        return self._state if self._state > 0 else 0
+
+    @inline(.always)
+    def waiter_count(self) -> Int:
+        return self._waiters.count
+
+    @inline(.always)
+    def _drain_waiters(mut self, mut to_wake: _SyncWaiterList):
+        while case .some(head) = self._waiters.peek_front():
+            if head[].permits_needed == _RW_WRITER:
+                if self._state != 0:
+                    break
+                _ = self._waiters.pop_front()
+                self._state = -1
+                head[].state = _WAITER_WOKEN
+                head[].wake_hdr.res = Int32(0)
+                to_wake.push_back(head)
+                break
+            else:
+                if self._state < 0:
+                    break
+                _ = self._waiters.pop_front()
+                self._state += 1
+                head[].state = _WAITER_WOKEN
+                head[].wake_hdr.res = Int32(0)
+                to_wake.push_back(head)
+
+    @inline(.always)
+    def try_read_raw(mut self) -> Bool:
+        if self._state >= 0 and self._waiters.is_empty():
+            self._state += 1
+            return True
+        return False
+
+    @inline(.always)
+    def try_read(mut self) -> Optional[LocalRwReadGuard]:
+        if self.try_read_raw():
+            return Optional(
+                LocalRwReadGuard(
+                    Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            )
+        return None
+
+    @inline(.always)
+    def try_write_raw(mut self) -> Bool:
+        if self._state == 0 and self._waiters.is_empty():
+            self._state = -1
+            return True
+        return False
+
+    @inline(.always)
+    def try_write(mut self) -> Optional[LocalRwWriteGuard]:
+        if self.try_write_raw():
+            return Optional(
+                LocalRwWriteGuard(
+                    Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            )
+        return None
+
+    @inline(.always)
+    def read(mut self) -> LocalRwReadSender:
+        return LocalRwReadSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def write(mut self) -> LocalRwWriteSender:
+        return LocalRwWriteSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def read_raw(mut self) -> LocalRwReadRawSender:
+        return LocalRwReadRawSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def write_raw(mut self) -> LocalRwWriteRawSender:
+        return LocalRwWriteRawSender(
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def read_unlock(mut self):
+        if self._state > 0:
+            self._state -= 1
+            if self._state == 0 and not self._waiters.is_empty():
+                var to_wake = _SyncWaiterList()
+                self._drain_waiters(to_wake)
+                _wake_all_local_detached(to_wake)
+
+    @inline(.always)
+    def write_unlock(mut self):
+        if self._state == -1:
+            self._state = 0
+            if not self._waiters.is_empty():
+                var to_wake = _SyncWaiterList()
+                self._drain_waiters(to_wake)
+                _wake_all_local_detached(to_wake)
+
+    @inline(.always)
+    def downgrade_writer_to_reader(mut self):
+        if self._state == -1:
+            self._state = 1
+            if not self._waiters.is_empty():
+                var to_wake = _SyncWaiterList()
+                self._drain_waiters(to_wake)
+                _wake_all_local_detached(to_wake)
+
+
+# ===-----------------------------------------------------------------------===#
+# Broadcast[T, CAP] & LocalBroadcast[T, CAP] (Bounded 1->N Pub-Sub Fan-Out)
+# ===-----------------------------------------------------------------------===#
+
+
+__union BroadcastRecvResult[T: Copyable & Deinitable](
+    Copyable,
+    Deinitable,
+    Equatable where conforms_to(T, Equatable),
+    Movable,
+    Send where conforms_to(T, Send),
+    Writable where conforms_to(T, Writable),
+):
+    """Outcome of receiving from a `Broadcast` or `LocalBroadcast` subscriber.
+    """
+
+    case value(Self.T)
+    case lagged(Int)
+    case closed()
+
+    @inline(.always)
+    def is_value(self) -> Bool:
+        match self:
+            case .value(_):
+                return True
+            case _:
+                return False
+
+    @inline(.always)
+    def is_lagged(self) -> Bool:
+        match self:
+            case .lagged(_):
+                return True
+            case _:
+                return False
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        match self:
+            case .closed():
+                return True
+            case _:
+                return False
+
+    @inline(.always)
+    def lagged_count(self) -> Int:
+        match self:
+            case .lagged(n):
+                return n
+            case _:
+                return 0
+
+    @inline(.always)
+    def take_value(deinit self) -> Self.T:
+        match self:
+            case .value(ref v):
+                var out = (
+                    Pointer(to=v).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return out^
+            case .lagged(_):
+                abort(t"BroadcastRecvResult.take_value() called on .lagged")
+            case .closed():
+                abort(t"BroadcastRecvResult.take_value() called on .closed")
+
+    @inline(.always)
+    def into_optional(deinit self) -> Optional[Self.T]:
+        match self:
+            case .value(ref v):
+                var out = (
+                    Pointer(to=v).unsafe_mut_cast[True]().unsafe_take_pointee()
+                )
+                forget_deinit(self^)
+                return Optional(out^)
+            case .lagged(_):
+                return None
+            case .closed():
+                return None
+
+
+struct BroadcastRecvOp[
+    T: Copyable & Deinitable,
+    CAP: Int,
+    rx_origin: MutOrigin,
+    R: Receiver,
+](not Movable, OperationState):
+    """Pinned zero-alloc `OperationState` for `BroadcastReceiver.recv()`."""
+
+    var _waiter: _SyncWaiterNode
+    var _bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _rx: MutPointer[BroadcastReceiver[Self.T, Self.CAP], Self.rx_origin]
+    var _waker: Optional[ShardWaker]
+    var _recv: MaybeUninit[Self.R]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _has_recv: Bool
+    var _enqueued: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        rx: MutPointer[BroadcastReceiver[Self.T, Self.CAP], Self.rx_origin],
+        var waker: Optional[ShardWaker],
+        var recv: Self.R,
+    ):
+        self._waiter = _SyncWaiterNode()
+        self._bcast = bcast
+        self._rx = rx
+        self._waker = waker^
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._has_recv = True
+        self._enqueued = False
+
+    @inline(.always)
+    def _complete_res(
+        mut self, mut worker: WorkerHandle, var res: BroadcastRecvResult[Self.T]
+    ):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_value(worker, res^)
+
+    @inline(.always)
+    def _complete_stopped(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        if res == IoError.STOPPED.code:
+            sp[]._complete_stopped(worker)
+            return
+
+        var bcast = sp[]._bcast
+        var rx = sp[]._rx
+        bcast[]._lock.lock()
+        var tail = bcast[]._tail_seq
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        var cur = rx[]._next_seq
+        if cur < oldest:
+            var skipped = Int(oldest - cur)
+            rx[]._next_seq = oldest
+            bcast[]._lock.unlock()
+            sp[]._complete_res(
+                worker, BroadcastRecvResult[Self.T].lagged(skipped)
+            )
+            return
+        if cur < tail:
+            var idx = Int(cur % UInt64(Self.CAP))
+            var val = (
+                bcast[]
+                ._slots.unsafe_ptr()
+                .unsafe_offset(idx)[]
+                .unsafe_ptr()[]
+                .copy()
+            )
+            rx[]._next_seq = cur + UInt64(1)
+            bcast[]._lock.unlock()
+            sp[]._complete_res(worker, BroadcastRecvResult[Self.T].value(val^))
+            return
+        if bcast[]._closed_val:
+            bcast[]._lock.unlock()
+            sp[]._complete_res(worker, BroadcastRecvResult[Self.T].closed())
+            return
+
+        # Caught up (e.g., concurrent try_recv) and still open: re-park.
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(sp[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    bcast[]._lock.unlock()
+                    sp[]._complete_stopped(worker)
+                    return
+                sp[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    sp.unsafe_bitcast[NoneType](),
+                )
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(
+            Self._on_wake,
+            worker,
+            sp[]._waker,
+            record_tid=True,
+        )
+        bcast[]._waiters.push_back(w_ptr)
+        sp[]._enqueued = True
+        bcast[]._lock.unlock()
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = sp[]._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        var bcast = sp[]._bcast
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        bcast[]._lock.lock()
+        if w_ptr[].state != _WAITER_QUEUED:
+            bcast[]._lock.unlock()
+            return
+        bcast[]._waiters.remove(w_ptr)
+        w_ptr[].state = _WAITER_STOPPED
+        var owner_tid = w_ptr[].owner_tid
+        var wk_opt = w_ptr[].waker.copy()
+        var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        bcast[]._lock.unlock()
+
+        if owner_tid == pthread_self():
+            sp[]._complete_stopped(worker)
+        elif case .some(wk) = wk_opt:
+            hdr_ptr[].res = IoError.STOPPED.code
+            hdr_ptr[].state = OpStateCode.SUBMITTED
+            wk.wake_header(hdr_ptr)
+        else:
+            sp[]._complete_stopped(worker)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if not self_ptr[]._has_recv:
+            return
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(self_ptr[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    self_ptr[]._complete_stopped(worker)
+                    return
+                self_ptr[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+
+        var bcast = self_ptr[]._bcast
+        var rx = self_ptr[]._rx
+        bcast[]._lock.lock()
+        var tail = bcast[]._tail_seq
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        var cur = rx[]._next_seq
+        if cur < oldest:
+            var skipped = Int(oldest - cur)
+            rx[]._next_seq = oldest
+            bcast[]._lock.unlock()
+            self_ptr[]._complete_res(
+                worker, BroadcastRecvResult[Self.T].lagged(skipped)
+            )
+            return
+        if cur < tail:
+            var idx = Int(cur % UInt64(Self.CAP))
+            var val = (
+                bcast[]
+                ._slots.unsafe_ptr()
+                .unsafe_offset(idx)[]
+                .unsafe_ptr()[]
+                .copy()
+            )
+            rx[]._next_seq = cur + UInt64(1)
+            bcast[]._lock.unlock()
+            self_ptr[]._complete_res(
+                worker, BroadcastRecvResult[Self.T].value(val^)
+            )
+            return
+        if bcast[]._closed_val:
+            bcast[]._lock.unlock()
+            self_ptr[]._complete_res(
+                worker, BroadcastRecvResult[Self.T].closed()
+            )
+            return
+
+        var w_ptr = Pointer(to=self_ptr[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(
+            Self._on_wake,
+            worker,
+            self_ptr[]._waker,
+            record_tid=True,
+        )
+        bcast[]._waiters.push_back(w_ptr)
+        self_ptr[]._enqueued = True
+        bcast[]._lock.unlock()
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = self_ptr[]._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self._enqueued and self._has_recv:
+            var bcast = self._bcast
+            var w_ptr = Pointer(to=self._waiter).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            bcast[]._lock.lock()
+            if w_ptr[].state == _WAITER_QUEUED:
+                bcast[]._waiters.remove(w_ptr)
+                w_ptr[].state = _WAITER_DROPPED
+            bcast[]._lock.unlock()
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+struct BroadcastRecvSender[
+    T: Copyable & Deinitable,
+    CAP: Int = 64,
+    rx_origin: MutOrigin = MutUntrackedOrigin,
+](
+    ComposableSender,
+    Deinitable,
+    Send where conforms_to(T, Send),
+    StopAwareSender,
+):
+    """P2300 `Sender` receiving the next `BroadcastRecvResult[T]` for a subscriber.
+    """
+
+    comptime Value = BroadcastRecvResult[Self.T]
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = BroadcastRecvOp[
+        Self.T, Self.CAP, Self.rx_origin, R
+    ]
+
+    var _bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _rx: MutPointer[BroadcastReceiver[Self.T, Self.CAP], Self.rx_origin]
+    var _waker: Optional[ShardWaker]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        rx: MutPointer[BroadcastReceiver[Self.T, Self.CAP], Self.rx_origin],
+        var waker: Optional[ShardWaker] = None,
+    ):
+        self._bcast = bcast
+        self._rx = rx
+        self._waker = waker^
+
+    @inline(.always)
+    def with_waker(var self, waker: ShardWaker) -> Self:
+        self._waker = Optional(waker.copy())
+        return self^
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._bcast, self._rx, self._waker^, receiver^)
+
+
+struct BroadcastReceiver[T: Copyable & Deinitable, CAP: Int = 64](
+    Copyable,
+    Deinitable,
+    Movable,
+    Send where conforms_to(T, Send),
+):
+    """Subscriber handle with independent monotonic read cursor for `Broadcast[T, CAP]`.
+    """
+
+    var _bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _next_seq: UInt64
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[Broadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        next_seq: UInt64,
+    ):
+        self._bcast = bcast
+        self._next_seq = next_seq
+
+    @inline(.always)
+    def next_seq(self) -> UInt64:
+        return self._next_seq
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._bcast[].is_closed()
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return self._next_seq >= self._bcast[].tail_seq()
+
+    @inline(.always)
+    def len(self) -> Int:
+        var tail = self._bcast[].tail_seq()
+        if self._next_seq >= tail:
+            return 0
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        var start = oldest if self._next_seq < oldest else self._next_seq
+        return Int(tail - start)
+
+    @inline(.always)
+    def resubscribe(self) -> Self:
+        """Returns a new subscriber initialized to the current tail sequence."""
+        return self._bcast[].subscribe()
+
+    @inline(.always)
+    def try_recv(mut self) -> Optional[BroadcastRecvResult[Self.T]]:
+        """Non-blocking receive: returns `None` if caught up & open, else `.value`, `.lagged`, or `.closed`.
+        """
+        return self._bcast[]._try_recv_cursor(self._next_seq)
+
+    @inline(.always)
+    def recv(
+        mut self, var waker: Optional[ShardWaker] = None
+    ) -> BroadcastRecvSender[Self.T, Self.CAP, origin_of(self)]:
+        """Returns a P2300 `Sender` completing with `BroadcastRecvResult[T]`."""
+        return BroadcastRecvSender[Self.T, Self.CAP, origin_of(self)](
+            self._bcast,
+            Pointer(to=self),
+            waker^,
+        )
+
+
+struct Broadcast[T: Copyable & Deinitable, CAP: Int = 64](
+    Defaultable,
+    Deinitable,
+    not Movable,
+    Sync where conforms_to(T, Send),
+):
+    """Cross-shard bounded 1->N pub-sub fan-out ring channel (`alloc_spy == 0`).
+
+    Each `BroadcastReceiver` tracks an independent monotonic sequence cursor.
+    Slow subscribers whose cursor falls behind the ring window receive
+    `BroadcastRecvResult.lagged(skipped)` and automatically recover to `oldest_seq`.
+    """
+
+    var _lock: _SpinLock
+    var _slots: Array[MaybeUninit[Self.T], Self.CAP]
+    var _tail_seq: UInt64
+    var _tail_seq_atomic: Atomic[UInt64]
+    var _closed_val: Bool
+    var _closed_atomic: Atomic[UInt8]
+    var _waiters: _SyncWaiterList
+
+    def __init__(out self):
+        comptime assert Self.CAP >= 1, "Broadcast CAP must be >= 1"
+        self._lock = _SpinLock()
+        self._slots = Array[MaybeUninit[Self.T], Self.CAP](uninitialized=True)
+        self._tail_seq = 0
+        self._tail_seq_atomic = Atomic[UInt64](UInt64(0))
+        self._closed_val = False
+        self._closed_atomic = Atomic[UInt8](UInt8(0))
+        self._waiters = _SyncWaiterList()
+
+    @inline(.always)
+    def capacity(self) -> Int:
+        return Self.CAP
+
+    @inline(.always)
+    def tail_seq(self) -> UInt64:
+        return self._tail_seq_atomic.load[ordering=.acquire]()
+
+    @inline(.always)
+    def oldest_seq(self) -> UInt64:
+        var tail = self.tail_seq()
+        return tail - UInt64(Self.CAP) if tail > UInt64(Self.CAP) else UInt64(0)
+
+    @inline(.always)
+    def len(self) -> Int:
+        var tail = self.tail_seq()
+        return Int(tail) if tail < UInt64(Self.CAP) else Self.CAP
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return self.tail_seq() == 0
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._closed_atomic.load[ordering=.acquire]() != 0
+
+    def waiter_count(mut self) -> Int:
+        self._lock.lock()
+        var c = self._waiters.count
+        self._lock.unlock()
+        return c
+
+    @inline(.always)
+    def subscribe(mut self) -> BroadcastReceiver[Self.T, Self.CAP]:
+        """Creates a subscriber starting at the current tail sequence."""
+        self._lock.lock()
+        var tail = self._tail_seq
+        self._lock.unlock()
+        return BroadcastReceiver[Self.T, Self.CAP](
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), tail
+        )
+
+    @inline(.always)
+    def subscribe_from_earliest(
+        mut self,
+    ) -> BroadcastReceiver[Self.T, Self.CAP]:
+        """Creates a subscriber starting at the earliest retained item in the ring.
+        """
+        self._lock.lock()
+        var tail = self._tail_seq
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        self._lock.unlock()
+        return BroadcastReceiver[Self.T, Self.CAP](
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](), oldest
+        )
+
+    def _try_recv_cursor(
+        mut self, mut cursor: UInt64
+    ) -> Optional[BroadcastRecvResult[Self.T]]:
+        self._lock.lock()
+        var tail = self._tail_seq
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        if cursor < oldest:
+            var skipped = Int(oldest - cursor)
+            cursor = oldest
+            self._lock.unlock()
+            return Optional(BroadcastRecvResult[Self.T].lagged(skipped))
+        if cursor < tail:
+            var idx = Int(cursor % UInt64(Self.CAP))
+            var val = (
+                self._slots.unsafe_ptr()
+                .unsafe_offset(idx)[]
+                .unsafe_ptr()[]
+                .copy()
+            )
+            cursor += UInt64(1)
+            self._lock.unlock()
+            return Optional(BroadcastRecvResult[Self.T].value(val^))
+        if self._closed_val:
+            self._lock.unlock()
+            return Optional(BroadcastRecvResult[Self.T].closed())
+        self._lock.unlock()
+        return None
+
+    def send(mut self, var value: Self.T) -> Bool:
+        """Publishes `value` to the ring, overwriting the oldest slot if full, and wakes all waiters.
+        """
+        var to_wake = _SyncWaiterList()
+        self._lock.lock()
+        if self._closed_val:
+            self._lock.unlock()
+            return False
+        var seq = self._tail_seq
+        var idx = Int(seq % UInt64(Self.CAP))
+        var slot = self._slots.unsafe_ptr().unsafe_offset(idx)
+        if seq >= UInt64(Self.CAP):
+            slot[].unsafe_ptr().unsafe_deinit_pointee()
+        slot[].unsafe_ptr().unsafe_write(value^)
+        self._tail_seq = seq + UInt64(1)
+        self._tail_seq_atomic.store[ordering=.release](self._tail_seq)
+        while case .some(w) = self._waiters.pop_front():
+            w[].state = _WAITER_WOKEN
+            w[].wake_hdr.res = Int32(0)
+            to_wake.push_back(w)
+        self._lock.unlock()
+        _wake_all_detached(to_wake)
+        return True
+
+    def close(mut self):
+        """Closes the broadcast channel and wakes parked subscribers."""
+        var to_wake = _SyncWaiterList()
+        self._lock.lock()
+        if not self._closed_val:
+            self._closed_val = True
+            self._closed_atomic.store[ordering=.release](UInt8(1))
+            while case .some(w) = self._waiters.pop_front():
+                w[].state = _WAITER_CLOSED
+                w[].wake_hdr.res = IoError.EOF.code
+                to_wake.push_back(w)
+        self._lock.unlock()
+        _wake_all_detached(to_wake)
+
+    def __deinit__(deinit self):
+        var count = (
+            Int(self._tail_seq) if self._tail_seq
+            < UInt64(Self.CAP) else Self.CAP
+        )
+        var ptr = self._slots.unsafe_ptr()
+        for i in range(count):
+            ptr.unsafe_offset(i)[].unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self._slots^)
+
+
+# ===-----------------------------------------------------------------------===#
+# LocalBroadcast[T, CAP] (Shard-Local, Zero Atomics, 1->N Fan-Out, !Send)
+# ===-----------------------------------------------------------------------===#
+
+
+struct LocalBroadcastRecvOp[
+    T: Copyable & Deinitable,
+    CAP: Int,
+    rx_origin: MutOrigin,
+    R: Receiver,
+](not Movable, OperationState):
+    """Zero-atomic pinned `OperationState` for `LocalBroadcastReceiver.recv()`.
+    """
+
+    var _waiter: _SyncWaiterNode
+    var _bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _rx: MutPointer[
+        LocalBroadcastReceiver[Self.T, Self.CAP], Self.rx_origin
+    ]
+    var _recv: MaybeUninit[Self.R]
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _has_recv: Bool
+    var _enqueued: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        rx: MutPointer[
+            LocalBroadcastReceiver[Self.T, Self.CAP], Self.rx_origin
+        ],
+        var recv: Self.R,
+    ):
+        self._waiter = _SyncWaiterNode()
+        self._bcast = bcast
+        self._rx = rx
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._has_recv = True
+        self._enqueued = False
+
+    @inline(.always)
+    def _complete_res(
+        mut self, mut worker: WorkerHandle, var res: BroadcastRecvResult[Self.T]
+    ):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_value(worker, res^)
+
+    @inline(.always)
+    def _complete_stopped(mut self, mut worker: WorkerHandle):
+        if not self._has_recv:
+            return
+        self._has_recv = False
+        var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+        r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        if res == IoError.STOPPED.code:
+            sp[]._complete_stopped(worker)
+            return
+
+        var bcast = sp[]._bcast
+        var rx = sp[]._rx
+        var res_opt = bcast[]._try_recv_cursor(rx[]._next_seq)
+        if res_opt:
+            var res_val = res_opt.unsafe_take()
+            sp[]._complete_res(worker, res_val^)
+            return
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(sp[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    sp[]._complete_stopped(worker)
+                    return
+                sp[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    sp.unsafe_bitcast[NoneType](),
+                )
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(Self._on_wake, worker, None, record_tid=False)
+        bcast[]._waiters.push_back(w_ptr)
+        sp[]._enqueued = True
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = sp[]._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        if w_ptr[].state != _WAITER_QUEUED:
+            return
+        sp[]._bcast[]._waiters.remove(w_ptr)
+        w_ptr[].state = _WAITER_STOPPED
+        sp[]._complete_stopped(worker)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if not self_ptr[]._has_recv:
+            return
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            var tok = _extract_stop_token(self_ptr[]._recv.unsafe_ptr()[])
+            if tok.stop_possible():
+                if tok.stop_requested():
+                    self_ptr[]._complete_stopped(worker)
+                    return
+                self_ptr[]._stop_slot.arm(
+                    tok^,
+                    Self._on_stop,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                )
+
+        var bcast = self_ptr[]._bcast
+        var rx = self_ptr[]._rx
+        var res_opt = bcast[]._try_recv_cursor(rx[]._next_seq)
+        if res_opt:
+            var res_val = res_opt.unsafe_take()
+            self_ptr[]._complete_res(worker, res_val^)
+            return
+
+        var w_ptr = Pointer(to=self_ptr[]._waiter).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        w_ptr[].arm(Self._on_wake, worker, None, record_tid=False)
+        bcast[]._waiters.push_back(w_ptr)
+        self_ptr[]._enqueued = True
+
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            _ = self_ptr[]._stop_slot.register(worker)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self._enqueued and self._has_recv:
+            var w_ptr = Pointer(to=self._waiter).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            if w_ptr[].state == _WAITER_QUEUED:
+                self._bcast[]._waiters.remove(w_ptr)
+                w_ptr[].state = _WAITER_DROPPED
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+struct LocalBroadcastRecvSender[
+    T: Copyable & Deinitable,
+    CAP: Int = 64,
+    rx_origin: MutOrigin = MutUntrackedOrigin,
+](ComposableSender, Deinitable, StopAwareSender):
+    """Zero-atomic shard-local `LocalBroadcastReceiver.recv()` `Sender`."""
+
+    comptime Value = BroadcastRecvResult[Self.T]
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = LocalBroadcastRecvOp[
+        Self.T, Self.CAP, Self.rx_origin, R
+    ]
+
+    var _bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _rx: MutPointer[
+        LocalBroadcastReceiver[Self.T, Self.CAP], Self.rx_origin
+    ]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        rx: MutPointer[
+            LocalBroadcastReceiver[Self.T, Self.CAP], Self.rx_origin
+        ],
+    ):
+        self._bcast = bcast
+        self._rx = rx
+
+    @inline(.always)
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._bcast, self._rx, receiver^)
+
+
+struct LocalBroadcastReceiver[T: Copyable & Deinitable, CAP: Int = 64](
+    Copyable, Deinitable, Movable
+):
+    """Shard-local zero-atomic subscriber handle for `LocalBroadcast[T, CAP]` (`!Send`).
+    """
+
+    var _bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin]
+    var _next_seq: UInt64
+
+    @inline(.always)
+    def __init__(
+        out self,
+        bcast: MutPointer[LocalBroadcast[Self.T, Self.CAP], MutUntrackedOrigin],
+        next_seq: UInt64,
+    ):
+        self._bcast = bcast
+        self._next_seq = next_seq
+
+    @inline(.always)
+    def next_seq(self) -> UInt64:
+        return self._next_seq
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._bcast[].is_closed()
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return self._next_seq >= self._bcast[].tail_seq()
+
+    @inline(.always)
+    def len(self) -> Int:
+        var tail = self._bcast[].tail_seq()
+        if self._next_seq >= tail:
+            return 0
+        var oldest = tail - UInt64(Self.CAP) if tail > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+        var start = oldest if self._next_seq < oldest else self._next_seq
+        return Int(tail - start)
+
+    @inline(.always)
+    def resubscribe(self) -> Self:
+        return self._bcast[].subscribe()
+
+    @inline(.always)
+    def try_recv(mut self) -> Optional[BroadcastRecvResult[Self.T]]:
+        return self._bcast[]._try_recv_cursor(self._next_seq)
+
+    @inline(.always)
+    def recv(
+        mut self,
+    ) -> LocalBroadcastRecvSender[Self.T, Self.CAP, origin_of(self)]:
+        return LocalBroadcastRecvSender[Self.T, Self.CAP, origin_of(self)](
+            self._bcast,
+            Pointer(to=self),
+        )
+
+
+struct LocalBroadcast[T: Copyable & Deinitable, CAP: Int = 64](
+    Defaultable, Deinitable, not Movable
+):
+    """Shard-local zero-atomic bounded 1->N pub-sub fan-out channel (`!Send`, `!Sync`).
+    """
+
+    var _slots: Array[MaybeUninit[Self.T], Self.CAP]
+    var _tail_seq: UInt64
+    var _closed: Bool
+    var _waiters: _SyncWaiterList
+
+    def __init__(out self):
+        comptime assert Self.CAP >= 1, "LocalBroadcast CAP must be >= 1"
+        self._slots = Array[MaybeUninit[Self.T], Self.CAP](uninitialized=True)
+        self._tail_seq = 0
+        self._closed = False
+        self._waiters = _SyncWaiterList()
+
+    @inline(.always)
+    def capacity(self) -> Int:
+        return Self.CAP
+
+    @inline(.always)
+    def tail_seq(self) -> UInt64:
+        return self._tail_seq
+
+    @inline(.always)
+    def oldest_seq(self) -> UInt64:
+        return self._tail_seq - UInt64(Self.CAP) if self._tail_seq > UInt64(
+            Self.CAP
+        ) else UInt64(0)
+
+    @inline(.always)
+    def len(self) -> Int:
+        return (
+            Int(self._tail_seq) if self._tail_seq
+            < UInt64(Self.CAP) else Self.CAP
+        )
+
+    @inline(.always)
+    def is_empty(self) -> Bool:
+        return self._tail_seq == 0
+
+    @inline(.always)
+    def is_closed(self) -> Bool:
+        return self._closed
+
+    @inline(.always)
+    def waiter_count(self) -> Int:
+        return self._waiters.count
+
+    @inline(.always)
+    def subscribe(mut self) -> LocalBroadcastReceiver[Self.T, Self.CAP]:
+        return LocalBroadcastReceiver[Self.T, Self.CAP](
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            self._tail_seq,
+        )
+
+    @inline(.always)
+    def subscribe_from_earliest(
+        mut self,
+    ) -> LocalBroadcastReceiver[Self.T, Self.CAP]:
+        return LocalBroadcastReceiver[Self.T, Self.CAP](
+            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            self.oldest_seq(),
+        )
+
+    def _try_recv_cursor(
+        mut self, mut cursor: UInt64
+    ) -> Optional[BroadcastRecvResult[Self.T]]:
+        var tail = self._tail_seq
+        var oldest = self.oldest_seq()
+        if cursor < oldest:
+            var skipped = Int(oldest - cursor)
+            cursor = oldest
+            return Optional(BroadcastRecvResult[Self.T].lagged(skipped))
+        if cursor < tail:
+            var idx = Int(cursor % UInt64(Self.CAP))
+            var val = (
+                self._slots.unsafe_ptr()
+                .unsafe_offset(idx)[]
+                .unsafe_ptr()[]
+                .copy()
+            )
+            cursor += UInt64(1)
+            return Optional(BroadcastRecvResult[Self.T].value(val^))
+        if self._closed:
+            return Optional(BroadcastRecvResult[Self.T].closed())
+        return None
+
+    def send(mut self, var value: Self.T) -> Bool:
+        if self._closed:
+            return False
+        var seq = self._tail_seq
+        var idx = Int(seq % UInt64(Self.CAP))
+        var slot = self._slots.unsafe_ptr().unsafe_offset(idx)
+        if seq >= UInt64(Self.CAP):
+            slot[].unsafe_ptr().unsafe_deinit_pointee()
+        slot[].unsafe_ptr().unsafe_write(value^)
+        self._tail_seq = seq + UInt64(1)
+        if not self._waiters.is_empty():
+            var to_wake = _SyncWaiterList()
+            while case .some(w) = self._waiters.pop_front():
+                w[].state = _WAITER_WOKEN
+                w[].wake_hdr.res = Int32(0)
+                to_wake.push_back(w)
+            _wake_all_local_detached(to_wake)
+        return True
+
+    def close(mut self):
+        if self._closed:
+            return
+        self._closed = True
+        if not self._waiters.is_empty():
+            var to_wake = _SyncWaiterList()
+            while case .some(w) = self._waiters.pop_front():
+                w[].state = _WAITER_CLOSED
+                w[].wake_hdr.res = IoError.EOF.code
+                to_wake.push_back(w)
+            _wake_all_local_detached(to_wake)
+
+    def __deinit__(deinit self):
+        var count = (
+            Int(self._tail_seq) if self._tail_seq
+            < UInt64(Self.CAP) else Self.CAP
+        )
+        var ptr = self._slots.unsafe_ptr()
+        for i in range(count):
+            ptr.unsafe_offset(i)[].unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self._slots^)

@@ -107,9 +107,26 @@ comptime IORING_OP_URING_CMD: UInt8 = 46
 comptime IORING_OP_SEND_ZC: UInt8 = 47
 comptime IORING_OP_SENDMSG_ZC: UInt8 = 48
 comptime IORING_OP_READ_MULTISHOT: UInt8 = 49
+comptime IORING_OP_FTRUNCATE: UInt8 = 55
 comptime IORING_OP_BIND: UInt8 = 56
 comptime IORING_OP_LISTEN: UInt8 = 57
 comptime IORING_OP_LAST: UInt8 = 58
+
+# ===-----------------------------------------------------------------------===#
+# Linux filesystem path / statx ABI constants (for io_uring SQEs)
+# ===-----------------------------------------------------------------------===#
+
+comptime AT_FDCWD_LINUX: Int32 = -100
+comptime AT_SYMLINK_NOFOLLOW_LINUX: Int32 = 0x100
+comptime AT_REMOVEDIR_LINUX: Int32 = 0x200
+comptime AT_STATX_SYNC_AS_STAT: Int32 = 0x0000
+
+comptime STATX_TYPE: UInt32 = 0x0001
+comptime STATX_MODE: UInt32 = 0x0002
+comptime STATX_MTIME: UInt32 = 0x0040
+comptime STATX_INO: UInt32 = 0x0100
+comptime STATX_SIZE: UInt32 = 0x0200
+comptime STATX_BASIC_STATS: UInt32 = 0x07FF
 
 # ===-----------------------------------------------------------------------===#
 # SQE / CQE / Enter / Register flags
@@ -170,6 +187,7 @@ comptime IORING_OFF_PBUF_RING: Int64 = 0x80000000
 comptime IORING_ACCEPT_MULTISHOT: UInt32 = 1 << 0
 comptime IORING_RECV_MULTISHOT: UInt32 = 1 << 1
 comptime IORING_SEND_ZC_REPORT_USAGE: UInt32 = 1 << 3
+comptime IORING_RECVSEND_BUNDLE: UInt16 = 1 << 4
 comptime IORING_FSYNC_DATASYNC: UInt32 = 1 << 0
 comptime IORING_POLL_ADD_MULTI: UInt32 = 1 << 0
 comptime IORING_POLLIN: UInt32 = 0x0001
@@ -517,6 +535,106 @@ struct io_uring_zcrx_ifq_reg(Defaultable, TrivialRegisterPassable):
         self.resv = 0
 
 
+@fieldwise_init
+struct statx_timestamp(Defaultable, TrivialRegisterPassable):
+    """Linux `struct statx_timestamp` (16 bytes, align 8)."""
+
+    var tv_sec: Int64
+    var tv_nsec: UInt32
+    var __reserved: Int32
+
+    def __init__(out self):
+        self.tv_sec = 0
+        self.tv_nsec = 0
+        self.__reserved = 0
+
+
+@fieldwise_init
+struct statx_t(Copyable, Defaultable, Movable):
+    """Linux `<linux/stat.h>` `struct statx` (256 bytes, align 8)."""
+
+    var stx_mask: UInt32
+    var stx_blksize: UInt32
+    var stx_attributes: UInt64
+    var stx_nlink: UInt32
+    var stx_uid: UInt32
+    var stx_gid: UInt32
+    var stx_mode: UInt16
+    var __spare0: UInt16
+    var stx_ino: UInt64
+    var stx_size: UInt64
+    var stx_blocks: UInt64
+    var stx_attributes_mask: UInt64
+    var stx_atime: statx_timestamp
+    var stx_btime: statx_timestamp
+    var stx_ctime: statx_timestamp
+    var stx_mtime: statx_timestamp
+    var stx_rdev_major: UInt32
+    var stx_rdev_minor: UInt32
+    var stx_dev_major: UInt32
+    var stx_dev_minor: UInt32
+    var stx_mnt_id: UInt64
+    var stx_dio_mem_align: UInt32
+    var stx_dio_offset_align: UInt32
+    var stx_subvol: UInt64
+    var stx_atomic_write_unit_min: UInt32
+    var stx_atomic_write_unit_max: UInt32
+    var stx_atomic_write_segments_max: UInt32
+    var stx_dio_read_offset_align: UInt32
+    var __spare3: Array[UInt64, 9]
+
+    def __init__(out self):
+        self.stx_mask = 0
+        self.stx_blksize = 0
+        self.stx_attributes = 0
+        self.stx_nlink = 0
+        self.stx_uid = 0
+        self.stx_gid = 0
+        self.stx_mode = 0
+        self.__spare0 = 0
+        self.stx_ino = 0
+        self.stx_size = 0
+        self.stx_blocks = 0
+        self.stx_attributes_mask = 0
+        self.stx_atime = statx_timestamp()
+        self.stx_btime = statx_timestamp()
+        self.stx_ctime = statx_timestamp()
+        self.stx_mtime = statx_timestamp()
+        self.stx_rdev_major = 0
+        self.stx_rdev_minor = 0
+        self.stx_dev_major = 0
+        self.stx_dev_minor = 0
+        self.stx_mnt_id = 0
+        self.stx_dio_mem_align = 0
+        self.stx_dio_offset_align = 0
+        self.stx_subvol = 0
+        self.stx_atomic_write_unit_min = 0
+        self.stx_atomic_write_unit_max = 0
+        self.stx_atomic_write_segments_max = 0
+        self.stx_dio_read_offset_align = 0
+        self.__spare3 = Array[UInt64, 9](fill=0)
+
+    @inline(.always)
+    def mode(self) -> UInt32:
+        return UInt32(self.stx_mode)
+
+    @inline(.always)
+    def size(self) -> Int64:
+        return Int64(self.stx_size)
+
+    @inline(.always)
+    def ino(self) -> UInt64:
+        return self.stx_ino
+
+    @inline(.always)
+    def mtime_sec(self) -> Int64:
+        return self.stx_mtime.tv_sec
+
+    @inline(.always)
+    def mtime_nsec(self) -> Int64:
+        return Int64(self.stx_mtime.tv_nsec)
+
+
 # ===-----------------------------------------------------------------------===#
 # Guarded Linux io_uring syscalls
 # ===-----------------------------------------------------------------------===#
@@ -601,3 +719,10 @@ def verify_linux_uring_abi():
     comptime assert align_of[io_uring_napi]() == 4
     comptime assert size_of[io_uring_zcrx_ifq_reg]() == 56
     comptime assert align_of[io_uring_zcrx_ifq_reg]() == 8
+    comptime assert size_of[statx_timestamp]() == 16
+    comptime assert align_of[statx_timestamp]() == 8
+    comptime assert size_of[statx_t]() == 256
+    comptime assert align_of[statx_t]() == 8
+    comptime assert IORING_RECVSEND_BUNDLE == UInt16(16)
+    comptime assert IORING_FEAT_RECVSEND_BUNDLE == UInt32(1 << 14)
+    comptime assert IORING_CQE_F_SOCK_NONEMPTY == UInt32(1 << 2)

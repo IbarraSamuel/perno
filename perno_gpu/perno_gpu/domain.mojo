@@ -119,7 +119,7 @@ struct PinnedIoBuffer[Prov: PinnedMemProvider](IoBuffer):
         return self._provider.unsafe_ptr()[].byte_len()
 
     @inline(.always)
-    def io_domain_kind(self) -> UInt8:
+    def io_domain_kind(self) -> IoBufferDomain:
         return IoBufferDomain.GPU_PINNED
 
     @inline(.always)
@@ -179,13 +179,15 @@ def _try_claim_gpu_completion(
     Prevents double-completion races between `TickPollHook` (`poll_pending_ptr`),
     external driver callbacks (`notify_external`), and `cancel_event(op)`.
     """
-    var state_ptr = Pointer(to=op[].state).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-    var prev = Atomic[UInt8]._xchg[ordering=.acquire_release](
-        state_ptr, OpStateCode.DONE
+    var state_ptr = (
+        Pointer(to=op[].state)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[UInt8]()
     )
-    return prev != OpStateCode.DONE
+    var prev = Atomic[UInt8]._xchg[ordering=.acquire_release](
+        state_ptr, OpStateCode.DONE.raw_value()
+    )
+    return prev != OpStateCode.DONE.raw_value()
 
 
 @inline(.always)
@@ -197,17 +199,19 @@ def _try_arm_gpu_op_for_poll(
     Returns `False` iff `op[].state` is already `DONE` (meaning a concurrent
     `notify_external(op)` or `cancel_event(op)` already claimed completion).
     """
-    var state_ptr = Pointer(to=op[].state).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-    var expected = OpStateCode.INIT
+    var state_ptr = (
+        Pointer(to=op[].state)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[UInt8]()
+    )
+    var expected = OpStateCode.INIT.raw_value()
     if Atomic[UInt8].compare_exchange[
         DType.uint8,
         success_ordering=.acquire_release,
         failure_ordering=.acquire,
-    ](state_ptr, expected, OpStateCode.SUBMITTED):
+    ](state_ptr, expected, OpStateCode.SUBMITTED.raw_value()):
         return True
-    return expected != OpStateCode.DONE
+    return expected != OpStateCode.DONE.raw_value()
 
 
 def _wait_node_complete_cb(

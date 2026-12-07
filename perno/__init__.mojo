@@ -1,227 +1,96 @@
 """Perno — Thread-per-core, zero-allocation async I/O and compute runtime.
 
 ### Three-Tier API Stability (`Gap 13.8`, see `COMPATIBILITY.md`)
-- **Tier 1 (`perno`)**: Application prelude — `run`, `sim_run`, `Runtime`,
-  `RuntimeConfig`, `ComputePool`, `FiberIo`, `IoGroup`, `ScopedIoGroup`,
-  `TcpListener`/`TcpStream`/`UdpSocket`/`File`, `Duration`, `Interval`,
-  `IoError`, `StopSource`/`StopToken`, `Bytes`/`BytesMut`, `Service`/`Layer`,
-  and high-level async sync primitives (`AsyncMutex`, `AsyncSemaphore`,
-  `Notify`, `Watch`, `BoundedChannel`, `OneshotChannel`).
+- **Tier 1 (`perno`)**: Curated application prelude (`<= 55` symbols) — `run`,
+  `sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `RuntimeHandle`,
+  `ComputePool`, `TaskPriority`, `FiberIo`, `IoGroup`, `ScopedIoGroup`,
+  `TaskTracker`, `TcpListener`/`TcpStream`/`RecvStream`, `UdpSocket`, `File`/
+  `OpenOptions`, `UnixListener`/`UnixStream`, `Child`/`Command`/`AsyncPipe`/
+  `Stdio`/`async_stdin`/`async_stdout`/`async_stderr`, `Closing*` guards,
+  `SockAddr`, `Duration`, `Interval`, `MissedTickBehavior`, `IoError`/
+  `IoErrorContext`, `StopSource`/`StopToken`, and fiber-native sync primitives
+  (`AsyncMutex`, `AsyncSemaphore`, `AsyncRwLock`, `Broadcast`, `Notify`,
+  `Watch`, `BoundedChannel`, `OneshotChannel`, `oneshot_channel`).
 - **Tier 2 (`perno.spi`)**: Systems Programming Interface for custom proactors,
-  executors, slab allocators, and Layer-0 `Sender`/`Receiver` plumbing.
+  `CoreShard`, `FiberExecutor`, `SlabAllocator`, `TimingWheel`, `CalibratedClock`,
+  `IntrusiveOpHeader`, `WorkerHandle`, `split_disjoint_mut`, and Layer-0
+  `Sender`/`Receiver`/`OperationState` plumbing.
 - **Tier 3 (`perno.experimental`)**: Evolving kernel/diagnostic previews
   (`FiberSnapshot`, `UringTier`, `probe_linux_proactor_kind`, sanitizer hooks).
 - **Internal (`perno._compat`)**: Isolated Mojo nightly compatibility shims.
-
-Note: Legacy Tier-2/SPI symbols previously exported at top-level remain
-re-exported here during `0.1.x` for strict backwards compatibility and are
-canonically homed in `perno.spi`.
 """
 
 # ---------------------------------------------------------------------------- #
-# Tier 1 — Application Prelude
+# Tier 1 — Curated Application Prelude (`Gap 13.8`)
 # ---------------------------------------------------------------------------- #
 
-from perno.bytes import BufChain, Bytes, BytesMut
-from perno.core.combinators import (
-    ComposableSender,
-    GroupSender,
-    IoSelect,
-    Just,
-    JustError,
-    LetValue,
-    LetValueStage,
-    PinnedSlot,
-    PipeSender,
-    SelectValue,
-    SenderAdaptor,
-    SleepSender,
-    Then,
-    ThenStage,
-    WhenAll,
-    WhenAllFlat,
-    WhenAllFlatOp,
-    WithStopToken,
-    WithStopTokenStage,
-    WithTimeout,
-    WithTimeoutStage,
-    group,
-    let_value,
-    pipe,
-    then,
-    when_all,
-    with_stop_token,
-    with_timeout,
-)
 from perno.core.duration import Duration
 from perno.core.error import IoError, IoErrorContext
-from perno.core.stop import (
-    OptionalStopSlot,
-    StopAwareSender,
-    StopCallbackNode,
-    StopSource,
-    StopToken,
-    StopTokenProvider,
-)
+from perno.core.stop import StopSource, StopToken
 from perno.core.timer import Interval, MissedTickBehavior
-from perno.fiber import (
-    Fiber,
-    FiberExecutor,
-    FiberIo,
-    StackPool,
-    run_fiber,
-    spawn_fiber,
-)
+from perno.fiber import FiberExecutor as _FiberExecutor, FiberIo
 from perno.io import (
-    AcceptSender,
-    CloseSender,
+    AsyncPipe,
+    Child,
     ClosingFile,
     ClosingListener,
+    ClosingPipe,
     ClosingStream,
     ClosingUdpSocket,
-    ConnectSender,
-    Deadline,
-    EagerIo,
+    ClosingUnixListener,
+    ClosingUnixStream,
+    Command,
     File,
-    FileReadAtSender,
-    FileSyncSender,
-    FileWriteAtSender,
-    IdleTracker,
-    Io,
     IoGroup,
     OpenOptions,
-    ProactorIo,
-    RecvBufferedSender,
-    RecvBufferedTimeoutSender,
-    RecvSender,
     RecvStream,
-    RecvTimeoutSender,
     ScopedIoGroup,
-    ScopedIoLease,
-    SendLeaseSender,
-    SendSender,
     SockAddr,
+    Stdio,
     TaskTracker,
     TcpListener,
     TcpStream,
     UdpSocket,
-    io_select,
+    UnixListener,
+    UnixStream,
+    async_stderr,
+    async_stdin,
+    async_stdout,
 )
 from perno.proactor import (
-    CompletionEvent,
-    DefaultProactor,
-    EpollProactor,
-    IoUringProactor,
-    KernelCaps,
-    KqueueProactor,
-    NoopProactor,
-    Proactor,
-    ProactorConfig,
-    RingProfile,
-    SimFaultConfig,
-    SimProactor,
+    DefaultProactor as _DefaultProactor,
+    ProactorConfig as _ProactorConfig,
+    SimFaultConfig as _SimFaultConfig,
+    SimProactor as _SimProactor,
 )
 from perno.sched import (
-    ComputeCtx,
     ComputePool,
-    CoreShard,
-    DisjointSpan,
-    HeartbeatMonitor,
-    MultiShardServer,
-    MultiShardStopSource,
-    ParkState,
+    CoreShard as _CoreShard,
     Runtime,
     RuntimeConfig,
-    RuntimeLimits,
-    ScheduleOn,
-    block_on,
-    compute_pool_config,
-    join,
-    join_pure,
-    join_recurse,
-    join_recurse_raises,
-    parallel_for_chunks,
-    parallel_for_pure,
-    parallel_reduce,
-    split_disjoint_mut,
-    with_default_runtime,
-)
-from perno.service import (
-    Layer,
-    Service,
-    ServiceBuilder,
-    service_fn,
-    try_service_fn,
+    RuntimeHandle,
+    TaskPriority,
 )
 from perno.sync import (
     AsyncMutex,
+    AsyncRwLock,
     AsyncSemaphore,
     BoundedChannel,
-    CoreMpscChannel,
-    CoreSpscChannel,
+    Broadcast,
     Notify,
     OneshotChannel,
-    OneshotReceiver,
-    OneshotSender,
-    RigtorpSpsc,
-    VyukovMpscQueue,
     Watch,
     oneshot_channel,
 )
 
-# ---------------------------------------------------------------------------- #
-# Backwards-Compatible Tier-2 / SPI Re-Exports (canonical home: `perno.spi`)
-# ---------------------------------------------------------------------------- #
-
-from perno.core.header import (
-    IntrusiveOpHeader,
-    OpKind,
-    OpStateCode,
-    TimerNode,
-    WorkerHandle,
-)
-from perno.core.linear import (
-    BufLease,
-    BufLeaseScope,
-    InFlightOp,
-    InFlightScope,
-    OwnedInFlightOp,
-    ScopedInFlightOp,
-)
-from perno.core.traits import (
-    AsyncCancelSink,
-    BufferRecycler,
-    IoBuffer,
-    OperationState,
-    Receiver,
-    Send,
-    SendBytes,
-    Sender,
-    SendInt,
-    SendScalar,
-    SendString,
-    Sync,
-)
-from perno.core.waker import DoorbellHandle, ShardWaker, TickPollHook, WaitNode
-from perno.mem import (
-    CalibratedClock,
-    CancelQuarantine,
-    DEFAULT_SLAB_STATS,
-    ENABLE_SLAB_STATS,
-    HugeArena,
-    SlabAllocator,
-    StatsSlabAllocator,
-    TimingWheel,
-)
-
 
 # ---------------------------------------------------------------------------- #
-# Gap 11.8: One-Line `perno.run` & `perno.sim_run` Entry Helpers
+# One-Line `perno.run` & `perno.sim_run` Entry Helpers
 # ---------------------------------------------------------------------------- #
 
 
 struct SimRunResult[R: Movable & Deinitable](Deinitable, Movable):
-    """Result returned by `perno.sim_run` alongside verified DST invariants (`11.8`).
+    """Result returned by `perno.sim_run` alongside verified DST invariants.
 
     All `SimProactor` invariants (`verify_zero_leaks()`, zero pending ops, and
     when `strict_fds=True`, zero leaked virtual FDs) are asserted before this
@@ -255,67 +124,67 @@ struct SimRunResult[R: Movable & Deinitable](Deinitable, Movable):
 
 def run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[DefaultProactor]) raises -> R,
+    F: def(mut FiberIo[_DefaultProactor]) raises -> R,
 ](
     var entry: F,
     config: RuntimeConfig = RuntimeConfig(),
     shard_idx: Int = 0,
 ) raises -> R:
     """One-line entry point: starts `Runtime[DefaultProactor]`, executes `entry`
-    on a stackful fiber, and shuts down cleanly in `finally` (`Gap 11.8`).
+    on a stackful fiber, and shuts down cleanly in `finally`.
     """
-    with Runtime[DefaultProactor](config) as rt:
+    with Runtime[_DefaultProactor](config) as rt:
         return rt[].run_fiber(entry^, shard_idx)
 
 
 def run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[DefaultProactor]) raises IoError -> R,
+    F: def(mut FiberIo[_DefaultProactor]) raises IoError -> R,
 ](
     var entry: F,
     config: RuntimeConfig = RuntimeConfig(),
     shard_idx: Int = 0,
 ) raises -> R:
-    """One-line entry point (`raises IoError` fiber closure, `Gap 11.8`)."""
-    with Runtime[DefaultProactor](config) as rt:
+    """One-line entry point (`raises IoError` fiber closure)."""
+    with Runtime[_DefaultProactor](config) as rt:
         return rt[].run_fiber(entry^, shard_idx)
 
 
 def run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[DefaultProactor]) -> R,
+    F: def(mut FiberIo[_DefaultProactor]) -> R,
 ](
     var entry: F,
     config: RuntimeConfig = RuntimeConfig(),
     shard_idx: Int = 0,
 ) raises -> R:
-    """One-line entry point (non-raising fiber closure, `Gap 11.8`)."""
-    with Runtime[DefaultProactor](config) as rt:
+    """One-line entry point (non-raising fiber closure)."""
+    with Runtime[_DefaultProactor](config) as rt:
         return rt[].run_fiber(entry^, shard_idx)
 
 
 def sim_run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[SimProactor]) raises -> R,
+    F: def(mut FiberIo[_SimProactor]) raises -> R,
 ](
     var entry: F,
     *,
     seed: UInt64 = 0x9E3779B97F4A7C15,
-    faults: SimFaultConfig = SimFaultConfig(),
+    faults: _SimFaultConfig = _SimFaultConfig(),
     strict_fds: Bool = True,
 ) raises -> SimRunResult[R]:
-    """One-line Deterministic Simulation Testing runner (`Gap 11.8`).
+    """One-line Deterministic Simulation Testing runner.
 
     Creates a seeded `CoreShard[SimProactor]`, runs `entry` inside a
     `FiberExecutor`, tears down the executor, asserts `SimProactor` end-of-run
     invariants (zero buffer leaks, zero pending ops, zero open virtual FDs when
     `strict_fds=True`), and returns `SimRunResult[R]`.
     """
-    var cfg = ProactorConfig(seed=seed, sim_faults=faults.copy())
-    var shard = CoreShard[SimProactor](config=cfg)
-    var exec = FiberExecutor(shard)
+    var cfg = _ProactorConfig(seed=seed, sim_faults=faults.copy())
+    var shard = _CoreShard[_SimProactor](config=cfg)
+    var exec = _FiberExecutor(shard)
     var out = exec.run_fiber(entry^)
-    _ = exec^
+    deinit(exec^)
     shard.proactor_ref().assert_invariants(strict_fds=strict_fds)
     return SimRunResult[R](
         value=out^,
@@ -328,20 +197,20 @@ def sim_run[
 
 def sim_run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[SimProactor]) raises IoError -> R,
+    F: def(mut FiberIo[_SimProactor]) raises IoError -> R,
 ](
     var entry: F,
     *,
     seed: UInt64 = 0x9E3779B97F4A7C15,
-    faults: SimFaultConfig = SimFaultConfig(),
+    faults: _SimFaultConfig = _SimFaultConfig(),
     strict_fds: Bool = True,
 ) raises -> SimRunResult[R]:
-    """One-line DST runner (`raises IoError` fiber closure, `Gap 11.8`)."""
-    var cfg = ProactorConfig(seed=seed, sim_faults=faults.copy())
-    var shard = CoreShard[SimProactor](config=cfg)
-    var exec = FiberExecutor(shard)
+    """One-line DST runner (`raises IoError` fiber closure)."""
+    var cfg = _ProactorConfig(seed=seed, sim_faults=faults.copy())
+    var shard = _CoreShard[_SimProactor](config=cfg)
+    var exec = _FiberExecutor(shard)
     var out = exec.run_fiber(entry^)
-    _ = exec^
+    deinit(exec^)
     shard.proactor_ref().assert_invariants(strict_fds=strict_fds)
     return SimRunResult[R](
         value=out^,
@@ -354,20 +223,20 @@ def sim_run[
 
 def sim_run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[SimProactor]) -> R,
+    F: def(mut FiberIo[_SimProactor]) -> R,
 ](
     var entry: F,
     *,
     seed: UInt64 = 0x9E3779B97F4A7C15,
-    faults: SimFaultConfig = SimFaultConfig(),
+    faults: _SimFaultConfig = _SimFaultConfig(),
     strict_fds: Bool = True,
 ) raises -> SimRunResult[R]:
-    """One-line DST runner (non-raising fiber closure, `Gap 11.8`)."""
-    var cfg = ProactorConfig(seed=seed, sim_faults=faults.copy())
-    var shard = CoreShard[SimProactor](config=cfg)
-    var exec = FiberExecutor(shard)
+    """One-line DST runner (non-raising fiber closure)."""
+    var cfg = _ProactorConfig(seed=seed, sim_faults=faults.copy())
+    var shard = _CoreShard[_SimProactor](config=cfg)
+    var exec = _FiberExecutor(shard)
     var out = exec.run_fiber(entry^)
-    _ = exec^
+    deinit(exec^)
     shard.proactor_ref().assert_invariants(strict_fds=strict_fds)
     return SimRunResult[R](
         value=out^,
@@ -380,15 +249,14 @@ def sim_run[
 
 def sim_run[
     R: Movable & Deinitable,
-    F: def(mut FiberIo[SimProactor]) raises -> R,
+    F: def(mut FiberIo[_SimProactor]) raises -> R,
 ](
     seed: UInt64,
-    faults: SimFaultConfig,
+    faults: _SimFaultConfig,
     var entry: F,
     strict_fds: Bool = True,
 ) raises -> SimRunResult[R]:
-    """Positional `(seed, faults, entry)` overload of `perno.sim_run` (`Gap 11.8`).
-    """
+    """Positional `(seed, faults, entry)` overload of `perno.sim_run`."""
     return sim_run(
         entry^,
         seed=seed,

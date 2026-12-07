@@ -131,10 +131,6 @@ struct Duration(
         return self.nanos == other.nanos
 
     @inline(.always)
-    def __ne__(self, other: Self) -> Bool:
-        return self.nanos != other.nanos
-
-    @inline(.always)
     def __lt__(self, other: Self) -> Bool:
         return self.nanos < other.nanos
 

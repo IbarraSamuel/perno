@@ -162,6 +162,11 @@ jobs:
           bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/format" pixi run format
           bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/format-diff" git diff --exit-code
 
+      - name: Tier-1 prelude allowlist & footprint gate
+        run: |
+          bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-prelude" pixi run test-prelude
+          bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/bench-footprint" pixi run bench-footprint
+
       # macOS ARM64 runs the full suite strictly (all 24 tasks via test-all).
       - name: Core, runtime, proactor, fiber, I/O & examples suite (macOS)
         if: runner.os == 'macOS'
@@ -188,6 +193,10 @@ jobs:
         if: runner.os == 'macOS'
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-cross" pixi run test-cross
 
+      - name: Docs fenced Mojo snippet compilation (macOS)
+        if: runner.os == 'macOS'
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-docs" pixi run test-docs
+
       - name: Precompiled .mojoc isolated consumer tests (macOS, alloc_spy == 0)
         if: runner.os == 'macOS'
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-mojoc" pixi run test-mojoc
@@ -207,7 +216,7 @@ jobs:
           status=0
           passed=""
           failed=""
-          for task in test-linux-policy test-conformance test-stress test-challenger test-resilience test-quickstart test-examples test-mojoc-core; do
+          for task in test-linux-policy test-conformance test-stress test-challenger test-resilience test-runtime-loop test-iogroup-zero-alloc test-dns-fs test-vectored-process test-udp-batch test-unix-scm test-quickstart test-examples test-mojoc-core; do
             echo "::group::pixi run $task"
             rc=0
             if bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" timeout -k 10 420 pixi run "$task"; then
@@ -222,11 +231,19 @@ jobs:
             if [ "$rc" -ge 128 ]; then
               dbg_cmd=()
               case "$task" in
-                test-linux-policy) dbg_cmd=(-I . tests/test_proactor_linux_policy.mojo) ;;
-                test-challenger)   dbg_cmd=(-I . -I perno_gpu tests/test_challenger_concurrency.mojo) ;;
-                test-resilience)   dbg_cmd=(-I . tests/test_resilience.mojo) ;;
-                test-quickstart)   dbg_cmd=(-I . tests/test_readme_quickstart.mojo) ;;
-                test-mojoc-core)   dbg_cmd=(-I package tests/test_mojoc_consumer.mojo) ;;
+                test-linux-policy)      dbg_cmd=(-I . tests/test_proactor_linux_policy.mojo) ;;
+                test-conformance)       dbg_cmd=(-I . tests/test_proactor_conformance.mojo) ;;
+                test-stress)            dbg_cmd=(-I . tests/test_stress_cancel_and_exhaustion.mojo) ;;
+                test-challenger)        dbg_cmd=(-I . -I perno_gpu tests/test_challenger_concurrency.mojo) ;;
+                test-resilience)        dbg_cmd=(-I . tests/test_resilience.mojo) ;;
+                test-runtime-loop)      dbg_cmd=(-I . tests/test_runtime_fiber_loop.mojo) ;;
+                test-iogroup-zero-alloc) dbg_cmd=(-I . tests/test_iogroup_zero_alloc.mojo) ;;
+                test-dns-fs)            dbg_cmd=(-I . tests/test_dns_fs_async.mojo) ;;
+                test-vectored-process)  dbg_cmd=(-I . tests/test_vectored_and_process.mojo) ;;
+                test-udp-batch)         dbg_cmd=(-I . tests/test_udp_batch_ipv6.mojo) ;;
+                test-unix-scm)          dbg_cmd=(-I . tests/test_unix_scm_rights.mojo) ;;
+                test-quickstart)        dbg_cmd=(-I . tests/test_readme_quickstart.mojo) ;;
+                test-mojoc-core)        dbg_cmd=(-I package tests/test_mojoc_consumer.mojo) ;;
               esac
               if [ "${#dbg_cmd[@]}" -gt 0 ]; then
                 echo "::group::Crash backtrace fallback ($task, exit $rc)"
@@ -390,22 +407,191 @@ jobs:
           cache: true
           cache-write: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Verify non-io_uring core, DST & .mojoc precompile under seccomp
+      - name: Verify non-io_uring core, DST, conformance & .mojoc precompile under seccomp
         run: |
-          for task in test-abi test-mem test-core test-dst test-mojoc-gpu; do
+          for task in test-abi test-mem test-core test-dst test-conformance test-mojoc-gpu; do
             echo "::group::pixi run $task"
             bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/$task" pixi run "$task"
             echo "::endgroup::"
           done
 
       # Verify LD-3 loud fail without opt-in and epoll fallback policy under seccomp.
-      # - Note: `PERNO_ALLOW_EPOLL_FALLBACK=1 pixi run test-mojoc-core` remains gated on Gap 6.2
-      #   (single-binary runtime io_uring -> epoll dispatch), since
-      #   `tests/test_mojoc_consumer.mojo` currently instantiates static `DefaultProactor`.
       - name: "Verify LD-3 seccomp policy (io_uring EPERM)"
         run: |
           bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/test-linux-policy" timeout -k 10 120 pixi run test-linux-policy
           echo "::notice title=linux-ld3-seccomp/test-linux-policy::Passed under Docker seccomp (io_uring EPERM)"
+
+      - name: "Verify .mojoc consumer suite under LD-3 epoll fallback (seccomp)"
+        env:
+          PERNO_ALLOW_EPOLL_FALLBACK: "1"
+        run: |
+          bash "$RUNNER_TEMP/ci-run.sh" error "linux-ld3-seccomp/test-mojoc-core" timeout -k 10 180 pixi run test-mojoc-core
+          echo "::notice title=linux-ld3-seccomp/test-mojoc-core::Passed under Docker seccomp (PERNO_ALLOW_EPOLL_FALLBACK=1)"
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (Sequoia 15)
+            os: macos-15
+          - label: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          slice=""
+          trap 'rm -f "$log" "$clean" "$slice"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            slice="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-slice.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+            summary="$(tail -n 40 "$clean" || true)"
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            esc_title="$(printf '%s\n' "$title (exit $rc)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
+      - name: AddressSanitizer & UBSAN (test-asan)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "sanitizers/${{ matrix.os }}/test-asan" pixi run test-asan
+
+      - name: ThreadSanitizer (test-tsan)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "sanitizers/${{ matrix.os }}/test-tsan" pixi run test-tsan
+
+  soak-o3:
+    name: Weekly -O3 -D ASSERT=all Soak (${{ matrix.label }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (Sequoia 15)
+            os: macos-15
+          - label: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run -O3 -D ASSERT=all RSS & leak soak
+        run: |
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-soak.XXXXXX")"
+          set +e
+          pixi run test-soak 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            msg="$(tail -n 30 "$log" | awk 'BEGIN{ORS=""}{gsub(/%/,"%25");if(NR>1)printf "%%0A";printf "%s",$0}')"
+            printf '::error title=soak/%s/test-soak (exit %s)::%s\n' "${{ matrix.os }}" "$rc" "$msg"
+          fi
+          rm -f "$log"
+          exit "$rc"
+
+  tested-mojo-version:
+    name: Weekly Tested Mojo Version
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          cache: true
+      - name: Generate tested-mojo-version.txt
+        run: |
+          {
+            pixi run mojo --version | head -n 1
+            echo "git_sha=${GITHUB_SHA}"
+            echo "verified_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > tested-mojo-version.txt
+          cat tested-mojo-version.txt
+      - name: Upload tested-mojo-version.txt artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-mojo-version
+          path: tested-mojo-version.txt
+          if-no-files-found: error
+          retention-days: 90
 
   package:
     name: Package (${{ matrix.label }})

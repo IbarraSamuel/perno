@@ -127,9 +127,12 @@ struct ScheduleOnOp[R: Receiver](not Movable, OperationState):
             and self._src_shard_id != self._target_shard_id
         ):
             if case .some(ring) = self._target_spsc:
+                var db_opt = self._doorbell.copy()
+                var bits_opt = self._target_non_empty
+                var src_id = self._src_shard_id
                 if ring[].try_push(hdr_ptr):
-                    if case .some(bits_ptr) = self._target_non_empty:
-                        var bit = UInt64(1) << UInt64(self._src_shard_id & 63)
+                    if case .some(bits_ptr) = bits_opt:
+                        var bit = UInt64(1) << UInt64(src_id & 63)
                         while True:
                             var cur = bits_ptr[].load[
                                 ordering=Ordering.acquire
@@ -140,11 +143,12 @@ struct ScheduleOnOp[R: Receiver](not Movable, OperationState):
                                 failure_ordering=Ordering.acquire,
                             ](cur, desired):
                                 break
-                    if case .some(db) = self._doorbell:
+                    if case .some(db) = db_opt:
                         db.ring_if_parked()
                     return
 
-        self._waker.wake_header(hdr_ptr)
+        var waker = self._waker.copy()
+        waker.wake_header(hdr_ptr)
 
     def __deinit__(deinit self):
         if self._has_recv:
@@ -422,10 +426,11 @@ def _spawn_blocking_exec_cb[
         op[]._complete_on_home(worker)
         return
 
+    var waker = op[]._home_waker.copy()
     op[].header.complete_fn = _spawn_blocking_resume_cb[P, R, F, Rcv]
     op[].header.next = None
     op[].header.state = OpStateCode.SUBMITTED
-    op[]._home_waker.wake_header(hdr)
+    waker.wake_header(hdr)
 
 
 struct SpawnBlockingOp[
@@ -526,6 +531,8 @@ struct SpawnBlockingOp[
             MutUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
+        if not self._pool.is_available():
+            self._pool = self._home_shard[].ensure_blocking_pool()
         if self._pool.is_available():
             var rc = self._pool.submit(hdr_ptr)
             if rc.is_ok():
@@ -675,10 +682,11 @@ def _spawn_blocking_pure_exec_cb[
         op[]._complete_on_home(worker)
         return
 
+    var waker = op[]._home_waker.copy()
     op[].header.complete_fn = _spawn_blocking_pure_resume_cb[P, R, F, Rcv]
     op[].header.next = None
     op[].header.state = OpStateCode.SUBMITTED
-    op[]._home_waker.wake_header(hdr)
+    waker.wake_header(hdr)
 
 
 struct SpawnBlockingPureOp[
@@ -778,6 +786,8 @@ struct SpawnBlockingPureOp[
             MutUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
+        if not self._pool.is_available():
+            self._pool = self._home_shard[].ensure_blocking_pool()
         if self._pool.is_available():
             var rc = self._pool.submit(hdr_ptr)
             if rc.is_ok():
@@ -1041,6 +1051,8 @@ struct SpawnBlockingStoppableOp[
             MutUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
+        if not self._pool.is_available():
+            self._pool = self._home_shard[].ensure_blocking_pool()
         if self._pool.is_available():
             var rc = self._pool.submit(hdr_ptr)
             if rc.is_ok():
@@ -1209,10 +1221,11 @@ def _async_compute_exec_cb[
         op[]._complete_on_home(worker)
         return
 
+    var waker = op[]._home_waker.copy()
     op[].header.complete_fn = _async_compute_resume_cb[P, R, F, Rcv]
     op[].header.next = None
     op[].header.state = OpStateCode.SUBMITTED
-    op[]._home_waker.wake_header(hdr)
+    waker.wake_header(hdr)
 
 
 struct AsyncComputeOp[
@@ -1446,10 +1459,11 @@ def _async_compute_pure_exec_cb[
         op[]._complete_on_home(worker)
         return
 
+    var waker = op[]._home_waker.copy()
     op[].header.complete_fn = _async_compute_pure_resume_cb[P, R, F, Rcv]
     op[].header.next = None
     op[].header.state = OpStateCode.SUBMITTED
-    op[]._home_waker.wake_header(hdr)
+    waker.wake_header(hdr)
 
 
 struct AsyncComputePureOp[
@@ -1669,11 +1683,13 @@ struct MultiShardStopSource(Defaultable, not Movable):
     execute strictly on their owning shard's thread with zero data races.
     """
 
-    var _stopped: Atomic[UInt8]
+    var _stopped: OwnedPointer[Atomic[UInt64]]
     var _slots: List[OwnedPointer[_ShardStopSlot]]
 
     def __init__(out self):
-        self._stopped = Atomic[UInt8](0)
+        self._stopped = OwnedPointer[Atomic[UInt64]](
+            init_with=lambda () -> Atomic[UInt64]: Atomic[UInt64](0)
+        )
         self._slots = List[OwnedPointer[_ShardStopSlot]]()
 
     def attach_shard[P: Proactor](mut self, mut shard: CoreShard[P]) -> Int:
@@ -1689,7 +1705,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
         boxed[].waker = Optional(w^)
         boxed[].shard_id = sid
         self._slots.append(boxed^)
-        if self._stopped.load[ordering=Ordering.acquire]() != 0:
+        if self._stopped[].load[ordering=Ordering.acquire]() != 0:
             self._post_slot(idx)
         return idx
 
@@ -1705,27 +1721,35 @@ struct MultiShardStopSource(Defaultable, not Movable):
 
     @inline(.always)
     def stop_requested(self) -> Bool:
-        return self._stopped.load[ordering=Ordering.acquire]() != 0
+        return self._stopped[].load[ordering=Ordering.acquire]() != 0
 
-    def token_for_shard(mut self, shard_idx: Int) -> StopToken:
+    def token_for_shard(self, shard_idx: Int) -> StopToken:
         """Returns the shard-confined `StopToken` for `shard_idx`."""
         var n = len(self._slots)
         if n == 0:
             return StopToken()
         var idx = shard_idx if (shard_idx >= 0 and shard_idx < n) else 0
-        return self._slots[idx][].source.token()
+        var slot_ptr = (
+            Pointer(to=self._slots[idx][])
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        return slot_ptr[].source.token()
 
-    def _post_slot(mut self, idx: Int):
-        var slot = Pointer(to=self._slots[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
+    def _post_slot(self, idx: Int):
+        var slot = (
+            Pointer(to=self._slots[idx][])
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         var expected = UInt8(0)
         if not slot[].queued.compare_exchange[
             success_ordering=Ordering.acquire_release,
             failure_ordering=Ordering.acquire,
         ](expected, UInt8(1)):
             return
-        if case .some(ref waker) = slot[].waker:
+        if case .some(ref waker_ref) = slot[].waker:
+            var waker = waker_ref.copy()
             slot[].header.next = None
             slot[].header.state = OpStateCode.SUBMITTED
             waker.wake_header(
@@ -1734,14 +1758,19 @@ struct MultiShardStopSource(Defaultable, not Movable):
                 ]()
             )
 
-    def request_stop(mut self) -> Bool:
+    def request_stop(self) -> Bool:
         """Broadcasts cancellation to every attached shard (safe from any thread).
         """
-        var expected = UInt8(0)
-        if not self._stopped.compare_exchange[
+        var expected = UInt64(0)
+        var stopped_ptr = (
+            Pointer(to=self._stopped[])
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        if not stopped_ptr[].compare_exchange[
             success_ordering=Ordering.acquire_release,
             failure_ordering=Ordering.acquire,
-        ](expected, UInt8(1)):
+        ](expected, UInt64(1)):
             return False
         for i in range(len(self._slots)):
             self._post_slot(i)
@@ -1752,7 +1781,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
     ](mut self, shard_idx: Int, mut shard: CoreShard[P]):
         """Triggers shard `shard_idx`'s child `StopSource` inline (for unstarted runtimes).
         """
-        self._stopped.store[ordering=Ordering.release](UInt8(1))
+        self._stopped[].store[ordering=Ordering.release](UInt64(1))
         if shard_idx < 0 or shard_idx >= len(self._slots):
             return
         var slot = Pointer(to=self._slots[shard_idx][]).unsafe_origin_cast[

@@ -13,7 +13,7 @@ Loop phases:
   - Step I: Dekker park protocol (`PARK_PARKED` -> `fence(sequential)` -> re-check -> `poll_and_wait`)
 """
 
-from std.atomic import Atomic, fence
+from std.atomic import Atomic, Ordering, fence
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List
 from std.memory import (
@@ -22,12 +22,14 @@ from std.memory import (
     MaybeUninit,
     MutOpaquePointer,
     MutPointer,
+    OwnedPointer,
     Pointer,
     alloc,
     dealloc,
     forget_deinit,
 )
-from std.sys import align_of, size_of
+from std.sys import CompilationTarget, align_of, size_of
+from std.time import sleep
 
 from perno.core.combinators import PinnedSlot
 from perno.core.error import IoError
@@ -58,8 +60,13 @@ from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
-from perno.proactor.traits import Proactor, ProactorConfig
-from perno.sched.heartbeat import ComputeCtx, ComputeWorkerSlot, _PosixCondPark
+from perno.proactor.traits import FAULT_SCHED_SHUFFLE, Proactor, ProactorConfig
+from perno.sched.heartbeat import (
+    ComputeCtx,
+    ComputeWorkerSlot,
+    HeartbeatIoPollFn,
+    _PosixCondPark,
+)
 from perno.sync.channels import (
     CoreSpscChannel,
     OneshotReceiver,
@@ -69,15 +76,36 @@ from perno.sync.channels import (
 from perno.sync.mpsc import VyukovMpscQueue
 from perno.sync.spsc import RigtorpSpsc
 from perno.sys.arch import cpu_relax, ctz64
+from perno.sys.thread import (
+    QOS_CLASS_UTILITY,
+    Thread,
+    pthread_self,
+    set_current_thread_qos,
+)
 
 
 comptime COOP_BUDGET: Int = 64
 comptime LIFO_STREAK_CAP: UInt8 = 32
 comptime DEFAULT_STALL_WATCHDOG_NS: UInt64 = 50_000_000
+comptime TICK_SOFT_BUDGET_NS: UInt64 = 250_000
 comptime SPSC_MASK_WORDS: Int = 4
 
 comptime StallWatchdogHook = def(UInt16, UInt64, UInt64) thin -> None
 """Optional cold-path callback `(shard_id, stall_ns, total_warnings)` invoked when a tick exceeds `stall_watchdog_ns` (`7.1`)."""
+
+comptime FiberDumpActiveFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    MutPointer[String, MutUntrackedOrigin],
+) thin -> None
+"""Opaque callback emitting live fiber snapshots from a shard's `FiberExecutor` without importing `perno.fiber.*` (`12.7`)."""
+
+comptime SimSpscTransitFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    Int,
+    Int,
+    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+) thin -> Bool
+"""Opaque virtual SPSC transit hook for `SimShardWorld` (`12.1`); compiled away on `DefaultProactor`."""
 
 comptime ShardSpscRing = RigtorpSpsc[
     MutPointer[IntrusiveOpHeader, MutUntrackedOrigin], 256
@@ -325,6 +353,208 @@ struct BlockingPoolHandle(Copyable, Movable, Send, Sync):
         return IoError(0)
 
 
+comptime _LAZY_POOL_THREADS: Int = 4
+comptime _LAZY_POOL_SPIN_ITERS: Int = 32
+
+
+@fieldwise_init
+struct _LazyPoolArg(Copyable, Movable):
+    var state: MutPointer[_ECoreWorkerState, MutUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+
+def _lazy_pool_worker_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_LazyPoolArg]()
+    comptime if CompilationTarget.is_macos():
+        _ = set_current_thread_qos(QOS_CLASS_UTILITY)
+    var st = a[].state
+    var wh = WorkerHandle.standalone(
+        Pointer(to=st[].now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        st[].worker_id,
+    )
+    while True:
+        var did_work = False
+        while True:
+            var pop_res = st[].inbox.try_pop()
+            if pop_res.is_item():
+                st[].now_ns = st[].clock.now_ns()
+                var op_ptr = IntrusiveOpHeader.from_mpsc_node_ptr(
+                    pop_res.take_item()
+                )
+                wh.inline_depth = UInt8(0)
+                dispatch_deferred(wh, op_ptr)
+                _ = st[].pending.fetch_sub[ordering=.relaxed](1)
+                did_work = True
+            elif pop_res.is_retry_later():
+                cpu_relax()
+            else:
+                break
+
+        if a[].stop_flag[].load[ordering=.acquire]() != 0:
+            if not st[].inbox.has_pending_nonblocking():
+                break
+            continue
+
+        if did_work:
+            continue
+
+        var woke_in_spin = False
+        for _ in range(_LAZY_POOL_SPIN_ITERS):
+            if (
+                st[].inbox.has_pending_nonblocking()
+                or a[].stop_flag[].load[ordering=.acquire]() != 0
+            ):
+                woke_in_spin = True
+                break
+            cpu_relax()
+        if woke_in_spin:
+            continue
+
+        if st[]._park.is_initialized():
+            st[]._park.lock()
+            st[]._park_line.state.store[ordering=.release](PARK_PARKED)
+            fence[ordering=.sequential]()
+            while (
+                st[]._park_line.state.load[ordering=.acquire]() == PARK_PARKED
+                and not st[].inbox.has_pending_nonblocking()
+                and a[].stop_flag[].load[ordering=.acquire]() == 0
+            ):
+                _ = st[]._park_line.park_count.fetch_add[ordering=.relaxed](
+                    UInt64(1)
+                )
+                st[]._park.wait()
+            st[]._park_line.state.store[ordering=.release](PARK_RUNNING)
+            st[]._park.unlock()
+        else:
+            sleep(0.0005)
+
+    return arg
+
+
+struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
+    """Lazily-initialized bounded 4-thread offload pool used when `num_e_workers == 0`.
+
+    Spawns zero OS threads and performs zero allocations until the first
+    blocking task is submitted.
+    """
+
+    var _state: Atomic[UInt8]
+    var _stop: Atomic[UInt8]
+    var _states: List[OwnedPointer[_ECoreWorkerState]]
+    var _ptrs: List[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]
+    var _args: List[_LazyPoolArg]
+    var _threads: List[Thread]
+    var _rr: Atomic[UInt64]
+
+    def __init__(out self):
+        self._state = Atomic[UInt8](UInt8(0))
+        self._stop = Atomic[UInt8](UInt8(0))
+        self._states = List[OwnedPointer[_ECoreWorkerState]]()
+        self._ptrs = List[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]()
+        self._args = List[_LazyPoolArg]()
+        self._threads = List[Thread]()
+        self._rr = Atomic[UInt64](0)
+
+    def _ensure_started(mut self) -> Bool:
+        while True:
+            var st = self._state.load[ordering=Ordering.acquire]()
+            if st == UInt8(2):
+                return len(self._ptrs) > 0
+            if st == UInt8(3):
+                return False
+            if st == UInt8(1):
+                cpu_relax()
+                continue
+            var expected = UInt8(0)
+            if self._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, UInt8(1)):
+                var stop_ptr = Pointer(to=self._stop).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                for i in range(_LAZY_POOL_THREADS):
+
+                    def _mk_st() -> _ECoreWorkerState:
+                        return _ECoreWorkerState()
+
+                    var box = OwnedPointer[_ECoreWorkerState](init_with=_mk_st)
+                    box[].worker_id = UInt16(0x8000 + i)
+                    _ = box[].init_park()
+                    var ptr = Pointer(to=box[]).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    self._ptrs.append(ptr)
+                    self._args.append(_LazyPoolArg(ptr, stop_ptr))
+                    self._states.append(box^)
+
+                for i in range(_LAZY_POOL_THREADS):
+                    try:
+                        self._threads.append(
+                            Thread.spawn(
+                                _lazy_pool_worker_entry,
+                                Pointer(to=self._args[i])
+                                .unsafe_bitcast[NoneType]()
+                                .unsafe_origin_cast[MutUntrackedOrigin](),
+                            )
+                        )
+                    except:
+                        break
+
+                if len(self._threads) == 0:
+                    self._args.clear()
+                    self._ptrs.clear()
+                    self._states.clear()
+                    self._state.store[ordering=Ordering.release](UInt8(3))
+                    return False
+
+                self._state.store[ordering=Ordering.release](UInt8(2))
+                return True
+
+    def pending_if_started(self) -> Int:
+        """Returns queued pending count without starting the lazy pool."""
+        if self._state.load[ordering=Ordering.acquire]() != UInt8(2):
+            return 0
+        var total = 0
+        for i in range(len(self._ptrs)):
+            total += self._ptrs[i][].pending.load[ordering=Ordering.relaxed]()
+        return total
+
+    def get_handle(mut self, max_depth: Int = 0) -> BlockingPoolHandle:
+        if self._state.load[ordering=Ordering.acquire]() != UInt8(2):
+            if not self._ensure_started():
+                return BlockingPoolHandle()
+        return BlockingPoolHandle(
+            self._ptrs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            len(self._ptrs),
+            Pointer(to=self._rr).unsafe_origin_cast[MutUntrackedOrigin](),
+            max_depth,
+        )
+
+    def shutdown(mut self):
+        while self._state.load[ordering=Ordering.acquire]() == UInt8(1):
+            cpu_relax()
+        var st = self._state.load[ordering=Ordering.acquire]()
+        if st == UInt8(0) or st == UInt8(3):
+            self._state.store[ordering=Ordering.release](UInt8(3))
+            return
+        self._state.store[ordering=Ordering.release](UInt8(3))
+        self._stop.store[ordering=Ordering.release](UInt8(1))
+        for i in range(len(self._states)):
+            self._states[i][].wake_if_parked()
+        for i in range(len(self._threads)):
+            _ = self._threads[i].join()
+        self._threads.clear()
+        self._args.clear()
+        self._ptrs.clear()
+        self._states.clear()
+
+    def __deinit__(deinit self):
+        self.shutdown()
+
+
 @align(128)
 struct _ShardLiveness(Defaultable, not Movable):
     """Owner-written, remotely-read liveness line (`12.9`).
@@ -431,6 +661,25 @@ def _shard_cancel_timer[
     node: MutPointer[TimerNode, MutUntrackedOrigin],
 ):
     shard.unsafe_bitcast[CoreShard[P]]()[].wheel.cancel(node)
+
+
+def _shard_wake_compute_sibling[
+    P: Proactor
+](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+    var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
+    fence[ordering=.sequential]()
+    if case .some(gi) = s[].global_idle_workers:
+        if gi[].load[ordering=.acquire]() <= 0:
+            return
+    s[]._wake_one_idle_sibling()
+
+
+def _shard_heartbeat_io_poll[
+    P: Proactor
+](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+    var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
+    s[]._refresh_wh()
+    return s[].proactor_ref().harvest_completions(64, s[]._wh)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -555,10 +804,34 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var stall_watchdog_hook: Optional[StallWatchdogHook]
     var limits: RuntimeLimits
     var _blocking_pool: BlockingPoolHandle
+    var _shared_lazy_pool: Optional[
+        MutPointer[LazyBlockingPool, MutUntrackedOrigin]
+    ]
+    var _owned_lazy_pool: Optional[OwnedPointer[LazyBlockingPool]]
     var _active_connections: Int
     var _rng_state: UInt64
     var _doorbell_bound: Bool
+    var _doorbell_init_state: Atomic[UInt8]
     var _doorbell: Optional[DoorbellHandle]
+
+    var _fiber_stack_pool: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _fiber_pool_destroy_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+    ]
+    var _fiber_exec_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _fiber_exec_step_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int
+    ]
+    var _fiber_exec_has_work_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
+    ]
+    var _fiber_exec_destroy_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+    ]
+    var _fiber_dump_active_fn: Optional[FiberDumpActiveFn]
+    var _sim_sched_shuffle_pct: UInt8
+    var _sim_world_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _sim_spsc_transit_fn: Optional[SimSpscTransitFn]
 
     var _spsc_in: List[Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]]
     var _spsc_out: List[Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]]
@@ -572,8 +845,13 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _peer_compute_slots: List[
         MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
     ]
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin_addr: Atomic[UInt]
     var _wh: WorkerHandle
+    var _first_touch_state: Atomic[UInt8]
+    var _first_touch_tid: Atomic[UInt64]
+    var _compute_io_poll_enabled: Bool
+    var _soft_tick_budget_raw: UInt64
+    var tick_budget_yields: UInt64
 
     def __init__(
         out self,
@@ -683,12 +961,42 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self.stall_watchdog_hook = stall_watchdog_hook
         self.limits = limits.copy()
         self._blocking_pool = BlockingPoolHandle()
+        self._shared_lazy_pool = None
+        self._owned_lazy_pool = None
         self._active_connections = 0
         self._rng_state = UInt64(shard_id) * UInt64(
             0x9E3779B97F4A7C15
         ) + UInt64(0xBF58476D1CE4E5B9)
+        comptime if Self.P == SimProactor:
+            var s = config.seed ^ (
+                UInt64(shard_id + 1) * UInt64(0x9E3779B97F4A7C15)
+            )
+            s = (s ^ (s >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+            s = (s ^ (s >> 27)) * UInt64(0x94D049BB133111EB)
+            s = s ^ (s >> 31)
+            if s == 0:
+                s = UInt64(0x9E3779B97F4A7C15)
+            self._rng_state = s
+            self._sim_sched_shuffle_pct = config.sim_faults.sched_shuffle_pct if config.sim_faults.has_fault(
+                FAULT_SCHED_SHUFFLE
+            ) else UInt8(
+                0
+            )
+        else:
+            self._sim_sched_shuffle_pct = UInt8(0)
+        self._sim_world_ctx = None
+        self._sim_spsc_transit_fn = None
         self._doorbell_bound = False
+        self._doorbell_init_state = Atomic[UInt8](UInt8(0))
         self._doorbell = None
+
+        self._fiber_stack_pool = None
+        self._fiber_pool_destroy_fn = None
+        self._fiber_exec_ptr = None
+        self._fiber_exec_step_fn = None
+        self._fiber_exec_has_work_fn = None
+        self._fiber_exec_destroy_fn = None
+        self._fiber_dump_active_fn = None
 
         self._spsc_in = List[
             Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]
@@ -710,7 +1018,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._peer_compute_slots = List[
             MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
         ]()
-        self._pin = None
+        self._pin_addr = Atomic[UInt](UInt(0))
         self._wh = WorkerHandle(
             shard_ptr=Pointer(to=self.now_ns)
             .unsafe_bitcast[NoneType]()
@@ -726,14 +1034,25 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             schedule_timer_fn=_shard_schedule_timer[Self.P],
             cancel_timer_fn=_shard_cancel_timer[Self.P],
         )
+        self._first_touch_state = Atomic[UInt8](UInt8(0))
+        self._first_touch_tid = Atomic[UInt64](UInt64(0))
+        self._compute_io_poll_enabled = False
+        self._soft_tick_budget_raw = self.cal_clock.ns_to_raw(
+            TICK_SOFT_BUDGET_NS
+        )
+        self.tick_budget_yields = UInt64(0)
 
     @inline(.always)
     def _ensure_pinned(mut self):
-        self._pin = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+        var cur_addr = UInt(
+            Int(
+                Pointer(to=self)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
         )
+        if self._pin_addr.load[ordering=.relaxed]() != cur_addr:
+            self._pin_addr.store[ordering=.relaxed](cur_addr)
 
     @inline(.always)
     def _refresh_wh(mut self):
@@ -828,9 +1147,68 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             MutUntrackedOrigin
         ]()
 
-    def make_compute_ctx(mut self) -> ComputeCtx:
+    @inline(.always)
+    def first_touch_done(self) -> Bool:
+        """Returns `True` once worker-thread first-touch initialization has completed (`10.6`).
+        """
+        return self._first_touch_state.load[ordering=.acquire]() == UInt8(2)
+
+    @inline(.always)
+    def first_touch_thread_id(self) -> UInt64:
+        """OS `pthread_self()` of the worker thread that ran `first_touch_init()` (`10.6`).
+        """
+        return self._first_touch_tid.load[ordering=.acquire]()
+
+    def first_touch_init(mut self):
+        """Performs shard-local NUMA first-touch backing initialization on the pinned worker thread (`10.6`).
+        """
+        var expected = UInt8(0)
+        if not self._first_touch_state.compare_exchange[
+            success_ordering=.acquire_release,
+            failure_ordering=.acquire,
+        ](expected, UInt8(1)):
+            while self._first_touch_state.load[ordering=.acquire]() == UInt8(1):
+                cpu_relax()
+            return
+        self._ensure_pinned()
+        self._first_touch_tid.store[ordering=.release](UInt64(pthread_self()))
+        comptime if Self.P == IoUringProactor:
+            self._proactor.unsafe_ptr().unsafe_bitcast[
+                IoUringProactor
+            ]()[].ensure_shard_initialized()
+        if self.slab.segment_count() == 0 and (
+            self.limits.max_slab_bytes <= 0
+            or self.limits.max_slab_bytes >= SEGMENT_64K_SIZE
+        ):
+            if case .some(blk) = self.slab.alloc_class(0):
+                self.slab.free_class(0, blk)
+        if len(self._peer_shards) > 0:
+            self._compute_slot.set_wake_siblings_hook(
+                _shard_wake_compute_sibling[Self.P],
+                Pointer(to=self)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        self.now_ns = self._now_ns()
+        self._liveness.last_progress_ns.store[ordering=.release](self.now_ns)
+        self._first_touch_state.store[ordering=.release](UInt8(2))
+
+    @inline(.always)
+    def set_compute_io_poll(mut self, enabled: Bool):
+        """Enables/disables opt-in heartbeat-boundary I/O `harvest_completions` polling on `ComputeCtx` (`10.7`).
+        """
+        self._compute_io_poll_enabled = enabled
+
+    @inline(.always)
+    def compute_io_poll_enabled(self) -> Bool:
+        return self._compute_io_poll_enabled
+
+    def make_compute_ctx(
+        mut self, poll_io_on_heartbeat: Bool = False
+    ) -> ComputeCtx:
         self._ensure_pinned()
         var n_peers = len(self._peer_compute_slots)
+        var ctx: ComputeCtx
         if n_peers > 0:
             var my_slot = self.compute_slot_ptr()
             var peers_ptr = (
@@ -838,29 +1216,155 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     MutUntrackedOrigin
                 ]()
             )
-            return ComputeCtx(
+            ctx = ComputeCtx(
                 my_slot,
                 peers_ptr,
                 n_peers,
                 self.global_idle_workers,
                 self.shard_id,
             )
-        var hb = self.heartbeat_ptr()
-        var ss = self.steal_slot_ptr()
-        var gi_opt = self.global_idle_workers
-        if case .some(gi) = gi_opt:
-            return ComputeCtx(hb, ss, gi, self.shard_id)
-        return ComputeCtx(hb, ss, self.shard_id)
+        else:
+            var hb = self.heartbeat_ptr()
+            var ss = self.steal_slot_ptr()
+            var gi_opt = self.global_idle_workers
+            if case .some(gi) = gi_opt:
+                ctx = ComputeCtx(hb, ss, gi, self.shard_id)
+            else:
+                ctx = ComputeCtx(hb, ss, self.shard_id)
+        if poll_io_on_heartbeat or self._compute_io_poll_enabled:
+            ctx.set_io_poll_hook(
+                _shard_heartbeat_io_poll[Self.P],
+                Pointer(to=self)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+        return ctx^
 
+    @inline(.always)
+    def is_doorbell_bound(self) -> Bool:
+        return self._doorbell_init_state.load[ordering=.acquire]() == UInt8(2)
+
+    @inline(.never)
+    def _init_doorbell_slow(mut self) -> DoorbellHandle:
+        while True:
+            var st = self._doorbell_init_state.load[ordering=.acquire]()
+            if st == UInt8(2):
+                return self._doorbell.value().copy()
+            if st == UInt8(1):
+                cpu_relax()
+                continue
+            var expected = UInt8(0)
+            if self._doorbell_init_state.compare_exchange[
+                success_ordering=.acquire_release,
+                failure_ordering=.acquire,
+            ](expected, UInt8(1)):
+                var pk = self.park_state_ptr()
+                var created = self.proactor_ref().make_doorbell(pk)
+                self._doorbell = Optional(created.copy())
+                self._doorbell_bound = True
+                self._doorbell_init_state.store[ordering=.release](UInt8(2))
+                return created^
+
+    @inline(.always)
     def doorbell(mut self) -> DoorbellHandle:
         self._ensure_pinned()
-        guard case .some(ref db) = self._doorbell else:
-            self._doorbell_bound = True
-            var pk = self.park_state_ptr()
-            var created = self.proactor_ref().make_doorbell(pk)
-            self._doorbell = Optional(created.copy())
-            return created^
-        return db.copy()
+        if self._doorbell_init_state.load[ordering=.acquire]() == UInt8(2):
+            return self._doorbell.value().copy()
+        return self._init_doorbell_slow()
+
+    @inline(.always)
+    def fiber_stack_pool_ptr(
+        self,
+    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+        return self._fiber_stack_pool
+
+    @inline(.always)
+    def set_fiber_stack_pool(
+        mut self,
+        pool_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        destroy_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    ):
+        self._fiber_stack_pool = Optional(pool_ptr)
+        self._fiber_pool_destroy_fn = Optional(destroy_fn)
+
+    @inline(.always)
+    def fiber_exec_ptr(
+        self,
+    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+        return self._fiber_exec_ptr
+
+    @inline(.always)
+    def has_fiber_executor(self) -> Bool:
+        return Bool(self._fiber_exec_ptr)
+
+    @inline(.always)
+    def set_fiber_exec(
+        mut self,
+        exec_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        step_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int,
+        has_work_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool,
+        destroy_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    ):
+        self._fiber_exec_ptr = Optional(exec_ptr)
+        self._fiber_exec_step_fn = Optional(step_fn)
+        self._fiber_exec_has_work_fn = Optional(has_work_fn)
+        self._fiber_exec_destroy_fn = Optional(destroy_fn)
+
+    @inline(.always)
+    def set_fiber_dump_hook(mut self, dump_fn: FiberDumpActiveFn):
+        """Registers an opaque callback for dumping shard-bound live fibers (`12.7`).
+        """
+        self._fiber_dump_active_fn = Optional(dump_fn)
+
+    @inline(.always)
+    def has_fiber_dump_hook(self) -> Bool:
+        return Bool(self._fiber_dump_active_fn)
+
+    def dump_active_fibers[W: Writer](self, mut writer: W) -> Bool:
+        """Emits live fiber snapshots via the registered opaque hook if bound (`12.7`).
+        """
+        if case .some(ep) = self._fiber_exec_ptr:
+            if case .some(dfn) = self._fiber_dump_active_fn:
+                var buf = OwnedPointer[String](
+                    init_with=lambda () -> String: String()
+                )
+                dfn(
+                    ep,
+                    Pointer(to=buf[]).unsafe_origin_cast[MutUntrackedOrigin](),
+                )
+                writer.write(buf[])
+                _ = buf^
+                return True
+        return False
+
+    def destroy_fiber_exec(mut self):
+        """Destroys and detaches the shard-bound `FiberExecutor` idempotently.
+        """
+        var ep_opt = self._fiber_exec_ptr
+        if case .some(ep) = ep_opt:
+            self._fiber_exec_ptr = None
+            self._fiber_exec_step_fn = None
+            self._fiber_exec_has_work_fn = None
+            var destroy_opt = self._fiber_exec_destroy_fn
+            self._fiber_exec_destroy_fn = None
+            if case .some(destroy_fn) = destroy_opt:
+                destroy_fn(ep)
+
+    @inline(.always)
+    def set_sim_spsc_transit_hook(
+        mut self,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        hook_fn: SimSpscTransitFn,
+    ):
+        """Attaches `SimShardWorld`'s virtual SPSC transit delay hook (`12.1`).
+        """
+        self._sim_world_ctx = Optional(ctx)
+        self._sim_spsc_transit_fn = Optional(hook_fn)
+
+    @inline(.always)
+    def clear_sim_spsc_transit_hook(mut self):
+        self._sim_world_ctx = None
+        self._sim_spsc_transit_fn = None
 
     def waker(mut self) -> ShardWaker:
         self._ensure_pinned()
@@ -907,6 +1411,40 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def blocking_pool(self) -> BlockingPoolHandle:
         return self._blocking_pool.copy()
+
+    @inline(.always)
+    def set_lazy_blocking_pool(
+        mut self, pool_ptr: MutPointer[LazyBlockingPool, MutUntrackedOrigin]
+    ):
+        self._shared_lazy_pool = Optional(pool_ptr)
+
+    @inline(.never)
+    def _ensure_blocking_pool_slow(mut self) -> BlockingPoolHandle:
+        comptime if Self.P == SimProactor:
+            return BlockingPoolHandle()
+        else:
+            if self._shared_lazy_pool is None:
+
+                def _mk_lp() -> LazyBlockingPool:
+                    return LazyBlockingPool()
+
+                var lp = OwnedPointer[LazyBlockingPool](init_with=_mk_lp)
+                var ptr = Pointer(to=lp[]).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                self._owned_lazy_pool = Optional(lp^)
+                self._shared_lazy_pool = Optional(ptr)
+            if case .some(lp_ptr) = self._shared_lazy_pool:
+                var h = lp_ptr[].get_handle(self.limits.max_file_pool_depth)
+                self._blocking_pool = h.copy()
+                return h^
+            return BlockingPoolHandle()
+
+    @inline(.always)
+    def ensure_blocking_pool(mut self) -> BlockingPoolHandle:
+        if self._blocking_pool.is_available():
+            return self._blocking_pool.copy()
+        return self._ensure_blocking_pool_slow()
 
     @inline(.always)
     def last_tick_seq(self) -> UInt64:
@@ -1087,12 +1625,12 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._release_send_lock()
         return op
 
-    def send_to_peer_spsc(
+    def deliver_spsc_direct(
         mut self,
         dst_idx: Int,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
     ) -> Bool:
-        """Sends `op` to peer shard `dst_idx` via SPSC ring, setting `non_empty_senders`.
+        """Directly pushes `op` into peer `dst_idx`'s SPSC ring and sets `non_empty_senders`.
         """
         if dst_idx < 0 or dst_idx >= len(self._spsc_out):
             return False
@@ -1114,6 +1652,19 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             return True
         return False
 
+    def send_to_peer_spsc(
+        mut self,
+        dst_idx: Int,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    ) -> Bool:
+        """Sends `op` to peer shard `dst_idx` via SPSC ring, setting `non_empty_senders`.
+        """
+        comptime if Self.P == SimProactor:
+            if case .some(hook_fn) = self._sim_spsc_transit_fn:
+                if case .some(ctx) = self._sim_world_ctx:
+                    return hook_fn(ctx, Int(self.shard_id), dst_idx, op)
+        return self.deliver_spsc_direct(dst_idx, op)
+
     @inline(.always)
     def _next_rand(mut self) -> UInt64:
         var x = self._rng_state
@@ -1127,8 +1678,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var n_peers = len(self._peer_doorbells)
         if n_peers == 0:
             return
+        fence[ordering=.sequential]()
         if case .some(gi) = self.global_idle_workers:
-            if gi[].load[ordering=.relaxed]() <= 0:
+            if gi[].load[ordering=.acquire]() <= 0:
                 return
         var seq = self._send.wake_cursor.fetch_add[ordering=.relaxed](UInt64(1))
         var start = Int((seq + UInt64(self.shard_id)) % UInt64(n_peers))
@@ -1136,7 +1688,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var idx = (start + off) % n_peers
             if case .some(db) = self._peer_doorbells[idx]:
                 match ParkState.from_raw(
-                    db.park_state[].load[ordering=.relaxed]()
+                    db.park_state[].load[ordering=.acquire]()
                 ):
                     case .PARKED:
                         db.ring_if_parked()
@@ -1148,11 +1700,16 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def _has_local_work(self) -> Bool:
-        return (
+        if (
             Bool(self.runnext)
             or not self.fifo_queue.is_empty()
             or self._send.count.load[ordering=.acquire]() != 0
-        )
+        ):
+            return True
+        if case .some(has_fn) = self._fiber_exec_has_work_fn:
+            if case .some(ep) = self._fiber_exec_ptr:
+                return has_fn(ep)
+        return False
 
     @inline(.always)
     def _has_non_empty_senders(self) -> Bool:
@@ -1184,6 +1741,23 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     # 9-Step Reactor Loop (Steps A-F in `run_one_tick`, Steps G-I in `run_loop`)
     # ===-------------------------------------------------------------------===#
 
+    @inline(.always)
+    def _within_tick_budget(self, start_raw: UInt64, start_ns: UInt64) -> Bool:
+        comptime if Self.P == SimProactor:
+            return True
+        else:
+            if (
+                not self.cal_clock._use_os_fallback
+                and self._soft_tick_budget_raw > 0
+            ):
+                return (
+                    CalibratedClock.now_raw() - start_raw
+                ) < self._soft_tick_budget_raw
+            var cur_ns = self.cal_clock.now_ns()
+            if cur_ns <= start_ns:
+                return True
+            return (cur_ns - start_ns) < TICK_SOFT_BUDGET_NS
+
     def _drain_spsc_mesh_word(
         mut self,
         word_idx: Int,
@@ -1193,6 +1767,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
             MutUntrackedOrigin,
         ],
+        enforce_budget: Bool,
+        start_raw: UInt64,
+        start_ns: UInt64,
+        mut budget_exceeded: Bool,
     ) -> Int:
         var wptr = Pointer(
             to=self._non_empty_senders.words[word_idx].v
@@ -1214,6 +1792,18 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var rearm_mask: UInt64 = 0
         var base = word_idx * 64
         while rot != 0:
+            if (
+                enforce_budget
+                and dispatched > 0
+                and not self._within_tick_budget(start_raw, start_ns)
+            ):
+                var rem_mask = (rot << UInt64(start)) | (
+                    rot >> UInt64((64 - start) & 63)
+                )
+                rearm_mask |= rem_mask
+                budget_exceeded = True
+                self.tick_budget_yields += 1
+                break
             var rel = ctz64(rot)
             if rel >= 64:
                 break
@@ -1223,13 +1813,39 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             if src < n_in:
                 if case .some(ring) = self._spsc_in[src]:
                     var got = ring[].try_pop_batch(batch_ptr, COOP_BUDGET)
+                    var stopped_mid_batch = False
                     for i in range(got):
                         wh.inline_depth = UInt8(0)
                         dispatch_deferred(wh, batch_ptr[unsafe_offset=i])
-                    dispatched += got
+                        dispatched += 1
+                        if (
+                            enforce_budget
+                            and (i + 1) < got
+                            and not self._within_tick_budget(
+                                start_raw, start_ns
+                            )
+                        ):
+                            for j in range(i + 1, got):
+                                self.fifo_queue.push_back(
+                                    batch_ptr[unsafe_offset=j]
+                                )
+                            stopped_mid_batch = True
+                            break
                     # If budget hit and ring still has items, re-arm bit after loop.
-                    if got == COOP_BUDGET and not ring[].is_empty():
+                    if (
+                        stopped_mid_batch or got == COOP_BUDGET
+                    ) and not ring[].is_empty():
                         rearm_mask |= bit
+                    if stopped_mid_batch:
+                        rot &= ~(UInt64(1) << UInt64(rel))
+                        if rot != 0:
+                            var rem_mask = (rot << UInt64(start)) | (
+                                rot >> UInt64((64 - start) & 63)
+                            )
+                            rearm_mask |= rem_mask
+                        budget_exceeded = True
+                        self.tick_budget_yields += 1
+                        break
             rot &= ~(UInt64(1) << UInt64(rel))
         if rearm_mask != 0:
             var cur = wptr[].load[ordering=.acquire]()
@@ -1242,7 +1858,13 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     break
         return dispatched
 
-    def _drain_spsc_mesh(mut self, mut wh: WorkerHandle) -> Int:
+    def _drain_spsc_mesh_budgeted(
+        mut self,
+        mut wh: WorkerHandle,
+        enforce_budget: Bool,
+        start_raw: UInt64,
+        start_ns: UInt64,
+    ) -> Int:
         var n_in = len(self._spsc_in)
         if n_in == 0:
             return 0
@@ -1257,20 +1879,57 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             .unsafe_bitcast[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        var dispatched = self._drain_spsc_mesh_word(0, n_in, wh, batch_ptr)
-        if n_in > 64:
+        var budget_exceeded = False
+        var dispatched = self._drain_spsc_mesh_word(
+            0,
+            n_in,
+            wh,
+            batch_ptr,
+            enforce_budget,
+            start_raw,
+            start_ns,
+            budget_exceeded,
+        )
+        if not budget_exceeded and n_in > 64:
             var n_words = (n_in + 63) >> 6
             if n_words > SPSC_MASK_WORDS:
                 n_words = SPSC_MASK_WORDS
             for w in range(1, n_words):
-                dispatched += self._drain_spsc_mesh_word(w, n_in, wh, batch_ptr)
+                dispatched += self._drain_spsc_mesh_word(
+                    w,
+                    n_in,
+                    wh,
+                    batch_ptr,
+                    enforce_budget,
+                    start_raw,
+                    start_ns,
+                    budget_exceeded,
+                )
+                if budget_exceeded:
+                    break
         forget_deinit(batch^)
         return dispatched
 
-    def _drain_mpsc_inbox(mut self, mut wh: WorkerHandle) -> Int:
+    def _drain_spsc_mesh(mut self, mut wh: WorkerHandle) -> Int:
+        return self._drain_spsc_mesh_budgeted(wh, False, UInt64(0), UInt64(0))
+
+    def _drain_mpsc_inbox_budgeted(
+        mut self,
+        mut wh: WorkerHandle,
+        enforce_budget: Bool,
+        start_raw: UInt64,
+        start_ns: UInt64,
+    ) -> Int:
         var dispatched = 0
         var budget = COOP_BUDGET
         while budget > 0:
+            if (
+                enforce_budget
+                and dispatched > 0
+                and not self._within_tick_budget(start_raw, start_ns)
+            ):
+                self.tick_budget_yields += 1
+                break
             var pop_res = self.mpsc_inbox.try_pop()
             if pop_res.is_item():
                 var node_ptr = pop_res.take_item()
@@ -1283,6 +1942,61 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 break
         return dispatched
 
+    def _drain_mpsc_inbox(mut self, mut wh: WorkerHandle) -> Int:
+        return self._drain_mpsc_inbox_budgeted(wh, False, UInt64(0), UInt64(0))
+
+    def _sim_shuffle_ready_queues(mut self):
+        """Deterministically shuffles ready-queue wake order under `SimProactor` (`12.1`).
+
+        Called strictly inside `comptime if Self.P == SimProactor:` (`0 ns` on `DefaultProactor`).
+        """
+        if self._sim_sched_shuffle_pct == 0:
+            return
+        if Bool(self.runnext) and not self.fifo_queue.is_empty():
+            if (self._next_rand() % UInt64(100)) < UInt64(
+                self._sim_sched_shuffle_pct
+            ):
+                var rn_opt = self.runnext
+                if case .some(rn) = rn_opt:
+                    self.runnext = None
+                    self.fifo_queue.push_back(rn)
+        var qlen = self.fifo_queue.len()
+        if qlen <= 1:
+            return
+        if (self._next_rand() % UInt64(100)) >= UInt64(
+            self._sim_sched_shuffle_pct
+        ):
+            return
+        var n = qlen if qlen <= COOP_BUDGET else COOP_BUDGET
+        var items = Array[
+            MaybeUninit[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
+            COOP_BUDGET,
+        ](uninitialized=True)
+        var items_ptr = (
+            items.unsafe_ptr()
+            .unsafe_bitcast[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var count = 0
+        for _ in range(n):
+            if case .some(op) = self.fifo_queue.pop_front():
+                items_ptr.unsafe_offset(count).unsafe_write(op)
+                count += 1
+            else:
+                break
+        if count > 1:
+            var i = count - 1
+            while i > 0:
+                var j = Int(self._next_rand() % UInt64(i + 1))
+                if j != i:
+                    var tmp = items_ptr[unsafe_offset=i]
+                    items_ptr[unsafe_offset=i] = items_ptr[unsafe_offset=j]
+                    items_ptr[unsafe_offset=j] = tmp
+                i -= 1
+        for k in range(count):
+            self.fifo_queue.push_back(items_ptr[unsafe_offset=k])
+        forget_deinit(items^)
+
     def run_one_tick(mut self) -> Int:
         """Executes Steps A-F of the `CoreShard` 9-step reactor loop."""
         comptime if Self.P == IoUringProactor:
@@ -1290,6 +2004,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 IoUringProactor
             ]()[].ensure_shard_initialized()
         var tick_start: UInt64
+        var tick_start_raw: UInt64
         comptime if Self.P == SimProactor:
             self.now_ns = (
                 self._proactor.unsafe_ptr()
@@ -1297,7 +2012,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 .virtual_now_ns
             )
             tick_start = 0
+            tick_start_raw = 0
         else:
+            tick_start_raw = CalibratedClock.now_raw()
             tick_start = self.cal_clock.now_ns()
             self.now_ns = tick_start
         var next_seq = self._liveness.tick_seq.load[
@@ -1314,9 +2031,19 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         # Step A: Harvest OS I/O completions (bounded batch = 256)
         dispatched += self.proactor_ref().harvest_completions(256, wh_ptr[])
 
-        # Step B: Drain 1-slot LIFO runnext (streak cap 32) + !Send FIFO + Send queue (coop = 64)
+        comptime if Self.P == SimProactor:
+            self._sim_shuffle_ready_queues()
+
+        # Step B: Drain 1-slot LIFO runnext (streak cap 32) + !Send FIFO + Send queue (coop = 64, 250 us soft budget)
         var dispatched_b = 0
+        var budget_yielded = False
         while dispatched_b < COOP_BUDGET:
+            if dispatched_b > 0 and not self._within_tick_budget(
+                tick_start_raw, tick_start
+            ):
+                self.tick_budget_yields += 1
+                budget_yielded = True
+                break
             var ran = False
             if self.lifo_streak < LIFO_STREAK_CAP:
                 var rn_opt = self.runnext
@@ -1356,9 +2083,23 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             if not ran:
                 break
 
-        # Step C: Drain SPSC mesh + Vyukov MPSC inbox + optional TickPollHook
-        dispatched += self._drain_spsc_mesh(wh_ptr[])
-        dispatched += self._drain_mpsc_inbox(wh_ptr[])
+        # Cooperative fiber phase (Gap 1.6)
+        if not budget_yielded:
+            if case .some(step_fn) = self._fiber_exec_step_fn:
+                if case .some(ep) = self._fiber_exec_ptr:
+                    dispatched += step_fn(ep)
+
+        # Step C: Drain SPSC mesh + Vyukov MPSC inbox + optional TickPollHook (250 us soft budget)
+        if not budget_yielded and self._within_tick_budget(
+            tick_start_raw, tick_start
+        ):
+            dispatched += self._drain_spsc_mesh_budgeted(
+                wh_ptr[], True, tick_start_raw, tick_start
+            )
+            if self._within_tick_budget(tick_start_raw, tick_start):
+                dispatched += self._drain_mpsc_inbox_budgeted(
+                    wh_ptr[], True, tick_start_raw, tick_start
+                )
         if self.tick_poll_hook.is_active():
             dispatched += self.tick_poll_hook.poll(wh_ptr[])
 
@@ -1407,12 +2148,24 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var compute = self.make_compute_ctx()
         var start = Int(self._next_rand() % UInt64(n_peers))
         var max_probes = n_peers if n_peers < 8 else 8
+        var step = 1
+        comptime if Self.P == SimProactor:
+            if (
+                self._sim_sched_shuffle_pct > 0
+                and n_peers > 2
+                and (self._next_rand() % UInt64(100))
+                < UInt64(self._sim_sched_shuffle_pct)
+            ):
+                start = Int(self._next_rand() % UInt64(n_peers))
+                step = (1 + Int(self._next_rand() % UInt64(n_peers - 1))) | 1
+                if step >= n_peers and (n_peers % step) == 0:
+                    step = 1
 
         var use_deque_slots = len(self._peer_compute_slots) == n_peers
 
         # Pass 1: NUMA-local siblings
         for off in range(max_probes):
-            var idx = (start + off) % n_peers
+            var idx = (start + off * step) % n_peers
             if self._peer_numa[idx] == self.numa_node:
                 if use_deque_slots:
                     if compute.try_steal_from_slot(
@@ -1428,7 +2181,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         # Pass 2: Remote-NUMA siblings
         for off in range(max_probes):
-            var idx = (start + off) % n_peers
+            var idx = (start + off * step) % n_peers
             if self._peer_numa[idx] != self.numa_node:
                 if use_deque_slots:
                     if compute.try_steal_from_slot(
@@ -1442,6 +2195,18 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     dispatch_deferred(wh, op)
                     return True
 
+        return False
+
+    def _any_peer_compute_has_work(self) -> Bool:
+        var use_deque_slots = len(self._peer_compute_slots) == len(
+            self._peer_shards
+        )
+        for i in range(len(self._peer_shards)):
+            if use_deque_slots:
+                if self._peer_compute_slots[i][].has_work():
+                    return True
+            elif self._peer_steal_slots[i][].load[ordering=.acquire]() != 0:
+                return True
         return False
 
     def _any_peer_has_stealable(self) -> Bool:
@@ -1487,7 +2252,18 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self._park_state.value.store[ordering=.relaxed](PARK_RUNNING)
             return 0
 
-        var waited = self.proactor_ref().poll_and_wait(next_deadline, wh)
+        var eff_deadline = next_deadline
+        comptime if Self.P != SimProactor:
+            if case .some(max_poll) = (
+                self.tick_poll_hook.pending_poll_deadline_ns()
+            ):
+                if case .some(cur_dl) = eff_deadline:
+                    if max_poll < cur_dl:
+                        eff_deadline = Optional(max_poll)
+                else:
+                    eff_deadline = Optional(max_poll)
+
+        var waited = self.proactor_ref().poll_and_wait(eff_deadline, wh)
         comptime if Self.P != SimProactor:
             self._liveness.last_progress_ns.store[ordering=.relaxed](
                 self.cal_clock.now_ns()
@@ -1499,14 +2275,14 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def _register_idle(mut self, mut idle_registered: Bool):
         if not idle_registered:
             if case .some(gi) = self.global_idle_workers:
-                _ = gi[].fetch_add[ordering=.relaxed](1)
+                _ = gi[].fetch_add[ordering=.acquire_release](1)
             idle_registered = True
 
     @inline(.always)
     def _unregister_idle(mut self, mut idle_registered: Bool):
         if idle_registered:
             if case .some(gi) = self.global_idle_workers:
-                _ = gi[].fetch_sub[ordering=.relaxed](1)
+                _ = gi[].fetch_sub[ordering=.release](1)
             idle_registered = False
 
     def run_loop(mut self, mut stop_flag: Atomic[UInt8]):
@@ -1574,6 +2350,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 self._has_non_empty_senders()
                 or self.mpsc_inbox.has_pending_nonblocking()
                 or self._has_local_work()
+                or self._any_peer_compute_has_work()
                 or (
                     self.tick_poll_hook.is_active()
                     and self.tick_poll_hook.poll(wh_ptr[]) > 0
@@ -1638,6 +2415,8 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self._proactor.unsafe_ptr().unsafe_bitcast[
                 IoUringProactor
             ]()[].ensure_shard_initialized()
+        if not self.is_doorbell_bound():
+            _ = self.doorbell()
         self.in_block_on = True
         var state = _ShardBlockOnState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
@@ -1726,6 +2505,17 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             raise e^
 
     def __deinit__(deinit self):
+        self.clear_blocking_pool()
+        if self._owned_lazy_pool is not None:
+            self._owned_lazy_pool.value()[].shutdown()
+        if case .some(ep) = self._fiber_exec_ptr:
+            var ep_val = ep
+            if case .some(destroy_exec_fn) = self._fiber_exec_destroy_fn:
+                destroy_exec_fn(ep_val)
+        if case .some(pp) = self._fiber_stack_pool:
+            var pp_val = pp
+            if case .some(destroy_pool_fn) = self._fiber_pool_destroy_fn:
+                destroy_pool_fn(pp_val)
         comptime if conforms_to(Self.P, Deinitable):
             self._proactor^.unsafe_deinit()
         else:

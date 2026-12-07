@@ -7,7 +7,7 @@ Locked Decision 5 (LD-5):
 
 from std.atomic import Atomic
 from std.builtin.rebind import downcast, rebind_var
-from std.collections import List
+from std.collections import Array, List
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -22,7 +22,7 @@ from std.memory import (
     dealloc,
     forget_deinit,
 )
-from std.sys import CompilationTarget, inlined_assembly, size_of
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
 from perno.core.combinators import IoSelect as CoreIoSelect
 from perno.core.combinators import SelectValue, WithStopToken
@@ -46,20 +46,43 @@ from perno.core.stop import (
 )
 from perno.core.traits import BufferRecycler, OperationState, Receiver, Sender
 from perno.core.waker import WaitNode
+from perno.mem.slab import SlabAllocator, size_class_for_bytes
 from perno.proactor import DefaultProactor
 from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
-from perno.proactor.traits import Proactor
+from perno.proactor.traits import (
+    BlockingWorkFn,
+    Proactor,
+    ProactorFileStat,
+    ProactorStatBuf,
+)
 from perno.sched.worker import CoreShard
+from perno.sys.arch import cpu_relax
 from perno.sys.linux_uring import (
     IORING_CQE_BUFFER_SHIFT,
     IORING_CQE_F_BUFFER,
     IORING_CQE_F_MORE,
     IORING_CQE_F_NOTIF,
 )
-from perno.sys.posix import errno_val
+from perno.sys.posix import (
+    CLOCK_MONOTONIC,
+    clock_gettime_nsec_np,
+    closedir,
+    dirent_name,
+    errno_val,
+    ftruncate,
+    lstat,
+    mkdir,
+    opendir,
+    readdir,
+    rename,
+    rmdir,
+    stat,
+    stat_t,
+    unlink,
+)
 from perno.sys.socket import (
     AF_INET,
     AF_INET6,
@@ -82,6 +105,7 @@ from perno.sys.socket import (
     getsockopt,
     iovec,
     listen as sys_listen,
+    make_sockaddr_in6,
     make_sockaddr_in_ipv4,
     msghdr,
     msghdr_linux,
@@ -89,6 +113,7 @@ from perno.sys.socket import (
     open_file,
     pread,
     pwrite,
+    readv,
     recv,
     recvmsg,
     send,
@@ -101,10 +126,13 @@ from perno.sys.socket import (
     set_tcp_nodelay,
     shutdown as sys_shutdown,
     sockaddr_in,
+    sockaddr_in6,
+    sockaddr_in6_port,
     sockaddr_in_port,
     sockaddr_storage,
     sockaddr_storage_family,
     socket as sys_socket,
+    writev,
 )
 
 
@@ -116,24 +144,12 @@ comptime IoSpawnEntryFn = def(
 ) thin -> None
 
 
-@inline(.always)
-def _traits_int32_to_fd[Fd: TrivialRegisterPassable](fd: Int32) -> Fd:
-    return rebind[Fd](fd)
-
-
-@inline(.always)
-def _traits_fd_to_int32[Fd: TrivialRegisterPassable](fd: Fd) -> Int32:
-    return rebind[Int32](fd)
-
-
-def _posix_tcp_bind[
-    Fd: TrivialRegisterPassable
-](
+def _posix_tcp_bind(
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
     reuse_port: Bool,
     backlog: Int32,
-) raises IoError -> Tuple[Fd, sockaddr_storage, UInt32]:
+) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var domain = sockaddr_storage_family(addr_storage)
         var sock_type = SOCK_STREAM
@@ -183,7 +199,7 @@ def _posix_tcp_bind[
             _ = close(raw_fd)
             raise err
         return (
-            _traits_int32_to_fd[Fd](Int32(raw_fd)),
+            Int32(raw_fd),
             bound_sa^,
             UInt32(bound_len),
         )
@@ -197,7 +213,7 @@ def _posix_tcp_connect[
     mut io: I,
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
-) raises IoError -> I.Fd:
+) raises IoError -> Int32:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var domain = sockaddr_storage_family(addr_storage)
         var sock_type = SOCK_STREAM
@@ -212,7 +228,7 @@ def _posix_tcp_connect[
         if domain != AF_UNIX:
             _ = set_tcp_nodelay(raw_fd, True)
 
-        var typed_fd = _traits_int32_to_fd[I.Fd](Int32(raw_fd))
+        var typed_fd = Int32(raw_fd)
         var sa = addr_storage.copy()
         var addr_ptr = (
             Pointer(to=sa)
@@ -244,9 +260,7 @@ def _posix_tcp_connect[
         raise IoError.NOT_SUPPORTED
 
 
-def _posix_udp_unbound[
-    Fd: TrivialRegisterPassable
-](domain: c_int = AF_INET) raises IoError -> Fd:
+def _posix_udp_unbound(domain: c_int = AF_INET) raises IoError -> Int32:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var sock_type = SOCK_DGRAM
         comptime if CompilationTarget.is_linux():
@@ -257,18 +271,16 @@ def _posix_udp_unbound[
         comptime if CompilationTarget.is_macos():
             _ = set_nonblocking(raw_fd)
             _ = set_nosigpipe(raw_fd, True)
-        return _traits_int32_to_fd[Fd](Int32(raw_fd))
+        return Int32(raw_fd)
     else:
         raise IoError.NOT_SUPPORTED
 
 
-def _posix_udp_bind[
-    Fd: TrivialRegisterPassable
-](
+def _posix_udp_bind(
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
     reuse_port: Bool = False,
-) raises IoError -> Tuple[Fd, sockaddr_storage, UInt32]:
+) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var domain = sockaddr_storage_family(addr_storage)
         var sock_type = SOCK_DGRAM
@@ -311,7 +323,7 @@ def _posix_udp_bind[
             _ = close(raw_fd)
             raise err
         return (
-            _traits_int32_to_fd[Fd](Int32(raw_fd)),
+            Int32(raw_fd),
             bound_sa^,
             UInt32(bound_len),
         )
@@ -319,25 +331,23 @@ def _posix_udp_bind[
         raise IoError.NOT_SUPPORTED
 
 
-def _posix_shutdown[
-    Fd: TrivialRegisterPassable
-](fd: Fd, how: Int32) raises IoError:
+def _posix_shutdown(fd: Int32, how: Int32) raises IoError:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var rc = sys_shutdown(c_int(_traits_fd_to_int32(fd)), c_int(how))
+        var rc = sys_shutdown(c_int(fd), c_int(how))
         if rc != 0:
             raise IoError.from_errno(errno_val())
     else:
         raise IoError.NOT_SUPPORTED
 
 
-def _posix_local_addr[
-    Fd: TrivialRegisterPassable
-](fd: Fd) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+def _posix_local_addr(
+    fd: Int32,
+) raises IoError -> Tuple[sockaddr_storage, UInt32]:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var sa = sockaddr_storage()
         var sa_len = c_uint(size_of[sockaddr_storage]())
         var rc = getsockname(
-            c_int(_traits_fd_to_int32(fd)),
+            c_int(fd),
             Pointer(to=sa).unsafe_bitcast[NoneType](),
             Pointer(to=sa_len),
         )
@@ -348,14 +358,14 @@ def _posix_local_addr[
         raise IoError.NOT_SUPPORTED
 
 
-def _posix_peer_addr[
-    Fd: TrivialRegisterPassable
-](fd: Fd) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+def _posix_peer_addr(
+    fd: Int32,
+) raises IoError -> Tuple[sockaddr_storage, UInt32]:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var sa = sockaddr_storage()
         var sa_len = c_uint(size_of[sockaddr_storage]())
         var rc = getpeername(
-            c_int(_traits_fd_to_int32(fd)),
+            c_int(fd),
             Pointer(to=sa).unsafe_bitcast[NoneType](),
             Pointer(to=sa_len),
         )
@@ -397,16 +407,38 @@ def take_proactor_lease_or_raise[
             raise IoError.NOT_SUPPORTED
 
 
-def _posix_file_open[
-    Fd: TrivialRegisterPassable
-](path: String, flags: c_int, mode: c_int = 0o644) raises IoError -> Fd:
+def _posix_file_open(
+    path: String, flags: c_int, mode: c_int = 0o644
+) raises IoError -> Int32:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var raw_fd = open_file(path, flags, mode)
         if raw_fd < 0:
             raise IoError.from_errno(errno_val())
-        return _traits_int32_to_fd[Fd](Int32(raw_fd))
+        return Int32(raw_fd)
     else:
         raise IoError.NOT_SUPPORTED
+
+
+@fieldwise_init
+struct _TraitsReadDirCtx(Movable):
+    var path: String
+    var out_ptr: MutPointer[List[String], MutUntrackedOrigin]
+
+
+def _traits_read_dir_cb(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+    var rc = ctx.unsafe_bitcast[_TraitsReadDirCtx]()
+    var d_opt = opendir(rc[].path)
+    guard case .some(d) = d_opt else:
+        return IoError.from_errno(errno_val()).code
+    while True:
+        var ent_opt = readdir(d)
+        guard case .some(ent) = ent_opt else:
+            break
+        var name = dirent_name(ent)
+        if name != "." and name != "..":
+            rc[].out_ptr[].append(name^)
+    _ = closedir(d)
+    return Int32(0)
 
 
 struct _IoTimeoutTimerBox(Defaultable, not Movable):
@@ -445,7 +477,7 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -461,7 +493,7 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -619,7 +651,7 @@ struct _IoRecvTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoRecvTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -627,7 +659,7 @@ struct _IoRecvTimeoutSender[P: Proactor](Sender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -655,14 +687,14 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var listen_fd: Self.P.Fd
+    var listen_fd: Int32
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        listen_fd: Self.P.Fd,
+        listen_fd: Int32,
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.ACCEPT, Self._on_complete)
@@ -734,7 +766,7 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if res < 0:
                 r^.set_error(worker, IoError(res))
             else:
-                r^.set_value(worker, _traits_int32_to_fd[Self.P.Fd](res))
+                r^.set_value(worker, res)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -745,17 +777,17 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
 
 struct _IoAcceptSender[P: Proactor](Sender, StopAwareSender):
-    comptime Value = Self.P.Fd
+    comptime Value = Int32
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoAcceptOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var listen_fd: Self.P.Fd
+    var listen_fd: Int32
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        listen_fd: Self.P.Fd,
+        listen_fd: Int32,
     ):
         self.proactor = proactor
         self.listen_fd = listen_fd
@@ -766,6 +798,424 @@ struct _IoAcceptSender[P: Proactor](Sender, StopAwareSender):
         op = Self.OpState[R](self.proactor, self.listen_fd, receiver^)
 
 
+struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware `recv` operation state."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Int32
+    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var length: Int
+    var stopped: Bool
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.RECV, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.stopped = False
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var self_ptr = ctx.unsafe_bitcast[Self]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            self_ptr[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.header.state = OpStateCode.SUBMITTED
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](self.buf)
+        self.proactor[].submit_recv(
+            hdr_ptr,
+            self.fd,
+            self.buf,
+            self.length,
+            worker,
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var self_ptr = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self_ptr[]._stop_slot.unregister_if_registered()
+        self_ptr[].header.res = res
+        self_ptr[].header.flags = flags
+        self_ptr[].header.state = OpStateCode.DONE
+        if self_ptr[].has_recv:
+            self_ptr[].has_recv = False
+            var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoRecvSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoRecvOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Int32
+    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var length: Int
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor, self.fd, self.buf, self.length, receiver^
+        )
+
+
+struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware `send` operation state."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Int32
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+    var stopped: Bool
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.SEND, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+        self.stopped = False
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var self_ptr = ctx.unsafe_bitcast[Self]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        if (
+            hdr_ptr[].state != OpStateCode.DONE
+            and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
+        ):
+            self_ptr[].stopped = True
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            self_ptr[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.header.state = OpStateCode.SUBMITTED
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](self.buf)
+        self.proactor[].submit_send(
+            hdr_ptr,
+            self.fd,
+            self.buf,
+            self.length,
+            worker,
+        )
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var self_ptr = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self_ptr[]._stop_slot.unregister_if_registered()
+        self_ptr[].header.res = res
+        self_ptr[].header.flags = flags
+        self_ptr[].header.state = OpStateCode.DONE
+        if self_ptr[].has_recv:
+            self_ptr[].has_recv = False
+            var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, Int(res))
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoSendSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoSendOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var fd: Int32
+    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var length: Int
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        fd: Int32,
+        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        length: Int,
+    ):
+        self.proactor = proactor
+        self.fd = fd
+        self.buf = buf
+        self.length = length
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](
+            self.proactor, self.fd, self.buf, self.length, receiver^
+        )
+
+
+struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
+    """Zero-allocation stop-aware event-driven child-exit waiter."""
+
+    var header: IntrusiveOpHeader
+    var recv: MaybeUninit[Self.R]
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var pid: Int32
+    var stopped: Bool
+    var has_recv: Bool
+    var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        pid: Int32,
+        var recv: Self.R,
+    ):
+        self.header = IntrusiveOpHeader(OpKind.POLL, Self._on_complete)
+        self.recv = MaybeUninit[Self.R](recv^)
+        self.proactor = proactor
+        self.pid = pid
+        self.stopped = False
+        self.has_recv = True
+        self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var self_ptr = ctx.unsafe_bitcast[Self]()
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
+            hdr_ptr[].state = OpStateCode.CANCEL_PENDING
+            self_ptr[].proactor[].submit_cancel(hdr_ptr)
+
+    def start(mut self, mut worker: WorkerHandle):
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if self.has_recv:
+                var tok = (
+                    self.recv.unsafe_ptr()
+                    .unsafe_bitcast[downcast[Self.R, StopTokenProvider]]()[]
+                    .get_stop_token()
+                )
+                if tok.stop_possible():
+                    if tok.stop_requested():
+                        self.header.state = OpStateCode.DONE
+                        self.has_recv = False
+                        var r = self.recv.unsafe_ptr().unsafe_take_pointee()
+                        r^.set_stopped(worker)
+                        return
+                    self._stop_slot.arm(
+                        tok^,
+                        Self._on_stop,
+                        self_ptr.unsafe_bitcast[NoneType](),
+                    )
+        var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+        self.header.state = OpStateCode.SUBMITTED
+        self.proactor[].submit_proc_exit(hdr_ptr, self.pid, worker)
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if (
+                self.header.state != OpStateCode.DONE
+                and self.has_recv
+                and self._stop_slot.stop_possible()
+            ):
+                _ = self._stop_slot.register(worker)
+
+    @staticmethod
+    def _on_complete(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        var self_ptr = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self_ptr[]._stop_slot.unregister_if_registered()
+        self_ptr[].header.res = res
+        self_ptr[].header.flags = flags
+        self_ptr[].header.state = OpStateCode.DONE
+        if self_ptr[].has_recv:
+            self_ptr[].has_recv = False
+            var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
+                r^.set_error(worker, IoError(res))
+            else:
+                r^.set_value(worker, None)
+
+    def __deinit__(deinit self):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._stop_slot.unregister_if_registered()
+        if self.has_recv:
+            self.recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.recv^)
+
+
+struct _IoProcExitSender[P: Proactor](Sender, StopAwareSender):
+    comptime Value = NoneType
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _IoProcExitOp[Self.P, R]
+
+    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var pid: Int32
+
+    def __init__(
+        out self,
+        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        pid: Int32,
+    ):
+        self.proactor = proactor
+        self.pid = pid
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self.proactor, self.pid, receiver^)
+
+
 struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     """Zero-allocation cancel/stop-aware `send` with `TimingWheel` deadline."""
 
@@ -773,7 +1223,7 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -789,7 +1239,7 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -965,7 +1415,7 @@ struct _IoSendTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoSendTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -973,7 +1423,7 @@ struct _IoSendTimeoutSender[P: Proactor](Sender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -1004,7 +1454,7 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var has_recv: Bool
     var stopped: Bool
@@ -1013,7 +1463,7 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16,
         var recv: Self.R,
     ):
@@ -1121,13 +1571,13 @@ struct _IoRecvBufferedSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoRecvBufferedOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16 = 0,
     ):
         self.proactor = proactor
@@ -1150,7 +1600,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
     var io_done: Bool
@@ -1166,7 +1616,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -1339,14 +1789,14 @@ struct _IoRecvBufferedTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoRecvBufferedTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
     ):
@@ -1389,7 +1839,7 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
     var has_recv: Bool
     var stopped: Bool
@@ -1398,7 +1848,7 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         var recv: Self.R,
     ):
@@ -1492,13 +1942,13 @@ struct _IoRecvFromSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoRecvFromOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ):
         self.proactor = proactor
@@ -1521,7 +1971,7 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
     var timeout_ns: UInt64
     var io_done: Bool
@@ -1536,7 +1986,7 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -1690,14 +2140,14 @@ struct _IoRecvFromTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoRecvFromTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
     var timeout_ns: UInt64
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         timeout_ns: UInt64,
     ):
@@ -1720,7 +2170,7 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
     var has_recv: Bool
     var stopped: Bool
@@ -1729,7 +2179,7 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         var recv: Self.R,
     ):
@@ -1823,13 +2273,13 @@ struct _IoSendToSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoSendToOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var msg: MutPointer[msghdr, MutUntrackedOrigin]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ):
         self.proactor = proactor
@@ -1848,7 +2298,7 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var has_recv: Bool
@@ -1858,7 +2308,7 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         var recv: Self.R,
@@ -1956,14 +2406,14 @@ struct _IoPipeReadSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoPipeReadOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ):
@@ -1986,7 +2436,7 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var has_recv: Bool
@@ -1996,7 +2446,7 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         var recv: Self.R,
@@ -2094,14 +2544,14 @@ struct _IoPipeWriteSender[P: Proactor](Sender, StopAwareSender):
     comptime OpState[R: Receiver] = _IoPipeWriteOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
     ):
@@ -2131,7 +2581,7 @@ trait Io(BufferRecycler):
     `with lease^.scope(io) as data:`).
     """
 
-    comptime Fd: TrivialRegisterPassable
+    comptime Fd = Int32
 
     def worker[origin: MutOrigin](ref[origin] self) -> ref[origin] WorkerHandle:
         ...
@@ -2157,6 +2607,11 @@ trait Io(BufferRecycler):
         F: def(mut Self) raises IoError -> None
     ](mut self, var f: F) raises IoError:
         ...
+
+    def io_shard_slab_ptr(
+        mut self,
+    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+        return None
 
     def io_spawn_raw(
         mut self,
@@ -2185,12 +2640,12 @@ trait Io(BufferRecycler):
     def io_yield(mut self) raises IoError:
         ...
 
-    def io_accept(mut self, listen_fd: Self.Fd) raises IoError -> Self.Fd:
+    def io_accept(mut self, listen_fd: Int32) raises IoError -> Int32:
         ...
 
     def io_connect(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         addr_ptr: ImmOpaquePointer[_],
         addr_len: UInt32,
     ) raises IoError:
@@ -2198,24 +2653,66 @@ trait Io(BufferRecycler):
 
     def io_recv(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         ...
 
     def io_recv_buffered(
-        mut self, fd: Self.Fd, bgid: UInt16
+        mut self, fd: Int32, bgid: UInt16
     ) raises IoError -> BufLease:
         ...
 
     def io_send(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
         ...
+
+    def io_writev(
+        mut self,
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        raise IoError.NOT_SUPPORTED
+
+    def io_readv(
+        mut self,
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        raise IoError.NOT_SUPPORTED
+
+    def io_send_stoppable(
+        mut self,
+        fd: Int32,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        raise IoError.NOT_SUPPORTED
+
+    def io_recv_stoppable(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        raise IoError.NOT_SUPPORTED
+
+    def io_wait_pid(mut self, pid: Int32) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_wait_pid_stoppable(
+        mut self, pid: Int32, stop_token: StopToken
+    ) raises IoError:
+        raise IoError.NOT_SUPPORTED
 
     def io_recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         ...
@@ -2226,7 +2723,7 @@ trait Io(BufferRecycler):
 
     def io_file_read(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -2235,17 +2732,17 @@ trait Io(BufferRecycler):
 
     def io_file_write(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
         ...
 
-    def io_fsync(mut self, fd: Self.Fd, full_sync: Bool) raises IoError:
+    def io_fsync(mut self, fd: Int32, full_sync: Bool) raises IoError:
         ...
 
-    def io_close(mut self, fd: Self.Fd) raises IoError:
+    def io_close(mut self, fd: Int32) raises IoError:
         ...
 
     def io_sleep_ns(mut self, delay_ns: UInt64) raises IoError:
@@ -2269,28 +2766,67 @@ trait Io(BufferRecycler):
         addr_len: UInt32,
         reuse_port: Bool = True,
         backlog: Int32 = 128,
-    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
-        return _posix_tcp_bind[Self.Fd](
-            addr_storage, addr_len, reuse_port, backlog
-        )
+    ) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
+        return _posix_tcp_bind(addr_storage, addr_len, reuse_port, backlog)
 
     @inline(.always)
     def io_tcp_connect(
         mut self,
         addr_storage: sockaddr_storage,
         addr_len: UInt32,
-    ) raises IoError -> Self.Fd:
+    ) raises IoError -> Int32:
         return _posix_tcp_connect(self, addr_storage, addr_len)
 
     @inline(.always)
     def io_file_open(
         mut self, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> Self.Fd:
-        return _posix_file_open[Self.Fd](path, flags, mode)
+    ) raises IoError -> Int32:
+        return _posix_file_open(path, flags, mode)
+
+    def io_blocking(
+        mut self,
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises IoError -> Int32:
+        raise IoError.NOT_SUPPORTED
+
+    def io_openat(
+        mut self, path: String, flags: c_int, mode: c_int = 0o644
+    ) raises IoError -> Int32:
+        return self.io_file_open(path, flags, mode)
+
+    def io_statx(
+        mut self, path: String, follow_symlinks: Bool = True
+    ) raises IoError -> ProactorFileStat:
+        raise IoError.NOT_SUPPORTED
+
+    def io_mkdirat(mut self, path: String, mode: c_int = 0o755) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_unlinkat(
+        mut self, path: String, is_dir: Bool = False
+    ) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_renameat(mut self, src: String, dst: String) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_ftruncate(mut self, fd: Int32, size: Int64) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_read_dir(mut self, path: String) raises IoError -> List[String]:
+        raise IoError.NOT_SUPPORTED
+
+    @inline(.always)
+    def io_now_ns(mut self) -> UInt64:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            return clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        else:
+            return 0
 
     def io_recv_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -2298,13 +2834,13 @@ trait Io(BufferRecycler):
         raise IoError.NOT_SUPPORTED
 
     def io_accept_stoppable(
-        mut self, listen_fd: Self.Fd, stop_token: StopToken
-    ) raises IoError -> Self.Fd:
+        mut self, listen_fd: Int32, stop_token: StopToken
+    ) raises IoError -> Int32:
         raise IoError.NOT_SUPPORTED
 
     def io_send_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
         timeout_ns: UInt64,
@@ -2312,18 +2848,18 @@ trait Io(BufferRecycler):
         raise IoError.NOT_SUPPORTED
 
     def io_recv_buffered_timeout(
-        mut self, fd: Self.Fd, bgid: UInt16, timeout_ns: UInt64
+        mut self, fd: Int32, bgid: UInt16, timeout_ns: UInt64
     ) raises IoError -> BufLease:
         raise IoError.NOT_SUPPORTED
 
     def io_recv_buffered_stoppable(
-        mut self, fd: Self.Fd, bgid: UInt16, stop_token: StopToken
+        mut self, fd: Int32, bgid: UInt16, stop_token: StopToken
     ) raises IoError -> BufLease:
         raise IoError.NOT_SUPPORTED
 
     def io_recv_buffered_timeout_stoppable(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
         stop_token: StopToken,
@@ -2331,24 +2867,24 @@ trait Io(BufferRecycler):
         raise IoError.NOT_SUPPORTED
 
     @inline(.always)
-    def io_shutdown(mut self, fd: Self.Fd, how: Int32) raises IoError:
+    def io_shutdown(mut self, fd: Int32, how: Int32) raises IoError:
         _posix_shutdown(fd, how)
 
     @inline(.always)
     def io_local_addr(
-        mut self, fd: Self.Fd
+        mut self, fd: Int32
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         return _posix_local_addr(fd)
 
     @inline(.always)
     def io_peer_addr(
-        mut self, fd: Self.Fd
+        mut self, fd: Int32
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         return _posix_peer_addr(fd)
 
     @inline(.always)
-    def io_udp_unbound(mut self) raises IoError -> Self.Fd:
-        return _posix_udp_unbound[Self.Fd]()
+    def io_udp_unbound(mut self) raises IoError -> Int32:
+        return _posix_udp_unbound()
 
     @inline(.always)
     def io_udp_bind(
@@ -2356,12 +2892,12 @@ trait Io(BufferRecycler):
         addr_storage: sockaddr_storage,
         addr_len: UInt32,
         reuse_port: Bool = False,
-    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
-        return _posix_udp_bind[Self.Fd](addr_storage, addr_len, reuse_port)
+    ) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
+        return _posix_udp_bind(addr_storage, addr_len, reuse_port)
 
     def io_recv_from(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ) raises IoError -> Int:
         """Async `recvmsg` datagram receive (default: nonblocking POSIX fallback).
@@ -2369,7 +2905,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var spins = 0
             while True:
                 var n = recvmsg(sys_fd, msg, 0)
@@ -2394,7 +2930,7 @@ trait Io(BufferRecycler):
 
     def io_send_to(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ) raises IoError -> Int:
         """Async `sendmsg` datagram send (default: nonblocking POSIX fallback).
@@ -2402,7 +2938,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var spins = 0
             while True:
                 var n = sendmsg(sys_fd, msg, _EAGER_SEND_FLAGS)
@@ -2427,7 +2963,7 @@ trait Io(BufferRecycler):
 
     def io_recv_from_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
@@ -2436,7 +2972,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var start_ns = self.worker().now_ns()
             var end_ns = start_ns + timeout_ns
             var elapsed_ns: UInt64 = 0
@@ -2473,7 +3009,7 @@ trait Io(BufferRecycler):
 
     def io_recv_from_stoppable(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -2483,7 +3019,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var spins = 0
             while True:
                 if stop_token.stop_requested():
@@ -2510,7 +3046,7 @@ trait Io(BufferRecycler):
 
     def io_pipe_read(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
@@ -2518,7 +3054,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var spins = 0
             while True:
                 var n = _traits_pipe_read(
@@ -2545,7 +3081,7 @@ trait Io(BufferRecycler):
 
     def io_pipe_write(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
@@ -2553,7 +3089,7 @@ trait Io(BufferRecycler):
         if self.io_is_simulated():
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var sys_fd = c_int(_traits_fd_to_int32(fd))
+            var sys_fd = c_int(fd)
             var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
             var spins = 0
             while True:
@@ -2582,6 +3118,12 @@ trait Io(BufferRecycler):
     @inline(.always)
     def io_is_simulated(self) -> Bool:
         return False
+
+    def io_sim_dns_lookup(
+        mut self, host: String
+    ) raises IoError -> Tuple[List[String], UInt16]:
+        """Consults `SimProactor` virtual DNS table when simulated (`6.3`)."""
+        raise IoError.NOT_SUPPORTED
 
     @inline(.always)
     def scope[
@@ -2915,6 +3457,11 @@ struct EagerIo(Io, not Movable):
     ](mut self, var f: F) raises IoError:
         raise IoError.CONCURRENCY_UNAVAILABLE
 
+    def io_shard_slab_ptr(
+        mut self,
+    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+        return None
+
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
@@ -3053,6 +3600,86 @@ struct EagerIo(Io, not Movable):
         else:
             raise IoError.NOT_SUPPORTED
 
+    def io_writev(
+        mut self,
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov)
+            while True:
+                var n = writev(c_int(fd), iov, c_int(iovcnt))
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    _wait_fd_poll(c_int(fd), _POLLOUT)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_readv(
+        mut self,
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov)
+            while True:
+                var n = readv(c_int(fd), iov, c_int(iovcnt))
+                if n >= 0:
+                    return n
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    _wait_fd_poll(c_int(fd), _POLLIN)
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_send_stoppable(
+        mut self,
+        fd: Int32,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        return self.io_send(fd, buf, length)
+
+    def io_recv_stoppable(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        return self.io_recv(fd, buf, length)
+
+    def io_wait_pid(mut self, pid: Int32) raises IoError:
+        raise IoError.NOT_SUPPORTED
+
+    def io_wait_pid_stoppable(
+        mut self, pid: Int32, stop_token: StopToken
+    ) raises IoError:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        raise IoError.NOT_SUPPORTED
+
     @inline(.always)
     def io_recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         pass
@@ -3145,6 +3772,129 @@ struct EagerIo(Io, not Movable):
     def io_sleep_ns(mut self, delay_ns: UInt64) raises IoError:
         raise IoError.CONCURRENCY_UNAVAILABLE
 
+    @inline(.always)
+    def io_now_ns(mut self) -> UInt64:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            return clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        else:
+            return 0
+
+    def io_blocking(
+        mut self,
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises IoError -> Int32:
+        var res = work_fn(ctx)
+        if res < 0:
+            raise IoError(res)
+        return res
+
+    def io_openat(
+        mut self, path: String, flags: c_int, mode: c_int = 0o644
+    ) raises IoError -> Int32:
+        return self.io_file_open(path, flags, mode)
+
+    def io_statx(
+        mut self, path: String, follow_symlinks: Bool = True
+    ) raises IoError -> ProactorFileStat:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var st = stat_t()
+            var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+            while True:
+                var rc = stat(path, st_ptr) if follow_symlinks else lstat(
+                    path, st_ptr
+                )
+                if rc == 0:
+                    var out = ProactorFileStat(
+                        st.st_mode(),
+                        st.st_size(),
+                        st.st_ino(),
+                        st.st_mtime_sec(),
+                        st.st_mtime_nsec(),
+                    )
+                    _ = st
+                    return out
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                _ = st
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_mkdirat(mut self, path: String, mode: c_int = 0o755) raises IoError:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            while True:
+                var rc = mkdir(path, Int(mode))
+                if rc == 0:
+                    return
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_unlinkat(
+        mut self, path: String, is_dir: Bool = False
+    ) raises IoError:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            while True:
+                var rc = rmdir(path) if is_dir else unlink(path)
+                if rc == 0:
+                    return
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_renameat(mut self, src: String, dst: String) raises IoError:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            while True:
+                var rc = rename(src, dst)
+                if rc == 0:
+                    return
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_ftruncate(mut self, fd: Int32, size: Int64) raises IoError:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            while True:
+                var rc = ftruncate(c_int(fd), size)
+                if rc == 0:
+                    return
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                raise err
+        else:
+            raise IoError.NOT_SUPPORTED
+
+    def io_read_dir(mut self, path: String) raises IoError -> List[String]:
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            var out = List[String]()
+            var ctx = _TraitsReadDirCtx(
+                path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var ctx_ptr = (
+                Pointer(to=ctx)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var rc = _traits_read_dir_cb(ctx_ptr)
+            _ = ctx
+            if rc < 0:
+                raise IoError(rc)
+            return out^
+        else:
+            raise IoError.NOT_SUPPORTED
+
 
 # ===-----------------------------------------------------------------------===#
 # ProactorIo[P: Proactor] (Layer-0 Reactor-Backed Capability)
@@ -3187,6 +3937,7 @@ struct _ProactorTaskNode(not Movable):
     var arg: MutOpaquePointer[MutUntrackedOrigin]
     var io_ptr: MutOpaquePointer[MutUntrackedOrigin]
     var done_node: MutPointer[WaitNode, MutUntrackedOrigin]
+    var slab_ptr: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -3194,12 +3945,16 @@ struct _ProactorTaskNode(not Movable):
         arg: MutOpaquePointer[MutUntrackedOrigin],
         io_ptr: MutOpaquePointer[MutUntrackedOrigin],
         done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        slab_ptr: Optional[
+            MutPointer[SlabAllocator[], MutUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _proactor_task_cb)
         self.entry = entry
         self.arg = arg
         self.io_ptr = io_ptr
         self.done_node = done_node
+        self.slab_ptr = slab_ptr
 
 
 def _proactor_task_cb(
@@ -3213,12 +3968,8 @@ def _proactor_task_cb(
     var arg = task_ptr[].arg
     var io_ptr = task_ptr[].io_ptr
     var dn = task_ptr[].done_node
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=task_ptr,
-            layout=Layout[_ProactorTaskNode](length=1),
-        )
-    )
+    var slab_opt = task_ptr[].slab_ptr
+    _free_group_box_mem(task_ptr, slab_opt)
     entry(io_ptr, arg)
     dn[].notify_done(worker, Int64(0), Int32(0))
 
@@ -3227,6 +3978,42 @@ def _shard_tick_trampoline[
     P: Proactor
 ](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
     return shard_opaque.unsafe_bitcast[CoreShard[P]]()[].run_one_tick()
+
+
+def _shard_park_trampoline[
+    P: Proactor
+](
+    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    mut wh: WorkerHandle,
+) -> Int:
+    var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
+    if not s[].is_doorbell_bound():
+        _ = s[].doorbell()
+    var dl: Optional[UInt64] = None
+    if s[].wheel.active_count() > 0:
+        comptime if P == SimProactor:
+            s[].now_ns = (
+                s[]
+                .proactor_ptr()
+                .unsafe_bitcast[SimProactor]()[]
+                .virtual_now_ns
+            )
+        else:
+            s[].now_ns = s[].cal_clock.now_ns()
+        dl = s[].wheel.next_deadline_ns(s[].now_ns)
+    var waited = s[].dekker_park_and_poll(dl, wh)
+    comptime if P == SimProactor:
+        if waited == 0 and dl is None:
+            cpu_relax()
+    return waited
+
+
+def _shard_bind_doorbell_trampoline[
+    P: Proactor
+](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+    var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
+    if not s[].is_doorbell_bound():
+        _ = s[].doorbell()
 
 
 struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
@@ -3243,8 +4030,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     var _proactor: MutPointer[Self.P, Self.origin]
     var _shard_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _shard_slab_ptr: Optional[
+        MutPointer[SlabAllocator[], MutUntrackedOrigin]
+    ]
     var _shard_tick_fn: Optional[
         def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int
+    ]
+    var _shard_park_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle) thin -> Int
+    ]
+    var _shard_bind_doorbell_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
     ]
     var _now_ns: UInt64
     var _wh: WorkerHandle
@@ -3258,7 +4054,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     ):
         self._proactor = proactor
         self._shard_ptr = None
+        self._shard_slab_ptr = None
         self._shard_tick_fn = None
+        self._shard_park_fn = None
+        self._shard_bind_doorbell_fn = None
         self._now_ns = 0
         self._wh = worker
         self._pending_tasks = IntrusiveOpQueue()
@@ -3267,7 +4066,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def __init__(out self, ref[Self.origin] proactor: Self.P):
         self._proactor = Pointer(to=proactor)
         self._shard_ptr = None
+        self._shard_slab_ptr = None
         self._shard_tick_fn = None
+        self._shard_park_fn = None
+        self._shard_bind_doorbell_fn = None
         self._now_ns = 0
         self._wh = WorkerHandle.standalone(
             MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8),
@@ -3283,7 +4085,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
+        self._shard_slab_ptr = Optional(
+            Pointer(to=shard.slab).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
         self._shard_tick_fn = _shard_tick_trampoline[Self.P]
+        self._shard_park_fn = _shard_park_trampoline[Self.P]
+        self._shard_bind_doorbell_fn = _shard_bind_doorbell_trampoline[Self.P]
         self._now_ns = shard.now_ns
         self._wh = shard.worker_handle()
         self._pending_tasks = IntrusiveOpQueue()
@@ -3301,6 +4108,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 self._wh.now_ns_ptr = Pointer(
                     to=self._now_ns
                 ).unsafe_origin_cast[MutUntrackedOrigin]()
+            if case .some(bind_fn) = self._shard_bind_doorbell_fn:
+                if case .some(sp) = self._shard_ptr:
+                    bind_fn(sp)
 
     @inline(.always)
     def proactor_ptr(
@@ -3314,24 +4124,51 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self._wh
 
     @inline(.always)
+    def io_shard_slab_ptr(
+        mut self,
+    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]] __accesses(
+        none Self.origin
+    ):
+        return self._shard_slab_ptr
+
+    @inline(.always)
     def supports_concurrency(self) -> Bool __accesses(none Self.origin):
         return True
 
-    def _pump_step(mut self, allow_wait: Bool = True):
+    def _pump_step(
+        mut self,
+        allow_wait: Bool = True,
+        done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None,
+    ):
+        var ran = 0
         while case .some(op) = self._pending_tasks.pop_front():
             self._wh.inline_depth = UInt8(0)
             op[].complete(self._wh, Int32(0), UInt32(0))
+            ran += 1
 
         if case .some(tick_fn) = self._shard_tick_fn:
             if case .some(sp) = self._shard_ptr:
-                var ran = tick_fn(sp)
+                ran += tick_fn(sp)
+                while case .some(op) = self._pending_tasks.pop_front():
+                    self._wh.inline_depth = UInt8(0)
+                    op[].complete(self._wh, Int32(0), UInt32(0))
+                    ran += 1
+                if case .some(dn) = done_node:
+                    if dn[].is_done():
+                        return
                 if allow_wait and ran == 0 and self._pending_tasks.is_empty():
-                    _ = self._proactor[].poll_and_wait(
-                        Optional[UInt64](UInt64(1_000_000)), self._wh
-                    )
+                    if case .some(park_fn) = self._shard_park_fn:
+                        _ = park_fn(sp, self._wh)
+                    else:
+                        _ = self._proactor[].poll_and_wait(
+                            Optional[UInt64](UInt64(1_000_000)), self._wh
+                        )
                 return
 
-        if allow_wait and self._pending_tasks.is_empty():
+        if allow_wait and ran == 0 and self._pending_tasks.is_empty():
+            if case .some(dn) = done_node:
+                if dn[].is_done():
+                    return
             # Let `poll_and_wait` drain ready completions first and fuse any
             # pending SQEs + wait into a single syscall (10.4).
             _ = self._proactor[].poll_and_wait(
@@ -3346,8 +4183,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def _pump_until_done(
         mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
     ):
+        var dn = Optional(node)
         while not node[].is_done():
-            self._pump_step(allow_wait=True)
+            self._pump_step(allow_wait=True, done_node=dn)
 
     def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
         self._ensure_pinned()
@@ -3393,8 +4231,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         done_node: MutPointer[WaitNode, MutUntrackedOrigin],
     ) raises IoError:
         self._ensure_pinned()
-        var ta = alloc(Layout[_ProactorTaskNode](length=1))
-        var tp = ta.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_ProactorTaskNode](self)
+        var tp = box_alloc[0]
+        var slab_opt = box_alloc[1]
         var io_opaque = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
@@ -3402,12 +4241,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         )
 
         def _mk() {
-            imm entry, imm arg, imm io_opaque, imm done_node
+            imm entry, imm arg, imm io_opaque, imm done_node, imm slab_opt
         } -> _ProactorTaskNode:
-            return _ProactorTaskNode(entry, arg, io_opaque, done_node)
+            return _ProactorTaskNode(entry, arg, io_opaque, done_node, slab_opt)
 
         tp.unsafe_write(init_with=_mk)
-        _ = ta^.unsafe_leak()
         var hdr_ptr = Pointer(to=tp[].header).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -3423,7 +4261,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         self._pump_step(allow_wait=False)
 
-    def io_accept(mut self, listen_fd: Self.Fd) raises IoError -> Self.Fd:
+    def io_accept(mut self, listen_fd: Int32) raises IoError -> Int32:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.ACCEPT, _proactor_io_complete_cb)
@@ -3444,11 +4282,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         _ = wn
         if res < 0:
             raise IoError(res)
-        return rebind[Self.Fd](res)
+        return res
 
     def io_connect(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         addr_ptr: ImmOpaquePointer[_],
         addr_len: UInt32,
     ) raises IoError:
@@ -3481,7 +4319,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_recv(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
@@ -3514,7 +4352,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return Int(res)
 
     def io_recv_buffered(
-        mut self, fd: Self.Fd, bgid: UInt16
+        mut self, fd: Int32, bgid: UInt16
     ) raises IoError -> BufLease:
         self._ensure_pinned()
         var wn = WaitNode()
@@ -3548,7 +4386,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_send(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
@@ -3578,6 +4416,90 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             raise IoError(res)
         return Int(res)
 
+    def io_writev(
+        mut self,
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.SEND, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov)
+        self._proactor[].submit_writev(hdr_ptr, fd, iov, iovcnt, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
+    def io_readv(
+        mut self,
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.RECV, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov)
+        self._proactor[].submit_readv(hdr_ptr, fd, iov, iovcnt, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return Int(res)
+
+    def io_wait_pid(mut self, pid: Int32) raises IoError:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.POLL, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        self._proactor[].submit_proc_exit(hdr_ptr, pid, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+
     @inline(.always)
     def io_recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
         self._proactor[].recycle_buf(bgid, bid, flags)
@@ -3592,7 +4514,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_file_read(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         offset: Int64,
@@ -3629,7 +4551,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_file_write(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
         offset: Int64,
@@ -3662,7 +4584,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             raise IoError(res)
         return Int(res)
 
-    def io_fsync(mut self, fd: Self.Fd, full_sync: Bool) raises IoError:
+    def io_fsync(mut self, fd: Int32, full_sync: Bool) raises IoError:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.FSYNC, _proactor_io_complete_cb)
@@ -3684,7 +4606,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         if res < 0:
             raise IoError(res)
 
-    def io_close(mut self, fd: Self.Fd) raises IoError:
+    def io_close(mut self, fd: Int32) raises IoError:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.CLOSE, _proactor_io_complete_cb)
@@ -3728,43 +4650,59 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         addr_len: UInt32,
         reuse_port: Bool = True,
         backlog: Int32 = 128,
-    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
+    ) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
-            if sockaddr_storage_family(addr_storage) != AF_INET:
+            var fam = sockaddr_storage_family(addr_storage)
+            var req_port: UInt16
+            if fam == AF_INET:
+                var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in
+                ]()
+                req_port = sockaddr_in_port(sa_ptr[])
+            elif fam == AF_INET6:
+                var sa6_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in6
+                ]()
+                req_port = sockaddr_in6_port(sa6_ptr[])
+            else:
                 raise IoError.NOT_SUPPORTED
-            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
-            var req_port = sockaddr_in_port(sa_ptr[])
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
             var vfd = sim[].virtual_tcp_bind(req_port)
             var bound_port = sim[].virtual_tcp_local_port(vfd)
             var out_storage = sockaddr_storage()
+            if fam == AF_INET6:
+                var lo6 = Array[UInt8, 16](fill=UInt8(0))
+                lo6[15] = UInt8(1)
+                var bound_sa6 = make_sockaddr_in6(lo6, bound_port)
+                Pointer(to=out_storage).unsafe_bitcast[
+                    sockaddr_in6
+                ]().unsafe_write(bound_sa6^)
+                return (
+                    vfd,
+                    out_storage^,
+                    UInt32(size_of[sockaddr_in6]()),
+                )
             var bound_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), bound_port)
             Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
                 bound_sa^
             )
             return (
-                rebind[Self.Fd](vfd),
+                vfd,
                 out_storage^,
                 UInt32(size_of[sockaddr_in]()),
             )
         else:
-            return _posix_tcp_bind[Self.Fd](
-                addr_storage, addr_len, reuse_port, backlog
-            )
+            return _posix_tcp_bind(addr_storage, addr_len, reuse_port, backlog)
 
     @inline(.always)
     def io_tcp_connect(
         mut self,
         addr_storage: sockaddr_storage,
         addr_len: UInt32,
-    ) raises IoError -> Self.Fd:
+    ) raises IoError -> Int32:
         comptime if Self.P == SimProactor:
-            if sockaddr_storage_family(addr_storage) != AF_INET:
-                raise IoError.NOT_SUPPORTED
-            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
-            var target_port = sockaddr_in_port(sa_ptr[])
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var vfd = sim[].virtual_tcp_connect(target_port)
+            var vfd = sim[].virtual_tcp_connect_addr(addr_storage)
             var addr_copy = addr_storage.copy()
             var raw_addr = (
                 Pointer(to=addr_copy)
@@ -3772,9 +4710,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 .unsafe_mut_cast[False]()
                 .unsafe_origin_cast[ImmUntrackedOrigin]()
             )
-            self.io_connect(rebind[Self.Fd](vfd), raw_addr, addr_len)
+            self.io_connect(vfd, raw_addr, addr_len)
             _ = addr_copy
-            return rebind[Self.Fd](vfd)
+            return vfd
         else:
             comptime if (
                 Self.P == KqueueProactor or Self.P == EpollProactor
@@ -3807,7 +4745,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     ]()[].adapter.fd_table.ensure_slot(
                         Int32(raw_fd), is_listener=False
                     )
-                var typed_fd = rebind[Self.Fd](Int32(raw_fd))
+                var typed_fd = Int32(raw_fd)
                 var sa = addr_storage.copy()
                 var addr_ptr = (
                     Pointer(to=sa)
@@ -3850,16 +4788,16 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @inline(.always)
     def io_file_open(
         mut self, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> Self.Fd:
+    ) raises IoError -> Int32:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            return rebind[Self.Fd](sim[].virtual_file_open(path, flags))
+            return sim[].virtual_file_open(path, flags)
         else:
-            return _posix_file_open[Self.Fd](path, flags, mode)
+            return _posix_file_open(path, flags, mode)
 
     def io_recv_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -3876,8 +4814,8 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         )
 
     def io_accept_stoppable(
-        mut self, listen_fd: Self.Fd, stop_token: StopToken
-    ) raises IoError -> Self.Fd:
+        mut self, listen_fd: Int32, stop_token: StopToken
+    ) raises IoError -> Int32:
         self._ensure_pinned()
         return self.async_op(
             WithStopToken(
@@ -3891,7 +4829,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_send_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
         timeout_ns: UInt64,
@@ -3907,8 +4845,343 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             )
         )
 
+    def io_send_stoppable(
+        mut self,
+        fd: Int32,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoSendSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    fd,
+                    buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                    length,
+                ),
+                stop_token,
+            )
+        )
+
+    def io_recv_stoppable(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        self._ensure_pinned()
+        return self.async_op(
+            WithStopToken(
+                _IoRecvSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    fd,
+                    buf,
+                    length,
+                ),
+                stop_token,
+            )
+        )
+
+    def io_wait_pid_stoppable(
+        mut self, pid: Int32, stop_token: StopToken
+    ) raises IoError:
+        self._ensure_pinned()
+        _ = self.async_op(
+            WithStopToken(
+                _IoProcExitSender[Self.P](
+                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    pid,
+                ),
+                stop_token,
+            )
+        )
+
+    @inline(.always)
+    def io_now_ns(mut self) -> UInt64:
+        comptime if Self.P == SimProactor:
+            return self._proactor.unsafe_bitcast[SimProactor]()[].virtual_now_ns
+        else:
+            comptime if (
+                CompilationTarget.is_macos() or CompilationTarget.is_linux()
+            ):
+                return clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            else:
+                return 0
+
+    def io_blocking(
+        mut self,
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ) raises IoError -> Int32:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        self._proactor[].submit_blocking(hdr_ptr, work_fn, ctx, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+        return res
+
+    def io_openat(
+        mut self, path: String, flags: c_int, mode: c_int = 0o644
+    ) raises IoError -> Int32:
+        self._ensure_pinned()
+        var p = path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        self._proactor[].submit_openat(
+            hdr_ptr, cstr, Int32(flags), Int32(mode), self._wh
+        )
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res = wn.header.res
+        _ = wn
+        _ = p
+        if res < 0:
+            raise IoError(res)
+        return res
+
+    def io_statx(
+        mut self, path: String, follow_symlinks: Bool = True
+    ) raises IoError -> ProactorFileStat:
+        self._ensure_pinned()
+        var p = path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var sbuf = ProactorStatBuf()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](sbuf_ptr)
+        self._proactor[].submit_statx(
+            hdr_ptr, cstr, follow_symlinks, sbuf_ptr, self._wh
+        )
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](sbuf_ptr)
+        var res = wn.header.res
+        var out = sbuf.to_file_stat()
+        _ = wn
+        _ = sbuf
+        _ = p
+        if res < 0:
+            raise IoError(res)
+        return out
+
+    def io_mkdirat(mut self, path: String, mode: c_int = 0o755) raises IoError:
+        self._ensure_pinned()
+        var p = path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        self._proactor[].submit_mkdirat(hdr_ptr, cstr, Int32(mode), self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res = wn.header.res
+        _ = wn
+        _ = p
+        if res < 0:
+            raise IoError(res)
+
+    def io_unlinkat(
+        mut self, path: String, is_dir: Bool = False
+    ) raises IoError:
+        self._ensure_pinned()
+        var p = path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        self._proactor[].submit_unlinkat(hdr_ptr, cstr, is_dir, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res = wn.header.res
+        _ = wn
+        _ = p
+        if res < 0:
+            raise IoError(res)
+
+    def io_renameat(mut self, src: String, dst: String) raises IoError:
+        self._ensure_pinned()
+        var s = src + "\0"
+        var d = dst + "\0"
+        var scstr = (
+            s.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var dcstr = (
+            d.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](scstr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](dcstr)
+        self._proactor[].submit_renameat(hdr_ptr, scstr, dcstr, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](scstr)
+        var res = wn.header.res
+        _ = wn
+        _ = s
+        _ = d
+        if res < 0:
+            raise IoError(res)
+
+    def io_ftruncate(mut self, fd: Int32, size: Int64) raises IoError:
+        self._ensure_pinned()
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        self._proactor[].submit_ftruncate(hdr_ptr, fd, size, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        var res = wn.header.res
+        _ = wn
+        if res < 0:
+            raise IoError(res)
+
+    def io_read_dir(mut self, path: String) raises IoError -> List[String]:
+        comptime if Self.P == SimProactor:
+            return self._proactor.unsafe_bitcast[
+                SimProactor
+            ]()[].virtual_read_dir(path)
+        else:
+            var out = List[String]()
+            var ctx = _TraitsReadDirCtx(
+                path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var ctx_ptr = (
+                Pointer(to=ctx)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ctx_ptr)
+            _ = self.io_blocking(_traits_read_dir_cb, ctx_ptr)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ctx_ptr)
+            _ = ctx
+            return out^
+
     def io_recv_buffered_timeout(
-        mut self, fd: Self.Fd, bgid: UInt16, timeout_ns: UInt64
+        mut self, fd: Int32, bgid: UInt16, timeout_ns: UInt64
     ) raises IoError -> BufLease:
         self._ensure_pinned()
         return self.async_op(
@@ -3921,7 +5194,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         )
 
     def io_recv_buffered_stoppable(
-        mut self, fd: Self.Fd, bgid: UInt16, stop_token: StopToken
+        mut self, fd: Int32, bgid: UInt16, stop_token: StopToken
     ) raises IoError -> BufLease:
         self._ensure_pinned()
         return self.async_op(
@@ -3937,7 +5210,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_recv_buffered_timeout_stoppable(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
         stop_token: StopToken,
@@ -3956,20 +5229,20 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         )
 
     @inline(.always)
-    def io_shutdown(mut self, fd: Self.Fd, how: Int32) raises IoError:
+    def io_shutdown(mut self, fd: Int32, how: Int32) raises IoError:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            sim[].virtual_shutdown(rebind[Int32](fd), how)
+            sim[].virtual_shutdown(fd, how)
         else:
             _posix_shutdown(fd, how)
 
     @inline(.always)
     def io_local_addr(
-        mut self, fd: Self.Fd
+        mut self, fd: Int32
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var port = sim[].virtual_tcp_local_port(rebind[Int32](fd))
+            var port = sim[].virtual_tcp_local_port(fd)
             var out_storage = sockaddr_storage()
             var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
             Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
@@ -3981,11 +5254,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     @inline(.always)
     def io_peer_addr(
-        mut self, fd: Self.Fd
+        mut self, fd: Int32
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var port = sim[].virtual_tcp_peer_port(rebind[Int32](fd))
+            var port = sim[].virtual_tcp_peer_port(fd)
             var out_storage = sockaddr_storage()
             var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
             Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
@@ -3996,12 +5269,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             return _posix_peer_addr(fd)
 
     @inline(.always)
-    def io_udp_unbound(mut self) raises IoError -> Self.Fd:
+    def io_udp_unbound(mut self) raises IoError -> Int32:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            return rebind[Self.Fd](sim[].virtual_udp_unbound())
+            return sim[].virtual_udp_unbound()
         else:
-            return _posix_udp_unbound[Self.Fd]()
+            return _posix_udp_unbound()
 
     @inline(.always)
     def io_udp_bind(
@@ -4009,7 +5282,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         addr_storage: sockaddr_storage,
         addr_len: UInt32,
         reuse_port: Bool = False,
-    ) raises IoError -> Tuple[Self.Fd, sockaddr_storage, UInt32]:
+    ) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
             if sockaddr_storage_family(addr_storage) != AF_INET:
                 raise IoError.NOT_SUPPORTED
@@ -4024,20 +5297,29 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 bound_sa^
             )
             return (
-                rebind[Self.Fd](vfd),
+                vfd,
                 out_storage^,
                 UInt32(size_of[sockaddr_in]()),
             )
         else:
-            return _posix_udp_bind[Self.Fd](addr_storage, addr_len, reuse_port)
+            return _posix_udp_bind(addr_storage, addr_len, reuse_port)
 
     @inline(.always)
     def io_is_simulated(self) -> Bool:
         return Self.P == SimProactor
 
+    def io_sim_dns_lookup(
+        mut self, host: String
+    ) raises IoError -> Tuple[List[String], UInt16]:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            return sim[].lookup_dns_with_port(host)
+        else:
+            raise IoError.NOT_SUPPORTED
+
     def io_recv_from(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -4070,7 +5352,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_send_to(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -4100,7 +5382,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_recv_from_timeout(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
@@ -4116,7 +5398,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_recv_from_stoppable(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         msg: MutPointer[msghdr, MutUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -4134,7 +5416,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_pipe_read(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
@@ -4168,7 +5450,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
     def io_pipe_write(
         mut self,
-        fd: Self.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
@@ -4361,6 +5643,7 @@ struct _GroupEntryBase(Deinitable, not Movable):
     var generic_err: MaybeUninit[Error]
     var has_generic_err: Bool
     var free_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+    var slab_ptr: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -4377,11 +5660,52 @@ struct _GroupEntryBase(Deinitable, not Movable):
         self.generic_err = MaybeUninit[Error]()
         self.has_generic_err = False
         self.free_fn = free_fn
+        self.slab_ptr = None
 
     def __deinit__(deinit self):
         if self.has_generic_err:
             self.generic_err.unsafe_ptr().unsafe_deinit_pointee()
         forget_deinit(self.generic_err^)
+
+
+@inline(.always)
+def _alloc_group_box[
+    BoxT: AnyType, I: Io
+](mut io: I) -> Tuple[
+    MutPointer[BoxT, MutUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+]:
+    comptime cls = size_class_for_bytes(size_of[BoxT]())
+    comptime if cls >= 0 and align_of[BoxT]() <= 64:
+        var slab_opt = io.io_shard_slab_ptr()
+        if case .some(slab) = slab_opt:
+            if case .some(blk) = slab[].alloc_class(cls):
+                return (blk.unsafe_bitcast[BoxT](), slab_opt)
+    var ba = alloc(Layout[BoxT](length=1))
+    return (
+        ba^.unsafe_leak(),
+        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+    )
+
+
+@inline(.always)
+def _free_group_box_mem[
+    BoxT: AnyType
+](
+    box_ptr: MutPointer[BoxT, MutUntrackedOrigin],
+    slab_opt: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+):
+    comptime cls = size_class_for_bytes(size_of[BoxT]())
+    comptime if cls >= 0 and align_of[BoxT]() <= 64:
+        if case .some(slab) = slab_opt:
+            slab[].free_class(cls, box_ptr.unsafe_bitcast[NoneType]())
+            return
+    dealloc(
+        Allocation(
+            unsafe_owned_ptr=box_ptr,
+            layout=Layout[BoxT](length=1),
+        )
+    )
 
 
 struct _GroupTaskBox[I: Io, F: def(mut I) raises IoError -> None](
@@ -4406,13 +5730,9 @@ def _free_group_box_r[
     I: Io, F: def(mut I) raises IoError -> None
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBox[I, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBox[I, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_r[
@@ -4455,13 +5775,9 @@ def _free_group_box_i[
     I: Io, F: def(mut I) -> None
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxInfallible[I, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBoxInfallible[I, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_i[
@@ -4500,13 +5816,9 @@ def _free_group_box_e[
     I: Io, F: def(mut I) raises -> None
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxErr[I, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBoxErr[I, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_e[
@@ -4559,13 +5871,9 @@ def _free_group_box_arg_r[
     F: def(mut I, var Arg) raises IoError -> None,
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArg[I, Arg, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBoxArg[I, Arg, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_arg_r[
@@ -4621,13 +5929,9 @@ def _free_group_box_arg_i[
     F: def(mut I, var Arg) -> None,
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArgInfallible[I, Arg, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBoxArgInfallible[I, Arg, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_arg_i[
@@ -4679,13 +5983,9 @@ def _free_group_box_arg_e[
     F: def(mut I, var Arg) raises -> None,
 ](raw: MutOpaquePointer[MutUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArgErr[I, Arg, F]]()
+    var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation(
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_GroupTaskBoxArgErr[I, Arg, F]](length=1),
-        )
-    )
+    _free_group_box_mem(box_ptr, slab_opt)
 
 
 def _group_task_entry_arg_e[
@@ -4931,8 +6231,8 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns a `raises IoError` task taking ownership of `arg` inline in the task box.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(Layout[_GroupTaskBoxArg[Self.I, Arg, F]](length=1))
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_GroupTaskBoxArg[Self.I, Arg, F]](io)
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -4946,7 +6246,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_arg_r[Self.I, Arg, F],
@@ -4967,8 +6267,10 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns a standard `raises` (`Error`) task taking ownership of `arg` inline in the task box.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(Layout[_GroupTaskBoxArgErr[Self.I, Arg, F]](length=1))
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_GroupTaskBoxArgErr[Self.I, Arg, F]](
+            io
+        )
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -4982,7 +6284,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_arg_e[Self.I, Arg, F],
@@ -5003,10 +6305,10 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns an infallible task taking ownership of `arg` inline in the task box.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(
-            Layout[_GroupTaskBoxArgInfallible[Self.I, Arg, F]](length=1)
-        )
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[
+            _GroupTaskBoxArgInfallible[Self.I, Arg, F]
+        ](io)
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
@@ -5022,7 +6324,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
         forget_deinit(a_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_arg_i[Self.I, Arg, F],
@@ -5041,8 +6343,8 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns a `raises IoError` task on `io`. Use `{var x}` captures in loops.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(Layout[_GroupTaskBox[Self.I, F]](length=1))
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_GroupTaskBox[Self.I, F]](io)
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
@@ -5051,7 +6353,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
 
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_r[Self.I, F],
@@ -5070,8 +6372,8 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns a standard `raises` (`Error`) task on `io`. Use `{var x}` captures in loops.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(Layout[_GroupTaskBoxErr[Self.I, F]](length=1))
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_GroupTaskBoxErr[Self.I, F]](io)
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
@@ -5080,7 +6382,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
 
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_e[Self.I, F],
@@ -5099,8 +6401,8 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Spawns an infallible task on `io`. Use `{var x}` captures in loops.
         """
         self._enforce_concurrency_cap(io)
-        var ba = alloc(Layout[_GroupTaskBoxInfallible[Self.I, F]](length=1))
-        var bp = ba.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var box_alloc = _alloc_group_box[_GroupTaskBoxInfallible[Self.I, F]](io)
+        var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
 
@@ -5109,7 +6411,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
 
         bp.unsafe_write(init_with=_mk)
         forget_deinit(f_holder^)
-        _ = ba^.unsafe_leak()
+        bp[].base.slab_ptr = box_alloc[1]
         self._launch_box(
             io,
             _group_task_entry_i[Self.I, F],

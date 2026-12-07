@@ -276,7 +276,7 @@ def _assert_io_buffer_contract[
     assert_true(UInt(Int(p)) != UInt(0), "IoBuffer.io_ptr() must be non-null")
     assert_equal(buf.io_len(), expected_len)
     assert_equal(buf.io_domain_kind(), IoBufferDomain.GPU_PINNED)
-    assert_equal(buf.io_domain_kind(), UInt8(3))
+    assert_equal(buf.io_domain_kind().raw_value(), UInt8(3))
     assert_equal(buf.io_reg_index(), expected_reg)
 
 
@@ -343,7 +343,8 @@ def test_sim_proactor_nic_and_file_to_pinned_io_buffer() raises:
     var rx_pinned = PinnedIoBuffer[MockPinnedHostBuffer](
         MockPinnedHostBuffer(MSG_LEN, Optional(tracker_ptr))
     )
-    assert_equal(rx_pinned.io_domain_kind(), UInt8(3))
+    assert_equal(rx_pinned.io_domain_kind(), IoBufferDomain.GPU_PINNED)
+    assert_equal(rx_pinned.io_domain_kind().raw_value(), UInt8(3))
 
     var sent = shard.block_on(
         SendSender[SimProactor](
@@ -446,9 +447,9 @@ def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
             tx_ptr.unsafe_offset(i).unsafe_write(UInt8((i * 13 + 7) & 0xFF))
 
         # 1. TCP loopback NIC -> PinnedIoBuffer via KqueueProactor
-        var listener = TcpListener[Int32].bind(SockAddr.loopback(0))
+        var listener = TcpListener.bind(SockAddr.loopback(0))
         var addr = listener.local_addr()
-        var client = TcpStream[Int32].connect(io, addr)
+        var client = TcpStream.connect(io, addr)
         var server = listener.accept(io)
         proactor_ptr[].configure_stream_socket(client.fd)
         proactor_ptr[].configure_stream_socket(server.fd)
@@ -497,7 +498,7 @@ def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
             .with_create(True)
             .with_truncate(True)
         )
-        var f = File[Int32].open(file_path, opts)
+        var f = File.open(file_path, opts)
         var nw = f.write_at(
             io,
             Int64(0),
@@ -1971,7 +1972,7 @@ def test_wave3_pinned_buf_pool_linear_zero_alloc() raises:
         var aligned0 = l0.is_dma_aligned()
         var aligned1 = False
         var dom0 = l0.io_domain_kind()
-        var dom1 = UInt8(0)
+        var dom1 = IoBufferDomain.HOST
         var len0 = l0.io_len()
         var reg0 = l0.io_reg_index()
         var reg1 = Int32(-1)

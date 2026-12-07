@@ -318,6 +318,13 @@ struct SignalSet(Copyable, Defaultable, Equatable, ImplicitlyCopyable, Movable):
         s.add(SIGHUP)
         return s
 
+    def union(self, other: Self) -> Self:
+        """Returns a new `SignalSet` containing signals from both `self` and `other`.
+        """
+        var out = Self()
+        out._bits = self._bits | other._bits
+        return out
+
 
 def _build_os_sigset(set: SignalSet) -> sigset_t:
     var os_set = sigset_t()
@@ -434,6 +441,8 @@ struct SignalWatcher(not Movable):
 
     def open(mut self, set: SignalSet) raises IoError:
         """Arms an unarmed `SignalWatcher` for the signals in `set`."""
+        if self.is_open():
+            self._cleanup()
         self._set = set
         comptime if CompilationTarget.is_macos():
             self._init_macos(set)
@@ -441,6 +450,16 @@ struct SignalWatcher(not Movable):
             self._init_linux(set)
         else:
             raise IoError.NOT_SUPPORTED
+
+    @inline(.always)
+    def is_open(self) -> Bool:
+        """Returns `True` if OS signal resources are currently armed."""
+        return self._kq >= 0 or self._sfd >= 0
+
+    @inline(.always)
+    def watched_signals(self) -> SignalSet:
+        """Returns the `SignalSet` currently watched by this watcher."""
+        return self._set
 
     def _init_macos(mut self, set: SignalSet) raises IoError:
         comptime if CompilationTarget.is_macos():

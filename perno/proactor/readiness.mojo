@@ -14,7 +14,16 @@ Perno's completion-based `Proactor` contract with:
 
 from std.atomic import Atomic, Ordering
 from std.collections import Array
-from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
+from std.ffi import (
+    CStringSpan,
+    c_char,
+    c_int,
+    c_long,
+    c_size_t,
+    c_ssize_t,
+    c_uint,
+    external_call,
+)
 from std.memory import (
     Allocation,
     ImmOpaquePointer,
@@ -41,9 +50,19 @@ from perno.core.header import (
 from perno.core.linear import BufLease
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle, ShardWaker
+from perno.proactor.traits import (
+    BlockingWorkFn,
+    ProactorFileStat,
+    ProactorStatBuf,
+)
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
-from perno.sys.linux_uring import IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER
-from perno.sys.posix import errno_val
+from perno.sys.linux_uring import (
+    AT_FDCWD_LINUX,
+    AT_SYMLINK_NOFOLLOW_LINUX,
+    IORING_CQE_BUFFER_SHIFT,
+    IORING_CQE_F_BUFFER,
+)
+from perno.sys.posix import errno_val, ftruncate as posix_ftruncate, stat_t
 from perno.sys.socket import (
     MSG_NOSIGNAL,
     SO_ERROR,
@@ -57,9 +76,11 @@ from perno.sys.socket import (
     f_fullfsync,
     fsync,
     getsockopt,
+    iovec,
     msghdr,
     pread,
     pwrite,
+    readv,
     recv,
     recvmsg,
     send,
@@ -67,6 +88,7 @@ from perno.sys.socket import (
     set_nonblocking,
     set_nosigpipe,
     set_tcp_nodelay,
+    writev,
 )
 from perno.sys.thread import (
     QOS_CLASS_USER_INITIATED,
@@ -90,9 +112,20 @@ comptime _SEND_FLAGS: c_int = (
 )
 
 # Internal `PendingIo.op_kind` discriminants for POSIX pipe `read`/`write`
-# (preserves 32-byte `IntrusiveOpHeader` and 128-byte `FdSlot` layout).
+# and vectored `readv`/`writev` (preserves 32-byte `IntrusiveOpHeader` and
+# 128-byte `FdSlot` layout).
 comptime _PIPE_READ_OP: UInt8 = 17
 comptime _PIPE_WRITE_OP: UInt8 = 18
+comptime _READV_OP: UInt8 = 19
+comptime _WRITEV_OP: UInt8 = 20
+
+
+@inline(.always)
+def _iov_total_bytes(iov: ImmPointer[iovec, _], iovcnt: Int) -> Int:
+    var total = 0
+    for i in range(iovcnt):
+        total += Int(iov[unsafe_offset=i].iov_len)
+    return total
 
 
 @inline(.always)
@@ -145,7 +178,6 @@ struct ReadinessArmMask(Equatable, TrivialRegisterPassable):
         return (self.bits & 2) != 0
 
 
-@fieldwise_init
 struct PendingIo(Copyable, Defaultable, Movable):
     """Parked readiness-backed I/O operation waiting on `EAGAIN`/`EINPROGRESS`.
     """
@@ -161,7 +193,37 @@ struct PendingIo(Copyable, Defaultable, Movable):
         self.buf = None
         self.length = 0
         self.bgid = 0
-        self.op_kind = OpKind.NOP
+        self.op_kind = OpKind.NOP.raw_value()
+
+    @inline(.always)
+    def __init__(
+        out self,
+        op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
+        buf: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        length: Int,
+        bgid: UInt16,
+        op_kind: UInt8,
+    ):
+        self.op = op
+        self.buf = buf
+        self.length = length
+        self.bgid = bgid
+        self.op_kind = op_kind
+
+    @inline(.always)
+    def __init__(
+        out self,
+        op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
+        buf: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        length: Int,
+        bgid: UInt16,
+        op_kind: OpKind,
+    ):
+        self.op = op
+        self.buf = buf
+        self.length = length
+        self.bgid = bgid
+        self.op_kind = op_kind.raw_value()
 
     @inline(.always)
     def is_present(self) -> Bool:
@@ -341,7 +403,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
                 target_op[].res = IoError.CANCELED.code
                 target_op[].flags = 0
                 canceled_ops.push_back(target_op)
-                if popped.op_kind == OpKind.CONNECT:
+                if popped.op_kind == OpKind.CONNECT.raw_value():
                     self.connect_pending = False
                     # Fail/drain any write_waiters (e.g., SEND) queued behind
                     # the canceled CONNECT with ECANCELED instead of leaving
@@ -364,7 +426,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
                             j - 1
                         ] = self.extra_write_waiters[j].copy()
                     _ = self.extra_write_waiters.pop()
-                    if kind == OpKind.CONNECT:
+                    if kind == OpKind.CONNECT.raw_value():
                         self.connect_pending = False
                     target_op[].res = IoError.CANCELED.code
                     target_op[].flags = 0
@@ -602,6 +664,104 @@ struct _FileJobKind:
     comptime READ_AT: UInt8 = 1
     comptime WRITE_AT: UInt8 = 2
     comptime FSYNC: UInt8 = 3
+    comptime BLOCKING_FN: UInt8 = 4
+    comptime OPENAT: UInt8 = 5
+    comptime STATX: UInt8 = 6
+    comptime MKDIRAT: UInt8 = 7
+    comptime UNLINKAT: UInt8 = 8
+    comptime RENAMEAT: UInt8 = 9
+    comptime FTRUNCATE: UInt8 = 10
+
+
+comptime _POOL_NR_NEWFSTATAT: c_long = (
+    c_long(262) if CompilationTarget.is_x86() else c_long(79)
+)
+
+
+@inline(.always)
+def _cstr_open(
+    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    flags: c_int,
+    mode: c_int,
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["open", c_int, num_fixed_args=2](
+            CStringSpan(unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()),
+            flags,
+            mode,
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def _cstr_stat(
+    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    follow_symlinks: Bool,
+    buf: MutPointer[stat_t, MutUntrackedOrigin],
+) -> c_int:
+    comptime if CompilationTarget.is_macos():
+        var cpath = CStringSpan(
+            unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()
+        )
+        if follow_symlinks:
+            return external_call["stat", c_int](cpath, buf)
+        return external_call["lstat", c_int](cpath, buf)
+    elif CompilationTarget.is_linux():
+        var at_flags = c_long(0) if follow_symlinks else c_long(
+            AT_SYMLINK_NOFOLLOW_LINUX
+        )
+        return external_call["syscall", c_int, num_fixed_args=1](
+            _POOL_NR_NEWFSTATAT,
+            c_long(AT_FDCWD_LINUX),
+            CStringSpan(unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()),
+            buf,
+            at_flags,
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def _cstr_mkdir(
+    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin], mode: c_int
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["mkdir", c_int](
+            CStringSpan(unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()),
+            Int(mode),
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def _cstr_unlink(
+    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin], is_dir: Bool
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var cpath = CStringSpan(
+            unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()
+        )
+        if is_dir:
+            return external_call["rmdir", c_int](cpath)
+        return external_call["unlink", c_int](cpath)
+    else:
+        return -1
+
+
+@inline(.always)
+def _cstr_rename(
+    src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["rename", c_int](
+            CStringSpan(unsafe_from_ptr=src_cstr.unsafe_bitcast[c_char]()),
+            CStringSpan(unsafe_from_ptr=dst_cstr.unsafe_bitcast[c_char]()),
+        )
+    else:
+        return -1
 
 
 @fieldwise_init
@@ -611,9 +771,15 @@ struct _FileJob(Copyable, Defaultable, Movable):
     var fd: Int32
     var mut_buf: Optional[MutPointer[UInt8, MutUntrackedOrigin]]
     var imm_buf: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var imm_buf2: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
     var length: Int
     var offset: Int64
+    var flags: Int32
+    var mode: Int32
     var full_sync: Bool
+    var work_fn: Optional[BlockingWorkFn]
+    var work_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var stat_buf: Optional[MutPointer[ProactorStatBuf, MutUntrackedOrigin]]
 
     def __init__(out self):
         self.kind = _FileJobKind.NONE
@@ -621,9 +787,41 @@ struct _FileJob(Copyable, Defaultable, Movable):
         self.fd = -1
         self.mut_buf = None
         self.imm_buf = None
+        self.imm_buf2 = None
         self.length = 0
         self.offset = 0
+        self.flags = 0
+        self.mode = 0
         self.full_sync = False
+        self.work_fn = None
+        self.work_ctx = None
+        self.stat_buf = None
+
+    def __init__(
+        out self,
+        kind: UInt8,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        mut_buf: Optional[MutPointer[UInt8, MutUntrackedOrigin]],
+        imm_buf: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]],
+        length: Int,
+        offset: Int64,
+        full_sync: Bool,
+    ):
+        self.kind = kind
+        self.op = op
+        self.fd = fd
+        self.mut_buf = mut_buf
+        self.imm_buf = imm_buf
+        self.imm_buf2 = None
+        self.length = length
+        self.offset = offset
+        self.flags = 0
+        self.mode = 0
+        self.full_sync = full_sync
+        self.work_fn = None
+        self.work_ctx = None
+        self.stat_buf = None
 
 
 struct _BlockingPoolShared(not Movable):
@@ -819,6 +1017,118 @@ def _blocking_file_worker_entry(
         elif job.kind == _FileJobKind.FSYNC:
             while True:
                 var rc = f_fullfsync(job.fd) if job.full_sync else fsync(job.fd)
+                if rc == 0:
+                    res_code = 0
+                    break
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                res_code = err.code
+                break
+        elif job.kind == _FileJobKind.BLOCKING_FN:
+            if case .some(fn_ptr) = job.work_fn:
+                if case .some(ctx_ptr) = job.work_ctx:
+                    res_code = fn_ptr(ctx_ptr)
+                else:
+                    res_code = IoError.INVAL.code
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.OPENAT:
+            if case .some(path_cstr) = job.imm_buf:
+                while True:
+                    var raw_fd = _cstr_open(
+                        path_cstr, c_int(job.flags), c_int(job.mode)
+                    )
+                    if raw_fd >= 0:
+                        res_code = Int32(raw_fd)
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.STATX:
+            if case .some(path_cstr) = job.imm_buf:
+                if case .some(sbuf) = job.stat_buf:
+                    var st = stat_t()
+                    var st_ptr = Pointer(to=st).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    var follow = job.flags != 0
+                    while True:
+                        var rc = _cstr_stat(path_cstr, follow, st_ptr)
+                        if rc == 0:
+                            sbuf[].norm = ProactorFileStat(
+                                st.st_mode(),
+                                st.st_size(),
+                                st.st_ino(),
+                                st.st_mtime_sec(),
+                                st.st_mtime_nsec(),
+                            )
+                            sbuf[].has_norm = True
+                            res_code = 0
+                            break
+                        var err = IoError.from_errno(errno_val())
+                        if err == IoError.INTR:
+                            continue
+                        res_code = err.code
+                        break
+                    _ = st
+                else:
+                    res_code = IoError.INVAL.code
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.MKDIRAT:
+            if case .some(path_cstr) = job.imm_buf:
+                while True:
+                    var rc = _cstr_mkdir(path_cstr, c_int(job.mode))
+                    if rc == 0:
+                        res_code = 0
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.UNLINKAT:
+            if case .some(path_cstr) = job.imm_buf:
+                var is_dir = job.flags != 0
+                while True:
+                    var rc = _cstr_unlink(path_cstr, is_dir)
+                    if rc == 0:
+                        res_code = 0
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.RENAMEAT:
+            if case .some(src_cstr) = job.imm_buf:
+                if case .some(dst_cstr) = job.imm_buf2:
+                    while True:
+                        var rc = _cstr_rename(src_cstr, dst_cstr)
+                        if rc == 0:
+                            res_code = 0
+                            break
+                        var err = IoError.from_errno(errno_val())
+                        if err == IoError.INTR:
+                            continue
+                        res_code = err.code
+                        break
+                else:
+                    res_code = IoError.INVAL.code
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.FTRUNCATE:
+            while True:
+                var rc = posix_ftruncate(c_int(job.fd), job.offset)
                 if rc == 0:
                     res_code = 0
                     break
@@ -1023,6 +1333,122 @@ struct BlockingFilePool(Deinitable, not Movable):
             op,
             worker,
         )
+
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.BLOCKING_FN
+        job.op = op
+        job.work_fn = work_fn
+        job.work_ctx = ctx
+        self._submit_job(job^, op, worker)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.OPENAT
+        job.op = op
+        job.imm_buf = path_cstr
+        job.flags = flags
+        job.mode = mode
+        self._submit_job(job^, op, worker)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.STATX
+        job.op = op
+        job.imm_buf = path_cstr
+        job.flags = Int32(1) if follow_symlinks else Int32(0)
+        job.stat_buf = stat_buf
+        self._submit_job(job^, op, worker)
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.MKDIRAT
+        job.op = op
+        job.imm_buf = path_cstr
+        job.mode = mode
+        self._submit_job(job^, op, worker)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.UNLINKAT
+        job.op = op
+        job.imm_buf = path_cstr
+        job.flags = Int32(1) if is_dir else Int32(0)
+        self._submit_job(job^, op, worker)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.RENAMEAT
+        job.op = op
+        job.imm_buf = src_cstr
+        job.imm_buf2 = dst_cstr
+        self._submit_job(job^, op, worker)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.FTRUNCATE
+        job.op = op
+        job.fd = fd
+        job.offset = size
+        self._submit_job(job^, op, worker)
 
     def shutdown(mut self):
         if self._started:
@@ -1839,6 +2265,143 @@ struct ReadinessAdapter(Deinitable, not Movable):
             return ReadinessArmMask.ARM_WRITE.bits
         return ReadinessArmMask.NONE.bits
 
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.RECV
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        if iovcnt < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var total_bytes = _iov_total_bytes(iov.as_imm(), iovcnt)
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if iovcnt == 0 or total_bytes == 0:
+            run_or_defer(worker, op, 0, 0)
+            return ReadinessArmMask.NONE.bits
+        if slot[].read_ready and not slot[].has_read_waiter():
+            while True:
+                var n = readv(fd, iov, c_int(iovcnt))
+                if n > 0:
+                    self.inline_read_completions += 1
+                    if n < total_bytes:
+                        if not slot[].peer_eof:
+                            slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                    elif total_bytes > 0 and slot[].read_avail_hint >= 0:
+                        var rem = Int64(slot[].read_avail_hint) - Int64(n)
+                        if rem <= 0:
+                            if not slot[].peer_eof:
+                                slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                        else:
+                            slot[].read_avail_hint = Int32(rem)
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                if n == 0:
+                    self.inline_read_completions += 1
+                    if total_bytes > 0:
+                        slot[].peer_eof = True
+                    elif not slot[].peer_eof:
+                        slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    run_or_defer(worker, op, Int32(0), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].read_ready = False
+                    slot[].read_avail_hint = -1
+                    break
+                slot[].read_ready = False
+                slot[].read_avail_hint = -1
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_read_waiter(
+            PendingIo(
+                op,
+                iov.unsafe_bitcast[NoneType](),
+                iovcnt,
+                0,
+                _READV_OP,
+            )
+        )
+        if not slot[].read_armed:
+            slot[].read_armed = True
+            return ReadinessArmMask.ARM_READ.bits
+        return ReadinessArmMask.NONE.bits
+
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.SEND
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        if iovcnt < 0:
+            run_or_defer(worker, op, IoError.INVAL.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var total_bytes = _iov_total_bytes(iov, iovcnt)
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if iovcnt == 0 or total_bytes == 0:
+            run_or_defer(worker, op, 0, 0)
+            return ReadinessArmMask.NONE.bits
+        if (
+            slot[].write_ready
+            and not slot[].has_write_waiter()
+            and not slot[].connect_pending
+        ):
+            while True:
+                var n = writev(fd, iov, c_int(iovcnt))
+                if n >= 0:
+                    self.inline_write_completions += 1
+                    if n < total_bytes:
+                        slot[].write_ready = False
+                    run_or_defer(worker, op, Int32(n), 0)
+                    return ReadinessArmMask.NONE.bits
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                if err.is_would_block():
+                    slot[].write_ready = False
+                    break
+                slot[].write_ready = False
+                run_or_defer(worker, op, err.code, 0)
+                return ReadinessArmMask.NONE.bits
+
+        slot[].push_write_waiter(
+            PendingIo(
+                op,
+                iov.unsafe_mut_cast[True]()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+                iovcnt,
+                0,
+                _WRITEV_OP,
+            )
+        )
+        if not slot[].write_armed:
+            slot[].write_armed = True
+            return ReadinessArmMask.ARM_WRITE.bits
+        return ReadinessArmMask.NONE.bits
+
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -1917,6 +2480,73 @@ struct ReadinessAdapter(Deinitable, not Movable):
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_fsync(op, fd, full_sync, worker)
+
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_blocking(op, work_fn, ctx, worker)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_openat(op, path_cstr, flags, mode, worker)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_statx(
+            op, path_cstr, follow_symlinks, stat_buf, worker
+        )
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_mkdirat(op, path_cstr, mode, worker)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_unlinkat(op, path_cstr, is_dir, worker)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_renameat(op, src_cstr, dst_cstr, worker)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_ftruncate(op, fd, size, worker)
 
     def submit_close(
         mut self,
@@ -2049,7 +2679,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 guard case .some(op) = item.op else:
                     continue
 
-                if item.op_kind == OpKind.RECV:
+                if item.op_kind == OpKind.RECV.raw_value():
                     if case .some(mbuf) = item.buf:
                         var keep_reading = True
                         while True:
@@ -2107,7 +2737,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     else:
                         run_or_defer(worker, op, IoError.INVAL.code, 0)
                         dispatched += 1
-                elif item.op_kind == OpKind.RECV_BUFFERED:
+                elif item.op_kind == OpKind.RECV_BUFFERED.raw_value():
                     var bid_opt = self._alloc_bid()
                     guard case .some(bid) = bid_opt else:
                         # Lease pool exhausted: keep the waiter parked at the
@@ -2177,7 +2807,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                         break
                     if not keep_reading:
                         break
-                elif item.op_kind == OpKind.ACCEPT:
+                elif item.op_kind == OpKind.ACCEPT.raw_value():
                     var keep_accepting = True
                     while True:
                         var cfd: c_int
@@ -2216,7 +2846,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                         break
                     if not keep_accepting:
                         break
-                elif item.op_kind == OpKind.RECV_FROM:
+                elif item.op_kind == OpKind.RECV_FROM.raw_value():
                     if case .some(mbuf) = item.buf:
                         var msg_ptr = mbuf.unsafe_bitcast[msghdr]()
                         var keep_reading = True
@@ -2290,6 +2920,68 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     else:
                         run_or_defer(worker, op, IoError.INVAL.code, 0)
                         dispatched += 1
+                elif item.op_kind == _READV_OP:
+                    if case .some(mbuf) = item.buf:
+                        var iov_ptr = mbuf.unsafe_bitcast[iovec]()
+                        var total_bytes = _iov_total_bytes(
+                            iov_ptr.as_imm(), item.length
+                        )
+                        var keep_reading = True
+                        while True:
+                            var n = readv(fd, iov_ptr, c_int(item.length))
+                            if n > 0:
+                                if n < total_bytes:
+                                    if not slot[].peer_eof:
+                                        slot[].read_ready = False
+                                        slot[].read_avail_hint = -1
+                                        keep_reading = False
+                                elif (
+                                    total_bytes > 0
+                                    and slot[].read_avail_hint >= 0
+                                ):
+                                    var rem = Int64(
+                                        slot[].read_avail_hint
+                                    ) - Int64(n)
+                                    if rem <= 0:
+                                        if not slot[].peer_eof:
+                                            slot[].read_ready = False
+                                            keep_reading = False
+                                        slot[].read_avail_hint = -1
+                                    else:
+                                        slot[].read_avail_hint = Int32(rem)
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            if n == 0:
+                                if total_bytes > 0:
+                                    slot[].peer_eof = True
+                                elif not slot[].peer_eof:
+                                    slot[].read_ready = False
+                                    keep_reading = False
+                                slot[].read_avail_hint = -1
+                                run_or_defer(worker, op, Int32(0), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].read_ready = False
+                                slot[].read_avail_hint = -1
+                                slot[].push_read_waiter_front(item^)
+                                keep_reading = False
+                                break
+                            slot[].read_ready = False
+                            slot[].read_avail_hint = -1
+                            keep_reading = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_reading:
+                            break
+                    else:
+                        run_or_defer(worker, op, IoError.INVAL.code, 0)
+                        dispatched += 1
 
         if can_write or has_error:
             if case .some(slot) = self.fd_table.get_slot(fd):
@@ -2298,7 +2990,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 if (
                     slot[].connect_pending
                     and slot[].has_write_waiter()
-                    and slot[].write_waiter.op_kind == OpKind.CONNECT
+                    and slot[].write_waiter.op_kind
+                    == OpKind.CONNECT.raw_value()
                 ):
                     var item = slot[].pop_write_waiter()
                     slot[].connect_pending = False
@@ -2364,7 +3057,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 guard case .some(op) = item.op else:
                     continue
                 if case .some(ibuf) = item.buf:
-                    if item.op_kind == OpKind.SEND:
+                    if item.op_kind == OpKind.SEND.raw_value():
                         var keep_writing = True
                         while True:
                             var n = send(
@@ -2395,7 +3088,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                             break
                         if not keep_writing:
                             break
-                    elif item.op_kind == OpKind.SEND_TO:
+                    elif item.op_kind == OpKind.SEND_TO.raw_value():
                         var msg_ptr = ibuf.unsafe_bitcast[msghdr]()
                         var keep_writing = True
                         while True:
@@ -2429,6 +3122,34 @@ struct ReadinessAdapter(Deinitable, not Movable):
                             )
                             if n >= 0:
                                 if n < item.length:
+                                    slot[].write_ready = False
+                                    keep_writing = False
+                                run_or_defer(worker, op, Int32(n), 0)
+                                dispatched += 1
+                                break
+                            var err = IoError.from_errno(errno_val())
+                            if err == IoError.INTR:
+                                continue
+                            if err.is_would_block():
+                                slot[].write_ready = False
+                                slot[].push_write_waiter_front(item^)
+                                keep_writing = False
+                                break
+                            slot[].write_ready = False
+                            keep_writing = False
+                            run_or_defer(worker, op, err.code, 0)
+                            dispatched += 1
+                            break
+                        if not keep_writing:
+                            break
+                    elif item.op_kind == _WRITEV_OP:
+                        var iov_ptr = ibuf.unsafe_bitcast[iovec]().as_imm()
+                        var total_bytes = _iov_total_bytes(iov_ptr, item.length)
+                        var keep_writing = True
+                        while True:
+                            var n = writev(fd, iov_ptr, c_int(item.length))
+                            if n >= 0:
+                                if n < total_bytes:
                                     slot[].write_ready = False
                                     keep_writing = False
                                 run_or_defer(worker, op, Int32(n), 0)

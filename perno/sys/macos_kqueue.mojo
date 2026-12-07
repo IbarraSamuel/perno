@@ -38,6 +38,8 @@ comptime NOTE_FFCOPY: UInt32 = 0xC0000000
 comptime NOTE_TRIGGER: UInt32 = 0x01000000
 comptime NOTE_NSECONDS: UInt32 = 0x00000004
 comptime NOTE_ABSOLUTE: UInt32 = 0x00000008
+comptime NOTE_EXIT: UInt32 = 0x80000000
+comptime NOTE_EXITSTATUS: UInt32 = 0x04000000
 
 comptime KEVENT_FLAG_NONE: c_uint = 0x000000
 comptime KEVENT_FLAG_IMMEDIATE: c_uint = 0x000001
@@ -117,6 +119,8 @@ def verify_macos_kqueue_abi():
     comptime assert align_of[kevent64_s]() == 8
     comptime assert size_of[timespec_c]() == 16
     comptime assert align_of[timespec_c]() == 8
+    comptime assert EVFILT_PROC == -5
     comptime assert EVFILT_USER == -10
+    comptime assert NOTE_EXIT == 0x80000000
     comptime assert NOTE_TRIGGER == 0x01000000
     comptime assert KEVENT_FLAG_IMMEDIATE == 0x000001

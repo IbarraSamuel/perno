@@ -36,7 +36,7 @@ build-fiber-asm = "sh -c 'set -e; os=$(uname -s); arch=$(uname -m); if [ \"$os\"
 build-package = "sh -c 'mkdir -p package && mojo precompile --Werror perno -o package/perno.mojoc'"
 build-gpu-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc'", depends-on = ["build-package"] }
 test-mojoc-core = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(LC_ALL=C ls -1 \"$TMP_DIR/package\")\" = \"perno.mojoc\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-package", "build-alloc-spy"] }
-test-mojoc-gpu = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_gpu_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$REPO_DIR/package/perno_gpu.mojoc\" \"$TMP_DIR/package/\"; printf \"%s\\n\" \"from perno import CoreShard, SimProactor\" \"from perno_gpu import GpuBackendKind, GpuCompletionBridge, GpuPipelineExecutor, MaxGpuEventPoller, MaxHostBuffer, gpu_bias, gpu_scale\" \"def main() raises:\" \"    var stage = gpu_scale[DType.float32](2.0) | gpu_bias[DType.float32](1.0)\" \"    var src = MaxHostBuffer[DType.float32](16)\" \"    var dst = MaxHostBuffer[DType.float32](16)\" \"    for i in range(16):\" \"        src[i] = Float32(i)\" \"    var shard = CoreShard[SimProactor]()\" \"    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())\" \"    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())\" \"    var exec = GpuPipelineExecutor[DType.float32](GpuBackendKind.HOST_DMA_INLINE)\" \"    var receipt = shard.block_on(exec.submit_sender(stage, src, dst, bridge))\" \"    if receipt.elem_count != 16 or dst[5] != Float32(11.0):\" \"        raise Error(\\\"unexpected gpu mojoc result\\\")\" > \"$TMP_DIR/gpu_consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(LC_ALL=C ls -1 \"$TMP_DIR/package\" | tr \"\\n\" \" \")\" = \"perno.mojoc perno_gpu.mojoc \"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\" -o \"$TMP_DIR/gpu_consumer_bin\"; \"$TMP_DIR/gpu_consumer_bin\"; rm -rf \"$TMP_DIR\"'", depends-on = ["build-gpu-package"] }
+test-mojoc-gpu = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_gpu_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno.mojoc\" \"$REPO_DIR/package/perno_gpu.mojoc\" \"$TMP_DIR/package/\"; printf \"%s\\n\" \"from perno.spi import CoreShard, SimProactor\" \"from perno_gpu import GpuBackendKind, GpuCompletionBridge, GpuPipelineExecutor, MaxGpuEventPoller, MaxHostBuffer, gpu_bias, gpu_scale\" \"def main() raises:\" \"    var stage = gpu_scale[DType.float32](2.0) | gpu_bias[DType.float32](1.0)\" \"    var src = MaxHostBuffer[DType.float32](16)\" \"    var dst = MaxHostBuffer[DType.float32](16)\" \"    for i in range(16):\" \"        src[i] = Float32(i)\" \"    var shard = CoreShard[SimProactor]()\" \"    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())\" \"    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())\" \"    var exec = GpuPipelineExecutor[DType.float32](GpuBackendKind.HOST_DMA_INLINE)\" \"    var receipt = shard.block_on(exec.submit_sender(stage, src, dst, bridge))\" \"    if receipt.elem_count != 16 or dst[5] != Float32(11.0):\" \"        raise Error(\\\"unexpected gpu mojoc result\\\")\" > \"$TMP_DIR/gpu_consumer.mojo\"; cd \"$TMP_DIR\"; test \"$(LC_ALL=C ls -1 \"$TMP_DIR/package\" | tr \"\\n\" \" \")\" = \"perno.mojoc perno_gpu.mojoc \"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/gpu_consumer.mojo\" -o \"$TMP_DIR/gpu_consumer_bin\"; \"$TMP_DIR/gpu_consumer_bin\"; rm -rf \"$TMP_DIR\"'", depends-on = ["build-gpu-package"] }
 test-mojoc = { depends-on = ["test-mojoc-core", "test-mojoc-gpu"] }
 test-pixi-build = """sh -eu -c '
 REPO_DIR="$(pwd)"
@@ -63,21 +63,23 @@ from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
+    Duration,
+    FiberIo,
+    Runtime,
+    RuntimeConfig,
+    sim_run,
+)
+from perno.spi import (
     BufLease,
     BufferRecycler,
     CoreShard,
-    Duration,
     FiberExecutor,
-    FiberIo,
     Just,
-    Runtime,
-    RuntimeConfig,
     SimProactor,
     SlabAllocator,
     Then,
-    sim_run,
+    WallClock,
 )
-from perno.spi import WallClock
 from perno.sys.random import fill_random
 
 
@@ -207,22 +209,119 @@ test-simd = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_simd.mojo -o 
 test-gpu = "mojo run -I . -I perno_gpu tests/test_gpu_bridge.mojo"
 test-gpu-pipeline = { cmd = "sh -c 'set -e; mojo build -O2 -I . -I perno_gpu tests/test_gpu_pipeline.mojo -o /tmp/perno_test_gpu_pipeline && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_gpu_pipeline; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_gpu_pipeline; fi'", depends-on = ["build-alloc-spy"] }
 test-challenger = "mojo run -I . -I perno_gpu tests/test_challenger_concurrency.mojo"
+test-challenger-runtime = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test_challenger_runtime_sync.mojo -o /tmp/perno_test_challenger_runtime && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_challenger_runtime; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_challenger_runtime; fi && rm -f /tmp/perno_test_challenger_runtime'", depends-on = ["build-alloc-spy"] }
+test-challenger-io = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_challenger_io_net.mojo -o /tmp/perno_test_challenger_io && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_challenger_io; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_challenger_io; fi && rm -f /tmp/perno_test_challenger_io'", depends-on = ["build-alloc-spy"] }
 test-regressions = "mojo run -I . tests/test_gate2_regressions.mojo"
+test-runtime-loop = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_runtime_fiber_loop.mojo -o /tmp/perno_test_runtime_loop && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_runtime_loop; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_runtime_loop; fi && rm -f /tmp/perno_test_runtime_loop'", depends-on = ["build-alloc-spy"] }
+test-iogroup-zero-alloc = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_iogroup_zero_alloc.mojo -o /tmp/perno_test_iogroup_zero_alloc && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_iogroup_zero_alloc; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_iogroup_zero_alloc; fi && rm -f /tmp/perno_test_iogroup_zero_alloc'", depends-on = ["build-alloc-spy"] }
+test-dns-fs = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_dns_fs_async.mojo -o /tmp/perno_test_dns_fs && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_dns_fs; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_dns_fs; fi && rm -f /tmp/perno_test_dns_fs'", depends-on = ["build-alloc-spy"] }
+test-uring-bundles = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_uring_bundles_pbuf.mojo -o /tmp/perno_test_uring_bundles && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_uring_bundles; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_uring_bundles; fi && rm -f /tmp/perno_test_uring_bundles'", depends-on = ["build-alloc-spy"] }
+test-vectored-process = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_vectored_and_process.mojo -o /tmp/perno_test_vectored_process && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_vectored_process; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_vectored_process; fi && rm -f /tmp/perno_test_vectored_process'", depends-on = ["build-alloc-spy"] }
+test-runtime-diagnostics = "mojo run -I . tests/test_runtime_diagnostics.mojo"
+test-udp-batch = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_udp_batch_ipv6.mojo -o /tmp/perno_test_udp_batch && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_udp_batch; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_udp_batch; fi && rm -f /tmp/perno_test_udp_batch'", depends-on = ["build-alloc-spy"] }
+test-unix-scm = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_unix_scm_rights.mojo -o /tmp/perno_test_unix_scm && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_unix_scm; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_unix_scm; fi && rm -f /tmp/perno_test_unix_scm'", depends-on = ["build-alloc-spy"] }
+test-docs = "mojo run -I . tests/test_docs.mojo"
 test-quickstart = "mojo run -I . tests/test_readme_quickstart.mojo"
 test-examples = "sh -c 'set -e; for f in examples/tcp_echo.mojo examples/rpc_timeout_cancel.mojo examples/udp_and_fs.mojo examples/parallel_quicksort.mojo examples/dst_protocol_test.mojo examples/http_server.mojo examples/async_fanout_race.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run --Werror -I . \"$f\" && mojo build --Werror -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin; done; mojo run --Werror -I . -I perno_gpu examples/ai_sse_gateway.mojo && mojo build --Werror -O2 -I . -I perno_gpu examples/ai_sse_gateway.mojo -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin'"
 test-examples-compute = "sh -c 'for f in examples/parallel_quicksort.mojo examples/parallel_analytics.mojo examples/ergonomic_pipelines.mojo; do mojo run -I . \"$f\" && mojo build -O2 -I . \"$f\" -o /tmp/perno_ex_bin && /tmp/perno_ex_bin && rm -f /tmp/perno_ex_bin || exit 1; done'"
-test = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-resilience", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-challenger", "test-regressions", "test-quickstart", "test-examples"] }
+test = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-linux-policy", "test-sched", "test-fiber", "test-io", "test-runtime-loop", "test-iogroup-zero-alloc", "test-dns-fs", "test-uring-bundles", "test-vectored-process", "test-runtime-diagnostics", "test-udp-batch", "test-unix-scm", "test-resilience", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-challenger", "test-challenger-runtime", "test-challenger-io", "test-regressions", "test-quickstart", "test-examples"] }
 test-dst = "mojo run -I . tests/test_dst_sim.mojo"
 test-fuzz = "mojo run -I . bench/bench_fuzz.mojo"
 test-conformance = "mojo run -I . tests/test_proactor_conformance.mojo"
 test-stress = "mojo run -I . tests/test_stress_cancel_and_exhaustion.mojo"
-test-asan = "sh -c 'set -e; for f in tests/test_mem_clock_wheel.mojo tests/test_sync.mojo; do mojo build --sanitize address -O1 -I . \"$f\" -o /tmp/perno_asan_bin && ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin && rm -f /tmp/perno_asan_bin; done'"
-test-tsan = "sh -c 'set -e; for f in tests/test_sync.mojo tests/test_sched_heartbeat.mojo; do mojo build --sanitize thread -O1 -I . \"$f\" -o /tmp/perno_tsan_bin && /tmp/perno_tsan_bin && rm -f /tmp/perno_tsan_bin; done'"
+test-asan = """sh -c '
+set -e
+ASAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/perno_alloc_spy_ubsan.dylib
+  rm -f /tmp/perno_alloc_spy_ubsan.dylib
+  ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
+  ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
+  if [ -n "$ASAN_SYM" ]; then
+    ASAN_FLAGS="-Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
+  fi
+else
+  clang -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/perno_alloc_spy_ubsan.so -ldl
+  rm -f /tmp/perno_alloc_spy_ubsan.so
+fi
+for f in tests/test_mem_clock_wheel.mojo tests/test_sync.mojo tests/test_fiber.mojo tests/test_io_api.mojo tests/test_proactor_conformance.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo tests/test_challenger_io_net.mojo; do
+  mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_asan_bin
+  ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
+  rm -f /tmp/perno_asan_bin
+done
+'"""
+test-tsan = """sh -c '
+set -e
+TSAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > /tmp/perno_tsan_kgen_shim.c
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=thread /tmp/perno_tsan_kgen_shim.c -o /tmp/perno_tsan_kgen_shim.o
+  TSAN_FLAGS="-Xlinker /tmp/perno_tsan_kgen_shim.o"
+fi
+trap "rm -f /tmp/perno_tsan_bin /tmp/perno_tsan_kgen_shim.c /tmp/perno_tsan_kgen_shim.o" EXIT
+for f in tests/test_sync.mojo tests/test_sched_heartbeat.mojo tests/test_challenger_concurrency.mojo tests/test_fiber.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo; do
+  mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . -I perno_gpu $TSAN_FLAGS "$f" -o /tmp/perno_tsan_bin
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" /tmp/perno_tsan_bin
+  rm -f /tmp/perno_tsan_bin
+done
+'"""
+test-soak = "sh -c 'set -e; mojo build -O3 -D ASSERT=all -I . tests/test_soak_o3.mojo -o /tmp/perno_test_soak && /tmp/perno_test_soak && rm -f /tmp/perno_test_soak'"
 test-compile-fail = "mojo run -I . tests/compile_fail/runner.mojo"
 test-cross = "mojo run -I . tests/test_cross_compile.mojo"
-test-linux-core = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-slab-stats", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-sched", "test-fiber", "test-io", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-regressions", "test-examples-compute", "test-dst", "test-fuzz", "test-compile-fail", "test-cross", "test-mojoc-gpu"] }
-test-all = { depends-on = ["test", "test-dst", "test-compile-fail", "test-cross", "test-mojoc"] }
+test-linux-core = { depends-on = ["test-abi", "test-mem", "test-slab-hybrid", "test-slab-stats", "test-sync", "test-core", "test-core-algebra", "test-kqueue", "test-sched", "test-fiber", "test-io", "test-uring-bundles", "test-runtime-diagnostics", "test-challenger-runtime", "test-challenger-io", "test-pipeline", "test-simd", "test-gpu", "test-gpu-pipeline", "test-regressions", "test-examples-compute", "test-dst", "test-fuzz", "test-compile-fail", "test-cross", "test-docs", "test-mojoc-gpu"] }
+test-prelude = """sh -eu -c '
+! awk "/^from / { f=1 } f { if (\\$0 !~ / as _/) print } /\\)/ { f=0 }" perno/__init__.mojo | grep -qE "\\b(split_disjoint_mut|CoreShard|Proactor|DefaultProactor|SimProactor|FiberExecutor|StackPool|SlabAllocator|StatsSlabAllocator|TimingWheel|CalibratedClock|IntrusiveOpHeader|WorkerHandle|BufLease|InFlightOp|Just|Then|with_default_runtime)\\b"
+count=$(awk "
+  /^from / { in_from=1 }
+  in_from {
+    line=\\$0
+    sub(/#.*/, \\"\\", line)
+    if (index(line, \\"(\\") > 0) { in_paren=1; sub(/.*\\(/, \\"\\", line) }
+    if (in_paren) {
+      if (index(line, \\")\\") > 0) { sub(/\\).*/, \\"\\", line); in_paren=0; in_from=0 }
+    } else if (index(line, \\"import \\") > 0) {
+      sub(/.*import /, \\"\\", line); in_from=0
+    }
+    n=split(line, parts, /,/)
+    for (i=1; i<=n; i++) {
+      sym=parts[i]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, \\"\\", sym)
+      if (sym == \\"\\" || sym ~ / as _/) continue
+      if (sym ~ / as /) sub(/.* as /, \\"\\", sym)
+      if (sym !~ /^_/ && !(sym in seen)) { seen[sym]=1; c++ }
+    }
+  }
+  /^(struct|def) [^_]/ {
+    name=\\$2
+    sub(/[\\[(].*/, \\"\\", name)
+    if (!(name in seen)) { seen[name]=1; c++ }
+  }
+  END { print c+0 }
+" perno/__init__.mojo)
+echo "perno Tier-1 prelude export count=$count"
+test "$count" -ge 35
+test "$count" -le 55
+'"""
+test-all = { depends-on = ["test", "test-dst", "test-compile-fail", "test-cross", "test-docs", "test-prelude", "test-mojoc"] }
 bench-l0 = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_l0_pipelined.mojo -o /tmp/perno_bench_l0 && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_l0; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_l0; fi'", depends-on = ["build-alloc-spy"] }
 bench-micro = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_micro.mojo -o /tmp/perno_bench_micro && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_micro; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_micro; fi'", depends-on = ["build-alloc-spy"] }
 bench-macro = { cmd = "sh -c 'set -e; mojo build -O3 -I . bench/bench_macro.mojo -o /tmp/perno_bench_macro && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_bench_macro; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_bench_macro; fi'", depends-on = ["build-alloc-spy"] }
-bench-footprint = { cmd = "sh -c 'set -e; t0=$(date +%s); mkdir -p package; mojo precompile --Werror perno -o package/perno.mojoc; t1=$(date +%s); mojo build -O3 -I . bench/bench_micro.mojo -o /tmp/perno_fp_bin; t2=$(date +%s); mojoc_b=$(wc -c < package/perno.mojoc | tr -d \" \"); bin_b=$(wc -c < /tmp/perno_fp_bin | tr -d \" \"); echo \"perno_footprint mojoc_bytes=${mojoc_b} bench_micro_bytes=${bin_b} precompile_s=$((t1 - t0)) build_o3_s=$((t2 - t1))\"; if command -v size >/dev/null 2>&1; then size /tmp/perno_fp_bin; fi; rm -f /tmp/perno_fp_bin'" }
+bench-footprint = { cmd = "sh -c 'set -e; ! grep -rnE \"^[[:space:]]*(import|from)[[:space:]]+(max|std\\.python)\\b\" perno/; ! grep -rnE \"\\bthread_local\\b|pthread_key_create|__thread\\b\" perno/; t0=$(date +%s); mkdir -p package; mojo precompile --Werror perno -o package/perno.mojoc; t1=$(date +%s); mojo build -O3 -I . bench/bench_micro.mojo -o /tmp/perno_fp_bin; t2=$(date +%s); mojoc_b=$(wc -c < package/perno.mojoc | tr -d \" \"); bin_b=$(wc -c < /tmp/perno_fp_bin | tr -d \" \"); echo \"perno_footprint mojoc_bytes=${mojoc_b} bench_micro_bytes=${bin_b} precompile_s=$((t1 - t0)) build_o3_s=$((t2 - t1))\"; test \"$mojoc_b\" -le 8000000; test \"$bin_b\" -le 1500000; if command -v size >/dev/null 2>&1; then size /tmp/perno_fp_bin; fi; rm -f /tmp/perno_fp_bin'" }

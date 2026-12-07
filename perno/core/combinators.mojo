@@ -65,6 +65,29 @@ struct PinnedSlot[T: AnyType](
         self.unsafe_ptr().unsafe_write(init_with=init_with)
 
     @inline(.always)
+    def connect_sender[
+        S: Sender, R: Receiver
+    ](mut self, var sender: S, var recv: R):
+        """Connects `sender` and `recv` in-place into this uninitialized `PinnedSlot`.
+        """
+        comptime assert (
+            Self.T == S.OpState[R]
+        ), "PinnedSlot.connect_sender requires PinnedSlot[S.OpState[R]]"
+        var staged_s = MaybeUninit[S](sender^)
+        var staged_r = MaybeUninit[R](recv^)
+        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk() {imm sp, imm rp} -> S.OpState[R]:
+            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
+
+        self.unsafe_ptr().unsafe_bitcast[S.OpState[R]]().unsafe_write(
+            init_with=_mk
+        )
+        staged_s^.unsafe_forget()
+        staged_r^.unsafe_forget()
+
+    @inline(.always)
     def unsafe_assume_init(ref self) -> ref[self] Self.T:
         return self.unsafe_ptr()[]
 
@@ -388,21 +411,9 @@ struct ThenOp[
         self._inner = PinnedSlot[
             Self.S.OpState[ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]]
         ]()
-        var staged_s = MaybeUninit[Self.S](sender^)
-        var staged_r = MaybeUninit[
-            ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]
-        ](ThenReceiver[Self.S, Self.VOut, Self.F, Self.R](f^, recv^))
-        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def make_op() {
-            imm sp, imm rp
-        } -> Self.S.OpState[ThenReceiver[Self.S, Self.VOut, Self.F, Self.R]]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._inner.unsafe_write(init_with=make_op)
-        staged_s^.unsafe_forget()
-        staged_r^.unsafe_forget()
+        self._inner.connect_sender(
+            sender^, ThenReceiver[Self.S, Self.VOut, Self.F, Self.R](f^, recv^)
+        )
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
@@ -543,27 +554,12 @@ struct LetValueOp[
         var recv: Self.R,
     ):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var staged_s = MaybeUninit[Self.S](sender^)
-        var staged_r = MaybeUninit[
-            LetValueReceiver[Self.S, Self.SOut, Self.F, Self.R]
-        ](
+        self._op1.connect_sender(
+            sender^,
             LetValueReceiver[Self.S, Self.SOut, Self.F, Self.R](
                 f^, recv^, self_ptr
-            )
+            ),
         )
-        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def make_op1() {
-            imm sp, imm rp
-        } -> Self.S.OpState[
-            LetValueReceiver[Self.S, Self.SOut, Self.F, Self.R]
-        ]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op1.unsafe_write(init_with=make_op1)
-        staged_s^.unsafe_forget()
-        staged_r^.unsafe_forget()
 
     @inline(.always)
     def start_second(
@@ -572,18 +568,8 @@ struct LetValueOp[
         var recv: Self.R,
         mut worker: WorkerHandle,
     ):
-        var staged_s2 = MaybeUninit[Self.SOut](next_sender^)
-        var staged_r2 = MaybeUninit[Self.R](recv^)
-        var sp = staged_s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def make_op2() {imm sp, imm rp} -> Self.SOut.OpState[Self.R]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op2.unsafe_write(init_with=make_op2)
+        self._op2.connect_sender(next_sender^, recv^)
         self._has_op2 = True
-        staged_s2^.unsafe_forget()
-        staged_r2^.unsafe_forget()
         self._op2.unsafe_assume_init().start(worker)
 
     @inline(.always)
@@ -791,39 +777,14 @@ struct WhenAllOp[S1: Sender, S2: Sender, R: Receiver](
 
     def init_branches(mut self, var s1: Self.S1, var s2: Self.S2):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var st1 = MaybeUninit[Self.S1](s1^)
-        var r1 = MaybeUninit[_WhenAllBranch1Recv[Self.S1, Self.S2, Self.R]](
-            _WhenAllBranch1Recv[Self.S1, Self.S2, Self.R](self_ptr)
+        self_ptr[]._op1.connect_sender(
+            s1^, _WhenAllBranch1Recv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp1 = st1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp1 = r1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def mk1() {
-            imm sp1, imm rp1
-        } -> Self.S1.OpState[_WhenAllBranch1Recv[Self.S1, Self.S2, Self.R]]:
-            return sp1.unsafe_take_pointee().connect(rp1.unsafe_take_pointee())
-
-        self_ptr[]._op1.unsafe_write(init_with=mk1)
         self_ptr[]._has_op1 = True
-        st1^.unsafe_forget()
-        r1^.unsafe_forget()
-
-        var st2 = MaybeUninit[Self.S2](s2^)
-        var r2 = MaybeUninit[_WhenAllBranch2Recv[Self.S1, Self.S2, Self.R]](
-            _WhenAllBranch2Recv[Self.S1, Self.S2, Self.R](self_ptr)
+        self_ptr[]._op2.connect_sender(
+            s2^, _WhenAllBranch2Recv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp2 = st2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp2 = r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def mk2() {
-            imm sp2, imm rp2
-        } -> Self.S2.OpState[_WhenAllBranch2Recv[Self.S1, Self.S2, Self.R]]:
-            return sp2.unsafe_take_pointee().connect(rp2.unsafe_take_pointee())
-
-        self_ptr[]._op2.unsafe_write(init_with=mk2)
         self_ptr[]._has_op2 = True
-        st2^.unsafe_forget()
-        r2^.unsafe_forget()
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1311,39 +1272,14 @@ struct IoSelectOp[S1: Sender, S2: Sender, R: Receiver](
 
     def init_branches(mut self, var s1: Self.S1, var s2: Self.S2):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var st1 = MaybeUninit[Self.S1](s1^)
-        var r1 = MaybeUninit[_SelectBranch1Recv[Self.S1, Self.S2, Self.R]](
-            _SelectBranch1Recv[Self.S1, Self.S2, Self.R](self_ptr)
+        self._op1.connect_sender(
+            s1^, _SelectBranch1Recv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp1 = st1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp1 = r1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def mk1() {
-            imm sp1, imm rp1
-        } -> Self.S1.OpState[_SelectBranch1Recv[Self.S1, Self.S2, Self.R]]:
-            return sp1.unsafe_take_pointee().connect(rp1.unsafe_take_pointee())
-
-        self._op1.unsafe_write(init_with=mk1)
         self._has_op1 = True
-        st1^.unsafe_forget()
-        r1^.unsafe_forget()
-
-        var st2 = MaybeUninit[Self.S2](s2^)
-        var r2 = MaybeUninit[_SelectBranch2Recv[Self.S1, Self.S2, Self.R]](
-            _SelectBranch2Recv[Self.S1, Self.S2, Self.R](self_ptr)
+        self._op2.connect_sender(
+            s2^, _SelectBranch2Recv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp2 = st2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp2 = r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def mk2() {
-            imm sp2, imm rp2
-        } -> Self.S2.OpState[_SelectBranch2Recv[Self.S1, Self.S2, Self.R]]:
-            return sp2.unsafe_take_pointee().connect(rp2.unsafe_take_pointee())
-
-        self._op2.unsafe_write(init_with=mk2)
         self._has_op2 = True
-        st2^.unsafe_forget()
-        r2^.unsafe_forget()
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1824,22 +1760,10 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         self._timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self._timer_box.on_fire = _dispatch_timeout_fire[Self.S, Self.R]
-        var st = MaybeUninit[Self.S](sender^)
-        var r = MaybeUninit[_WithTimeoutInnerRecv[Self.S, Self.R]](
-            _WithTimeoutInnerRecv[Self.S, Self.R](self_ptr)
+        self._inner_op.connect_sender(
+            sender^, _WithTimeoutInnerRecv[Self.S, Self.R](self_ptr)
         )
-        var sp = st.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def mk() {
-            imm sp, imm rp
-        } -> Self.S.OpState[_WithTimeoutInnerRecv[Self.S, Self.R]]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._inner_op.unsafe_write(init_with=mk)
         self._has_inner = True
-        st^.unsafe_forget()
-        r^.unsafe_forget()
 
     @inline(.always)
     def stop_token(mut self) -> StopToken:
@@ -2232,7 +2156,6 @@ struct WithStopTokenOp[S: Sender, R: Receiver](not Movable, OperationState):
     def init_inner(
         mut self, var sender: Self.S, tok: StopToken, var recv: Self.R
     ):
-        var st_s = MaybeUninit[Self.S](sender^)
         comptime if Self._HasParentStop:
             var mp = (
                 Pointer(to=self._merge)
@@ -2247,39 +2170,13 @@ struct WithStopTokenOp[S: Sender, R: Receiver](not Movable, OperationState):
             mp[]._parent_tok = ptok^
             mp[]._user_tok = tok.copy()
             mp[]._effective_tok = tok.copy()
-            var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
-                _WithStopTokenRecv[Self.R](recv^, tok, mp)
+            self._inner.connect_sender(
+                sender^, _WithStopTokenRecv[Self.R](recv^, tok, mp)
             )
-            var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-            var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-            def _mk_m() {
-                imm sp, imm rp
-            } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
-                return sp.unsafe_take_pointee().connect(
-                    rp.unsafe_take_pointee()
-                )
-
-            self._inner.unsafe_write(init_with=_mk_m)
-            st_s^.unsafe_forget()
-            st_r^.unsafe_forget()
         else:
-            var st_r = MaybeUninit[_WithStopTokenRecv[Self.R]](
-                _WithStopTokenRecv[Self.R](recv^, tok)
+            self._inner.connect_sender(
+                sender^, _WithStopTokenRecv[Self.R](recv^, tok)
             )
-            var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-            var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-            def _mk() {
-                imm sp, imm rp
-            } -> Self.S.OpState[_WithStopTokenRecv[Self.R]]:
-                return sp.unsafe_take_pointee().connect(
-                    rp.unsafe_take_pointee()
-                )
-
-            self._inner.unsafe_write(init_with=_mk)
-            st_s^.unsafe_forget()
-            st_r^.unsafe_forget()
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
@@ -2563,6 +2460,12 @@ trait ComposableSender(Sender):
         var lhs = _to_sender_tuple(self^)
         var rhs = _to_sender_tuple(other^)
         return Res(rebind_var[Tuple[*Res.Ss]](lhs^.concat(rhs^)))
+
+    @inline(.always)
+    def grouped(deinit self) -> GroupSender[Self]:
+        """Wraps `self` in an opaque `GroupSender` so `&` keeps nested tuple output.
+        """
+        return GroupSender[Self](self^)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2857,28 +2760,14 @@ struct WhenAllFlatOp[sv: _SenderParamList, R: Receiver](
         def init_one[
             idx: Int
         ](var s: Self.Ss[idx]) {imm self_ptr, imm shared_ptr}:
-            var st = MaybeUninit[Self.Ss[idx]](s^)
-            var br = MaybeUninit[_WhenAllFlatBranchRecv[Self.sv, idx]](
-                _WhenAllFlatBranchRecv[Self.sv, idx](shared_ptr)
-            )
-            var sp = st.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-            var rp = br.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-            def mk() {
-                imm sp, imm rp
-            } -> Self.Ss[idx].OpState[_WhenAllFlatBranchRecv[Self.sv, idx]]:
-                return sp.unsafe_take_pointee().connect(
-                    rp.unsafe_take_pointee()
-                )
-
             Pointer(to=self_ptr[]._ops[idx]).unsafe_bitcast[
                 PinnedSlot[
                     Self.Ss[idx].OpState[_WhenAllFlatBranchRecv[Self.sv, idx]]
                 ]
-            ]()[].unsafe_write(init_with=mk)
+            ]()[].connect_sender(
+                s^, _WhenAllFlatBranchRecv[Self.sv, idx](shared_ptr)
+            )
             self_ptr[]._has_op[idx] = True
-            st^.unsafe_forget()
-            br^.unsafe_forget()
 
         senders^.consume_elements(init_one)
 
@@ -3793,31 +3682,12 @@ struct LetValueSpread2Op[
         mut self, var sender: Self.S, var f: Self.F, var recv: Self.R
     ):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var staged_s = MaybeUninit[Self.S](sender^)
-        var staged_r = MaybeUninit[
+        self._op1.connect_sender(
+            sender^,
             _LetValueSpread2Recv[
                 Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
-            ]
-        ](
-            _LetValueSpread2Recv[
-                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
-            ](f^, recv^, self_ptr)
+            ](f^, recv^, self_ptr),
         )
-        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk1() {
-            imm sp, imm rp
-        } -> Self.S.OpState[
-            _LetValueSpread2Recv[
-                Self.S, Self.A, Self.B, Self.SOut, Self.F, Self.R
-            ]
-        ]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op1.unsafe_write(init_with=_mk1)
-        staged_s^.unsafe_forget()
-        staged_r^.unsafe_forget()
 
     @inline(.always)
     def start_second(
@@ -3826,18 +3696,8 @@ struct LetValueSpread2Op[
         var recv: Self.R,
         mut worker: WorkerHandle,
     ):
-        var staged_s2 = MaybeUninit[Self.SOut](next_sender^)
-        var staged_r2 = MaybeUninit[Self.R](recv^)
-        var sp = staged_s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk2() {imm sp, imm rp} -> Self.SOut.OpState[Self.R]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op2.unsafe_write(init_with=_mk2)
+        self._op2.connect_sender(next_sender^, recv^)
         self._has_op2 = True
-        staged_s2^.unsafe_forget()
-        staged_r2^.unsafe_forget()
         self._op2.unsafe_assume_init().start(worker)
 
     @inline(.always)
@@ -4025,31 +3885,12 @@ struct LetValueSpread3Op[
         mut self, var sender: Self.S, var f: Self.F, var recv: Self.R
     ):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var staged_s = MaybeUninit[Self.S](sender^)
-        var staged_r = MaybeUninit[
+        self._op1.connect_sender(
+            sender^,
             _LetValueSpread3Recv[
                 Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
-            ]
-        ](
-            _LetValueSpread3Recv[
-                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
-            ](f^, recv^, self_ptr)
+            ](f^, recv^, self_ptr),
         )
-        var sp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk1() {
-            imm sp, imm rp
-        } -> Self.S.OpState[
-            _LetValueSpread3Recv[
-                Self.S, Self.A, Self.B, Self.C, Self.SOut, Self.F, Self.R
-            ]
-        ]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op1.unsafe_write(init_with=_mk1)
-        staged_s^.unsafe_forget()
-        staged_r^.unsafe_forget()
 
     @inline(.always)
     def start_second(
@@ -4058,18 +3899,8 @@ struct LetValueSpread3Op[
         var recv: Self.R,
         mut worker: WorkerHandle,
     ):
-        var staged_s2 = MaybeUninit[Self.SOut](next_sender^)
-        var staged_r2 = MaybeUninit[Self.R](recv^)
-        var sp = staged_s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk2() {imm sp, imm rp} -> Self.SOut.OpState[Self.R]:
-            return sp.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
-
-        self._op2.unsafe_write(init_with=_mk2)
+        self._op2.connect_sender(next_sender^, recv^)
         self._has_op2 = True
-        staged_s2^.unsafe_forget()
-        staged_r2^.unsafe_forget()
         self._op2.unsafe_assume_init().start(worker)
 
     @inline(.always)

@@ -1,7 +1,7 @@
 """Layer 5 monomorphized TCP APIs (`SockAddr`, `TcpListener`, `TcpStream`, `RecvStream`) and Layer 0 Senders."""
 
 from std.atomic import Atomic, Ordering
-from std.builtin.rebind import downcast, rebind_var
+from std.builtin.rebind import downcast
 from std.collections import Array
 from std.ffi import c_int, c_size_t, c_uint
 from std.memory import (
@@ -17,6 +17,7 @@ from std.memory import (
     dealloc,
     forget_deinit,
 )
+from std.net import Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6
 from std.sys import CompilationTarget, inlined_assembly, size_of
 
 from perno.core.algebra import ComposableSender
@@ -71,6 +72,7 @@ from perno.sys.socket import (
     msghdr_linux,
     msghdr_macos,
     ntohl,
+    ntohs,
     open_file,
     recv as sys_recv,
     sendmsg,
@@ -510,6 +512,88 @@ struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
         return Self.ipv4(ip, port)
 
     @staticmethod
+    @inline(.always)
+    def from_std_v4(addr: SocketAddrV4) -> Self:
+        """Converts a `std.net.SocketAddrV4` into a `SockAddr` with zero heap allocations.
+        """
+        return Self.ipv4(addr.ip().bits(), addr.port())
+
+    @staticmethod
+    @inline(.always)
+    def from_std_v6(addr: SocketAddrV6) -> Self:
+        """Converts a `std.net.SocketAddrV6` into a `SockAddr` with zero heap allocations.
+        """
+        return Self.ipv6(
+            addr.ip().octets(), addr.port(), addr.flowinfo(), addr.scope_id()
+        )
+
+    @staticmethod
+    @inline(.always)
+    def from_std_socket_addr(addr: SocketAddr) -> Self:
+        """Converts a `std.net.SocketAddr` into a `SockAddr` with zero heap allocations.
+        """
+        match addr:
+            case .v4(v4):
+                return Self.from_std_v4(v4)
+            case .v6(v6):
+                return Self.from_std_v6(v6)
+
+    def to_std_socket_addr(self) raises IoError -> SocketAddr:
+        """Converts an IPv4 or IPv6 `SockAddr` into a `std.net.SocketAddr` (0 heap allocs).
+
+        Raises `IoError.INVAL` for `AF_UNIX` or non-IP address families.
+        """
+        var fam = self.family()
+        if fam == UInt16(AF_INET):
+            var ip_host: UInt32
+            var port_host: UInt16
+            comptime if CompilationTarget.is_macos():
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_macos
+                ]()[]
+                ip_host = ntohl(sa.sin_addr.s_addr)
+                port_host = ntohs(sa.sin_port)
+            else:
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in_linux
+                ]()[]
+                ip_host = ntohl(sa.sin_addr.s_addr)
+                port_host = ntohs(sa.sin_port)
+            return SocketAddr.v4(
+                SocketAddrV4(Ipv4Addr(bits=ip_host), port_host)
+            )
+        if fam == UInt16(AF_INET6):
+            var addr_bytes: Array[UInt8, 16]
+            var port_host: UInt16
+            var flowinfo: UInt32
+            var scope_id: UInt32
+            comptime if CompilationTarget.is_macos():
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in6_macos
+                ]()[]
+                addr_bytes = sa.sin6_addr.s6_addr.copy()
+                port_host = ntohs(sa.sin6_port)
+                flowinfo = ntohl(sa.sin6_flowinfo)
+                scope_id = sa.sin6_scope_id
+            else:
+                ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                    sockaddr_in6_linux
+                ]()[]
+                addr_bytes = sa.sin6_addr.s6_addr.copy()
+                port_host = ntohs(sa.sin6_port)
+                flowinfo = ntohl(sa.sin6_flowinfo)
+                scope_id = sa.sin6_scope_id
+            return SocketAddr.v6(
+                SocketAddrV6(
+                    Ipv6Addr(octets=addr_bytes^),
+                    port_host,
+                    flowinfo=flowinfo,
+                    scope_id=scope_id,
+                )
+            )
+        raise IoError.INVAL
+
+    @staticmethod
     def parse_ip(host: StringSpan, port: UInt16 = 0) raises IoError -> Self:
         """Parses a bare IPv4 (`127.0.0.1`) or IPv6 (`::1` / `[::1]`) literal with `port`.
         """
@@ -866,16 +950,6 @@ struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
             )
 
 
-@inline(.always)
-def _fd_to_int32[Fd: TrivialRegisterPassable](fd: Fd) -> Int32:
-    return rebind[Int32](fd)
-
-
-@inline(.always)
-def _int32_to_fd[Fd: TrivialRegisterPassable](fd: Int32) -> Fd:
-    return rebind[Fd](fd)
-
-
 def _query_local_addr(fd: Int32) raises IoError -> SockAddr:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var sa = sockaddr_storage()
@@ -976,14 +1050,14 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var listen_fd: Self.P.Fd
+    var listen_fd: Int32
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        listen_fd: Self.P.Fd,
+        listen_fd: Int32,
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.ACCEPT, Self._on_complete)
@@ -1055,7 +1129,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
             if res < 0:
                 r^.set_error(worker, IoError(res))
             else:
-                r^.set_value(worker, _int32_to_fd[Self.P.Fd](res))
+                r^.set_value(worker, res)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1066,17 +1140,17 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
 
 struct AcceptSender[P: Proactor](ComposableSender, StopAwareSender):
-    comptime Value = Self.P.Fd
+    comptime Value = Int32
     comptime Error = IoError
     comptime OpState[R: Receiver] = AcceptOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var listen_fd: Self.P.Fd
+    var listen_fd: Int32
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        listen_fd: Self.P.Fd,
+        listen_fd: Int32,
     ):
         self.proactor = proactor
         self.listen_fd = listen_fd
@@ -1091,7 +1165,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var has_recv: Bool
     var addr: SockAddr
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
@@ -1099,7 +1173,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         addr: SockAddr,
         var recv: Self.R,
     ):
@@ -1197,13 +1271,13 @@ struct ConnectSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = ConnectOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var addr: SockAddr
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         addr: SockAddr,
     ):
         self.proactor = proactor
@@ -1222,14 +1296,14 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
-    var fd: Self.P.Fd
+    var fd: Int32
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         var recv: Self.R,
@@ -1323,7 +1397,7 @@ struct RecvSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = RecvOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
 
@@ -1331,7 +1405,7 @@ struct RecvSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: Span[mut=True, UInt8, _],
     ):
         self.proactor = Pointer(to=proactor).unsafe_origin_cast[
@@ -1344,7 +1418,7 @@ struct RecvSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ):
@@ -1365,7 +1439,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
@@ -1373,7 +1447,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16,
         var recv: Self.R,
     ):
@@ -1480,13 +1554,13 @@ struct RecvBufferedSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = RecvBufferedOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16 = 0,
     ):
         self.proactor = proactor
@@ -1505,14 +1579,14 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
-    var fd: Self.P.Fd
+    var fd: Int32
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         var recv: Self.R,
@@ -1623,7 +1697,7 @@ struct SendSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = SendOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
 
@@ -1631,7 +1705,7 @@ struct SendSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         data: Span[UInt8, _],
     ):
         self.proactor = Pointer(to=proactor).unsafe_origin_cast[
@@ -1649,7 +1723,7 @@ struct SendSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         data: StringSpan,
     ):
         var sp = data.as_bytes()
@@ -1667,7 +1741,7 @@ struct SendSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
     ):
@@ -1692,7 +1766,7 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var lease: MaybeUninit[BufLease]
-    var fd: Self.P.Fd
+    var fd: Int32
     var sent_offset: Int
     var total_len: Int
     var has_lease: Bool
@@ -1703,7 +1777,7 @@ struct SendLeaseOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         var lease: BufLease,
         var recv: Self.R,
     ):
@@ -1880,14 +1954,14 @@ struct SendLeaseSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = SendLeaseOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var lease: MaybeUninit[BufLease]
     var has_lease: Bool
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         var lease: BufLease,
     ):
         self.proactor = proactor
@@ -1924,13 +1998,13 @@ struct CloseOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var has_recv: Bool
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.CLOSE, Self._on_complete)
@@ -1991,12 +2065,12 @@ struct CloseSender[P: Proactor](ComposableSender):
     comptime OpState[R: Receiver] = CloseOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
 
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
     ):
         self.proactor = proactor
         self.fd = fd
@@ -2045,7 +2119,7 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var timer_box: _TcpTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -2061,7 +2135,7 @@ struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -2221,7 +2295,7 @@ struct RecvTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = RecvTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: MutPointer[UInt8, MutUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -2230,7 +2304,7 @@ struct RecvTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: Span[mut=True, UInt8, _],
         timeout_ns: UInt64,
     ):
@@ -2246,7 +2320,7 @@ struct RecvTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: Span[mut=True, UInt8, _],
         timeout: Duration,
     ):
@@ -2261,7 +2335,7 @@ struct RecvTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -2276,7 +2350,7 @@ struct RecvTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
         timeout: Duration,
@@ -2310,7 +2384,7 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     var timer_box: _TcpTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
     var io_done: Bool
@@ -2326,7 +2400,7 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -2513,14 +2587,14 @@ struct RecvBufferedTimeoutSender[P: Proactor](
     comptime OpState[R: Receiver] = RecvBufferedTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
 
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         timeout_ns: UInt64,
         bgid: UInt16 = 0,
     ):
@@ -2535,7 +2609,7 @@ struct RecvBufferedTimeoutSender[P: Proactor](
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         timeout: Duration,
         bgid: UInt16 = 0,
     ):
@@ -2549,7 +2623,7 @@ struct RecvBufferedTimeoutSender[P: Proactor](
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         timeout_ns: UInt64,
         bgid: UInt16 = 0,
     ):
@@ -2562,7 +2636,7 @@ struct RecvBufferedTimeoutSender[P: Proactor](
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         timeout: Duration,
         bgid: UInt16 = 0,
     ):
@@ -2587,7 +2661,7 @@ struct SendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var timer_box: _TcpTimeoutTimerBox
     var timer_node: TimerNode
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -2603,7 +2677,7 @@ struct SendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -2779,7 +2853,7 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime OpState[R: Receiver] = SendTimeoutOp[Self.P, R]
 
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var fd: Self.P.Fd
+    var fd: Int32
     var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
@@ -2788,7 +2862,7 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         data: Span[UInt8, _],
         timeout_ns: UInt64,
     ):
@@ -2808,7 +2882,7 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         data: Span[UInt8, _],
         timeout: Duration,
     ):
@@ -2818,7 +2892,7 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         mut proactor: Self.P,
-        fd: Self.P.Fd,
+        fd: Int32,
         data: StringSpan,
         timeout: Duration,
     ):
@@ -2827,7 +2901,7 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     def __init__(
         out self,
         proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        fd: Self.P.Fd,
+        fd: Int32,
         buf: ImmPointer[UInt8, ImmUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
@@ -2852,19 +2926,18 @@ struct SendTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
 
 
 # ===-----------------------------------------------------------------------===#
-# Layer-5 Monomorphized `TcpListener[Fd]`, `TcpStream[Fd]`, `RecvStream[Fd]`
+# Layer-5 Concrete `TcpListener`, `TcpStream`, `RecvStream` (`Int32` FDs)
 # ===-----------------------------------------------------------------------===#
 
 
-struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
-    """Monomorphized non-blocking TCP listener supporting Layer 0 Senders & Layer 5 `Io`.
-    """
+struct TcpListener(Movable):
+    """Non-blocking TCP listener supporting Layer 0 Senders & Layer 5 `Io`."""
 
-    var fd: Self.Fd
+    var fd: Int32
     var addr: SockAddr
     var _closed: Bool
 
-    def __init__(out self, fd: Self.Fd, addr: SockAddr):
+    def __init__(out self, fd: Int32, addr: SockAddr):
         self.fd = fd
         self.addr = addr.copy()
         self._closed = False
@@ -2875,7 +2948,7 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         self._closed = move._closed
 
     @staticmethod
-    def from_fd(fd: Self.Fd, addr: SockAddr = SockAddr()) -> Self:
+    def from_fd(fd: Int32, addr: SockAddr = SockAddr()) -> Self:
         return Self(fd, addr)
 
     @staticmethod
@@ -2910,7 +2983,7 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
                 Pointer(to=sa.storage).unsafe_bitcast[NoneType](),
                 c_uint(sa.addr_len),
             )
-            _ = sa
+            deinit(sa^)
             if rc_b != 0:
                 var err = IoError.from_errno(errno_val())
                 _ = sys_close(raw_fd)
@@ -2922,7 +2995,7 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
                 raise err
 
             var bound = _query_local_addr(Int32(raw_fd))
-            return Self(_int32_to_fd[Self.Fd](Int32(raw_fd)), bound)
+            return Self(Int32(raw_fd), bound)
         else:
             raise IoError.NOT_SUPPORTED
 
@@ -2934,57 +3007,47 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         addr: SockAddr,
         reuse_port: Bool = True,
         backlog: Int32 = 128,
-    ) raises IoError -> TcpListener[I.Fd]:
+    ) raises IoError -> TcpListener:
         """Binds a non-blocking TCP listener via `io` (supports both POSIX backends and `SimProactor` DST).
         """
         var bound = io.io_tcp_bind(
             addr.storage, addr.addr_len, reuse_port, backlog
         )
-        return TcpListener[I.Fd](bound[0], SockAddr(bound[1], bound[2]))
+        return TcpListener(bound[0], SockAddr(bound[1], bound[2]))
 
     def local_addr(self) raises IoError -> SockAddr:
         if self.addr.port() != UInt16(0):
             return self.addr.copy()
-        return _query_local_addr(_fd_to_int32(self.fd))
+        return _query_local_addr(self.fd)
 
     @inline(.always)
     def closing[
         io_origin: MutOrigin, //, I: Io
     ](var self, ref[io_origin] io: I) -> ClosingListener[
         io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
+    ]:
         """Moves this listener into a linear `with` guard closing the FD on normal and `raise` exits.
         """
-        var l = TcpListener[I.Fd](rebind[I.Fd](self.fd), self.addr)
+        var l = TcpListener(self.fd, self.addr)
         l._closed = self._closed
         return ClosingListener[io_origin=io_origin, I=I](l^, io)
 
-    def accept_sender[
-        P: Proactor
-    ](self, mut proactor: P) -> AcceptSender[P] where P.Fd == Self.Fd:
+    def accept_sender[P: Proactor](self, mut proactor: P) -> AcceptSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
-        return AcceptSender[P](pp, rebind[P.Fd](self.fd))
+        return AcceptSender[P](pp, self.fd)
 
-    def accept[
-        I: Io
-    ](mut self, mut io: I) raises IoError -> TcpStream[Self.Fd] where (
-        I.Fd == Self.Fd
-    ):
-        var client_fd = io.io_accept(rebind[I.Fd](self.fd))
-        return TcpStream[Self.Fd](rebind[Self.Fd](client_fd))
+    def accept[I: Io](mut self, mut io: I) raises IoError -> TcpStream:
+        var client_fd = io.io_accept(self.fd)
+        return TcpStream(client_fd)
 
     @inline(.always)
     def accept_stoppable[
         I: Io
-    ](mut self, mut io: I, stop_token: StopToken) raises IoError -> TcpStream[
-        Self.Fd
-    ] where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, stop_token: StopToken) raises IoError -> TcpStream:
         """Accepts the next connection or raises `IoError.STOPPED` / `IoError.CANCELED` when `stop_token` triggers.
         """
-        var client_fd = io.io_accept_stoppable(
-            rebind[I.Fd](self.fd), stop_token
-        )
-        return TcpStream[Self.Fd](rebind[Self.Fd](client_fd))
+        var client_fd = io.io_accept_stoppable(self.fd, stop_token)
+        return TcpStream(client_fd)
 
     def accept_resilient[
         I: Io
@@ -2994,7 +3057,7 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         stop_token: StopToken = StopToken(),
         initial_backoff_ns: UInt64 = 5_000_000,
         max_backoff_ns: UInt64 = 100_000_000,
-    ) raises IoError -> TcpStream[Self.Fd] where (I.Fd == Self.Fd):
+    ) raises IoError -> TcpStream:
         """Production accept wrapper retrying transient accept errors (`13.6`).
 
         - Retries `ECONNABORTED`, `ECONNRESET`, `EINTR`, `EAGAIN` immediately.
@@ -3045,7 +3108,7 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
         stop_token: StopToken = StopToken(),
         initial_backoff_ns: UInt64 = 5_000_000,
         max_backoff_ns: UInt64 = 100_000_000,
-    ) raises IoError -> TcpStream[Self.Fd] where (I.Fd == Self.Fd):
+    ) raises IoError -> TcpStream:
         """Production accept wrapper using a `ReserveFd` for EMFILE/ENFILE recovery (`13.6`).
         """
         var backoff = initial_backoff_ns if initial_backoff_ns > 0 else UInt64(
@@ -3090,22 +3153,18 @@ struct TcpListener[Fd: TrivialRegisterPassable = Int32](Movable):
                 reserve.reacquire()
                 raise err
 
-    def close[
-        I: Io
-    ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def close[I: Io](deinit self, mut io: I) raises IoError:
         if not self._closed:
-            io.io_close(rebind[I.Fd](self.fd))
+            io.io_close(self.fd)
 
 
-struct TcpStream[Fd: TrivialRegisterPassable = Int32](
-    AsyncRead, AsyncWrite, Movable
-):
-    """Monomorphized TCP stream supporting Layer 0 Senders & Layer 5 `Io`."""
+struct TcpStream(AsyncRead, AsyncWrite, Movable):
+    """TCP stream supporting Layer 0 Senders & Layer 5 `Io`."""
 
-    var fd: Self.Fd
+    var fd: Int32
     var _closed: Bool
 
-    def __init__(out self, fd: Self.Fd):
+    def __init__(out self, fd: Int32):
         self.fd = fd
         self._closed = False
 
@@ -3114,17 +3173,15 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         self._closed = move._closed
 
     @staticmethod
-    def from_fd(fd: Self.Fd) -> Self:
+    def from_fd(fd: Int32) -> Self:
         return Self(fd)
 
     @staticmethod
-    def connect[
-        I: Io
-    ](mut io: I, addr: SockAddr) raises IoError -> TcpStream[I.Fd]:
+    def connect[I: Io](mut io: I, addr: SockAddr) raises IoError -> TcpStream:
         """Connects a TCP stream via `io` (supports both POSIX backends and `SimProactor` DST).
         """
         var fd = io.io_tcp_connect(addr.storage, addr.addr_len)
-        return TcpStream[I.Fd](fd)
+        return TcpStream(fd)
 
     def recv_sender[
         P: Proactor
@@ -3133,11 +3190,11 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         buf: MutPointer[UInt8, _],
         length: Int,
-    ) -> RecvSender[P] where (P.Fd == Self.Fd):
+    ) -> RecvSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return RecvSender[P](
             pp,
-            rebind[P.Fd](self.fd),
+            self.fd,
             buf.unsafe_origin_cast[MutUntrackedOrigin](),
             length,
         )
@@ -3145,22 +3202,14 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def recv_sender[
         P: Proactor
-    ](
-        self,
-        mut proactor: P,
-        buf: Span[mut=True, UInt8, _],
-    ) -> RecvSender[
-        P
-    ] where (P.Fd == Self.Fd):
-        return RecvSender[P](proactor, rebind[P.Fd](self.fd), buf)
+    ](self, mut proactor: P, buf: Span[mut=True, UInt8, _]) -> RecvSender[P]:
+        return RecvSender[P](proactor, self.fd, buf)
 
     def recv_buffered_sender[
         P: Proactor
-    ](self, mut proactor: P, bgid: UInt16 = 0) -> RecvBufferedSender[P] where (
-        P.Fd == Self.Fd
-    ):
+    ](self, mut proactor: P, bgid: UInt16 = 0) -> RecvBufferedSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
-        return RecvBufferedSender[P](pp, rebind[P.Fd](self.fd), bgid)
+        return RecvBufferedSender[P](pp, self.fd, bgid)
 
     def recv_timeout_sender[
         P: Proactor
@@ -3169,10 +3218,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         buf: Span[mut=True, UInt8, _],
         timeout_ns: UInt64,
-    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
-        return RecvTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), buf, timeout_ns
-        )
+    ) -> RecvTimeoutSender[P]:
+        return RecvTimeoutSender[P](proactor, self.fd, buf, timeout_ns)
 
     @inline(.always)
     def recv_timeout_sender[
@@ -3182,10 +3229,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         buf: Span[mut=True, UInt8, _],
         timeout: Duration,
-    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
-        return RecvTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), buf, timeout
-        )
+    ) -> RecvTimeoutSender[P]:
+        return RecvTimeoutSender[P](proactor, self.fd, buf, timeout)
 
     def recv_timeout_sender[
         P: Proactor
@@ -3195,11 +3240,11 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         buf: MutPointer[UInt8, _],
         length: Int,
         timeout_ns: UInt64,
-    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
+    ) -> RecvTimeoutSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return RecvTimeoutSender[P](
             pp,
-            rebind[P.Fd](self.fd),
+            self.fd,
             buf.unsafe_origin_cast[MutUntrackedOrigin](),
             length,
             timeout_ns,
@@ -3214,7 +3259,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         buf: MutPointer[UInt8, _],
         length: Int,
         timeout: Duration,
-    ) -> RecvTimeoutSender[P] where (P.Fd == Self.Fd):
+    ) -> RecvTimeoutSender[P]:
         return self.recv_timeout_sender(proactor, buf, length, timeout.as_ns())
 
     def recv_buffered_timeout_sender[
@@ -3224,10 +3269,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         timeout_ns: UInt64,
         bgid: UInt16 = 0,
-    ) -> RecvBufferedTimeoutSender[P] where (P.Fd == Self.Fd):
-        return RecvBufferedTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), timeout_ns, bgid
-        )
+    ) -> RecvBufferedTimeoutSender[P]:
+        return RecvBufferedTimeoutSender[P](proactor, self.fd, timeout_ns, bgid)
 
     @inline(.always)
     def recv_buffered_timeout_sender[
@@ -3237,10 +3280,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         timeout: Duration,
         bgid: UInt16 = 0,
-    ) -> RecvBufferedTimeoutSender[P] where (P.Fd == Self.Fd):
-        return RecvBufferedTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), timeout, bgid
-        )
+    ) -> RecvBufferedTimeoutSender[P]:
+        return RecvBufferedTimeoutSender[P](proactor, self.fd, timeout, bgid)
 
     def send_sender[
         P: Proactor
@@ -3249,11 +3290,11 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         buf: ImmPointer[UInt8, _],
         length: Int,
-    ) -> SendSender[P] where (P.Fd == Self.Fd):
+    ) -> SendSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
         return SendSender[P](
             pp,
-            rebind[P.Fd](self.fd),
+            self.fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
             length,
         )
@@ -3261,34 +3302,20 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send_sender[
         P: Proactor
-    ](
-        self,
-        mut proactor: P,
-        data: Span[UInt8, _],
-    ) -> SendSender[P] where (
-        P.Fd == Self.Fd
-    ):
-        return SendSender[P](proactor, rebind[P.Fd](self.fd), data)
+    ](self, mut proactor: P, data: Span[UInt8, _]) -> SendSender[P]:
+        return SendSender[P](proactor, self.fd, data)
 
     @inline(.always)
     def send_sender[
         P: Proactor
-    ](
-        self,
-        mut proactor: P,
-        data: StringSpan,
-    ) -> SendSender[P] where (
-        P.Fd == Self.Fd
-    ):
-        return SendSender[P](proactor, rebind[P.Fd](self.fd), data)
+    ](self, mut proactor: P, data: StringSpan) -> SendSender[P]:
+        return SendSender[P](proactor, self.fd, data)
 
     def send_lease_sender[
         P: Proactor
-    ](self, mut proactor: P, var lease: BufLease) -> SendLeaseSender[P] where (
-        P.Fd == Self.Fd
-    ):
+    ](self, mut proactor: P, var lease: BufLease) -> SendLeaseSender[P]:
         var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
-        return SendLeaseSender[P](pp, rebind[P.Fd](self.fd), lease^)
+        return SendLeaseSender[P](pp, self.fd, lease^)
 
     @inline(.always)
     def send_timeout_sender[
@@ -3298,10 +3325,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         data: Span[UInt8, _],
         timeout: Duration,
-    ) -> SendTimeoutSender[P] where (P.Fd == Self.Fd):
-        return SendTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), data, timeout
-        )
+    ) -> SendTimeoutSender[P]:
+        return SendTimeoutSender[P](proactor, self.fd, data, timeout)
 
     @inline(.always)
     def send_timeout_sender[
@@ -3311,10 +3336,8 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         data: Span[UInt8, _],
         timeout_ns: UInt64,
-    ) -> SendTimeoutSender[P] where (P.Fd == Self.Fd):
-        return SendTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), data, timeout_ns
-        )
+    ) -> SendTimeoutSender[P]:
+        return SendTimeoutSender[P](proactor, self.fd, data, timeout_ns)
 
     @inline(.always)
     def send_timeout_sender[
@@ -3324,41 +3347,35 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut proactor: P,
         data: StringSpan,
         timeout: Duration,
-    ) -> SendTimeoutSender[P] where (P.Fd == Self.Fd):
-        return SendTimeoutSender[P](
-            proactor, rebind[P.Fd](self.fd), data, timeout
-        )
+    ) -> SendTimeoutSender[P]:
+        return SendTimeoutSender[P](proactor, self.fd, data, timeout)
 
     def local_addr(self) raises IoError -> SockAddr:
         """Returns the socket's local bound address via `getsockname` (`2.5`).
         """
-        return _query_local_addr(_fd_to_int32(self.fd))
+        return _query_local_addr(self.fd)
 
-    def local_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
         """Returns the socket's local bound address via `io` (POSIX + `SimProactor` DST).
         """
-        var res = io.io_local_addr(rebind[I.Fd](self.fd))
+        var res = io.io_local_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     def peer_addr(self) raises IoError -> SockAddr:
         """Returns the remote peer address via `getpeername` (`2.5`)."""
-        return _query_peer_addr(_fd_to_int32(self.fd))
+        return _query_peer_addr(self.fd)
 
-    def peer_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
         """Returns the remote peer address via `io` (POSIX + `SimProactor` DST).
         """
-        var res = io.io_peer_addr(rebind[I.Fd](self.fd))
+        var res = io.io_peer_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     def shutdown(mut self, how: Int32 = Int32(SHUT_WR)) raises IoError:
         """Performs TCP half-close (`SHUT_RD=0`, `SHUT_WR=1`, `SHUT_RDWR=2`) on a POSIX socket.
         """
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var rc = sys_shutdown(c_int(_fd_to_int32(self.fd)), c_int(how))
+            var rc = sys_shutdown(c_int(self.fd), c_int(how))
             if rc != 0:
                 raise IoError.from_errno(errno_val())
         else:
@@ -3367,19 +3384,16 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def shutdown[
         I: Io
-    ](mut self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError:
         """Performs TCP half-close (`SHUT_RD`, `SHUT_WR`, `SHUT_RDWR`) via `io` (POSIX + `SimProactor`).
         """
-        io.io_shutdown(rebind[I.Fd](self.fd), how)
+        io.io_shutdown(self.fd, how)
 
     @inline(.always)
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         """Closes the write half (`SHUT_WR`), sending TCP FIN while keeping reads open.
         """
-        comptime assert I.Fd == Self.Fd
-        io.io_shutdown(rebind[I.Fd](self.fd), Int32(SHUT_WR))
+        io.io_shutdown(self.fd, Int32(SHUT_WR))
 
     @inline(.always)
     def read[
@@ -3387,12 +3401,11 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         """`AsyncRead` conformance delegating to `io.io_recv` with zero overhead.
         """
-        comptime assert I.Fd == Self.Fd
         var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_recv(rebind[I.Fd](self.fd), ptr, len(buf))
+        var n = io.io_recv(self.fd, ptr, len(buf))
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3404,7 +3417,6 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         """`AsyncWrite` conformance delegating to `io.io_send` with zero overhead.
         """
-        comptime assert I.Fd == Self.Fd
         var ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -3413,7 +3425,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_send(rebind[I.Fd](self.fd), ptr, len(data))
+        var n = io.io_send(self.fd, ptr, len(data))
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3425,11 +3437,9 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         pass
 
     @inline(.always)
-    def shutdown_read[
-        I: Io
-    ](mut self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def shutdown_read[I: Io](mut self, mut io: I) raises IoError:
         """Closes the read half (`SHUT_RD`)."""
-        io.io_shutdown(rebind[I.Fd](self.fd), Int32(SHUT_RD))
+        io.io_shutdown(self.fd, Int32(SHUT_RD))
 
     def set_keepalive(
         self,
@@ -3441,7 +3451,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         """Enables/disables `SO_KEEPALIVE` and optional idle/interval/probe-count parameters (`2.5`).
         """
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var fd_c = c_int(_fd_to_int32(self.fd))
+            var fd_c = c_int(self.fd)
             if sys_set_keepalive(fd_c, enabled) != 0:
                 raise IoError.from_errno(errno_val())
             if enabled and (idle_secs > 0 or interval_secs > 0 or count > 0):
@@ -3461,7 +3471,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     def set_nodelay(self, enabled: Bool) raises IoError:
         """Enables/disables `TCP_NODELAY`."""
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            if set_tcp_nodelay(c_int(_fd_to_int32(self.fd)), enabled) != 0:
+            if set_tcp_nodelay(c_int(self.fd), enabled) != 0:
                 raise IoError.from_errno(errno_val())
         else:
             raise IoError.NOT_SUPPORTED
@@ -3471,25 +3481,21 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         io_origin: MutOrigin, //, I: Io
     ](var self, ref[io_origin] io: I) -> ClosingStream[
         io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
+    ]:
         """Moves this stream into a linear `with` guard closing the FD on normal and `raise` exits.
         """
-        var s = TcpStream[I.Fd](rebind[I.Fd](self.fd))
+        var s = TcpStream(self.fd)
         s._closed = self._closed
         return ClosingStream[io_origin=io_origin, I=I](s^, io)
 
     @inline(.always)
-    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream[Self.Fd]:
+    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream:
         """Creates a buffered `RecvStream` over this socket (`bgid=0` default).
         """
-        return RecvStream[Self.Fd](self.fd, bgid)
+        return RecvStream(self.fd, bgid)
 
-    def recv_stream[
-        I: Io
-    ](mut self, mut io: I, bgid: UInt16 = 0) -> RecvStream[Self.Fd] where (
-        I.Fd == Self.Fd
-    ):
-        return RecvStream[Self.Fd](self.fd, bgid)
+    def recv_stream[I: Io](mut self, mut io: I, bgid: UInt16 = 0) -> RecvStream:
+        return RecvStream(self.fd, bgid)
 
     def recv[
         I: Io
@@ -3498,12 +3504,12 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: MutPointer[UInt8, _],
         length: Int,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         var ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_recv(rebind[I.Fd](self.fd), ptr, length)
+        var n = io.io_recv(self.fd, ptr, length)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3512,22 +3518,18 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def recv[
         I: Io
-    ](
-        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self.recv_span(io, buf)
 
     @inline(.always)
     def recv_span[
         I: Io
-    ](
-        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_recv(rebind[I.Fd](self.fd), ptr, len(buf))
+        var n = io.io_recv(self.fd, ptr, len(buf))
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3541,7 +3543,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: Span[mut=True, UInt8, _],
         timeout: Duration,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Receives up to `len(buf)` bytes or raises `IoError.TIMED_OUT` after `timeout`.
         """
         return self.recv_timeout(io, buf, timeout.as_ns())
@@ -3554,16 +3556,14 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: Span[mut=True, UInt8, _],
         timeout_ns: UInt64,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Receives up to `len(buf)` bytes or raises `IoError.TIMED_OUT` after `timeout_ns`.
         """
         var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_recv_timeout(
-            rebind[I.Fd](self.fd), ptr, len(buf), timeout_ns
-        )
+        var n = io.io_recv_timeout(self.fd, ptr, len(buf), timeout_ns)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3572,25 +3572,110 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def recv_exact[
         I: Io
-    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError:
         var got = 0
         var total = len(buf)
-        var typed_fd = rebind[I.Fd](self.fd)
         var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         while got < total:
             var ptr = base_ptr.unsafe_offset(got)
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
-            var n = io.io_recv(typed_fd, ptr, total - got)
+            var n = io.io_recv(self.fd, ptr, total - got)
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             if n <= 0:
                 raise IoError.EOF
             got += n
+
+    def recv_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        """Receives up to `length` bytes or stops cleanly on `stop_token` (0 heap allocs).
+        """
+        var ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_recv_stoppable(self.fd, ptr, length, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    @inline(.always)
+    def recv_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self.recv_stoppable(io, buf.unsafe_ptr(), len(buf), stop_token)
+
+    def readv[
+        I: Io
+    ](
+        mut self, mut io: I, iovs: Span[mut=True, iovec, _]
+    ) raises IoError -> Int:
+        """Vectored scatter-gather read via `io.io_readv` (0 heap allocs)."""
+        var n_iov = len(iovs)
+        if n_iov == 0:
+            return 0
+        var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+        var cnt = 0
+        var k = 0
+        while k < n_iov and cnt < _VECTORED_STACK_CAP:
+            if Int(iovs[k].iov_len) > 0:
+                local_iov[cnt] = iovs[k].copy()
+                cnt += 1
+            k += 1
+        if cnt == 0:
+            return 0
+        var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_ptr)
+        var n = io.io_readv(self.fd, iov_ptr, cnt)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_ptr)
+        deinit(local_iov^)
+        return n
+
+    def recv_vectored[
+        I: Io, origin: MutOrigin
+    ](
+        mut self, mut io: I, bufs: Span[Span[mut=True, UInt8, origin], _]
+    ) raises IoError -> Int:
+        """Vectored scatter-gather read over a `Span` of mutable byte `Span`s (0 heap allocs).
+        """
+        var n_bufs = len(bufs)
+        if n_bufs == 0:
+            return 0
+        var cnt = (
+            n_bufs if n_bufs <= _VECTORED_STACK_CAP else _VECTORED_STACK_CAP
+        )
+        var iovs = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+        for i in range(cnt):
+            var sp = bufs[i]
+            var p = (
+                sp.unsafe_ptr()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            iovs[i] = iovec(Optional(p), c_size_t(len(sp)))
+        return self.readv(io, Span(iovs)[0:cnt])
 
     def send[
         I: Io
@@ -3599,12 +3684,12 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: ImmPointer[UInt8, _],
         length: Int,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_send(rebind[I.Fd](self.fd), ptr, length)
+        var n = io.io_send(self.fd, ptr, length)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3613,9 +3698,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send[
         I: Io
-    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self.send(
             io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
@@ -3623,9 +3706,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send[
         I: Io
-    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self.send(io, data.as_bytes())
 
     def send_all[
@@ -3635,16 +3716,15 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: ImmPointer[UInt8, _],
         length: Int,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         var offset = 0
-        var typed_fd = rebind[I.Fd](self.fd)
         var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
         while offset < length:
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             var n = io.io_send(
-                typed_fd, ptr.unsafe_offset(offset), length - offset
+                self.fd, ptr.unsafe_offset(offset), length - offset
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3657,9 +3737,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send_all[
         I: Io
-    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self.send_all(
             io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
         )
@@ -3667,10 +3745,105 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send_all[
         I: Io
-    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self.send_all(io, data.as_bytes())
+
+    def send_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        """Sends up to `length` bytes or stops cleanly on `stop_token` (0 heap allocs).
+        """
+        var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_send_stoppable(self.fd, ptr, length, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self.send_stoppable(
+            io,
+            data.unsafe_ptr().unsafe_mut_cast[False](),
+            len(data),
+            stop_token,
+        )
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self.send_stoppable(io, data.as_bytes(), stop_token)
+
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        """Loops partial writes until all `length` bytes are sent or `stop_token` cancels (0 heap allocs).
+        """
+        var offset = 0
+        var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        while offset < length:
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            var n = io.io_send_stoppable(
+                self.fd, ptr.unsafe_offset(offset), length - offset, stop_token
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            if n == 0:
+                raise IoError.EOF
+            offset += n
+        return offset
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self.send_all_stoppable(
+            io,
+            data.unsafe_ptr().unsafe_mut_cast[False](),
+            len(data),
+            stop_token,
+        )
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self.send_all_stoppable(io, data.as_bytes(), stop_token)
 
     @inline(.always)
     def send_timeout[
@@ -3680,7 +3853,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: Span[UInt8, _],
         timeout: Duration,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends up to `len(data)` bytes or raises `IoError.TIMED_OUT` after `timeout` (`2.5`).
         """
         return self.send_timeout(io, data, timeout.as_ns())
@@ -3693,7 +3866,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: Span[UInt8, _],
         timeout_ns: UInt64,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends up to `len(data)` bytes or raises `IoError.TIMED_OUT` after `timeout_ns` (`2.5`).
         """
         var ptr = (
@@ -3704,9 +3877,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_send_timeout(
-            rebind[I.Fd](self.fd), ptr, len(data), timeout_ns
-        )
+        var n = io.io_send_timeout(self.fd, ptr, len(data), timeout_ns)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -3720,7 +3891,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: StringSpan,
         timeout: Duration,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.send_timeout(io, data.as_bytes(), timeout.as_ns())
 
     def send_all_timeout[
@@ -3730,7 +3901,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: Span[UInt8, _],
         timeout: Duration,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends all bytes of `data` within a single shared deadline `timeout` (`2.5`).
         """
         var total = len(data)
@@ -3740,7 +3911,6 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         var budget = timeout.as_ns()
         var deadline = start_ns + budget
         var offset = 0
-        var typed_fd = rebind[I.Fd](self.fd)
         var ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -3755,7 +3925,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             var n = io.io_send_timeout(
-                typed_fd, ptr.unsafe_offset(offset), total - offset, rem_ns
+                self.fd, ptr.unsafe_offset(offset), total - offset, rem_ns
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3767,26 +3937,27 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
 
     def writev[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        """Vectored scatter-gather write (`sendmsg` fast path + `io_send` fallback, 0 heap allocs).
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Vectored scatter-gather write (`sendmsg` fast path + true `io_writev` async path, 0 heap allocs).
         """
         var n_iov = len(iovs)
         if n_iov == 0:
             return 0
+        var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+        var cnt = 0
+        var k = 0
+        while k < n_iov and cnt < _VECTORED_STACK_CAP:
+            if Int(iovs[k].iov_len) > 0:
+                local_iov[cnt] = iovs[k].copy()
+                cnt += 1
+            k += 1
+        if cnt == 0:
+            return 0
+        var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             if not io.io_is_simulated():
-                var cnt = (
-                    n_iov if n_iov
-                    <= _VECTORED_STACK_CAP else _VECTORED_STACK_CAP
-                )
-                var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
-                for i in range(cnt):
-                    local_iov[i] = iovs[i].copy()
-                var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ]()
                 var msg = _make_msghdr(iov_ptr, cnt)
                 while True:
                     inlined_assembly[
@@ -3796,7 +3967,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                         has_side_effect=True,
                     ](iov_ptr)
                     var rc = sendmsg(
-                        c_int(_fd_to_int32(self.fd)),
+                        c_int(self.fd),
                         Pointer(to=msg),
                         _TCP_SENDMSG_FLAGS,
                     )
@@ -3807,151 +3978,153 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                         has_side_effect=True,
                     ](iov_ptr)
                     if rc >= 0:
-                        _ = msg
-                        _ = local_iov
+                        deinit(msg^)
+                        deinit(local_iov^)
                         return rc
                     var err = IoError.from_errno(errno_val())
                     if err == IoError.INTR:
                         continue
                     if err.is_would_block():
                         break
-                    _ = msg
-                    _ = local_iov
+                    deinit(msg^)
+                    deinit(local_iov^)
                     raise err
-                _ = msg
-                _ = local_iov
-        # Async fallback (on EAGAIN or SimProactor): submit first non-empty slice via `io_send`.
-        for i in range(n_iov):
-            var l = Int(iovs[i].iov_len)
-            if l > 0:
-                if case .some(base) = iovs[i].iov_base:
-                    var p = (
-                        base.unsafe_bitcast[UInt8]()
-                        .unsafe_mut_cast[False]()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
-                    )
-                    return io.io_send(rebind[I.Fd](self.fd), p, l)
-        return 0
+                deinit(msg^)
+        var iov_imm = iov_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        var n = io.io_writev(self.fd, iov_imm, cnt)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        deinit(local_iov^)
+        return n
 
     def writev_all[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
         """Vectored write looping until every byte across all `iovs` is sent (0 heap allocs).
         """
         var n_iov = len(iovs)
         var idx = 0
         var slice_off = 0
         var total_sent = 0
-        var typed_fd = rebind[I.Fd](self.fd)
         while idx < n_iov:
             var cur_len = Int(iovs[idx].iov_len)
             if slice_off >= cur_len:
                 idx += 1
                 slice_off = 0
                 continue
-            var sent = 0
-            comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-                if not io.io_is_simulated():
-                    var local_iov = Array[iovec, _VECTORED_STACK_CAP](
-                        fill=iovec()
-                    )
-                    var cnt = 0
-                    var k = idx
-                    var first_off = slice_off
-                    while k < n_iov and cnt < _VECTORED_STACK_CAP:
-                        var klen = Int(iovs[k].iov_len) - first_off
-                        if klen > 0:
-                            if case .some(base) = iovs[k].iov_base:
-                                var adj = (
-                                    base.unsafe_bitcast[UInt8]()
-                                    .unsafe_offset(first_off)
-                                    .unsafe_bitcast[NoneType]()
-                                )
-                                local_iov[cnt] = iovec(
-                                    Optional(adj), c_size_t(klen)
-                                )
-                                cnt += 1
-                        k += 1
-                        first_off = 0
-                    if cnt > 0:
-                        var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
-                        ]()
-                        var msg = _make_msghdr(iov_ptr, cnt)
-                        var would_block = False
-                        while True:
-                            inlined_assembly[
-                                "",
-                                NoneType,
-                                constraints="r,~{memory}",
-                                has_side_effect=True,
-                            ](iov_ptr)
-                            var rc = sendmsg(
-                                c_int(_fd_to_int32(self.fd)),
-                                Pointer(to=msg),
-                                _TCP_SENDMSG_FLAGS,
-                            )
-                            inlined_assembly[
-                                "",
-                                NoneType,
-                                constraints="r,~{memory}",
-                                has_side_effect=True,
-                            ](iov_ptr)
-                            if rc > 0:
-                                sent = rc
-                                break
-                            if rc == 0:
-                                _ = msg
-                                _ = local_iov
-                                raise IoError.EOF
-                            var err = IoError.from_errno(errno_val())
-                            if err == IoError.INTR:
-                                continue
-                            if err.is_would_block():
-                                would_block = True
-                                break
-                            _ = msg
-                            _ = local_iov
-                            raise err
-                        _ = msg
-                        _ = local_iov
-                        if not would_block and sent > 0:
-                            total_sent += sent
-                            var adv = sent
-                            while adv > 0 and idx < n_iov:
-                                var rem_cur = Int(iovs[idx].iov_len) - slice_off
-                                if adv < rem_cur:
-                                    slice_off += adv
-                                    adv = 0
-                                else:
-                                    adv -= rem_cur
-                                    idx += 1
-                                    slice_off = 0
-                            continue
-            if case .some(base) = iovs[idx].iov_base:
-                var p = (
-                    base.unsafe_bitcast[UInt8]()
-                    .unsafe_offset(slice_off)
-                    .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
-                )
-                var n = io.io_send(typed_fd, p, cur_len - slice_off)
-                if n == 0:
-                    raise IoError.EOF
-                total_sent += n
-                slice_off += n
-            else:
+            var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+            var cnt = 0
+            var k = idx
+            var first_off = slice_off
+            while k < n_iov and cnt < _VECTORED_STACK_CAP:
+                var klen = Int(iovs[k].iov_len) - first_off
+                if klen > 0:
+                    if case .some(base) = iovs[k].iov_base:
+                        var adj = (
+                            base.unsafe_bitcast[UInt8]()
+                            .unsafe_offset(first_off)
+                            .unsafe_bitcast[NoneType]()
+                        )
+                        local_iov[cnt] = iovec(Optional(adj), c_size_t(klen))
+                        cnt += 1
+                k += 1
+                first_off = 0
+            if cnt == 0:
                 idx += 1
                 slice_off = 0
+                continue
+            var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var sent = 0
+            var need_async = True
+            comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+                if not io.io_is_simulated():
+                    var msg = _make_msghdr(iov_ptr, cnt)
+                    while True:
+                        inlined_assembly[
+                            "",
+                            NoneType,
+                            constraints="r,~{memory}",
+                            has_side_effect=True,
+                        ](iov_ptr)
+                        var rc = sendmsg(
+                            c_int(self.fd),
+                            Pointer(to=msg),
+                            _TCP_SENDMSG_FLAGS,
+                        )
+                        inlined_assembly[
+                            "",
+                            NoneType,
+                            constraints="r,~{memory}",
+                            has_side_effect=True,
+                        ](iov_ptr)
+                        if rc > 0:
+                            sent = rc
+                            need_async = False
+                            break
+                        if rc == 0:
+                            deinit(msg^)
+                            deinit(local_iov^)
+                            raise IoError.EOF
+                        var err = IoError.from_errno(errno_val())
+                        if err == IoError.INTR:
+                            continue
+                        if err.is_would_block():
+                            break
+                        deinit(msg^)
+                        deinit(local_iov^)
+                        raise err
+                    deinit(msg^)
+            if need_async:
+                var iov_imm = iov_ptr.unsafe_mut_cast[
+                    False
+                ]().unsafe_origin_cast[ImmUntrackedOrigin]()
+                inlined_assembly[
+                    "",
+                    NoneType,
+                    constraints="r,~{memory}",
+                    has_side_effect=True,
+                ](iov_imm)
+                sent = io.io_writev(self.fd, iov_imm, cnt)
+                inlined_assembly[
+                    "",
+                    NoneType,
+                    constraints="r,~{memory}",
+                    has_side_effect=True,
+                ](iov_imm)
+                if sent == 0:
+                    deinit(local_iov^)
+                    raise IoError.EOF
+            deinit(local_iov^)
+            total_sent += sent
+            var adv = sent
+            while adv > 0 and idx < n_iov:
+                var rem_cur = Int(iovs[idx].iov_len) - slice_off
+                if rem_cur <= 0:
+                    idx += 1
+                    slice_off = 0
+                    continue
+                if adv < rem_cur:
+                    slice_off += adv
+                    adv = 0
+                else:
+                    adv -= rem_cur
+                    idx += 1
+                    slice_off = 0
         return total_sent
 
     def send_vectored[
         I: Io, origin: Origin
     ](
         mut self, mut io: I, bufs: Span[Span[UInt8, origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Vectored scatter-gather send over a `Span` of byte `Span`s (`2.5`, 0 heap allocs).
         """
         var n_bufs = len(bufs)
@@ -3976,7 +4149,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         I: Io, origin: Origin
     ](
         mut self, mut io: I, bufs: Span[Span[UInt8, origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends all bytes across every slice in `bufs` using vectored `sendmsg` + async fallback (`2.5`).
         """
         var n_bufs = len(bufs)
@@ -4001,9 +4174,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
 
     def send_lease_all[
         I: Io
-    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int:
         """Sends every byte of `lease` (looping partial writes) before releasing it (`13.3`).
         """
         var ptr = lease.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
@@ -4011,7 +4182,6 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         ]()
         var length = lease.len
         var offset = 0
-        var typed_fd = rebind[I.Fd](self.fd)
         try:
             while offset < length:
                 inlined_assembly[
@@ -4021,7 +4191,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                     has_side_effect=True,
                 ](ptr)
                 var n = io.io_send(
-                    typed_fd, ptr.unsafe_offset(offset), length - offset
+                    self.fd, ptr.unsafe_offset(offset), length - offset
                 )
                 inlined_assembly[
                     "",
@@ -4041,9 +4211,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def send_lease[
         I: Io
-    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int:
         """Sends the entire `lease` safely (never drops short-write tails) and releases it (`13.3`).
         """
         return self.send_lease_all(io, lease^)
@@ -4055,7 +4223,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: Span[mut=True, UInt8, _],
         deadline: Deadline,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Receives up to `len(buf)` bytes before absolute `deadline` (`13.7`).
         """
         if deadline.is_never():
@@ -4072,12 +4240,11 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         buf: Span[mut=True, UInt8, _],
         deadline: Deadline,
-    ) raises IoError where (I.Fd == Self.Fd):
+    ) raises IoError:
         """Reads exactly `len(buf)` bytes before absolute `deadline` (`13.7`).
         """
         var got = 0
         var total = len(buf)
-        var typed_fd = rebind[I.Fd](self.fd)
         var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         while got < total:
             var n: Int
@@ -4089,7 +4256,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                     constraints="r,~{memory}",
                     has_side_effect=True,
                 ](ptr)
-                n = io.io_recv(typed_fd, ptr, total - got)
+                n = io.io_recv(self.fd, ptr, total - got)
                 inlined_assembly[
                     "",
                     NoneType,
@@ -4107,7 +4274,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                     constraints="r,~{memory}",
                     has_side_effect=True,
                 ](ptr)
-                n = io.io_recv_timeout(typed_fd, ptr, total - got, rem)
+                n = io.io_recv_timeout(self.fd, ptr, total - got, rem)
                 inlined_assembly[
                     "",
                     NoneType,
@@ -4125,7 +4292,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: Span[UInt8, _],
         deadline: Deadline,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends up to `len(data)` bytes before absolute `deadline` (`13.7`)."""
         if deadline.is_never():
             return self.send(io, data)
@@ -4141,7 +4308,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         data: Span[UInt8, _],
         deadline: Deadline,
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         """Sends all bytes of `data` before absolute `deadline` (`13.7`)."""
         var total = len(data)
         if total == 0:
@@ -4149,7 +4316,6 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         if deadline.is_never():
             return self.send_all(io, data)
         var offset = 0
-        var typed_fd = rebind[I.Fd](self.fd)
         var ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -4163,7 +4329,7 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](ptr)
             var n = io.io_send_timeout(
-                typed_fd, ptr.unsafe_offset(offset), total - offset, rem
+                self.fd, ptr.unsafe_offset(offset), total - offset, rem
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -4178,40 +4344,36 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, data: StringSpan, deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self.send_all_until(io, data.as_bytes(), deadline)
 
     def into_split(
         deinit self,
-    ) -> Tuple[OwnedReadHalf[Self.Fd], OwnedWriteHalf[Self.Fd]]:
+    ) -> Tuple[OwnedReadHalf, OwnedWriteHalf]:
         """Splits this `TcpStream` into independent owned read & write halves (`13.4`).
 
         Enables concurrent reader and writer fibers on the same full-duplex
         socket without aliasing `mut self`. The underlying socket FD is closed
         when the last half calls `.close(io)` (or reunited via `.reunite(...)`).
         """
-        var sa = alloc(Layout[_SplitStreamState[Self.Fd]](length=1))
+        var sa = alloc(Layout[_SplitStreamState](length=1))
         var sp = sa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var fd_val = self.fd
         var closed_val = self._closed
 
-        def _mk_state() {
-            imm fd_val, imm closed_val
-        } -> _SplitStreamState[Self.Fd]:
-            return _SplitStreamState[Self.Fd](fd_val, closed_val)
+        def _mk_state() {imm fd_val, imm closed_val} -> _SplitStreamState:
+            return _SplitStreamState(fd_val, closed_val)
 
         sp.unsafe_write(init_with=_mk_state)
         _ = sa^.unsafe_leak()
         return (
-            OwnedReadHalf[Self.Fd](fd_val, Optional(sp)),
-            OwnedWriteHalf[Self.Fd](fd_val, Optional(sp)),
+            OwnedReadHalf(fd_val, Optional(sp)),
+            OwnedWriteHalf(fd_val, Optional(sp)),
         )
 
-    def close[
-        I: Io
-    ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def close[I: Io](deinit self, mut io: I) raises IoError:
         if not self._closed:
-            io.io_close(rebind[I.Fd](self.fd))
+            io.io_close(self.fd)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -4219,51 +4381,43 @@ struct TcpStream[Fd: TrivialRegisterPassable = Int32](
 # ===-----------------------------------------------------------------------===#
 
 
-struct _SplitStreamState[Fd: TrivialRegisterPassable = Int32](not Movable):
+struct _SplitStreamState(not Movable):
     """Shared refcounted state coordinating close/reunite of split TCP halves.
     """
 
     var ref_count: Atomic[UInt8]
-    var fd: Self.Fd
+    var fd: Int32
     var closed: Bool
 
     @inline(.always)
-    def __init__(out self, fd: Self.Fd, closed: Bool):
+    def __init__(out self, fd: Int32, closed: Bool):
         self.ref_count = Atomic[UInt8](UInt8(2))
         self.fd = fd
         self.closed = closed
 
 
 @inline(.always)
-def _free_split_state[
-    Fd: TrivialRegisterPassable
-](sp: MutPointer[_SplitStreamState[Fd], MutUntrackedOrigin]):
+def _free_split_state(sp: MutPointer[_SplitStreamState, MutUntrackedOrigin]):
     sp.unsafe_deinit_pointee()
     dealloc(
         Allocation(
             unsafe_owned_ptr=sp,
-            layout=Layout[_SplitStreamState[Fd]](length=1),
+            layout=Layout[_SplitStreamState](length=1),
         )
     )
 
 
-struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
-    AsyncRead, Deinitable, Movable
-):
+struct OwnedReadHalf(AsyncRead, Deinitable, Movable):
     """Owned read half from `TcpStream.into_split()` (`13.4`)."""
 
-    var fd: Self.Fd
-    var _state: Optional[
-        MutPointer[_SplitStreamState[Self.Fd], MutUntrackedOrigin]
-    ]
+    var fd: Int32
+    var _state: Optional[MutPointer[_SplitStreamState, MutUntrackedOrigin]]
 
     @inline(.always)
     def __init__(
         out self,
-        fd: Self.Fd,
-        state: Optional[
-            MutPointer[_SplitStreamState[Self.Fd], MutUntrackedOrigin]
-        ],
+        fd: Int32,
+        state: Optional[MutPointer[_SplitStreamState, MutUntrackedOrigin]],
     ):
         self.fd = fd
         self._state = state
@@ -4281,7 +4435,7 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
                 _free_split_state(sp)
 
     @inline(.always)
-    def is_peer_of(self, other: OwnedWriteHalf[Self.Fd]) -> Bool:
+    def is_peer_of(self, other: OwnedWriteHalf) -> Bool:
         if case .some(a) = self._state:
             if case .some(b) = other._state:
                 return Int(a) == Int(b)
@@ -4291,12 +4445,11 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
     def read[
         I: Io
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
-        comptime assert I.Fd == Self.Fd
         var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_recv(rebind[I.Fd](self.fd), ptr, len(buf))
+        var n = io.io_recv(self.fd, ptr, len(buf))
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -4307,25 +4460,21 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: MutPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.recv(io, buf, length)
 
     @inline(.always)
     def recv[
         I: Io
-    ](
-        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self.read(io, buf)
 
     @inline(.always)
     def recv_exact[
         I: Io
-    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError:
+        var s = TcpStream(self.fd)
         s.recv_exact(io, buf)
 
     @inline(.always)
@@ -4333,8 +4482,8 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: Span[mut=True, UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.recv_timeout(io, buf, timeout)
 
     @inline(.always)
@@ -4342,8 +4491,8 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: Span[mut=True, UInt8, _], timeout_ns: UInt64
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.recv_timeout(io, buf, timeout_ns)
 
     @inline(.always)
@@ -4351,8 +4500,8 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.recv_until(io, buf, deadline)
 
     @inline(.always)
@@ -4360,37 +4509,74 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
-    ) raises IoError where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError:
+        var s = TcpStream(self.fd)
         s.recv_exact_until(io, buf, deadline)
 
     @inline(.always)
-    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream[Self.Fd]:
-        return RecvStream[Self.Fd](self.fd, bgid)
+    def recv_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.recv_stoppable(io, buf, length, stop_token)
 
     @inline(.always)
-    def shutdown_read[
+    def recv_stoppable[
         I: Io
-    ](mut self, mut io: I) raises IoError where I.Fd == Self.Fd:
-        io.io_shutdown(rebind[I.Fd](self.fd), Int32(SHUT_RD))
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.recv_stoppable(io, buf, stop_token)
 
     @inline(.always)
-    def local_addr[
+    def readv[
         I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
-        var res = io.io_local_addr(rebind[I.Fd](self.fd))
+    ](
+        mut self, mut io: I, iovs: Span[mut=True, iovec, _]
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.readv(io, iovs)
+
+    @inline(.always)
+    def recv_vectored[
+        I: Io, origin: MutOrigin
+    ](
+        mut self, mut io: I, bufs: Span[Span[mut=True, UInt8, origin], _]
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.recv_vectored(io, bufs)
+
+    @inline(.always)
+    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream:
+        return RecvStream(self.fd, bgid)
+
+    @inline(.always)
+    def shutdown_read[I: Io](mut self, mut io: I) raises IoError:
+        io.io_shutdown(self.fd, Int32(SHUT_RD))
+
+    @inline(.always)
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        var res = io.io_local_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     @inline(.always)
-    def peer_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
-        var res = io.io_peer_addr(rebind[I.Fd](self.fd))
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        var res = io.io_peer_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     def reunite(
-        var self, var write_half: OwnedWriteHalf[Self.Fd]
-    ) raises IoError -> TcpStream[Self.Fd]:
+        var self, var write_half: OwnedWriteHalf
+    ) raises IoError -> TcpStream:
         """Reunites matching read and write halves back into the original `TcpStream`.
         """
         if not self.is_peer_of(write_half):
@@ -4402,13 +4588,11 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
             self._state = None
             write_half._state = None
             _free_split_state(sp)
-        var s = TcpStream[Self.Fd](fd)
+        var s = TcpStream(fd)
         s._closed = closed
         return s^
 
-    def close[
-        I: Io
-    ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def close[I: Io](deinit self, mut io: I) raises IoError:
         """Releases this half; closes the underlying FD when the last half closes.
         """
         if case .some(sp) = self._state:
@@ -4419,34 +4603,28 @@ struct OwnedReadHalf[Fd: TrivialRegisterPassable = Int32](
                 var fd = sp[].fd
                 _free_split_state(sp)
                 if not was_closed:
-                    io.io_close(rebind[I.Fd](fd))
+                    io.io_close(fd)
 
     @inline(.always)
     def closing[
         io_origin: MutOrigin, //, I: Io
     ](var self, ref[io_origin] io: I) -> ClosingReadHalf[
         io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
+    ]:
         return ClosingReadHalf[io_origin=io_origin, I=I](self^, io)
 
 
-struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
-    AsyncWrite, Deinitable, Movable
-):
+struct OwnedWriteHalf(AsyncWrite, Deinitable, Movable):
     """Owned write half from `TcpStream.into_split()` (`13.4`)."""
 
-    var fd: Self.Fd
-    var _state: Optional[
-        MutPointer[_SplitStreamState[Self.Fd], MutUntrackedOrigin]
-    ]
+    var fd: Int32
+    var _state: Optional[MutPointer[_SplitStreamState, MutUntrackedOrigin]]
 
     @inline(.always)
     def __init__(
         out self,
-        fd: Self.Fd,
-        state: Optional[
-            MutPointer[_SplitStreamState[Self.Fd], MutUntrackedOrigin]
-        ],
+        fd: Int32,
+        state: Optional[MutPointer[_SplitStreamState, MutUntrackedOrigin]],
     ):
         self.fd = fd
         self._state = state
@@ -4464,7 +4642,7 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
                 _free_split_state(sp)
 
     @inline(.always)
-    def is_peer_of(self, other: OwnedReadHalf[Self.Fd]) -> Bool:
+    def is_peer_of(self, other: OwnedReadHalf) -> Bool:
         if case .some(a) = self._state:
             if case .some(b) = other._state:
                 return Int(a) == Int(b)
@@ -4474,7 +4652,6 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
     def write[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
-        comptime assert I.Fd == Self.Fd
         var ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -4483,7 +4660,7 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
-        var n = io.io_send(rebind[I.Fd](self.fd), ptr, len(data))
+        var n = io.io_send(self.fd, ptr, len(data))
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -4495,40 +4672,33 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
 
     @inline(.always)
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
-        comptime assert I.Fd == Self.Fd
-        io.io_shutdown(rebind[I.Fd](self.fd), Int32(SHUT_WR))
+        io.io_shutdown(self.fd, Int32(SHUT_WR))
 
     @inline(.always)
     def shutdown[
         I: Io
-    ](mut self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError where (
-        I.Fd == Self.Fd
-    ):
-        io.io_shutdown(rebind[I.Fd](self.fd), how)
+    ](mut self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError:
+        io.io_shutdown(self.fd, how)
 
     @inline(.always)
     def send[
         I: Io
     ](
         mut self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send(io, buf, length)
 
     @inline(.always)
     def send[
         I: Io
-    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self.write(io, data)
 
     @inline(.always)
     def send[
         I: Io
-    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self.write(io, data.as_bytes())
 
     @inline(.always)
@@ -4536,35 +4706,102 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all(io, buf, length)
 
     @inline(.always)
     def send_all[
         I: Io
-    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all(io, data)
 
     @inline(.always)
     def send_all[
         I: Io
-    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, data: StringSpan) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all(io, data)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_all_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_all_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        mut self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_all_stoppable(io, data, stop_token)
 
     @inline(.always)
     def send_timeout[
         I: Io
     ](
         mut self, mut io: I, data: Span[UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.send_timeout(io, data, timeout)
+
+    @inline(.always)
+    def send_timeout[
+        I: Io
+    ](
+        mut self, mut io: I, data: StringSpan, timeout: Duration
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_timeout(io, data, timeout)
 
     @inline(.always)
@@ -4572,8 +4809,8 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, data: Span[UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all_timeout(io, data, timeout)
 
     @inline(.always)
@@ -4581,8 +4818,8 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, data: Span[UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_until(io, data, deadline)
 
     @inline(.always)
@@ -4590,8 +4827,8 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, data: Span[UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all_until(io, data, deadline)
 
     @inline(.always)
@@ -4599,26 +4836,22 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         mut self, mut io: I, data: StringSpan, deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_all_until(io, data, deadline)
 
     @inline(.always)
     def writev[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.writev(io, iovs)
 
     @inline(.always)
     def writev_all[
         I: Io
-    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.writev_all(io, iovs)
 
     @inline(.always)
@@ -4626,8 +4859,8 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io, origin: Origin
     ](
         mut self, mut io: I, bufs: Span[Span[UInt8, origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_vectored(io, bufs)
 
     @inline(.always)
@@ -4635,51 +4868,41 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
         I: Io, origin: Origin
     ](
         mut self, mut io: I, bufs: Span[Span[UInt8, origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
-        var s = TcpStream[Self.Fd](self.fd)
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_vectored_all(io, bufs)
 
     @inline(.always)
     def send_lease[
         I: Io
-    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_lease(io, lease^)
 
     @inline(.always)
     def send_lease_all[
         I: Io
-    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
-        var s = TcpStream[Self.Fd](self.fd)
+    ](mut self, mut io: I, var lease: BufLease) raises IoError -> Int:
+        var s = TcpStream(self.fd)
         return s.send_lease_all(io, lease^)
 
     @inline(.always)
-    def local_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
-        var res = io.io_local_addr(rebind[I.Fd](self.fd))
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        var res = io.io_local_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     @inline(.always)
-    def peer_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
-        var res = io.io_peer_addr(rebind[I.Fd](self.fd))
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        var res = io.io_peer_addr(self.fd)
         return SockAddr(res[0], res[1])
 
     @inline(.always)
     def reunite(
-        var self, var read_half: OwnedReadHalf[Self.Fd]
-    ) raises IoError -> TcpStream[Self.Fd]:
+        var self, var read_half: OwnedReadHalf
+    ) raises IoError -> TcpStream:
         return read_half^.reunite(self^)
 
-    def close[
-        I: Io
-    ](deinit self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def close[I: Io](deinit self, mut io: I) raises IoError:
         """Releases this half; closes the underlying FD when the last half closes.
         """
         if case .some(sp) = self._state:
@@ -4690,15 +4913,371 @@ struct OwnedWriteHalf[Fd: TrivialRegisterPassable = Int32](
                 var fd = sp[].fd
                 _free_split_state(sp)
                 if not was_closed:
-                    io.io_close(rebind[I.Fd](fd))
+                    io.io_close(fd)
 
     @inline(.always)
     def closing[
         io_origin: MutOrigin, //, I: Io
     ](var self, ref[io_origin] io: I) -> ClosingWriteHalf[
         io_origin=io_origin, I=I
-    ] where (I.Fd == Self.Fd):
+    ]:
         return ClosingWriteHalf[io_origin=io_origin, I=I](self^, io)
+
+
+struct ReadHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
+    """Zero-cost 8-byte `[]`-free forwarding view over a guarded `OwnedReadHalf` (`11.4`).
+    """
+
+    var _ptr: MutPointer[OwnedReadHalf, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[OwnedReadHalf, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] OwnedReadHalf:
+        return self._ptr[]
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._ptr[].fd
+
+    @inline(.always)
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self._ptr[].local_addr(io)
+
+    @inline(.always)
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self._ptr[].peer_addr(io)
+
+    @inline(.always)
+    def shutdown_read[I: Io](self, mut io: I) raises IoError:
+        self._ptr[].shutdown_read(io)
+
+    @inline(.always)
+    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream:
+        return self._ptr[].recv_stream(bgid)
+
+    @inline(.always)
+    def read[
+        I: Io
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self._ptr[].read(io, buf)
+
+    @inline(.always)
+    def recv[
+        I: Io
+    ](
+        self, mut io: I, buf: MutPointer[UInt8, _], length: Int
+    ) raises IoError -> Int:
+        return self._ptr[].recv(io, buf, length)
+
+    @inline(.always)
+    def recv[
+        I: Io
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self._ptr[].recv(io, buf)
+
+    @inline(.always)
+    def recv_exact[
+        I: Io
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError:
+        self._ptr[].recv_exact(io, buf)
+
+    @inline(.always)
+    def recv_timeout[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], timeout: Duration
+    ) raises IoError -> Int:
+        return self._ptr[].recv_timeout(io, buf, timeout)
+
+    @inline(.always)
+    def recv_timeout[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], timeout_ns: UInt64
+    ) raises IoError -> Int:
+        return self._ptr[].recv_timeout(io, buf, timeout_ns)
+
+    @inline(.always)
+    def recv_until[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
+    ) raises IoError -> Int:
+        return self._ptr[].recv_until(io, buf, deadline)
+
+    @inline(.always)
+    def recv_exact_until[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
+    ) raises IoError:
+        self._ptr[].recv_exact_until(io, buf, deadline)
+
+    @inline(.always)
+    def recv_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].recv_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def recv_stoppable[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].recv_stoppable(io, buf, stop_token)
+
+    @inline(.always)
+    def readv[
+        I: Io
+    ](self, mut io: I, iovs: Span[mut=True, iovec, _]) raises IoError -> Int:
+        return self._ptr[].readv(io, iovs)
+
+    @inline(.always)
+    def recv_vectored[
+        I: Io, buf_origin: MutOrigin
+    ](
+        self, mut io: I, bufs: Span[Span[mut=True, UInt8, buf_origin], _]
+    ) raises IoError -> Int:
+        return self._ptr[].recv_vectored(io, bufs)
+
+
+struct WriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
+    """Zero-cost 8-byte `[]`-free forwarding view over a guarded `OwnedWriteHalf` (`11.4`).
+    """
+
+    var _ptr: MutPointer[OwnedWriteHalf, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[OwnedWriteHalf, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] OwnedWriteHalf:
+        return self._ptr[]
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._ptr[].fd
+
+    @inline(.always)
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self._ptr[].local_addr(io)
+
+    @inline(.always)
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
+        return self._ptr[].peer_addr(io)
+
+    @inline(.always)
+    def write[
+        I: Io
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def flush[I: Io](self, mut io: I) raises IoError:
+        self._ptr[].flush(io)
+
+    @inline(.always)
+    def shutdown_write[I: Io](self, mut io: I) raises IoError:
+        self._ptr[].shutdown_write(io)
+
+    @inline(.always)
+    def shutdown[
+        I: Io
+    ](self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError:
+        self._ptr[].shutdown(io, how)
+
+    @inline(.always)
+    def send[
+        I: Io
+    ](
+        self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
+    ) raises IoError -> Int:
+        return self._ptr[].send(io, buf, length)
+
+    @inline(.always)
+    def send[
+        I: Io
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._ptr[].send(io, data)
+
+    @inline(.always)
+    def send[I: Io](self, mut io: I, data: StringSpan) raises IoError -> Int:
+        return self._ptr[].send(io, data)
+
+    @inline(.always)
+    def send_all[
+        I: Io
+    ](
+        self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
+    ) raises IoError -> Int:
+        return self._ptr[].send_all(io, buf, length)
+
+    @inline(.always)
+    def send_all[
+        I: Io
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._ptr[].send_all(io, data)
+
+    @inline(.always)
+    def send_all[
+        I: Io
+    ](self, mut io: I, data: StringSpan) raises IoError -> Int:
+        return self._ptr[].send_all(io, data)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_timeout[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], timeout: Duration
+    ) raises IoError -> Int:
+        return self._ptr[].send_timeout(io, data, timeout)
+
+    @inline(.always)
+    def send_timeout[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, timeout: Duration
+    ) raises IoError -> Int:
+        return self._ptr[].send_timeout(io, data, timeout)
+
+    @inline(.always)
+    def send_all_timeout[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], timeout: Duration
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_timeout(io, data, timeout)
+
+    @inline(.always)
+    def send_until[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], deadline: Deadline
+    ) raises IoError -> Int:
+        return self._ptr[].send_until(io, data, deadline)
+
+    @inline(.always)
+    def send_all_until[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], deadline: Deadline
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_until(io, data, deadline)
+
+    @inline(.always)
+    def send_all_until[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, deadline: Deadline
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_until(io, data, deadline)
+
+    @inline(.always)
+    def writev[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].writev(io, iovs)
+
+    @inline(.always)
+    def writev_all[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].writev_all(io, iovs)
+
+    @inline(.always)
+    def send_vectored[
+        I: Io, buf_origin: Origin
+    ](
+        self, mut io: I, bufs: Span[Span[UInt8, buf_origin], _]
+    ) raises IoError -> Int:
+        return self._ptr[].send_vectored(io, bufs)
+
+    @inline(.always)
+    def send_vectored_all[
+        I: Io, buf_origin: Origin
+    ](
+        self, mut io: I, bufs: Span[Span[UInt8, buf_origin], _]
+    ) raises IoError -> Int:
+        return self._ptr[].send_vectored_all(io, bufs)
+
+    @inline(.always)
+    def send_lease[
+        I: Io
+    ](self, mut io: I, var lease: BufLease) raises IoError -> Int:
+        return self._ptr[].send_lease(io, lease^)
+
+    @inline(.always)
+    def send_lease_all[
+        I: Io
+    ](self, mut io: I, var lease: BufLease) raises IoError -> Int:
+        return self._ptr[].send_lease_all(io, lease^)
 
 
 struct ClosingReadHalf[io_origin: MutOrigin, //, I: Io](
@@ -4708,27 +5287,23 @@ struct ClosingReadHalf[io_origin: MutOrigin, //, I: Io](
     ),
     Movable,
 ):
-    var half: OwnedReadHalf[Self.I.Fd]
+    var half: OwnedReadHalf
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var half: OwnedReadHalf[Fd],
+        var half: OwnedReadHalf,
         ref[Self.io_origin] io: Self.I,
-    ) where (Self.I.Fd == Fd):
-        self.half = rebind_var[OwnedReadHalf[Self.I.Fd]](half^)
+    ):
+        self.half = half^
         self._io = Pointer(to=io)
 
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> MutPointer[OwnedReadHalf[Self.I.Fd], origin_of(self.half)] __accesses(
-        none Self.io_origin
-    ):
-        return Pointer(to=self.half)
+    ) -> ReadHalfHandle[origin_of(self.half)] __accesses(none Self.io_origin):
+        return ReadHalfHandle[origin_of(self.half)](Pointer(to=self.half))
 
     @inline(.always)
     def __exit__(deinit self):
@@ -4749,27 +5324,23 @@ struct ClosingWriteHalf[io_origin: MutOrigin, //, I: Io](
     ),
     Movable,
 ):
-    var half: OwnedWriteHalf[Self.I.Fd]
+    var half: OwnedWriteHalf
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var half: OwnedWriteHalf[Fd],
+        var half: OwnedWriteHalf,
         ref[Self.io_origin] io: Self.I,
-    ) where (Self.I.Fd == Fd):
-        self.half = rebind_var[OwnedWriteHalf[Self.I.Fd]](half^)
+    ):
+        self.half = half^
         self._io = Pointer(to=io)
 
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> MutPointer[OwnedWriteHalf[Self.I.Fd], origin_of(self.half)] __accesses(
-        none Self.io_origin
-    ):
-        return Pointer(to=self.half)
+    ) -> WriteHalfHandle[origin_of(self.half)] __accesses(none Self.io_origin):
+        return WriteHalfHandle[origin_of(self.half)](Pointer(to=self.half))
 
     @inline(.always)
     def __exit__(deinit self):
@@ -4789,27 +5360,25 @@ struct ClosingWriteHalf[io_origin: MutOrigin, //, I: Io](
 # ===-----------------------------------------------------------------------===#
 
 
-struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
-    TrivialRegisterPassable
-):
+struct StreamHandle[origin: MutOrigin](TrivialRegisterPassable):
     """Zero-cost 8-byte `[]`-free forwarding view over a guarded `TcpStream` (`11.4`).
 
     Supports both `stream.send_all(io, ...)` (zero `[]` derefs!) and legacy
     `stream[].send_all(io, ...)` via `__getitem__` with identical register ABI.
     """
 
-    var _ptr: MutPointer[TcpStream[Self.Fd], Self.origin]
+    var _ptr: MutPointer[TcpStream, Self.origin]
 
     @inline(.always)
-    def __init__(out self, ptr: MutPointer[TcpStream[Self.Fd], Self.origin]):
+    def __init__(out self, ptr: MutPointer[TcpStream, Self.origin]):
         self._ptr = ptr
 
     @inline(.always)
-    def __getitem__(self) -> ref[Self.origin] TcpStream[Self.Fd]:
+    def __getitem__(self) -> ref[Self.origin] TcpStream:
         return self._ptr[]
 
     @inline(.always)
-    def fd(self) -> Self.Fd:
+    def fd(self) -> Int32:
         return self._ptr[].fd
 
     @inline(.always)
@@ -4817,9 +5386,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         return self._ptr[].local_addr()
 
     @inline(.always)
-    def local_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
+    def local_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
         return self._ptr[].local_addr(io)
 
     @inline(.always)
@@ -4827,9 +5394,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         return self._ptr[].peer_addr()
 
     @inline(.always)
-    def peer_addr[
-        I: Io
-    ](self, mut io: I) raises IoError -> SockAddr where I.Fd == Self.Fd:
+    def peer_addr[I: Io](self, mut io: I) raises IoError -> SockAddr:
         return self._ptr[].peer_addr(io)
 
     @inline(.always)
@@ -4849,9 +5414,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
     @inline(.always)
     def shutdown[
         I: Io
-    ](self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, how: Int32 = Int32(SHUT_WR)) raises IoError:
         self._ptr[].shutdown(io, how)
 
     @inline(.always)
@@ -4859,21 +5422,15 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         self._ptr[].shutdown_write(io)
 
     @inline(.always)
-    def shutdown_read[
-        I: Io
-    ](self, mut io: I) raises IoError where I.Fd == Self.Fd:
+    def shutdown_read[I: Io](self, mut io: I) raises IoError:
         self._ptr[].shutdown_read(io)
 
     @inline(.always)
-    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream[Self.Fd]:
+    def recv_stream(self, bgid: UInt16 = 0) -> RecvStream:
         return self._ptr[].recv_stream(bgid)
 
     @inline(.always)
-    def recv_stream[
-        I: Io
-    ](self, mut io: I, bgid: UInt16 = 0) -> RecvStream[Self.Fd] where (
-        I.Fd == Self.Fd
-    ):
+    def recv_stream[I: Io](self, mut io: I, bgid: UInt16 = 0) -> RecvStream:
         return self._ptr[].recv_stream(io, bgid)
 
     @inline(.always)
@@ -4897,23 +5454,19 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, buf: MutPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].recv(io, buf, length)
 
     @inline(.always)
     def recv[
         I: Io
-    ](
-        self, mut io: I, buf: Span[mut=True, UInt8, _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self._ptr[].recv(io, buf)
 
     @inline(.always)
     def recv_exact[
         I: Io
-    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError:
         self._ptr[].recv_exact(io, buf)
 
     @inline(.always)
@@ -4921,7 +5474,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, buf: Span[mut=True, UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].recv_timeout(io, buf, timeout)
 
     @inline(.always)
@@ -4929,7 +5482,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].recv_until(io, buf, deadline)
 
     @inline(.always)
@@ -4937,31 +5490,59 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, buf: Span[mut=True, UInt8, _], deadline: Deadline
-    ) raises IoError where (I.Fd == Self.Fd):
+    ) raises IoError:
         self._ptr[].recv_exact_until(io, buf, deadline)
+
+    @inline(.always)
+    def recv_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: MutPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].recv_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def recv_stoppable[
+        I: Io
+    ](
+        self, mut io: I, buf: Span[mut=True, UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].recv_stoppable(io, buf, stop_token)
+
+    @inline(.always)
+    def readv[
+        I: Io
+    ](self, mut io: I, iovs: Span[mut=True, iovec, _]) raises IoError -> Int:
+        return self._ptr[].readv(io, iovs)
+
+    @inline(.always)
+    def recv_vectored[
+        I: Io, buf_origin: MutOrigin
+    ](
+        self, mut io: I, bufs: Span[Span[mut=True, UInt8, buf_origin], _]
+    ) raises IoError -> Int:
+        return self._ptr[].recv_vectored(io, bufs)
 
     @inline(.always)
     def send[
         I: Io
     ](
         self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send(io, buf, length)
 
     @inline(.always)
     def send[
         I: Io
-    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._ptr[].send(io, data)
 
     @inline(.always)
-    def send[
-        I: Io
-    ](self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    def send[I: Io](self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self._ptr[].send(io, data)
 
     @inline(.always)
@@ -4969,31 +5550,83 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, buf: ImmPointer[UInt8, _], length: Int
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_all(io, buf, length)
 
     @inline(.always)
     def send_all[
         I: Io
-    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._ptr[].send_all(io, data)
 
     @inline(.always)
     def send_all[
         I: Io
-    ](self, mut io: I, data: StringSpan) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self._ptr[].send_all(io, data)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        stop_token: StopToken,
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, buf, length, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: Span[UInt8, _], stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, data, stop_token)
+
+    @inline(.always)
+    def send_all_stoppable[
+        I: Io
+    ](
+        self, mut io: I, data: StringSpan, stop_token: StopToken
+    ) raises IoError -> Int:
+        return self._ptr[].send_all_stoppable(io, data, stop_token)
 
     @inline(.always)
     def send_timeout[
         I: Io
     ](
         self, mut io: I, data: Span[UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_timeout(io, data, timeout)
 
     @inline(.always)
@@ -5001,7 +5634,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, data: StringSpan, timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_timeout(io, data, timeout)
 
     @inline(.always)
@@ -5009,7 +5642,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, data: Span[UInt8, _], timeout: Duration
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_all_timeout(io, data, timeout)
 
     @inline(.always)
@@ -5017,7 +5650,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, data: Span[UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_until(io, data, deadline)
 
     @inline(.always)
@@ -5025,7 +5658,7 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, data: Span[UInt8, _], deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_all_until(io, data, deadline)
 
     @inline(.always)
@@ -5033,15 +5666,27 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io
     ](
         self, mut io: I, data: StringSpan, deadline: Deadline
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_all_until(io, data, deadline)
+
+    @inline(.always)
+    def writev[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].writev(io, iovs)
+
+    @inline(.always)
+    def writev_all[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].writev_all(io, iovs)
 
     @inline(.always)
     def send_vectored[
         I: Io, buf_origin: Origin
     ](
         self, mut io: I, bufs: Span[Span[UInt8, buf_origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_vectored(io, bufs)
 
     @inline(.always)
@@ -5049,44 +5694,38 @@ struct StreamHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         I: Io, buf_origin: Origin
     ](
         self, mut io: I, bufs: Span[Span[UInt8, buf_origin], _]
-    ) raises IoError -> Int where (I.Fd == Self.Fd):
+    ) raises IoError -> Int:
         return self._ptr[].send_vectored_all(io, bufs)
 
     @inline(.always)
     def send_lease[
         I: Io
-    ](self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, var lease: BufLease) raises IoError -> Int:
         return self._ptr[].send_lease(io, lease^)
 
     @inline(.always)
     def send_lease_all[
         I: Io
-    ](self, mut io: I, var lease: BufLease) raises IoError -> Int where (
-        I.Fd == Self.Fd
-    ):
+    ](self, mut io: I, var lease: BufLease) raises IoError -> Int:
         return self._ptr[].send_lease_all(io, lease^)
 
 
-struct ListenerHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
-    TrivialRegisterPassable
-):
+struct ListenerHandle[origin: MutOrigin](TrivialRegisterPassable):
     """Zero-cost 8-byte `[]`-free forwarding view over a guarded `TcpListener` (`11.4`).
     """
 
-    var _ptr: MutPointer[TcpListener[Self.Fd], Self.origin]
+    var _ptr: MutPointer[TcpListener, Self.origin]
 
     @inline(.always)
-    def __init__(out self, ptr: MutPointer[TcpListener[Self.Fd], Self.origin]):
+    def __init__(out self, ptr: MutPointer[TcpListener, Self.origin]):
         self._ptr = ptr
 
     @inline(.always)
-    def __getitem__(self) -> ref[Self.origin] TcpListener[Self.Fd]:
+    def __getitem__(self) -> ref[Self.origin] TcpListener:
         return self._ptr[]
 
     @inline(.always)
-    def fd(self) -> Self.Fd:
+    def fd(self) -> Int32:
         return self._ptr[].fd
 
     @inline(.always)
@@ -5094,19 +5733,13 @@ struct ListenerHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         return self._ptr[].local_addr()
 
     @inline(.always)
-    def accept[
-        I: Io
-    ](self, mut io: I) raises IoError -> TcpStream[Self.Fd] where (
-        I.Fd == Self.Fd
-    ):
+    def accept[I: Io](self, mut io: I) raises IoError -> TcpStream:
         return self._ptr[].accept(io)
 
     @inline(.always)
     def accept_stoppable[
         I: Io
-    ](self, mut io: I, stop_token: StopToken) raises IoError -> TcpStream[
-        Self.Fd
-    ] where (I.Fd == Self.Fd):
+    ](self, mut io: I, stop_token: StopToken) raises IoError -> TcpStream:
         return self._ptr[].accept_stoppable(io, stop_token)
 
     @inline(.always)
@@ -5117,7 +5750,7 @@ struct ListenerHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         mut io: I,
         mut reserve_fd: ReserveFd,
         stop_token: StopToken = StopToken(),
-    ) raises IoError -> TcpStream[Self.Fd] where (I.Fd == Self.Fd):
+    ) raises IoError -> TcpStream:
         return self._ptr[].accept_resilient(io, reserve_fd, stop_token)
 
     @inline(.always)
@@ -5127,7 +5760,7 @@ struct ListenerHandle[origin: MutOrigin, Fd: TrivialRegisterPassable = Int32](
         self,
         mut io: I,
         stop_token: StopToken = StopToken(),
-    ) raises IoError -> TcpStream[Self.Fd] where (I.Fd == Self.Fd):
+    ) raises IoError -> TcpStream:
         return self._ptr[].accept_resilient(io, stop_token)
 
 
@@ -5142,18 +5775,16 @@ struct ClosingStream[io_origin: MutOrigin, //, I: Io](
     """Linear (`not Deinitable`), origin-tracked TCP stream guard & handle (`11.4`).
     """
 
-    var stream: TcpStream[Self.I.Fd]
+    var stream: TcpStream
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var stream: TcpStream[Fd],
+        var stream: TcpStream,
         ref[Self.io_origin] io: Self.I,
-    ) where (Self.I.Fd == Fd):
-        var s = TcpStream[Self.I.Fd](rebind[Self.I.Fd](stream.fd))
+    ):
+        var s = TcpStream(stream.fd)
         s._closed = stream._closed
         self.stream = s^
         self._io = Pointer(to=io)
@@ -5171,12 +5802,8 @@ struct ClosingStream[io_origin: MutOrigin, //, I: Io](
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> StreamHandle[origin_of(self.stream), Self.I.Fd] __accesses(
-        none Self.io_origin
-    ):
-        return StreamHandle[origin_of(self.stream), Self.I.Fd](
-            Pointer(to=self.stream)
-        )
+    ) -> StreamHandle[origin_of(self.stream)] __accesses(none Self.io_origin):
+        return StreamHandle[origin_of(self.stream)](Pointer(to=self.stream))
 
     @inline(.always)
     def __exit__(deinit self):
@@ -5209,20 +5836,16 @@ struct ClosingListener[io_origin: MutOrigin, //, I: Io](
     """Linear (`not Deinitable`), origin-tracked TCP listener guard & handle (`11.4`).
     """
 
-    var listener: TcpListener[Self.I.Fd]
+    var listener: TcpListener
     var _io: MutPointer[Self.I, Self.io_origin]
 
     @inline(.always)
-    def __init__[
-        Fd: TrivialRegisterPassable
-    ](
+    def __init__(
         out self,
-        var listener: TcpListener[Fd],
+        var listener: TcpListener,
         ref[Self.io_origin] io: Self.I,
-    ) where (Self.I.Fd == Fd):
-        var l = TcpListener[Self.I.Fd](
-            rebind[Self.I.Fd](listener.fd), listener.addr
-        )
+    ):
+        var l = TcpListener(listener.fd, listener.addr)
         l._closed = listener._closed
         self.listener = l^
         self._io = Pointer(to=io)
@@ -5243,10 +5866,10 @@ struct ClosingListener[io_origin: MutOrigin, //, I: Io](
     @inline(.always)
     def __enter__(
         mut self,
-    ) -> ListenerHandle[origin_of(self.listener), Self.I.Fd] __accesses(
+    ) -> ListenerHandle[origin_of(self.listener)] __accesses(
         none Self.io_origin
     ):
-        return ListenerHandle[origin_of(self.listener), Self.I.Fd](
+        return ListenerHandle[origin_of(self.listener)](
             Pointer(to=self.listener)
         )
 
@@ -5339,7 +5962,7 @@ struct ScopedIoLease[io_origin: MutOrigin, //, I: Io](Deinitable, Movable):
         forget_deinit(self._lease^)
 
 
-struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
+struct RecvStream(Movable):
     """Buffered zero-copy `BufLease` stream over a connected `TcpStream`.
 
     Supports idle timeouts (`with_idle_timeout` / `*_timeout`), cooperative
@@ -5347,14 +5970,14 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
     non-blocking drain on `cancel_and_drain(io)` (`2.8`).
     """
 
-    var fd: Self.Fd
+    var fd: Int32
     var bgid: UInt16
     var _eof: Bool
     var _canceled: Bool
     var _idle_timeout_ns: UInt64
     var _stop_token: StopToken
 
-    def __init__(out self, fd: Self.Fd, bgid: UInt16 = 0):
+    def __init__(out self, fd: Int32, bgid: UInt16 = 0):
         self.fd = fd
         self.bgid = bgid
         self._eof = False
@@ -5412,30 +6035,23 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         timeout_ns: UInt64,
         stop_token: StopToken,
-    ) raises IoError -> BufLease where (I.Fd == Self.Fd):
-        var typed_fd = rebind[I.Fd](self.fd)
+    ) raises IoError -> BufLease:
         var has_stop = stop_token.stop_possible()
         if timeout_ns > 0 and has_stop:
             return io.io_recv_buffered_timeout_stoppable(
-                typed_fd, self.bgid, timeout_ns, stop_token
+                self.fd, self.bgid, timeout_ns, stop_token
             )
         if timeout_ns > 0:
-            return io.io_recv_buffered_timeout(typed_fd, self.bgid, timeout_ns)
+            return io.io_recv_buffered_timeout(self.fd, self.bgid, timeout_ns)
         if has_stop:
-            return io.io_recv_buffered_stoppable(
-                typed_fd, self.bgid, stop_token
-            )
-        return io.io_recv_buffered(typed_fd, self.bgid)
+            return io.io_recv_buffered_stoppable(self.fd, self.bgid, stop_token)
+        return io.io_recv_buffered(self.fd, self.bgid)
 
     @deprecated(
         "use next_scoped(io) for `while case .some(var chunk)` loops or"
         " next_or_eof(io) for direct linear BufLease"
     )
-    def next[
-        I: Io
-    ](mut self, mut io: I) raises IoError -> Optional[BufLease] where (
-        I.Fd == Self.Fd
-    ):
+    def next[I: Io](mut self, mut io: I) raises IoError -> Optional[BufLease]:
         if self._eof or self._canceled:
             return None
         try:
@@ -5453,9 +6069,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
             raise err
 
     @inline(.always)
-    def next_or_eof[
-        I: Io
-    ](mut self, mut io: I) raises IoError -> BufLease where I.Fd == Self.Fd:
+    def next_or_eof[I: Io](mut self, mut io: I) raises IoError -> BufLease:
         """Receives the next `BufLease` directly, raising `IoError.EOF` at end-of-stream.
         """
         var tok = self._stop_token.copy()
@@ -5466,9 +6080,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
     @inline(.always)
     def next_or_eof_timeout[
         I: Io
-    ](mut self, mut io: I, timeout: Duration) raises IoError -> BufLease where (
-        I.Fd == Self.Fd
-    ):
+    ](mut self, mut io: I, timeout: Duration) raises IoError -> BufLease:
         """Receives the next `BufLease` or raises `IoError.TIMED_OUT` after `timeout` (`2.8`).
         """
         var tok = self._stop_token.copy()
@@ -5477,18 +6089,14 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
     @inline(.always)
     def next_or_eof_timeout[
         I: Io
-    ](
-        mut self, mut io: I, timeout_ns: UInt64
-    ) raises IoError -> BufLease where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, timeout_ns: UInt64) raises IoError -> BufLease:
         var tok = self._stop_token.copy()
         return self.next_or_eof_timeout_stoppable(io, timeout_ns, tok)
 
     @inline(.always)
     def next_or_eof_stoppable[
         I: Io
-    ](
-        mut self, mut io: I, stop_token: StopToken
-    ) raises IoError -> BufLease where (I.Fd == Self.Fd):
+    ](mut self, mut io: I, stop_token: StopToken) raises IoError -> BufLease:
         """Receives the next `BufLease`, stopping cooperatively when `stop_token` triggers (`2.8`).
         """
         return self.next_or_eof_timeout_stoppable(
@@ -5502,7 +6110,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         timeout_ns: UInt64,
         stop_token: StopToken,
-    ) raises IoError -> BufLease where (I.Fd == Self.Fd):
+    ) raises IoError -> BufLease:
         """Receives the next `BufLease` with both an idle deadline and `StopToken` (`2.8`).
         """
         if self._canceled:
@@ -5532,7 +6140,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         mut io: I,
         timeout: Duration,
         stop_token: StopToken,
-    ) raises IoError -> BufLease where (I.Fd == Self.Fd):
+    ) raises IoError -> BufLease:
         return self.next_or_eof_timeout_stoppable(
             io, timeout.as_ns(), stop_token
         )
@@ -5542,7 +6150,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         io_origin: MutOrigin, //, I: Io
     ](mut self, ref[io_origin] io: I) raises IoError -> Optional[
         ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (I.Fd == Self.Fd):
+    ]:
         """Returns a `Deinitable` `Optional[ScopedIoLease]` for zero-leak `with` loops.
         """
         var tok = self._stop_token.copy()
@@ -5555,11 +6163,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         io_origin: MutOrigin, //, I: Io
     ](
         mut self, ref[io_origin] io: I, timeout: Duration
-    ) raises IoError -> Optional[
-        ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (
-        I.Fd == Self.Fd
-    ):
+    ) raises IoError -> Optional[ScopedIoLease[io_origin=io_origin, I=I]]:
         """Scoped buffered read with idle `Duration` deadline (`2.8`)."""
         var tok = self._stop_token.copy()
         return self.next_scoped_timeout_stoppable(io, timeout.as_ns(), tok)
@@ -5569,11 +6173,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         io_origin: MutOrigin, //, I: Io
     ](
         mut self, ref[io_origin] io: I, timeout_ns: UInt64
-    ) raises IoError -> Optional[
-        ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (
-        I.Fd == Self.Fd
-    ):
+    ) raises IoError -> Optional[ScopedIoLease[io_origin=io_origin, I=I]]:
         var tok = self._stop_token.copy()
         return self.next_scoped_timeout_stoppable(io, timeout_ns, tok)
 
@@ -5582,11 +6182,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         io_origin: MutOrigin, //, I: Io
     ](
         mut self, ref[io_origin] io: I, stop_token: StopToken
-    ) raises IoError -> Optional[
-        ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (
-        I.Fd == Self.Fd
-    ):
+    ) raises IoError -> Optional[ScopedIoLease[io_origin=io_origin, I=I]]:
         """Scoped buffered read with cooperative `StopToken` (`2.8`)."""
         return self.next_scoped_timeout_stoppable(
             io, self._idle_timeout_ns, stop_token
@@ -5599,11 +6195,7 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         ref[io_origin] io: I,
         timeout_ns: UInt64,
         stop_token: StopToken,
-    ) raises IoError -> Optional[
-        ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (
-        I.Fd == Self.Fd
-    ):
+    ) raises IoError -> Optional[ScopedIoLease[io_origin=io_origin, I=I]]:
         """Scoped buffered read with both idle deadline and `StopToken` (`2.8`).
         """
         if self._eof or self._canceled:
@@ -5632,20 +6224,14 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
         ref[io_origin] io: I,
         timeout: Duration,
         stop_token: StopToken,
-    ) raises IoError -> Optional[
-        ScopedIoLease[io_origin=io_origin, I=I]
-    ] where (
-        I.Fd == Self.Fd
-    ):
+    ) raises IoError -> Optional[ScopedIoLease[io_origin=io_origin, I=I]]:
         return self.next_scoped_timeout_stoppable(
             io, timeout.as_ns(), stop_token
         )
 
     def cancel_and_drain[
         I: Io
-    ](deinit self, mut io: I, shutdown_read: Bool = False) where (
-        I.Fd == Self.Fd
-    ):
+    ](deinit self, mut io: I, shutdown_read: Bool = False):
         """Marks stream canceled and non-blockingly drains already-queued unread socket bytes (`2.8`).
         """
         var was_eof = self._eof or self._canceled
@@ -5654,16 +6240,16 @@ struct RecvStream[Fd: TrivialRegisterPassable = Int32](Movable):
                 if not io.io_is_simulated():
                     var scratch = Array[UInt8, 1024](fill=UInt8(0))
                     var sp = scratch.unsafe_ptr().unsafe_bitcast[NoneType]()
-                    var raw_fd = c_int(_fd_to_int32(self.fd))
+                    var raw_fd = c_int(self.fd)
                     # Bounded non-blocking drain (up to 16 KiB) so closing the
                     # socket after early abort avoids unnecessary TCP RSTs.
                     for _ in range(16):
                         var n = sys_recv(raw_fd, sp, 1024, MSG_DONTWAIT)
                         if n <= 0:
                             break
-                    _ = scratch
+                    deinit(scratch^)
         if shutdown_read:
             try:
-                io.io_shutdown(rebind[I.Fd](self.fd), Int32(SHUT_RD))
+                io.io_shutdown(self.fd, Int32(SHUT_RD))
             except:
                 pass

@@ -10,9 +10,11 @@ Opt-in submodule (zero dependency from core `perno/`) providing:
     `MulSimd`, `MinSimd`, `MaxSimd`, `AxpySimd`, `BinarySimdFn`) + `ZipSpanStage` / `zip_with` / `axpy`
   - Cache-tiled, 4x-unrolled `ParSpanStage` / `par_span` over `DisjointSpan`,
     `ComputeCtx`, and `Runtime`
-  - Register-fused reductions (`simd_sum`, `simd_min`, `simd_max`, `simd_dot`),
-    prefix scan (`simd_prefix_sum`, `simd_prefix_sum_inplace`), and SIMD byte
-    scanners (`memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace`)
+  - Register-fused reductions (`simd_sum`, `simd_min`, `simd_max`, `simd_dot`,
+    `simd_l2_norm`, `WelfordState`, `simd_welford_stats`, `simd_variance_welford`),
+    prefix scan (`simd_prefix_sum`, `simd_prefix_sum_inplace`), SIMD-masked
+    compaction (`filter_span`), and SIMD byte scanners (`memchr`, `find_crlf`,
+    `find_crlf_crlf`, `ascii_to_lower_inplace`)
 """
 
 from perno.simd.kernels import (
@@ -39,18 +41,23 @@ from perno.simd.kernels import (
 from perno.simd.par_span import (
     DEFAULT_SIMD_TILE_SIZE,
     ParSpanStage,
+    WelfordState,
     ZipSpanStage,
     ascii_to_lower_inplace,
     axpy,
+    filter_span,
     find_crlf,
     find_crlf_crlf,
     memchr,
     par_span,
     simd_dot,
+    simd_l2_norm,
     simd_max,
     simd_min,
     simd_prefix_sum,
     simd_prefix_sum_inplace,
     simd_sum,
+    simd_variance_welford,
+    simd_welford_stats,
     zip_with,
 )

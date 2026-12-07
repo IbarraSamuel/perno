@@ -1,7 +1,8 @@
-from perno import EagerIo, TcpStream
+from perno import TcpStream
+from perno.spi import EagerIo
 
 
-def _immut_span_recv(mut io: EagerIo, mut stream: TcpStream[Int32]) raises:
+def _immut_span_recv(mut io: EagerIo, mut stream: TcpStream) raises:
     var ro = StaticString("immutable-buffer").as_bytes()
     _ = stream.recv(io, ro)
 

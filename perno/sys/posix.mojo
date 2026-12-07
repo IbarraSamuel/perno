@@ -425,6 +425,20 @@ def getpid() -> c_int:
 
 
 @inline(.always)
+def pidfd_open(pid: Int32, flags: UInt32 = 0) -> Int32:
+    """Linux `pidfd_open(pid, flags)` syscall wrapper (`ENOSYS` on <5.3 kernels).
+    """
+    comptime if CompilationTarget.is_linux():
+        return Int32(
+            external_call["syscall", c_int, num_fixed_args=1](
+                SYS_pidfd_open, c_long(pid), c_long(flags)
+            )
+        )
+    else:
+        return Int32(-1)
+
+
+@inline(.always)
 def getrusage(who: c_int, usage: MutPointer[rusage_t, _]) -> c_int:
     """POSIX `getrusage`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -454,6 +468,7 @@ comptime AT_SYMLINK_NOFOLLOW: c_int = (
 # kernel `struct stat` is byte-identical to glibc's on both 64-bit ABIs.
 comptime _NR_FSTAT: c_long = 5 if CompilationTarget.is_x86() else 80
 comptime _NR_NEWFSTATAT: c_long = 262 if CompilationTarget.is_x86() else 79
+comptime SYS_pidfd_open: c_long = 434
 
 # `struct stat` byte offsets per OS/arch.
 #
@@ -790,6 +805,7 @@ def verify_posix_abi():
         comptime assert size_of[sigaction_t]() == 16
         comptime assert SIGSTKSZ_BYTES == 131072
     else:
+        comptime assert SYS_pidfd_open == 434
         comptime assert size_of[sigset_t]() == 128
         comptime assert size_of[sigaction_t]() == 152
         comptime assert SIGSTKSZ_BYTES == 32768

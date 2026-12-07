@@ -6,7 +6,8 @@ Provides:
       with zero-cost compile-time cancellation gating via `Exec.IS_CANCELLABLE`
       (100% DCE on default `InlineExecutor` / `HeartbeatExecutor`!).
     - `TryFn` (`try_stage(f)`), `TryLiftStage` (`as_try(s)`), `TryMapStage`
-      (`try_map_stage(f, min_chunk=64)`), `rt_try_run`, `run_cancellable`.
+      (`try_map_stage(f, min_chunk=64)`), `TryReduce` (`try_reduce_stage`),
+      `TryMapReduce` (`try_map_reduce_stage`), `rt_try_run`, `run_cancellable`.
   - **4.2 Unified Async I/O + Parallel Compute Bridge**:
     - `ComputeStageSender` / `pipeline_sender(stage^, arg^, shard)`: Layer-0
       zero-alloc `ComposableSender` + `StopAwareSender` executing a `Stage` on
@@ -23,7 +24,13 @@ Provides:
 from std.atomic import Atomic, Ordering
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import List
-from std.memory import MaybeUninit, MutOpaquePointer, MutPointer, Pointer
+from std.memory import (
+    ImmOpaquePointer,
+    MaybeUninit,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+)
 from std.reflection import reflect
 
 from perno.core.combinators import (
@@ -674,6 +681,714 @@ def try_map_stage[
     """Creates a fallible, parallel, cancellable `TryMapStage` (`List[T] -> List[Out]`).
     """
     return TryMapStage[T, Out, Err, F](func^, min_chunk)
+
+
+# ===-----------------------------------------------------------------------===#
+# TryReduce & TryMapReduce (Fallible, Cancellable Parallel Reductions)
+# ===-----------------------------------------------------------------------===#
+
+
+@inline(.always)
+def _exec_is_cancelled[
+    Exec: PipelineExecutor
+](p: ImmOpaquePointer[ImmUntrackedOrigin]) -> Bool:
+    return p.unsafe_bitcast[Exec]()[].is_cancelled()
+
+
+@inline(.always)
+def _never_cancelled(p: ImmOpaquePointer[ImmUntrackedOrigin]) -> Bool:
+    _ = p
+    return False
+
+
+@fieldwise_init
+struct _TryReduceRange(Copyable, Deinitable, Movable):
+    var lo: Int
+    var hi: Int
+    var min_chunk: Int
+    var raw_ctx: MutOpaquePointer[MutUntrackedOrigin]
+
+
+struct _TryReduceCtx[
+    T: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    CombineFn: def(T, T) raises Err -> T,
+    IsCancel: Bool,
+](not Movable):
+    var base: Pointer[Self.T, ImmUntrackedOrigin]
+    var id_ptr: Pointer[Self.T, ImmUntrackedOrigin]
+    var comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin]
+    var n: Int
+    var min_chunk: Int
+    var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+    var cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool
+    var result: MaybeUninit[Self.T]
+    var has_result: Bool
+    var failed: Atomic[UInt8]
+    var err_lock: Atomic[UInt8]
+    var first_err: MaybeUninit[Self.Err]
+    var has_err: Bool
+
+    def __init__(
+        out self,
+        base: Pointer[Self.T, ImmUntrackedOrigin],
+        id_ptr: Pointer[Self.T, ImmUntrackedOrigin],
+        comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin],
+        n: Int,
+        min_chunk: Int,
+        cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool,
+    ):
+        self.base = base
+        self.id_ptr = id_ptr
+        self.comb_ptr = comb_ptr
+        self.n = n
+        self.min_chunk = min_chunk
+        self.cancel_ptr = cancel_ptr
+        self.cancel_fn = cancel_fn
+        self.result = MaybeUninit[Self.T]()
+        self.has_result = False
+        self.failed = Atomic[UInt8](0)
+        self.err_lock = Atomic[UInt8](0)
+        self.first_err = MaybeUninit[Self.Err]()
+        self.has_err = False
+
+    def record_error(mut self, var err: Self.Err):
+        var expected = UInt8(0)
+        if self.err_lock.compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.relaxed,
+        ](expected, UInt8(1)):
+            self.first_err.unsafe_write(err^)
+            self.has_err = True
+        self.failed.store[ordering=Ordering.release](UInt8(1))
+
+    def __deinit__(deinit self):
+        if self.has_result:
+            self.result.unsafe_ptr().unsafe_deinit_pointee()
+        if self.has_err:
+            self.first_err.unsafe_ptr().unsafe_deinit_pointee()
+        self.result^.unsafe_forget()
+        self.first_err^.unsafe_forget()
+
+
+def _try_reduce_step[
+    T: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    CombineFn: def(T, T) raises Err -> T,
+    IsCancel: Bool,
+](mut ctx: ComputeCtx, r: _TryReduceRange) raises -> T:
+    var p = r.raw_ctx.unsafe_bitcast[
+        _TryReduceCtx[T, Err, CombineFn, IsCancel]
+    ]()
+    if p[].failed.load[ordering=Ordering.acquire]() != 0:
+        raise Error(String(), depth=-1)
+    comptime if IsCancel and Err == IoError:
+        if p[].cancel_fn(p[].cancel_ptr):
+            p[].record_error(rebind_var[Err](IoError.STOPPED))
+            raise Error(String(), depth=-1)
+    if r.hi - r.lo <= r.min_chunk:
+        if r.hi <= r.lo:
+            return p[].id_ptr[].copy()
+        var acc = p[].base[unsafe_offset=r.lo].copy()
+        for i in range(r.lo + 1, r.hi):
+            if p[].failed.load[ordering=Ordering.relaxed]() != 0:
+                raise Error(String(), depth=-1)
+            comptime if IsCancel and Err == IoError:
+                if p[].cancel_fn(p[].cancel_ptr):
+                    p[].record_error(rebind_var[Err](IoError.STOPPED))
+                    raise Error(String(), depth=-1)
+            try:
+                acc = p[].comb_ptr[](acc, p[].base[unsafe_offset=i])
+            except e:
+                p[].record_error(e^)
+                raise Error(String(), depth=-1)
+        return acc^
+    var mid = r.lo + (r.hi - r.lo) // 2
+    var pair = ctx.join_recurse_raises(
+        _try_reduce_step[T, Err, CombineFn, IsCancel],
+        _TryReduceRange(r.lo, mid, r.min_chunk, r.raw_ctx),
+        _TryReduceRange(mid, r.hi, r.min_chunk, r.raw_ctx),
+    )
+    if p[].failed.load[ordering=Ordering.acquire]() != 0:
+        raise Error(String(), depth=-1)
+    comptime if IsCancel and Err == IoError:
+        if p[].cancel_fn(p[].cancel_ptr):
+            p[].record_error(rebind_var[Err](IoError.STOPPED))
+            raise Error(String(), depth=-1)
+    try:
+        return p[].comb_ptr[](pair[0], pair[1])
+    except e:
+        p[].record_error(e^)
+        raise Error(String(), depth=-1)
+
+
+def _try_reduce_entry[
+    T: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    CombineFn: def(T, T) raises Err -> T,
+    IsCancel: Bool,
+](
+    lo: Int,
+    hi: Int,
+    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    mut ctx: ComputeCtx,
+) raises:
+    _ = lo
+    _ = hi
+    var p = raw_ctx.unsafe_bitcast[_TryReduceCtx[T, Err, CombineFn, IsCancel]]()
+    var res = _try_reduce_step[T, Err, CombineFn, IsCancel](
+        ctx, _TryReduceRange(0, p[].n, p[].min_chunk, raw_ctx)
+    )
+    p[].result.unsafe_ptr().unsafe_write(res^)
+    p[].has_result = True
+
+
+struct TryReduce[
+    T: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    CombineFn: def(T, T) raises Err -> T,
+](ComposableTryStage):
+    """Fallible, cancellable parallel reduction stage (`List[T] -> T`) on Heartbeat.
+
+    Executes chunks in parallel via `ComputeCtx.join_recurse_raises`,
+    short-circuiting remaining chunks on the first error or `StopToken`
+    cancellation with zero heap allocations (`alloc_spy == 0`).
+    """
+
+    comptime I = List[Self.T]
+    comptime O = Self.T
+    comptime E = Self.Err
+
+    var identity_val: Self.T
+    var combine: Self.CombineFn
+    var min_chunk: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        identity: Self.T,
+        var combine: Self.CombineFn,
+        min_chunk: Int = 1,
+    ):
+        self.identity_val = identity.copy()
+        self.combine = combine^
+        self.min_chunk = min_chunk if min_chunk > 0 else 1
+
+    def _run_sequential(self, arg: List[Self.T]) raises Self.E -> Self.T:
+        var n = len(arg)
+        if n == 0:
+            return self.identity_val.copy()
+        var acc = arg[0].copy()
+        for i in range(1, n):
+            acc = self.combine(acc, arg[i])
+        return acc^
+
+    def __call__(self, arg: List[Self.T]) raises Self.E -> Self.T:
+        return self._run_sequential(arg)
+
+    def _try_run_with_exec[
+        Exec: PipelineExecutor
+    ](self, mut exec: Exec, arg: List[Self.T]) raises Self.E -> Self.T:
+        comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+            if exec.is_cancelled():
+                raise rebind_var[Self.E](IoError.STOPPED)
+        var n = len(arg)
+        if n == 0:
+            return self.identity_val.copy()
+        comptime if not Exec.IS_PARALLEL:
+            var acc = arg[0].copy()
+            for i in range(1, n):
+                comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+                    if exec.is_cancelled():
+                        raise rebind_var[Self.E](IoError.STOPPED)
+                acc = self.combine(acc, arg[i])
+            return acc^
+        else:
+            if n <= self.min_chunk:
+                var acc = arg[0].copy()
+                for i in range(1, n):
+                    comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+                        if exec.is_cancelled():
+                            raise rebind_var[Self.E](IoError.STOPPED)
+                    acc = self.combine(acc, arg[i])
+                return acc^
+
+            var dummy_cancel = UInt8(0)
+            var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+            var cancel_fn: def(
+                ImmOpaquePointer[ImmUntrackedOrigin]
+            ) thin -> Bool
+            comptime if Exec.IS_CANCELLABLE:
+                cancel_ptr = (
+                    Pointer(to=exec)
+                    .as_imm()
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                cancel_fn = _exec_is_cancelled[Exec]
+            else:
+                cancel_ptr = (
+                    Pointer(to=dummy_cancel)
+                    .as_imm()
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                cancel_fn = _never_cancelled
+
+            var state = _TryReduceCtx[
+                Self.T, Self.Err, Self.CombineFn, Exec.IS_CANCELLABLE
+            ](
+                arg.unsafe_ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                Pointer(to=self.identity_val).unsafe_origin_cast[
+                    ImmUntrackedOrigin
+                ](),
+                Pointer(to=self.combine).unsafe_origin_cast[
+                    ImmUntrackedOrigin
+                ](),
+                n,
+                self.min_chunk,
+                cancel_ptr,
+                cancel_fn,
+            )
+            var sp = (
+                Pointer(to=state)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _pin_keep_alive(sp)
+            try:
+                exec.parallel_for_raises[
+                    _try_reduce_entry[
+                        Self.T, Self.Err, Self.CombineFn, Exec.IS_CANCELLABLE
+                    ]
+                ](1, 1, sp)
+            except _:
+                pass
+            _pin_keep_alive(sp)
+            _ = dummy_cancel
+            if state.has_err:
+                state.has_err = False
+                var err = state.first_err.unsafe_ptr().unsafe_take_pointee()
+                _ = state
+                raise err^
+            state.has_result = False
+            var res = state.result.unsafe_ptr().unsafe_take_pointee()
+            _ = state
+            return res^
+
+    def try_run_with[
+        Exec: PipelineExecutor
+    ](self, mut exec: Exec, arg: List[Self.T]) raises Self.E -> Self.T:
+        comptime if Exec.IS_TRACING:
+            var t0 = exec.on_stage_start("TryReduce")
+            var res = self._try_run_with_exec(exec, arg)
+            exec.on_stage_end("TryReduce", t0)
+            return res^
+        else:
+            return self._try_run_with_exec(exec, arg)
+
+
+@inline(.always)
+def try_reduce_stage[
+    T: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    CombineFn: def(T, T) raises Err -> T,
+](identity: T, var combine: CombineFn, min_chunk: Int = 1) -> TryReduce[
+    T, Err, CombineFn
+]:
+    """Creates a fallible, parallel, cancellable `TryReduce` stage (`List[T] -> T`).
+    """
+    return TryReduce[T, Err, CombineFn](identity, combine^, min_chunk)
+
+
+struct _TryMapReduceCtx[
+    S: TryStage,
+    Out: Copyable & Deinitable,
+    CombineFn: def(Out, Out) raises S.E -> Out,
+    IsCancel: Bool,
+](not Movable) where (
+    S.O == Out
+    and conforms_to(S.I, Copyable)
+    and conforms_to(S.I, Movable)
+    and conforms_to(S.I, Deinitable)
+):
+    comptime _ElemIn = downcast[Self.S.I, Copyable & Deinitable]
+
+    var inner_ptr: Pointer[Self.S, ImmUntrackedOrigin]
+    var base: Pointer[Self._ElemIn, ImmUntrackedOrigin]
+    var id_ptr: Pointer[Self.Out, ImmUntrackedOrigin]
+    var comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin]
+    var n: Int
+    var min_chunk: Int
+    var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+    var cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool
+    var result: MaybeUninit[Self.Out]
+    var has_result: Bool
+    var failed: Atomic[UInt8]
+    var err_lock: Atomic[UInt8]
+    var first_err: MaybeUninit[Self.S.E]
+    var has_err: Bool
+
+    def __init__(
+        out self,
+        inner_ptr: Pointer[Self.S, ImmUntrackedOrigin],
+        base: Pointer[Self._ElemIn, ImmUntrackedOrigin],
+        id_ptr: Pointer[Self.Out, ImmUntrackedOrigin],
+        comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin],
+        n: Int,
+        min_chunk: Int,
+        cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool,
+    ):
+        self.inner_ptr = inner_ptr
+        self.base = base
+        self.id_ptr = id_ptr
+        self.comb_ptr = comb_ptr
+        self.n = n
+        self.min_chunk = min_chunk
+        self.cancel_ptr = cancel_ptr
+        self.cancel_fn = cancel_fn
+        self.result = MaybeUninit[Self.Out]()
+        self.has_result = False
+        self.failed = Atomic[UInt8](0)
+        self.err_lock = Atomic[UInt8](0)
+        self.first_err = MaybeUninit[Self.S.E]()
+        self.has_err = False
+
+    def record_error(mut self, var err: Self.S.E):
+        var expected = UInt8(0)
+        if self.err_lock.compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.relaxed,
+        ](expected, UInt8(1)):
+            self.first_err.unsafe_write(err^)
+            self.has_err = True
+        self.failed.store[ordering=Ordering.release](UInt8(1))
+
+    def __deinit__(deinit self):
+        if self.has_result:
+            self.result.unsafe_ptr().unsafe_deinit_pointee()
+        if self.has_err:
+            self.first_err.unsafe_ptr().unsafe_deinit_pointee()
+        self.result^.unsafe_forget()
+        self.first_err^.unsafe_forget()
+
+
+def _try_map_reduce_step[
+    S: TryStage,
+    Out: Copyable & Deinitable,
+    CombineFn: def(Out, Out) raises S.E -> Out,
+    IsCancel: Bool,
+](mut ctx: ComputeCtx, r: _TryReduceRange) raises -> Out where (
+    S.O == Out
+    and conforms_to(S.I, Copyable)
+    and conforms_to(S.I, Movable)
+    and conforms_to(S.I, Deinitable)
+):
+    var p = r.raw_ctx.unsafe_bitcast[
+        _TryMapReduceCtx[S, Out, CombineFn, IsCancel]
+    ]()
+    if p[].failed.load[ordering=Ordering.acquire]() != 0:
+        raise Error(String(), depth=-1)
+    comptime if IsCancel and S.E == IoError:
+        if p[].cancel_fn(p[].cancel_ptr):
+            p[].record_error(rebind_var[S.E](IoError.STOPPED))
+            raise Error(String(), depth=-1)
+    if r.hi - r.lo <= r.min_chunk:
+        if r.hi <= r.lo:
+            return p[].id_ptr[].copy()
+        var child_exec = HeartbeatExecutor(ctx)
+        var acc: Out
+        try:
+            acc = rebind_var[Out](
+                p[]
+                .inner_ptr[]
+                .try_run_with(
+                    child_exec, rebind[S.I](p[].base[unsafe_offset=r.lo])
+                )
+            )
+        except e:
+            p[].record_error(e^)
+            raise Error(String(), depth=-1)
+        for i in range(r.lo + 1, r.hi):
+            if p[].failed.load[ordering=Ordering.relaxed]() != 0:
+                raise Error(String(), depth=-1)
+            comptime if IsCancel and S.E == IoError:
+                if p[].cancel_fn(p[].cancel_ptr):
+                    p[].record_error(rebind_var[S.E](IoError.STOPPED))
+                    raise Error(String(), depth=-1)
+            try:
+                var v = rebind_var[Out](
+                    p[]
+                    .inner_ptr[]
+                    .try_run_with(
+                        child_exec, rebind[S.I](p[].base[unsafe_offset=i])
+                    )
+                )
+                acc = p[].comb_ptr[](acc, v)
+            except e:
+                p[].record_error(e^)
+                raise Error(String(), depth=-1)
+        return acc^
+    var mid = r.lo + (r.hi - r.lo) // 2
+    var pair = ctx.join_recurse_raises(
+        _try_map_reduce_step[S, Out, CombineFn, IsCancel],
+        _TryReduceRange(r.lo, mid, r.min_chunk, r.raw_ctx),
+        _TryReduceRange(mid, r.hi, r.min_chunk, r.raw_ctx),
+    )
+    if p[].failed.load[ordering=Ordering.acquire]() != 0:
+        raise Error(String(), depth=-1)
+    comptime if IsCancel and S.E == IoError:
+        if p[].cancel_fn(p[].cancel_ptr):
+            p[].record_error(rebind_var[S.E](IoError.STOPPED))
+            raise Error(String(), depth=-1)
+    try:
+        return p[].comb_ptr[](pair[0], pair[1])
+    except e:
+        p[].record_error(e^)
+        raise Error(String(), depth=-1)
+
+
+def _try_map_reduce_entry[
+    S: TryStage,
+    Out: Copyable & Deinitable,
+    CombineFn: def(Out, Out) raises S.E -> Out,
+    IsCancel: Bool,
+](
+    lo: Int,
+    hi: Int,
+    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    mut ctx: ComputeCtx,
+) raises where (
+    S.O == Out
+    and conforms_to(S.I, Copyable)
+    and conforms_to(S.I, Movable)
+    and conforms_to(S.I, Deinitable)
+):
+    _ = lo
+    _ = hi
+    var p = raw_ctx.unsafe_bitcast[
+        _TryMapReduceCtx[S, Out, CombineFn, IsCancel]
+    ]()
+    var res = _try_map_reduce_step[S, Out, CombineFn, IsCancel](
+        ctx, _TryReduceRange(0, p[].n, p[].min_chunk, raw_ctx)
+    )
+    p[].result.unsafe_ptr().unsafe_write(res^)
+    p[].has_result = True
+
+
+struct TryMapReduce[
+    S: TryStage,
+    Out: Copyable & Deinitable,
+    CombineFn: def(Out, Out) raises S.E -> Out,
+](ComposableTryStage) where (
+    S.O == Out
+    and conforms_to(S.I, Copyable)
+    and conforms_to(S.I, Movable)
+    and conforms_to(S.I, Deinitable)
+):
+    """Fused fallible, cancellable parallel map-reduce (`List[S.I] -> S.O`) on Heartbeat.
+
+    Avoids allocating an intermediate `List[S.O]` by folding mapped chunks
+    directly inside `ComputeCtx.join_recurse_raises`, short-circuiting on the
+    first map or combine error or `StopToken` cancellation (`alloc_spy == 0`).
+    """
+
+    comptime _ElemIn = downcast[Self.S.I, Copyable & Deinitable]
+    comptime I = List[Self._ElemIn]
+    comptime O = Self.Out
+    comptime E = Self.S.E
+
+    var inner: Self.S
+    var identity_val: Self.Out
+    var combine: Self.CombineFn
+    var min_chunk: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var inner: Self.S,
+        identity: Self.Out,
+        var combine: Self.CombineFn,
+        min_chunk: Int = 1,
+    ):
+        self.inner = inner^
+        self.identity_val = identity.copy()
+        self.combine = combine^
+        self.min_chunk = min_chunk if min_chunk > 0 else 1
+
+    def _run_sequential(self, arg: Self.I) raises Self.E -> Self.O:
+        var n = len(arg)
+        if n == 0:
+            return self.identity_val.copy()
+        var acc = rebind_var[Self.Out](self.inner(rebind[Self.S.I](arg[0])))
+        for i in range(1, n):
+            var v = rebind_var[Self.Out](self.inner(rebind[Self.S.I](arg[i])))
+            acc = self.combine(acc, v)
+        return acc^
+
+    def __call__(self, arg: Self.I) raises Self.E -> Self.O:
+        return self._run_sequential(arg)
+
+    def _try_run_with_exec[
+        Exec: PipelineExecutor
+    ](self, mut exec: Exec, arg: Self.I) raises Self.E -> Self.O:
+        comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+            if exec.is_cancelled():
+                raise rebind_var[Self.E](IoError.STOPPED)
+        var n = len(arg)
+        if n == 0:
+            return self.identity_val.copy()
+        comptime if not Exec.IS_PARALLEL:
+            var acc = rebind_var[Self.Out](
+                self.inner.try_run_with(exec, rebind[Self.S.I](arg[0]))
+            )
+            for i in range(1, n):
+                comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+                    if exec.is_cancelled():
+                        raise rebind_var[Self.E](IoError.STOPPED)
+                var v = rebind_var[Self.Out](
+                    self.inner.try_run_with(exec, rebind[Self.S.I](arg[i]))
+                )
+                acc = self.combine(acc, v)
+            return acc^
+        else:
+            if n <= self.min_chunk:
+                var acc = rebind_var[Self.Out](
+                    self.inner.try_run_with(exec, rebind[Self.S.I](arg[0]))
+                )
+                for i in range(1, n):
+                    comptime if Exec.IS_CANCELLABLE and Self.E == IoError:
+                        if exec.is_cancelled():
+                            raise rebind_var[Self.E](IoError.STOPPED)
+                    var v = rebind_var[Self.Out](
+                        self.inner.try_run_with(exec, rebind[Self.S.I](arg[i]))
+                    )
+                    acc = self.combine(acc, v)
+                return acc^
+
+            var dummy_cancel = UInt8(0)
+            var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+            var cancel_fn: def(
+                ImmOpaquePointer[ImmUntrackedOrigin]
+            ) thin -> Bool
+            comptime if Exec.IS_CANCELLABLE:
+                cancel_ptr = (
+                    Pointer(to=exec)
+                    .as_imm()
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                cancel_fn = _exec_is_cancelled[Exec]
+            else:
+                cancel_ptr = (
+                    Pointer(to=dummy_cancel)
+                    .as_imm()
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+                cancel_fn = _never_cancelled
+
+            var state = _TryMapReduceCtx[
+                Self.S, Self.Out, Self.CombineFn, Exec.IS_CANCELLABLE
+            ](
+                Pointer(to=self.inner).unsafe_origin_cast[ImmUntrackedOrigin](),
+                arg.unsafe_ptr()
+                .as_imm()
+                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                Pointer(to=self.identity_val).unsafe_origin_cast[
+                    ImmUntrackedOrigin
+                ](),
+                Pointer(to=self.combine).unsafe_origin_cast[
+                    ImmUntrackedOrigin
+                ](),
+                n,
+                self.min_chunk,
+                cancel_ptr,
+                cancel_fn,
+            )
+            var sp = (
+                Pointer(to=state)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _pin_keep_alive(sp)
+            try:
+                exec.parallel_for_raises[
+                    _try_map_reduce_entry[
+                        Self.S, Self.Out, Self.CombineFn, Exec.IS_CANCELLABLE
+                    ]
+                ](1, 1, sp)
+            except _:
+                pass
+            _pin_keep_alive(sp)
+            _ = dummy_cancel
+            if state.has_err:
+                state.has_err = False
+                var err = state.first_err.unsafe_ptr().unsafe_take_pointee()
+                _ = state
+                raise err^
+            state.has_result = False
+            var res = state.result.unsafe_ptr().unsafe_take_pointee()
+            _ = state
+            return res^
+
+    def try_run_with[
+        Exec: PipelineExecutor
+    ](self, mut exec: Exec, arg: Self.I) raises Self.E -> Self.O:
+        comptime if Exec.IS_TRACING:
+            var t0 = exec.on_stage_start("TryMapReduce")
+            var res = self._try_run_with_exec(exec, arg)
+            exec.on_stage_end("TryMapReduce", t0)
+            return res^
+        else:
+            return self._try_run_with_exec(exec, arg)
+
+
+@inline(.always)
+def try_map_reduce_stage[
+    S: TryStage,
+    Out: Copyable & Deinitable,
+    CombineFn: def(Out, Out) raises S.E -> Out,
+](
+    var inner: S,
+    identity: Out,
+    var combine: CombineFn,
+    min_chunk: Int = 1,
+) -> TryMapReduce[S, Out, CombineFn] where (
+    S.O == Out
+    and conforms_to(S.I, Copyable)
+    and conforms_to(S.I, Movable)
+    and conforms_to(S.I, Deinitable)
+):
+    """Creates a fused fallible, parallel, cancellable `TryMapReduce` stage (`List[S.I] -> S.O`).
+    """
+    return TryMapReduce[S, Out, CombineFn](
+        inner^, identity, combine^, min_chunk
+    )
+
+
+@inline(.always)
+def try_map_reduce_stage[
+    T: Copyable & Deinitable,
+    Out: Copyable & Deinitable,
+    Err: Movable & Deinitable,
+    MapFn: def(T) raises Err -> Out,
+    CombineFn: def(Out, Out) raises Err -> Out,
+](
+    var map_fn: MapFn,
+    identity: Out,
+    var combine: CombineFn,
+    min_chunk: Int = 1,
+) -> TryMapReduce[TryFn[T, Out, Err, MapFn], Out, CombineFn]:
+    """Creates a fused fallible, parallel, cancellable `TryMapReduce` from a raising function.
+    """
+    return TryMapReduce[TryFn[T, Out, Err, MapFn], Out, CombineFn](
+        TryFn[T, Out, Err, MapFn](map_fn^), identity, combine^, min_chunk
+    )
 
 
 def try_map_cancellable[

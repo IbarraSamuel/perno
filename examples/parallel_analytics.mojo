@@ -9,12 +9,11 @@ Demonstrates:
 
 from std.testing import assert_equal, assert_true
 
-from perno import (
+from perno import Runtime, RuntimeConfig
+from perno.spi import (
     ComputeCtx,
     CoreSpscChannel,
     DisjointSpan,
-    Runtime,
-    RuntimeConfig,
     SendInt,
     join_recurse,
 )

@@ -13,7 +13,12 @@ from std.memory import (
 from std.sys import CompilationTarget, inlined_assembly
 
 from perno.core.error import IoError
-from perno.core.header import IntrusiveOpHeader, WorkerHandle
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    WorkerHandle,
+)
 from perno.core.linear import BufLease
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import (
@@ -37,7 +42,13 @@ from perno.proactor.readiness import (
     ReadinessAdapter,
     ReadinessArmMask,
 )
-from perno.proactor.traits import KernelCaps, Proactor, ProactorConfig
+from perno.proactor.traits import (
+    BlockingWorkFn,
+    KernelCaps,
+    Proactor,
+    ProactorConfig,
+    ProactorStatBuf,
+)
 from perno.sys.linux_epoll import (
     EFD_CLOEXEC,
     EFD_NONBLOCK,
@@ -49,6 +60,7 @@ from perno.sys.linux_epoll import (
     EPOLLET,
     EPOLLHUP,
     EPOLLIN,
+    EPOLLONESHOT,
     EPOLLOUT,
     EPOLLRDHUP,
     epoll_create1,
@@ -61,9 +73,10 @@ from perno.sys.linux_epoll import (
     eventfd,
 )
 from perno.sys.linux_uring import io_uring_params, io_uring_setup
-from perno.sys.posix import errno_val, timespec_t
+from perno.sys.posix import errno_val, pidfd_open, timespec_t
 from perno.sys.socket import (
     close,
+    iovec,
     msghdr,
     set_nonblocking,
     set_tcp_nodelay,
@@ -72,6 +85,7 @@ from perno.sys.socket import (
 
 comptime EPOLL_BATCH_CAP: Int = 256
 comptime EPOLL_DOORBELL_DATA: UInt64 = ~UInt64(0)
+comptime EPOLL_PROC_TAG_BIT: UInt64 = UInt64(1) << 63
 comptime _SIGPIPE_LINUX: c_int = 13
 
 
@@ -299,6 +313,22 @@ def probe_or_fallback(
 # ===-----------------------------------------------------------------------===#
 
 
+@fieldwise_init
+struct _EpollProcWaiter(Copyable, Defaultable, Movable):
+    var active: Bool
+    var pfd: Int32
+    var pid: Int32
+    var gen: UInt32
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.active = False
+        self.pfd = -1
+        self.pid = -1
+        self.gen = 0
+        self.op = None
+
+
 struct EpollProactor(Deinitable, not Movable, Proactor):
     """Explicit opt-in Linux `epoll` (`EPOLLET` + `ReadinessAdapter` + `eventfd`).
     """
@@ -318,6 +348,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     var _initialized: Bool
     var _init_err: IoError
     var _pwait2_unsupported: Bool
+    var _proc_waiters: List[_EpollProcWaiter]
 
     # Telemetry counters
     var epoll_read_arm_count: Int
@@ -354,6 +385,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         self._initialized = False
         self._init_err = IoError.OK
         self._pwait2_unsupported = False
+        self._proc_waiters = List[_EpollProcWaiter]()
 
         self.epoll_read_arm_count = 0
         self.epoll_write_arm_count = 0
@@ -464,6 +496,21 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def __deinit__(deinit self):
         comptime if CompilationTarget.is_linux():
+            for i in range(len(self._proc_waiters)):
+                if (
+                    self._proc_waiters[i].active
+                    and self._proc_waiters[i].pfd >= 0
+                ):
+                    if self._epfd >= 0:
+                        _ = epoll_ctl(
+                            self._epfd,
+                            EPOLL_CTL_DEL,
+                            self._proc_waiters[i].pfd,
+                            None,
+                        )
+                    _ = close(self._proc_waiters[i].pfd)
+                    self._proc_waiters[i].pfd = -1
+                    self._proc_waiters[i].active = False
             if self._wakeup_efd >= 0:
                 _ = close(self._wakeup_efd)
             if self._epfd >= 0:
@@ -759,6 +806,100 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         self.inline_write_completions = self.adapter.inline_write_completions
         self._apply_arm_mask(fd, mask)
 
+    @inline(.always)
+    def submit_writev(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_writev(op, fd, iov, iovcnt, worker)
+        self.inline_write_completions = self.adapter.inline_write_completions
+        self._apply_arm_mask(fd, mask)
+
+    @inline(.always)
+    def submit_readv(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iovcnt: Int,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_readv(op, fd, iov, iovcnt, worker)
+        self._apply_arm_mask(fd, mask)
+
+    def submit_proc_exit(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        pid: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        comptime if CompilationTarget.is_linux():
+            if self._epfd < 0:
+                self._fail_uninit(op, worker)
+                return
+            if pid <= 0:
+                run_or_defer(worker, op, IoError.INVAL.code, 0)
+                return
+            var pfd = pidfd_open(pid, UInt32(0))
+            if pfd < 0:
+                var err = IoError.from_errno(errno_val())
+                if err.code == Int32(-3):  # ESRCH: child already exited
+                    run_or_defer(worker, op, 0, 0)
+                else:
+                    run_or_defer(worker, op, err.code, 0)
+                return
+            var slot_idx = -1
+            for i in range(len(self._proc_waiters)):
+                if not self._proc_waiters[i].active:
+                    slot_idx = i
+                    break
+            if slot_idx < 0:
+                slot_idx = len(self._proc_waiters)
+                self._proc_waiters.append(_EpollProcWaiter())
+            self._proc_waiters[slot_idx].active = True
+            self._proc_waiters[slot_idx].pfd = pfd
+            self._proc_waiters[slot_idx].pid = pid
+            self._proc_waiters[slot_idx].op = Optional(op)
+            var gen_tag = self._proc_waiters[slot_idx].gen & UInt32(0x7FFF_FFFF)
+            var data = (
+                EPOLL_PROC_TAG_BIT
+                | (UInt64(gen_tag) << 32)
+                | UInt64(UInt32(slot_idx))
+            )
+            var ev = _make_epoll_event(EPOLLIN | EPOLLONESHOT, data)
+            var rc = epoll_ctl(
+                self._epfd,
+                EPOLL_CTL_ADD,
+                pfd,
+                Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+            self.epoll_ctl_syscalls += 1
+            _ = ev
+            if rc < 0:
+                var err = IoError.from_errno(errno_val())
+                _ = close(pfd)
+                self._proc_waiters[slot_idx].active = False
+                self._proc_waiters[slot_idx].pfd = -1
+                self._proc_waiters[slot_idx].gen += 1
+                self._proc_waiters[slot_idx].op = None
+                run_or_defer(worker, op, err.code, 0)
+        else:
+            run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
     def submit_connect(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -810,6 +951,80 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         self._ensure_doorbell_bound()
         self.adapter.submit_fsync(op, fd, full_sync, worker)
 
+    def submit_blocking(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        work_fn: BlockingWorkFn,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_blocking(op, work_fn, ctx, worker)
+
+    def submit_openat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_openat(op, path_cstr, flags, mode, worker)
+
+    def submit_statx(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        follow_symlinks: Bool,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_statx(
+            op, path_cstr, follow_symlinks, stat_buf, worker
+        )
+
+    def submit_mkdirat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_mkdirat(op, path_cstr, mode, worker)
+
+    def submit_unlinkat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_unlinkat(op, path_cstr, is_dir, worker)
+
+    def submit_renameat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_renameat(op, src_cstr, dst_cstr, worker)
+
+    def submit_ftruncate(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        size: Int64,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_ftruncate(op, fd, size, worker)
+
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -828,6 +1043,33 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     def submit_cancel(
         mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
     ):
+        if target_op[].op_kind == OpKind.POLL:
+            if (
+                target_op[].state == OpStateCode.DONE
+                or target_op[].state == OpStateCode.INIT
+            ):
+                return
+            var target_addr = UInt(Int(target_op))
+            for i in range(len(self._proc_waiters)):
+                if self._proc_waiters[i].active:
+                    if case .some(pop) = self._proc_waiters[i].op:
+                        if UInt(Int(pop)) == target_addr:
+                            var pfd = self._proc_waiters[i].pfd
+                            self._proc_waiters[i].active = False
+                            self._proc_waiters[i].pfd = -1
+                            self._proc_waiters[i].gen += 1
+                            self._proc_waiters[i].op = None
+                            comptime if CompilationTarget.is_linux():
+                                if self._epfd >= 0 and pfd >= 0:
+                                    _ = epoll_ctl(
+                                        self._epfd, EPOLL_CTL_DEL, pfd, None
+                                    )
+                                if pfd >= 0:
+                                    _ = close(pfd)
+                            target_op[].res = IoError.CANCELED.code
+                            target_op[].flags = 0
+                            self.adapter._canceled_ops.push_back(target_op)
+                            return
         self.adapter.submit_cancel(target_op)
 
     # ===-------------------------------------------------------------------===#
@@ -845,6 +1087,35 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
             if data == EPOLL_DOORBELL_DATA:
                 _drain_eventfd(self._wakeup_efd)
                 self.doorbell_wake_events += 1
+                continue
+            if (data & EPOLL_PROC_TAG_BIT) != 0:
+                var slot_idx = Int(data & UInt64(0xFFFF_FFFF))
+                var ev_gen = UInt32((data >> 32) & UInt64(0x7FFF_FFFF))
+                if slot_idx >= 0 and slot_idx < len(self._proc_waiters):
+                    if (
+                        self._proc_waiters[slot_idx].active
+                        and (
+                            self._proc_waiters[slot_idx].gen
+                            & UInt32(0x7FFF_FFFF)
+                        )
+                        == ev_gen
+                    ):
+                        var pfd = self._proc_waiters[slot_idx].pfd
+                        var op_opt = self._proc_waiters[slot_idx].op
+                        self._proc_waiters[slot_idx].active = False
+                        self._proc_waiters[slot_idx].pfd = -1
+                        self._proc_waiters[slot_idx].gen += 1
+                        self._proc_waiters[slot_idx].op = None
+                        comptime if CompilationTarget.is_linux():
+                            if self._epfd >= 0 and pfd >= 0:
+                                _ = epoll_ctl(
+                                    self._epfd, EPOLL_CTL_DEL, pfd, None
+                                )
+                            if pfd >= 0:
+                                _ = close(pfd)
+                        if case .some(op) = op_opt:
+                            run_or_defer(worker, op, 0, 0)
+                            dispatched += 1
                 continue
             var fd = Int32(data & UInt64(0xFFFF_FFFF))
             var ev_gen = UInt32(data >> 32)

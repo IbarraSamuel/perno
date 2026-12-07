@@ -14,10 +14,7 @@ from std.memory import Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
-    CoreShard,
-    DefaultProactor,
     Duration,
-    FiberExecutor,
     FiberIo,
     IoError,
     IoGroup,
@@ -29,6 +26,7 @@ from perno import (
     TcpListener,
     TcpStream,
 )
+from perno.spi import CoreShard, FiberExecutor
 
 
 def _run_single_shard_echo(mut io: FiberIo[]) raises -> Int:
@@ -43,7 +41,7 @@ def _run_single_shard_echo(mut io: FiberIo[]) raises -> Int:
         ) raises {var listener, mut total_echoed}:
             var conn_grp = IoGroup.for_io(sio)
             while True:
-                var stream: TcpStream[DefaultProactor.Fd]
+                var stream: TcpStream
                 try:
                     stream = listener[].accept_resilient(sio, tok)
                 except err:
@@ -53,7 +51,7 @@ def _run_single_shard_echo(mut io: FiberIo[]) raises -> Int:
 
                 def _handle_client(
                     mut cio: FiberIo[],
-                    var conn: TcpStream[DefaultProactor.Fd],
+                    var conn: TcpStream,
                 ) raises {mut total_echoed}:
                     with conn^.closing(cio) as c:
                         var rstream = c[].recv_stream()
@@ -109,7 +107,7 @@ def main() raises:
 
         def _handle_conn(
             mut cio: FiberIo[],
-            var conn: TcpStream[DefaultProactor.Fd],
+            var conn: TcpStream,
             shard_idx: Int,
             tok: StopToken,
         ) raises {imm echoed_ptr, imm s0_ptr, imm s1_ptr}:

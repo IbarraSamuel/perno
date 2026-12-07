@@ -155,7 +155,7 @@ def _run_128_fiber_cancel_storm[P: Proactor](mut shard: CoreShard[P]) raises:
                         else:
                             try:
                                 var afd = cio.io_accept_stoppable(lfd, t)
-                                var s = TcpStream[P.Fd](afd)
+                                var s = TcpStream(afd)
                                 with s^.closing(cio) as cs:
                                     var b = Array[UInt8, 16](fill=UInt8(0))
                                     try:
