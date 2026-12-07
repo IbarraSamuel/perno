@@ -245,8 +245,18 @@ else
   rm -f /tmp/perno_alloc_spy_ubsan.so
 fi
 for f in tests/test_mem_clock_wheel.mojo tests/test_sync.mojo tests/test_fiber.mojo tests/test_io_api.mojo tests/test_proactor_conformance.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo tests/test_challenger_io_net.mojo; do
+  echo "=== ASan: $f ==="
   mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_asan_bin
-  ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
+  if [ "$(uname -s)" = "Linux" ]; then
+    ASAN_SO="$(ldd /tmp/perno_asan_bin | awk "/asan/{print (\\$2 == \"=>\" ? \\$3 : \\$1); exit}")"
+    if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
+      LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
+    else
+      ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
+    fi
+  else
+    ASAN_OPTIONS=detect_leaks=0 /tmp/perno_asan_bin
+  fi
   rm -f /tmp/perno_asan_bin
 done
 '"""
@@ -278,8 +288,22 @@ EOF
 fi
 trap "rm -f /tmp/perno_tsan_bin /tmp/perno_tsan_kgen_shim.c /tmp/perno_tsan_kgen_shim.o" EXIT
 for f in tests/test_sync.mojo tests/test_sched_heartbeat.mojo tests/test_challenger_concurrency.mojo tests/test_fiber.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo; do
+  echo "=== TSan: $f ==="
   mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . -I perno_gpu $TSAN_FLAGS "$f" -o /tmp/perno_tsan_bin
-  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" /tmp/perno_tsan_bin
+  if [ "$(uname -s)" = "Linux" ]; then
+    TSAN_SO="$(ldd /tmp/perno_tsan_bin | awk "/tsan/{print (\\$2 == \"=>\" ? \\$3 : \\$1); exit}")"
+    TSAN_PREFIX=""
+    if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+      TSAN_PREFIX="setarch $(uname -m) -R"
+    fi
+    if [ -n "$TSAN_SO" ] && [ -f "$TSAN_SO" ]; then
+      LD_PRELOAD="$TSAN_SO" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_tsan_bin
+    else
+      TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_tsan_bin
+    fi
+  else
+    TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" /tmp/perno_tsan_bin
+  fi
   rm -f /tmp/perno_tsan_bin
 done
 '"""

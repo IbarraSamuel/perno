@@ -1441,6 +1441,7 @@ def test_r2_edge_05_eager_io_async_op_no_dangling_uaf() raises:
         _run_r2_edge_05_with_proactor(p)
     else:
         var p = IoUringProactor(ProactorConfig())
+        p.init_for_shard(0)
         _run_r2_edge_05_with_proactor(p)
 
 
