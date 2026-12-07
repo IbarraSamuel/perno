@@ -14,7 +14,7 @@ extension.
 
 ## 1. Supported Platforms & Mojo Toolchain Matrix
 
-Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` & `aarch64`), with all 7 strict CI jobs (native macOS `kqueue`, live Linux `x86_64` & `ARM64` `io_uring`, Docker seccomp `LD-3` `epoll` policy, and 3-way `rattler-build` `.conda` packaging) verified on `origin/main`:
+Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (`x86_64` & `aarch64`), with all **9 strict push/PR CI jobs** (native macOS `kqueue`, live Linux `x86_64` & `ARM64` `io_uring`, Docker seccomp `LD-3` `epoll` conformance & `.mojoc` fallback, macOS & Linux ASan/UBSan/TSan sanitizers, and 3-way `rattler-build` `.conda` packaging) plus **2 weekly/dispatch jobs** (`-O3 -D ASSERT=all` soak and `tested-mojo-version.txt` artifact publication) verified on `origin/main`:
 
 | Platform | Architecture | Default Proactor | Minimum OS / Kernel | Status |
 | :--- | :--- | :--- | :--- | :---: |
@@ -39,7 +39,8 @@ Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (
   (`downcast`, `rebind_var`, `forget_deinit`, `OptimizationLevel`, `SanitizeAddress`, and
   `TESTED_MOJO_MIN_VERSION` / `TESTED_MOJO_SNAPSHOT`) are centralized in `perno._compat`
   so nightly upgrades touch one isolated compatibility shim. Weekly scheduled CI validates
-  fresh nightlies automatically.
+  fresh nightlies automatically and publishes a `tested-mojo-version.txt` artifact
+  (`tested-mojo-version` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
@@ -50,14 +51,16 @@ compatibility module:
 
 | Tier | Import Path | Audience & Scope | Stability Commitment (`0.x` → `1.0`) |
 | :---: | :--- | :--- | :--- |
-| **Tier 1** | `perno` | Application prelude: `perno.run`, `perno.sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `ComputePool`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`/`TcpStream`/`UdpSocket`/`File`, `Duration`, `Interval`, `IoError`, `IoErrorContext`, `StopSource`/`StopToken`, `Bytes`/`BytesMut`/`BufChain`, `Service`/`Layer`, `AsyncMutex`/`AsyncSemaphore`/`Notify`/`Watch`/`BoundedChannel`/`OneshotChannel`, plus opt-in submodules (`perno.pipeline`, `perno.introspect`, `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`). | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
-| **Tier 2** | `perno.spi` | Systems Programming Interface: `CoreShard`, `Proactor`, `NoopProactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `WallClock`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, `SpawnBlockingSender`/`AsyncComputeSender`, Layer-0 `Sender`/`Receiver`/`OperationState`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
+| **Tier 1** | `perno` | Strictly allowlisted application prelude (**51** symbols enforced by `pixi run test-prelude`): `perno.run`, `perno.sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `ComputePool`, `TaskPriority`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`/`TcpStream`/`UnixListener`/`UnixStream`/`UdpSocket`/`File`/`Command`/`Child`/`AsyncPipe`/`AsyncDnsResolver`, `Duration`, `Interval`, `IoError`, `IoErrorContext`, `StopSource`/`StopToken`, `Bytes`/`BytesMut`/`BufChain`, `Service`/`Layer`, `AsyncMutex`/`AsyncRwLock`/`AsyncSemaphore`/`Notify`/`Watch`/`Broadcast`/`BoundedChannel`/`OneshotChannel`, plus opt-in submodules (`perno.pipeline`, `perno.introspect`, `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`). | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
+| **Tier 2** | `perno.spi` | Systems Programming Interface: `CoreShard`, `Proactor`, `DefaultProactor`, `SimProactor`, `NoopProactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `WallClock`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, `ComputeCtx`, `DisjointSpan`, `join_recurse`, `split_disjoint_mut`, `SpawnBlockingSender`/`AsyncComputeSender`, Layer-0 `Sender`/`Receiver`/`OperationState`/`Just`/`Then`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
 | **Tier 3** | `perno.experimental` | Evolving diagnostics & kernel previews: `FiberSnapshot`, `dump_executor_fibers`, `UringTier`, `LinuxProactorKind`, `probe_linux_proactor_kind`, `asan_fiber_hooks_enabled`, `guard_registry_active_count`, `use_asm_oracle`, `save_fp_ctrl`, plus optional standalone `perno_gpu` MAX device hooks (deferred last-layer extension). | May change between minor releases while graduating to Tier 1 or Tier 2. |
 | **Internal** | `perno._compat` | Mojo nightly compiler/stdlib compatibility shim (`TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to Perno; not part of the public compatibility contract. |
 
-> **0.1.x Backwards Compatibility Note**: Legacy Tier-2 symbols historically imported from
-> top-level `perno` remain re-exported in `perno/__init__.mojo` throughout `0.1.x` so
-> existing consumers never break; new systems integrations should import them from `perno.spi`.
+> **Tier-1 Allowlist Gate (`pixi run test-prelude`)**: CI strictly enforces that
+> `perno/__init__.mojo` exports only the curated Tier-1 application prelude (`<= 55`
+> symbols, currently **51**) and does not leak Tier-2/SPI primitives (`CoreShard`,
+> `FiberExecutor`, `SimProactor`, `SlabAllocator`, `split_disjoint_mut`, `Just`, `Then`,
+> etc.), which live in `perno.spi`.
 
 ---
 

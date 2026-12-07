@@ -150,7 +150,7 @@ def main() raises:
 
 ### 1.5 Verified Heartbeat Compute Performance (Apple M1, `-O3`, `alloc_spy == 0`)
 
-| Benchmark | Perno (`-O3`, `b5de7f0` Med) | Reference (`clang++ -O3` / `rustc -O` / `pthread`) | Scaling / Notes |
+| Benchmark | Perno (`-O3`, Med) | Reference (`clang++ -O3` / `rustc -O` / `pthread`) | Scaling / Notes |
 | :--- | :---: | :---: | :--- |
 | **`Heartbeat` `join_pure` (unpromoted)** | **`0.933 ns/op`** (`0.915 ns` cooled) | — | Opaque leaves, 0B frameless fast path |
 | **`Runtime.compute()` Short-Task RTT** | **`0.467–0.512 µs/call`** (`0.447 µs` cooled) | — | Clock-paced adaptive spin, `0` allocs |
@@ -214,8 +214,8 @@ flowchart LR
 | **`Zip[*stages]`** | `zip_stages(s1, s2, ...)` | `(I0, I1, ...) -> (O0, O1, ...)` | Heterogeneous parallel product: applies each `stages[i]` concurrently to `arg[i]` on Heartbeat |
 | **`Branch[TrueS, FalseS]`** | `branch(pred, on_true, on_false)` | `I -> O` | Evaluates `pred(arg)` and routes to `on_true` or `on_false` (both share `I` and `O`); renders as a diamond node in Mermaid/DOT |
 | **`Map[Inner]`** | `map_stage(inner, min_chunk=1)` | `List[I] -> List[O]` | Parallel `List` map on Heartbeat `parallel_for_pure`, forwarding each worker's `ComputeCtx` into nested `Inner` stages |
-| **`Reduce[T]`** | `reduce_stage(id, combine, min_chunk=1)` | `List[T] -> T` | Zero-alloc parallel reduction directly on Heartbeat `parallel_reduce` |
-| **`MapReduce[Inner]`** | `map_reduce_stage(inner, id, combine, min_chunk=1)` | `List[I] -> O` | Fused zero-intermediate-`List` parallel map-reduce folding chunks inside `parallel_reduce` |
+| **`Reduce[T]`** | `reduce_stage(id, combine, min_chunk=1)` | `List[T] -> T` | Zero-alloc parallel reduction directly on Heartbeat `parallel_reduce` (cooperatively polls `is_cancelled()` per chunk under `CancellableExecutor`) |
+| **`MapReduce[Inner]`** | `map_reduce_stage(inner, id, combine, min_chunk=1)` | `List[I] -> O` | Fused zero-intermediate-`List` parallel map-reduce folding chunks inside `parallel_reduce` (with cooperative per-chunk cancellation) |
 
 ### 2.3 Executing Pipelines, Fallible `TryStage`s & Unified Async I/O Bridge
 
@@ -227,7 +227,7 @@ Every `Stage` supports four execution entry points:
 - `dag.run_with(exec, arg)` or `run_with(exec, dag, arg)` — Runs under any custom `PipelineExecutor` (e.g., `TracingExecutor`, `CancellableExecutor`).
 
 **Fallible, `StopToken`-Cancellable & Async-I/O-Bridged Pipelines (`perno.pipeline.fallible`, re-exported from `perno.pipeline`)**:
-- **Fallible stages (`TryStage` / `ComposableTryStage`)**: `try_stage(f)` (`TryFn`), `as_try(s)` (`TryLiftStage`), `try_map_stage(f, min_chunk=64)` (`TryMapStage`), `TrySequence` (`|`), and `TryParallel` (`&`), executed via `rt_try_run` or `run_cancellable(rt[], stage, arg, stop_token)` (`CancellableExecutor` / `cancellable(...)`). Cancellation checks gate on `Exec.IS_CANCELLABLE`, compiling away 100% on default non-cancellable executors.
+- **Fallible stages (`TryStage` / `ComposableTryStage`)**: `try_stage(f)` (`TryFn`), `as_try(s)` (`TryLiftStage`), `try_map_stage(f, min_chunk=64)` (`TryMapStage`), `try_reduce_stage(...)` (`TryReduce`), `try_map_reduce_stage(...)` (`TryMapReduce`), `TrySequence` (`|`), and `TryParallel` (`&`), executed via `rt_try_run` or `run_cancellable(rt[], stage, arg, stop_token)` (`CancellableExecutor` / `cancellable(...)`). Cancellation checks gate on `Exec.IS_CANCELLABLE`, compiling away 100% on default non-cancellable executors.
 - **Unified Async I/O + Parallel Compute Bridge**: `pipeline_sender(stage^, arg^, shard)` (`ComputeStageSender`), `try_pipeline_sender(try_stage^, arg^, shard)` (`TryComputeStageSender`), and the pipeable `SenderAdaptor` **`on_compute(stage^, shard)`** (`ComputeStageAdaptor`) let Layer-0 async I/O pipelines flow straight into Heartbeat compute and back to the caller's shard with zero heap allocations: `io_sender | on_compute(stage^, shard) | then(...)`.
 
 ### 2.4 Runnable Example: Borrowed DAG, `{imm}` Closures, Combinators & Owned Factory
@@ -600,7 +600,7 @@ Every unary kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declarin
 | **`SimdFn[func]()`** | `func[width](v)` | Zero-sized wrapper lifting any `def[w: SIMDLength](SIMD[in_dt, w]) thin -> SIMD[out_dt, w]` |
 | **`FusedSimd[K1, K2]`** (`k1 \| k2`) | `k2.apply(k1.apply(v))` | Arbitrarily deep register-fused chains; also fuses `ParSpanStage \| ParSpanStage` |
 | **Binary Kernels (`BinarySimdKernel`)** | `AddSimd`, `SubSimd`, `MulSimd`, `MinSimd`, `MaxSimd`, `AxpySimd(alpha)`, `BinarySimdFn[func]` | Two-input register-fused vector ops executed via `ZipSpanStage` / `zip_with(kernel)` / `axpy(...)` |
-| **Fused Reductions & Prefix Scan** | `simd_sum`, `simd_min`, `simd_max`, `simd_dot`, `simd_prefix_sum`, `simd_prefix_sum_inplace` | 4×-unrolled register-accumulated reductions (single-thread and `Runtime` parallel) + inclusive prefix scan |
+| **Fused Reductions, Compaction & Prefix Scan** | `simd_sum`, `simd_min`, `simd_max`, `simd_dot`, `simd_l2_norm`, `simd_variance_welford`, `filter_span`, `simd_prefix_sum`, `simd_prefix_sum_inplace` | 4×-unrolled register-accumulated reductions (single-thread and `Runtime` parallel), branchless `filter_span` stream compaction, numerically stable Welford variance / L2 norm, and single-thread + multi-core parallel inclusive prefix scan |
 | **SIMD Byte Scanners** | `memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace` | Vectorized protocol framing & HTTP header helpers (`examples/ai_sse_gateway.mojo` uses `find_crlf_crlf`) |
 
 **Portable SIMD Lane Width**: `simd_kernel_width[K]()` (and `simd_binary_width[K]()`) chooses `min(simd_width_of[K.dtype](), simd_width_of[K.out_dtype]())` so widening or narrowing `CastSimd` chains fit cleanly in hardware vector registers without register spilling on any target CPU.
