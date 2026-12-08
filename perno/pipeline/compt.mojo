@@ -53,7 +53,7 @@ comptime _PickFn[fns: TypeList[Trait=ComptStage, _], Idx: Int]: ComptStage = (
     fns[Idx]
 )
 
-comptime AllPipeable[fns: TypeList[Trait=ComptStage, _]] = TypeList.tabulate[
+comptime AllPipeable[fns: TypeList[Trait=ComptStage, _]] = TypeList.Tabulate[
     fns.length - 1, _PickFn[fns, _]
 ].reduce_idx[True, FnsArePipeable[fns, ...]]
 
@@ -63,11 +63,11 @@ comptime AllSameInput[fns: TypeList[Trait=ComptStage, _]] = fns.all[
 
 comptime _concat_one[
     v1: TypeList[Trait=ComptStage, _], v2: ComptStage
-] = TypeList._concat[v1.values, TypeList.of[Trait=ComptStage, v2].values]
+] = TypeList._Concat[v1.values, TypeList.Of[Trait=ComptStage, v2].values]
 
 comptime _concat_many[
     v1: TypeList[Trait=ComptStage, _], v2: TypeList[Trait=ComptStage, _]
-] = TypeList._concat[v1.values, v2.values]
+] = TypeList._Concat[v1.values, v2.values]
 
 comptime _SumNodeCount[
     Prev: Int, Elem: ComptStage, Idx: Int
@@ -241,7 +241,7 @@ def _compt_untraced_branch[
     raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut child_ctx: ComputeCtx,
 ):
-    comptime ResTuple = Tuple[*fns.map[FnToOut]()]
+    comptime ResTuple = Tuple[*fns.Map[FnToOut]()]
     var cptr = raw_ctx.unsafe_bitcast[
         _ComptUntracedCtx[fns[0].I, ResTuple, in_orig, out_orig]
     ]()
@@ -268,7 +268,7 @@ def _compt_traced_branch[
     raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut child_ctx: ComputeCtx,
 ):
-    comptime ResTuple = Tuple[*fns.map[FnToOut]()]
+    comptime ResTuple = Tuple[*fns.Map[FnToOut]()]
     var cptr = raw_ctx.unsafe_bitcast[
         _ComptTracedCtx[fns[0].I, ResTuple, in_orig, out_orig, bufs_orig]
     ]()
@@ -293,12 +293,12 @@ def _compt_traced_branch[
 @inline(.always)
 def par_exec_sequential[
     *fns: ComptStage
-](val: fns[0].I) -> Tuple[*fns.map[FnToOut]()] where AllSameInput[fns]:
+](val: fns[0].I) -> Tuple[*fns.Map[FnToOut]()] where AllSameInput[fns]:
     """Executes all compile-time branches sequentially (safe for `comptime_run`).
     """
-    var o = _uninit[Tuple[*fns.map[FnToOut]()]]()
+    var o = _uninit[Tuple[*fns.Map[FnToOut]()]]()
     comptime for ci in range(fns.length):
-        comptime to = downcast[Tuple[*fns.map[FnToOut]()].Ts[ci], Movable]
+        comptime to = downcast[Tuple[*fns.Map[FnToOut]()].Ts[ci], Movable]
         ref inp = rebind[fns[ci].I](val)
         Pointer(to=o[ci]).unsafe_bitcast[to]().unsafe_write(
             rebind_var[to](fns[ci].run_sequential(inp))
@@ -309,16 +309,16 @@ def par_exec_sequential[
 @inline(.always)
 def par_exec_with[
     E: PipelineExecutor, *fns: ComptStage
-](mut exec: E, val: fns[0].I) -> Tuple[*fns.map[FnToOut]()] where AllSameInput[
+](mut exec: E, val: fns[0].I) -> Tuple[*fns.Map[FnToOut]()] where AllSameInput[
     fns
 ]:
     """Executes all compile-time branches under `exec` with 100% tracing DCE when off.
     """
-    var o = _uninit[Tuple[*fns.map[FnToOut]()]]()
+    var o = _uninit[Tuple[*fns.Map[FnToOut]()]]()
     comptime N = fns.length
     comptime if not E.IS_PARALLEL:
         comptime for ci in range(N):
-            comptime to = downcast[Tuple[*fns.map[FnToOut]()].Ts[ci], Movable]
+            comptime to = downcast[Tuple[*fns.Map[FnToOut]()].Ts[ci], Movable]
             ref inp = rebind[fns[ci].I](val)
             Pointer(to=o[ci]).unsafe_bitcast[to]().unsafe_write(
                 rebind_var[to](fns[ci].run_with(exec, inp))
@@ -456,7 +456,7 @@ def _call_pack1[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 1:
     comptime F1 = def(
-        *args: *TypeList.of[Trait=Movable & Deinitable, ArgTypes[0]]()
+        *args: *TypeList.Of[Trait=Movable & Deinitable, ArgTypes[0]]()
     ) thin -> Out
     return rebind[F1](Func)(val[0])
 
@@ -469,7 +469,7 @@ def _call_pack2[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 2:
     comptime F2 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable, ArgTypes[0], ArgTypes[1]
         ]()
     ) thin -> Out
@@ -484,7 +484,7 @@ def _call_pack3[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 3:
     comptime F3 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable, ArgTypes[0], ArgTypes[1], ArgTypes[2]
         ]()
     ) thin -> Out
@@ -499,7 +499,7 @@ def _call_pack4[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 4:
     comptime F4 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable,
             ArgTypes[0],
             ArgTypes[1],
@@ -518,7 +518,7 @@ def _call_pack5[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 5:
     comptime F5 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable,
             ArgTypes[0],
             ArgTypes[1],
@@ -538,7 +538,7 @@ def _call_pack6[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 6:
     comptime F6 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable,
             ArgTypes[0],
             ArgTypes[1],
@@ -559,7 +559,7 @@ def _call_pack7[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 7:
     comptime F7 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable,
             ArgTypes[0],
             ArgTypes[1],
@@ -583,7 +583,7 @@ def _call_pack8[
     Func: def(*args: *ArgTypes) thin -> Out,
 ](val: Tuple[*ArgTypes]) -> Out where ArgTypes.length == 8:
     comptime F8 = def(
-        *args: *TypeList.of[
+        *args: *TypeList.Of[
             Trait=Movable & Deinitable,
             ArgTypes[0],
             ArgTypes[1],
@@ -723,11 +723,11 @@ struct Function[
     def __and__[
         *other_fns: ComptStage
     ](self, other: Parallel[*other_fns]) -> Parallel[
-        *_concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+        *_concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
     ] where (
         AllSameInput[other_fns]
         and AllSameInput[
-            _concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+            _concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
         ]
     ):
         return {}
@@ -788,11 +788,11 @@ struct Group[Inner: ComptStage](
     def __and__[
         *other_fns: ComptStage
     ](self, other: Parallel[*other_fns]) -> Parallel[
-        *_concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+        *_concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
     ] where (
         AllSameInput[other_fns]
         and AllSameInput[
-            _concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+            _concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
         ]
     ):
         return {}
@@ -816,7 +816,7 @@ struct Parallel[*fns: ComptStage](
 
     comptime I = Self.fns[0].I
     comptime _IS_PARALLEL: Bool = True
-    comptime O = Tuple[*Self.fns.map[FnToOut]()]
+    comptime O = Tuple[*Self.fns.Map[FnToOut]()]
     comptime NODE_COUNT: Int = Self.fns.reduce_idx[0, _SumNodeCount]
     comptime DEPTH: Int = Self.fns.reduce_idx[0, _MaxDepth]
     comptime MAX_FANOUT: Int = Self.fns.reduce_idx[0, _SumMaxFanout]
@@ -924,11 +924,11 @@ struct Sequence[*fns: ComptStage](
     def __and__[
         *other_fns: ComptStage
     ](self, other: Parallel[*other_fns]) -> Parallel[
-        *_concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+        *_concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
     ] where (
         AllSameInput[other_fns]
         and AllSameInput[
-            _concat_many[TypeList.of[Trait=ComptStage, Self](), other_fns]()
+            _concat_many[TypeList.Of[Trait=ComptStage, Self](), other_fns]()
         ]
     ):
         return {}

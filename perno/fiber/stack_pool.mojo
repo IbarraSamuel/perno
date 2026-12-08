@@ -43,7 +43,7 @@ from std.sys import (
     get_defined_int,
     size_of,
 )
-from std.sys.compile import SanitizeAddress
+from std.sys.compile import sanitize_address
 
 from perno.core.error import IoError
 from perno.sys.arch import DEFAULT_OS_PAGE_SIZE, cpu_relax, os_page_size
@@ -84,7 +84,7 @@ from perno.sys.posix import (
 
 comptime FIBER_STACK_USABLE_BYTES: Int = (
     262144 if (
-        SanitizeAddress
+        sanitize_address
         or get_defined_int["__SANITIZE_THREAD", 0]() != 0
         or get_defined_bool["PERNO_SANITIZE_THREAD", False]()
     ) else 65536

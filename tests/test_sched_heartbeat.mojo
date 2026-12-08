@@ -17,7 +17,7 @@ from std.memory import (
     forget_deinit,
 )
 from std.sys import CompilationTarget, inlined_assembly, size_of
-from std.sys.compile import OptimizationLevel
+from std.sys.compile import optimization_level
 from std.sys.defines import get_defined_bool
 from std.testing import (
     TestSuite,
@@ -2318,8 +2318,8 @@ def test_heartbeat_deque_multicore_speedup_and_pure_recurse_apis() raises:
     if num_workers < 2:
         num_workers = 2
 
-    comptime TREE_N: Int = 4_194_304 if OptimizationLevel.level >= 2 else 1_048_576
-    comptime QSORT_N: Int = 262_144 if OptimizationLevel.level >= 2 else 131_072
+    comptime TREE_N: Int = 4_194_304 if optimization_level.level >= 2 else 1_048_576
+    comptime QSORT_N: Int = 262_144 if optimization_level.level >= 2 else 131_072
     var expected_sum = Int64(TREE_N) * Int64(TREE_N - 1) // 2
 
     # Sequential baselines (best of 2 to avoid cold-start noise)
@@ -2493,12 +2493,12 @@ def test_heartbeat_deque_multicore_speedup_and_pure_recurse_apis() raises:
             ]()
             comptime min_ts = (
                 0.5 if is_tsan else (
-                    1.5 if OptimizationLevel.level >= 2 else 1.2
+                    1.5 if optimization_level.level >= 2 else 1.2
                 )
             )
             comptime min_qs = (
                 0.5 if is_tsan else (
-                    1.5 if OptimizationLevel.level >= 2 else 1.2
+                    1.5 if optimization_level.level >= 2 else 1.2
                 )
             )
             assert_true(
@@ -3332,7 +3332,7 @@ def test_runtime_compute_adaptive_wait_r2_perf_03() raises:
             assert_equal(acc, Int64(25 * (64 * 63 // 2)))
             if avg_ns < best_avg_ns:
                 best_avg_ns = avg_ns
-        comptime if OptimizationLevel.level >= 2:
+        comptime if optimization_level.level >= 2:
             assert_true(
                 best_avg_ns < UInt64(25_000),
                 String(

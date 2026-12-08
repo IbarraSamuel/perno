@@ -405,7 +405,7 @@ jobs:
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.ref == 'refs/heads/main' }}
+          cache-write: false
 
       - name: Verify non-io_uring core, DST, conformance & .mojoc precompile under seccomp
         run: |
@@ -455,7 +455,7 @@ jobs:
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.ref == 'refs/heads/main' }}
+          cache-write: false
 
       - name: Install CI diagnostic wrapper
         run: |
@@ -549,7 +549,7 @@ jobs:
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.ref == 'refs/heads/main' }}
+          cache-write: false
 
       - name: Run -O3 -D ASSERT=all RSS & leak soak
         run: |

@@ -104,7 +104,7 @@ def _call_unpacked_tuple[
     comptime ToPtr[T: Movable & Deinitable]: ImplicitlyCopyable & Deinitable = (
         Pointer[T, Orig]
     )
-    var pointers = _uninit[Tuple[*ArgTypes.map[ToPtr]()]]()
+    var pointers = _uninit[Tuple[*ArgTypes.Map[ToPtr]()]]()
     comptime for i in range(ArgTypes.length):
         pointers[i] = rebind[type_of(pointers[i])](Pointer(to=arg[i]))
 
@@ -204,9 +204,9 @@ struct Zip[origin: ImmOrigin, //, *stages: Stage](ComposableStage) where (
     """Parallel product executing `stages[i](arg[i])` concurrently on Heartbeat.
     """
 
-    comptime InElems = Self.stages.map[_StageIn]()
-    comptime ResElems = Self.stages.map[StageToOut]()
-    comptime PtrElems = Self.stages.map[StageToPtr[Self.origin, _]]()
+    comptime InElems = Self.stages.Map[_StageIn]()
+    comptime ResElems = Self.stages.Map[StageToOut]()
+    comptime PtrElems = Self.stages.Map[StageToPtr[Self.origin, _]]()
     comptime I = Tuple[*Self.InElems]
     comptime O = Tuple[*Self.ResElems]
     comptime Tasks = Tuple[*Self.PtrElems]

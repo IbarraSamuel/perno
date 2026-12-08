@@ -54,11 +54,11 @@ comptime AllSameStageInput[elems: TypeList[Trait=Stage, _]] = elems.all[
 
 comptime _concat_stage_one[
     v1: TypeList[Trait=Stage, _], v2: Stage
-] = TypeList._concat[v1.values, TypeList.of[Trait=Stage, v2].values]
+] = TypeList._Concat[v1.values, TypeList.Of[Trait=Stage, v2].values]
 
 comptime _concat_stage_many[
     v1: TypeList[Trait=Stage, _], v2: TypeList[Trait=Stage, _]
-] = TypeList._concat[v1.values, v2.values]
+] = TypeList._Concat[v1.values, v2.values]
 
 comptime _SumNodeCount[
     Prev: Int, Elem: Stage, Idx: Int
@@ -88,12 +88,12 @@ comptime _OwnedStageToOut[t: _MovableStage] = t.O
 
 comptime _concat_owned_one[
     v1: TypeList[Trait=_MovableStage, _], v2: _MovableStage
-] = TypeList._concat[v1.values, TypeList.of[Trait=_MovableStage, v2].values]
+] = TypeList._Concat[v1.values, TypeList.Of[Trait=_MovableStage, v2].values]
 
 comptime _concat_owned_many[
     v1: TypeList[Trait=_MovableStage, _],
     v2: TypeList[Trait=_MovableStage, _],
-] = TypeList._concat[v1.values, v2.values]
+] = TypeList._Concat[v1.values, v2.values]
 
 comptime _OwnedSumNodeCount[
     Prev: Int, Elem: _MovableStage, Idx: Int
@@ -285,7 +285,7 @@ trait ComposableStage(Stage):
         origin=origin_of(so, oo), Self, Other
     ]:
         comptime assert AllSameStageInput[
-            TypeList.of[Trait=Stage, Self, Other]()
+            TypeList.Of[Trait=Stage, Self, Other]()
         ], (
             "Pipeline `&` input type mismatch: "
             + reflect[Self].name()
@@ -308,12 +308,12 @@ trait ComposableStage(Stage):
         out final: Parallel[
             origin=origin_of(so, po),
             *_concat_stage_many[
-                TypeList.of[Trait=Stage, Self](), other_elems
+                TypeList.Of[Trait=Stage, Self](), other_elems
             ](),
         ],
     ):
         comptime assert AllSameStageInput[
-            _concat_stage_many[TypeList.of[Trait=Stage, Self](), other_elems]()
+            _concat_stage_many[TypeList.Of[Trait=Stage, Self](), other_elems]()
         ], (
             "Pipeline `&` flattened input type mismatch: "
             + reflect[Self].name()
@@ -478,8 +478,8 @@ struct Parallel[
     comptime I = Self.elements[0].I
     comptime _IS_PARALLEL: Bool = True
     comptime _USES_EXECUTOR: Bool = True
-    comptime ResElems = Self.elements.map[StageToOut]()
-    comptime PtrElems = Self.elements.map[StageToPtr[Self.origin, _]]()
+    comptime ResElems = Self.elements.Map[StageToOut]()
+    comptime PtrElems = Self.elements.Map[StageToPtr[Self.origin, _]]()
     comptime O = Tuple[*Self.ResElems]
     comptime Tasks = Tuple[*Self.PtrElems]
 
@@ -914,16 +914,16 @@ struct OwnedSequence[T1: _MovableStage, T2: _MovableStage](Movable, Stage):
         *other_elems: _MovableStage
     ](deinit self, var other: OwnedParallel[*other_elems]) -> OwnedParallel[
         *_concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self](), other_elems
         ]()
     ] where _AllSameOwnedInput[
         _concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self](), other_elems
         ]()
     ]:
         comptime Res = OwnedParallel[
             *_concat_owned_many[
-                TypeList.of[Trait=_MovableStage, Self](), other_elems
+                TypeList.Of[Trait=_MovableStage, Self](), other_elems
             ]()
         ]
         return Res(
@@ -938,7 +938,7 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
     comptime I = Self.elements[0].I
     comptime _IS_PARALLEL: Bool = True
     comptime _USES_EXECUTOR: Bool = True
-    comptime ResElems = Self.elements.map[_OwnedStageToOut]()
+    comptime ResElems = Self.elements.Map[_OwnedStageToOut]()
     comptime O = Tuple[*Self.ResElems]
     comptime Tasks = Tuple[*Self.elements]
 
@@ -1206,16 +1206,16 @@ struct OwnedGroup[Inner: _MovableStage](Movable, Stage):
         *other_elems: _MovableStage
     ](deinit self, var other: OwnedParallel[*other_elems]) -> OwnedParallel[
         *_concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self](), other_elems
         ]()
     ] where _AllSameOwnedInput[
         _concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self](), other_elems
         ]()
     ]:
         comptime Res = OwnedParallel[
             *_concat_owned_many[
-                TypeList.of[Trait=_MovableStage, Self](), other_elems
+                TypeList.Of[Trait=_MovableStage, Self](), other_elems
             ]()
         ]
         return Res(
@@ -1270,16 +1270,16 @@ struct Owned[Inner: _MovableStage](Movable, Stage):
         *other_elems: _MovableStage
     ](deinit self, var other: OwnedParallel[*other_elems]) -> OwnedParallel[
         *_concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self.Inner](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self.Inner](), other_elems
         ]()
     ] where _AllSameOwnedInput[
         _concat_owned_many[
-            TypeList.of[Trait=_MovableStage, Self.Inner](), other_elems
+            TypeList.Of[Trait=_MovableStage, Self.Inner](), other_elems
         ]()
     ]:
         comptime Res = OwnedParallel[
             *_concat_owned_many[
-                TypeList.of[Trait=_MovableStage, Self.Inner](), other_elems
+                TypeList.Of[Trait=_MovableStage, Self.Inner](), other_elems
             ]()
         ]
         return Res(

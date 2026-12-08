@@ -29,7 +29,7 @@ from std.sys import (
     llvm_intrinsic,
     size_of,
 )
-from std.sys.compile import OptimizationLevel, SanitizeAddress
+from std.sys.compile import optimization_level, sanitize_address
 from std.sys.defines import get_defined_bool, get_defined_int
 
 
@@ -79,8 +79,8 @@ comptime PERNO_FIBER_DISABLE_NAKED_SWITCH: Bool = get_defined_bool[
 # frame or instrument LR before inline asm, so we fall back to the frame-safe
 # label/jump sequence (or `.s` CFI oracle).
 comptime _USE_NAKED_SWITCH: Bool = (
-    OptimizationLevel.level >= 1
-    and not SanitizeAddress
+    optimization_level.level >= 1
+    and not sanitize_address
     and get_defined_int["__SANITIZE_THREAD", 0]() == 0
     and not get_defined_bool["PERNO_SANITIZE_THREAD", False]()
     and not get_defined_bool["PERNO_SANITIZE_UNDEFINED", False]()
@@ -125,7 +125,7 @@ def naked_switch_enabled() -> Bool:
 @inline(.always)
 def asan_fiber_hooks_enabled() -> Bool:
     """Returns `True` when AddressSanitizer fiber switch hooks are active."""
-    return SanitizeAddress
+    return sanitize_address
 
 
 @inline(.always)
@@ -136,11 +136,11 @@ def asan_start_switch_fiber(
 ):
     """Notifies AddressSanitizer before switching away from the current stack.
 
-    Compiled to 0 instructions when `not SanitizeAddress`. Pass `None` (`NULL`)
+    Compiled to 0 instructions when `not sanitize_address`. Pass `None` (`NULL`)
     for `fake_stack_save` when the outgoing fiber is terminating permanently so
     ASan destroys its fake stack without leaking.
     """
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             var bot_opt: Optional[ImmOpaquePointer[ImmUntrackedOrigin]] = (
                 Optional(
@@ -165,11 +165,11 @@ def asan_finish_switch_fiber(
 ):
     """Notifies AddressSanitizer immediately after arriving on the target stack.
 
-    Compiled to 0 instructions when `not SanitizeAddress`. Populates
+    Compiled to 0 instructions when `not sanitize_address`. Populates
     `(bottom_old[], size_old[])` with the previous stack's bounds so switching
     back to the OS thread stack passes exact ASan stack extents.
     """
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             external_call["__sanitizer_finish_switch_fiber", NoneType](
                 fake_stack_save,
@@ -266,7 +266,9 @@ struct _AsanFiberMeta(Defaultable, TrivialRegisterPassable):
         self.prev_ctx = 0
 
 
-comptime _AsanMetaSlot = (_AsanFiberMeta if SanitizeAddress else _EmptyAsanMeta)
+comptime _AsanMetaSlot = (
+    _AsanFiberMeta if sanitize_address else _EmptyAsanMeta
+)
 
 
 struct _EmptyLinkFpMeta(Defaultable, TrivialRegisterPassable):
@@ -288,18 +290,18 @@ comptime _LinkFpMetaSlot = (
     _LinkFpMeta if PERNO_FIBER_LINK_CALLER_FP else _EmptyLinkFpMeta
 )
 comptime _X86_LINK_FP_OFF: Int = (
-    (72 if PERNO_FIBER_SAVE_FP_CTRL else 64) + (32 if SanitizeAddress else 0)
+    (72 if PERNO_FIBER_SAVE_FP_CTRL else 64) + (32 if sanitize_address else 0)
 )
 comptime _X86_LINK_FP_OFF_STR: StaticString = (
-    "0x68" if (PERNO_FIBER_SAVE_FP_CTRL and SanitizeAddress) else (
-        "0x60" if SanitizeAddress else (
+    "0x68" if (PERNO_FIBER_SAVE_FP_CTRL and sanitize_address) else (
+        "0x60" if sanitize_address else (
             "0x48" if PERNO_FIBER_SAVE_FP_CTRL else "0x40"
         )
     )
 )
-comptime _ARM_LINK_FP_OFF: Int = 176 + (32 if SanitizeAddress else 0)
+comptime _ARM_LINK_FP_OFF: Int = 176 + (32 if sanitize_address else 0)
 comptime _ARM_LINK_FP_OFF_STR: StaticString = (
-    "#208" if SanitizeAddress else "#176"
+    "#208" if sanitize_address else "#176"
 )
 
 
@@ -316,7 +318,7 @@ struct FiberContextX86_64(Defaultable, not Movable):
     var rsp: UInt64  # 0x30
     var rip: UInt64  # 0x38
     var _fp_ctrl: _X86FpCtrlSlot  # 0x40 (0 B unless PERNO_FIBER_SAVE_FP_CTRL)
-    var _asan: _AsanMetaSlot  # 0 B unless SanitizeAddress
+    var _asan: _AsanMetaSlot  # 0 B unless sanitize_address
     var _link_fp: _LinkFpMetaSlot  # 0 B unless PERNO_FIBER_LINK_CALLER_FP
 
     def __init__(out self):
@@ -363,7 +365,7 @@ struct FiberContextArm64(Defaultable, not Movable):
     var d13: UInt64  # 0x98
     var d14: UInt64  # 0xa0
     var d15: UInt64  # 0xa8
-    var _asan: _AsanMetaSlot  # 0 B unless SanitizeAddress
+    var _asan: _AsanMetaSlot  # 0 B unless sanitize_address
     var _link_fp: _LinkFpMetaSlot  # 0 B unless PERNO_FIBER_LINK_CALLER_FP
 
     def __init__(out self):
@@ -407,7 +409,7 @@ comptime FiberContext = (
 def _asan_meta_ptr(
     ctx: MutPointer[FiberContext, MutUntrackedOrigin],
 ) -> MutPointer[_AsanFiberMeta, MutUntrackedOrigin]:
-    comptime assert SanitizeAddress
+    comptime assert sanitize_address
     comptime if CompilationTarget.is_x86():
         var c = ctx.unsafe_bitcast[FiberContextX86_64]()
         return (
@@ -425,7 +427,7 @@ def _asan_meta_ptr(
 
 
 def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         var meta = _asan_meta_ptr(ctx)
         var old_bot: UInt = 0
         var old_sz: UInt = 0
@@ -457,7 +459,7 @@ def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
 def _asan_entry_finish_trampoline(
     ctx_raw: MutOpaquePointer[MutUntrackedOrigin],
 ):
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         _asan_finish_for_ctx(ctx_raw.unsafe_bitcast[FiberContext]())
 
 
@@ -467,7 +469,7 @@ def _asan_start_for_switch(
     to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
     exiting: Bool,
 ):
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         var from_meta = _asan_meta_ptr(from_ctx)
         var to_meta = _asan_meta_ptr(to_ctx)
         to_meta[].prev_ctx = UInt(Int(from_ctx))
@@ -489,7 +491,7 @@ def set_context_stack_bounds(
 ):
     """Records `(stack_bottom, stack_size)` for ASan fiber switching (no-op without ASan).
     """
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         var meta = _asan_meta_ptr(
             Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
         )
@@ -535,7 +537,7 @@ def _mojo_fiber_trampoline():
                     "mov x29, #0\nmov x30, #0\nmov x0, x20\nbr x19",
                     constraints="~{x0},~{memory}",
                 ]()
-        elif SanitizeAddress:
+        elif sanitize_address:
             comptime if PERNO_FIBER_LINK_CALLER_FP:
                 _inline_asm_aligned[
                     (
@@ -608,7 +610,7 @@ def _mojo_fiber_trampoline():
                     "movq %r13, %rdi\njmpq *%r12",
                     constraints="~{rdi},~{memory}",
                 ]()
-        elif SanitizeAddress:
+        elif sanitize_address:
             comptime if PERNO_FIBER_LINK_CALLER_FP:
                 _inline_asm_aligned[
                     (
@@ -744,7 +746,7 @@ def init_context(
     """Initializes `ctx` in-place to start executing `entry_fn(arg_ptr)` on `stack_top`.
 
     Requires `stack_top % 16 == 0`. Optional `(stack_bottom, stack_size)` are
-    recorded only when `SanitizeAddress` is active (0 overhead in normal builds).
+    recorded only when `sanitize_address` is active (0 overhead in normal builds).
     """
     var fn_val = entry_fn
     var fn_u64 = Pointer(to=fn_val).unsafe_bitcast[UInt64]()[]
@@ -752,7 +754,7 @@ def init_context(
     var tramp_u64 = _trampoline_addr()
     var aligned_top = UInt64(stack_top & ~UInt(15))
 
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         var bot = stack_bottom
         var sz = stack_size
         if sz == 0 and aligned_top >= UInt64(65536):
@@ -772,7 +774,7 @@ def init_context(
         c_ptr[].rbp = 0
         c_ptr[].r12 = fn_u64
         c_ptr[].r13 = arg_u64
-        comptime if SanitizeAddress:
+        comptime if sanitize_address:
             var asan_fin: FiberEntryFn = _asan_entry_finish_trampoline
             c_ptr[].r14 = UInt64(Int(Pointer(to=ctx)))
             c_ptr[].r15 = Pointer(to=asan_fin).unsafe_bitcast[UInt64]()[]
@@ -822,7 +824,7 @@ def init_context(
         var c_ptr = Pointer(to=ctx).unsafe_bitcast[FiberContextArm64]()
         c_ptr[].x19 = fn_u64
         c_ptr[].x20 = arg_u64
-        comptime if SanitizeAddress:
+        comptime if sanitize_address:
             var asan_fin: FiberEntryFn = _asan_entry_finish_trampoline
             c_ptr[].x21 = UInt64(Int(Pointer(to=ctx)))
             c_ptr[].x22 = Pointer(to=asan_fin).unsafe_bitcast[UInt64]()[]
@@ -2067,7 +2069,7 @@ def switch_context(
     """Switches execution from `from_ctx` to `to_ctx`."""
     var f_raw = from_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
     var t_raw = to_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
-    comptime if SanitizeAddress:
+    comptime if sanitize_address:
         _asan_start_for_switch(f_raw, t_raw, exiting=False)
         _switch_context_impl(f_raw, t_raw)
         _asan_finish_for_ctx(f_raw)
@@ -2083,7 +2085,7 @@ def exit_fiber_context(
     """Final one-way switch out of a completed fiber back to `to_ctx`.
 
     Uses zero-save `restore_context` on the default `-O1`+ path, and passes
-    `NULL` to `__sanitizer_start_switch_fiber` under `SanitizeAddress` so ASan
+    `NULL` to `__sanitizer_start_switch_fiber` under `sanitize_address` so ASan
     destroys the exiting fiber's fake stack cleanly.
     """
     comptime if (
@@ -2091,11 +2093,11 @@ def exit_fiber_context(
         or (
             not PERNO_FIBER_USE_ASM_ORACLE
             and _USE_NAKED_SWITCH
-            and not SanitizeAddress
+            and not sanitize_address
         )
     ):
         restore_context(to_ctx)
-    elif SanitizeAddress:
+    elif sanitize_address:
         _asan_start_for_switch(from_ctx, to_ctx, exiting=True)
         _switch_context_impl(from_ctx, to_ctx)
     else:

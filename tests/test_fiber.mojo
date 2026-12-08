@@ -18,7 +18,7 @@ from std.sys import (
     inlined_assembly,
     size_of,
 )
-from std.sys.compile import SanitizeAddress
+from std.sys.compile import sanitize_address
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
@@ -474,7 +474,7 @@ def _canary_fiber_entry(raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
 
 def test_fiber_context_abi_sizes() raises:
     verify_fiber_context_abi()
-    comptime asan_extra = 32 if SanitizeAddress else 0
+    comptime asan_extra = 32 if sanitize_address else 0
     comptime link_fp_extra = 8 if PERNO_FIBER_LINK_CALLER_FP else 0
     comptime expected_x86 = (
         72 if PERNO_FIBER_SAVE_FP_CTRL else 64

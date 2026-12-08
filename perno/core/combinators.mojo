@@ -6,7 +6,7 @@ from std.collections import Array
 from std.memory import MaybeUninit, MutPointer, Pointer, forget_deinit
 from std.os import abort
 from std.sys import size_of
-from std.traits import IsTriviallyDeinitable
+from std.traits import is_trivially_deinitable
 
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -35,7 +35,7 @@ from perno.core.traits import (
 
 struct PinnedSlot[T: AnyType](
     Defaultable,
-    Deinitable where IsTriviallyDeinitable[T] else (
+    Deinitable where is_trivially_deinitable[T] else (
         "T must be trivially deinitable, since PinnedSlot never runs T's"
         " __deinit__; call slot^.unsafe_deinit() or slot^.unsafe_forget()"
     ),
@@ -2263,7 +2263,7 @@ trait _IsWhenAllFlat:
 comptime _SendersOf[S: Sender] = TypeList[
     Trait=Sender,
     downcast[S, _IsWhenAllFlat]
-    ._FlatSenderValues if conforms_to(S, _IsWhenAllFlat) else TypeList.of[
+    ._FlatSenderValues if conforms_to(S, _IsWhenAllFlat) else TypeList.Of[
         Trait=Sender, S
     ]
     .values,
@@ -2271,7 +2271,7 @@ comptime _SendersOf[S: Sender] = TypeList[
 
 comptime _ConcatSenderMany[
     s1: TypeList[Trait=Sender, _], s2: TypeList[Trait=Sender, _]
-] = TypeList._concat[s1.values, s2.values]
+] = TypeList._Concat[s1.values, s2.values]
 
 
 @inline(.always)
@@ -2494,7 +2494,7 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
 
     comptime Ss = TypeList[Trait=Sender, Self.sv]()
     comptime N = Self.Ss.length
-    comptime ValSlots = TypeList.tabulate[
+    comptime ValSlots = TypeList.Tabulate[
         Trait=Defaultable, Self.N, _BranchValSlot[Self.sv, _]
     ]()
 
@@ -2715,9 +2715,9 @@ struct WhenAllFlatOp[sv: _SenderParamList, R: Receiver](
 
     comptime Ss = TypeList[Trait=Sender, Self.sv]()
     comptime N = Self.Ss.length
-    comptime ValueTypes = Self.Ss.map[_SenderToVal]()
+    comptime ValueTypes = Self.Ss.Map[_SenderToVal]()
     comptime ValueTuple = Tuple[*Self.ValueTypes]
-    comptime OpSlots = TypeList.tabulate[
+    comptime OpSlots = TypeList.Tabulate[
         Trait=Defaultable, Self.N, _BranchOpSlot[Self.sv, _]
     ]()
 
@@ -2874,7 +2874,7 @@ struct WhenAllFlat[*Ss: Sender](
     """
 
     comptime _FlatSenderValues = Self.Ss.values
-    comptime ValueTypes = Self.Ss.map[_SenderToVal]()
+    comptime ValueTypes = Self.Ss.Map[_SenderToVal]()
     comptime Value = Tuple[*Self.ValueTypes]
     comptime Error = Self.Ss[0].Error
     comptime OpState[R: Receiver] = WhenAllFlatOp[Self.Ss.values, R]
