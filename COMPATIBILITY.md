@@ -24,7 +24,7 @@ Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (
 
 ### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
 
-- **Pinned Mojo version**: `mojo == 1.3.0.dev2026120718` (`mojo-compiler == 1.3.0.dev2026120718`, tracked centrally in [`perno/_compat/__init__.mojo`](perno/_compat/__init__.mojo)).
+- **Pinned Mojo version**: `mojo == 1.3.0.dev2026120805` (`mojo-compiler == 1.3.0.dev2026120805`, tracked centrally in [`perno/_compat/__init__.mojo`](perno/_compat/__init__.mojo)).
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive format preserves
   non-elaborated Mojo IR and **requires an exact `mojo-compiler` version match** between
   package build and consumer execution.
@@ -91,7 +91,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120718"
+mojo = "==1.3.0.dev2026120805"
 perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno = { path = "/path/to/perno" }
@@ -125,7 +125,7 @@ pixi run mojo build -O3 -I /path/to/perno/package app.mojo -o app
 uv venv --python 3.12
 uv pip install --prerelease=allow \
   --extra-index-url https://whl.modular.com/nightly/simple/ \
-  "mojo==1.3.0.dev2026120718"
+  "mojo==1.3.0.dev2026120805"
 
 uv run mojo precompile --Werror /path/to/perno/perno -o .mojoc/perno.mojoc
 uv run mojo run -I .mojoc app.mojo
