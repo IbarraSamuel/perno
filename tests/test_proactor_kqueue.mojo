@@ -2004,7 +2004,17 @@ def test_wave2_readiness_low_water_backpressure() raises:
     h3.unsafe_write(init_with=_mk_rb)
     h3[].state = OpStateCode.SUBMITTED
     kq.submit_recv_buffered(h3, sfd, UInt16(0), worker)
-    _ = kq.poll_and_wait(Optional(UInt64(2_000_000)), worker)
+    # Poll until the kernel delivers "CCC" to sfd and marks sfd starved
+    # (a single 2ms poll can wake early on a prior cfd event or miss loopback
+    # delivery under load on CI runners).
+    var starve_iters = 0
+    while (
+        kq.adapter.starved_fd_count() == 0
+        and h3[].state != OpStateCode.DONE
+        and starve_iters < 100
+    ):
+        _ = kq.poll_and_wait(Optional(UInt64(5_000_000)), worker)
+        starve_iters += 1
     var h3_stayed_parked = h3[].state != OpStateCode.DONE
     var starved_before = kq.adapter.starved_fd_count()
     var starved_events = kq.adapter.buf_starved_events
