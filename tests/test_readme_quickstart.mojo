@@ -92,7 +92,7 @@ from perno.core import (
     WithStopToken as CoreWithStopToken,
 )
 from perno.fiber import run_fiber as fiber_run_fiber
-from perno.introspect import rt_run_traced, to_mermaid
+from perno_compute.introspect import rt_run_traced, to_mermaid
 from perno.io import (
     ClosingFile as IoClosingFile,
     ClosingListener as IoClosingListener,
@@ -110,7 +110,7 @@ from perno.mem import (
     SlabAllocator as MemSlab,
     TimingWheel as MemWheel,
 )
-from perno.pipeline import (
+from perno_compute.pipeline import (
     ComptSpread,
     F,
     fn_stage,
@@ -139,7 +139,13 @@ from perno.sched import (
     join_recurse_raises as sched_join_recurse_raises,
     parallel_reduce,
 )
-from perno.simd import BiasSimd, CastSimd, ClampSimd, ScaleSimd, par_span
+from perno_compute.simd import (
+    BiasSimd,
+    CastSimd,
+    ClampSimd,
+    ScaleSimd,
+    par_span,
+)
 from perno.sync import (
     CoreMpscChannel as SyncCoreMpsc,
     CoreSpscChannel as SyncCoreSpsc,

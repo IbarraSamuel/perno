@@ -1,17 +1,18 @@
-"""Perno Option B Compute Pipelines, `comptime_run`, DAG Introspection, and Zero-Cost Tracing.
+"""Perno Option A Compute Pipelines, `comptime_run`, DAG Introspection, and Zero-Cost Tracing (`perno_compute.pipeline`).
 
-Strictly acyclic Level 6b submodule importing only `perno.sched.*`,
-`perno.mem.clock`, and `perno.proactor.traits` (zero ambient TLS `LD-5`,
-zero `max` imports `LD-6`, zero `std.runtime._asyncrt`).
+Standalone sibling package submodule depending only on core `perno`
+(`perno.core.*`, `perno.sched.*`, `perno.mem.clock`, and
+`perno.proactor.traits`; zero ambient TLS `LD-5`, zero `max` imports `LD-6`,
+zero `std.runtime._asyncrt`).
 """
 
-from perno.pipeline.closures import (
+from perno_compute.pipeline.closures import (
     ClosureStage,
     OwnedClosureStage,
     owned_stage,
     stage,
 )
-from perno.pipeline.combinators import (
+from perno_compute.pipeline.combinators import (
     Branch,
     Id,
     Map,
@@ -29,7 +30,7 @@ from perno.pipeline.combinators import (
     spread,
     zip_stages,
 )
-from perno.pipeline.compt import (
+from perno_compute.pipeline.compt import (
     ComptStage,
     F,
     Function as ComptFunction,
@@ -43,7 +44,7 @@ from perno.pipeline.compt import (
     compt_rt_run_traced,
     group as compt_group,
 )
-from perno.pipeline.executors import (
+from perno_compute.pipeline.executors import (
     BranchTracingExecutor,
     CancellableExecutor,
     HeartbeatExecutor,
@@ -54,7 +55,7 @@ from perno.pipeline.executors import (
     cancellable,
     tracing,
 )
-from perno.pipeline.fallible import (
+from perno_compute.pipeline.fallible import (
     ComposableTryStage,
     ComputeStageAdaptor,
     ComputeStageSender,
@@ -81,8 +82,8 @@ from perno.pipeline.fallible import (
     try_reduce_stage,
     try_stage,
 )
-from perno.pipeline.introspect import GraphBuilder, GraphStats
-from perno.pipeline.stages import (
+from perno_compute.pipeline.introspect import GraphBuilder, GraphStats
+from perno_compute.pipeline.stages import (
     ComposableStage,
     Fn,
     Group,
@@ -109,7 +110,7 @@ from perno.pipeline.stages import (
     to_dot,
     to_mermaid,
 )
-from perno.pipeline.tracing import (
+from perno_compute.pipeline.tracing import (
     INLINE_BRANCH_SPANS,
     BranchTraceBuffer,
     TraceReport,

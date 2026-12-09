@@ -98,6 +98,7 @@ from perno.sync.primitives import (
     SemaphorePermit,
     SemaphorePermitOp,
     SemaphorePermitSender,
+    SpinLock,
     Watch,
     WatchChangedOp,
     WatchChangedSender,

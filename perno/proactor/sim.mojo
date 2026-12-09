@@ -76,12 +76,16 @@ from perno.sys.linux_uring import (
     IORING_CQE_F_MORE,
     IORING_CQE_F_NOTIF,
 )
-from perno.sys.posix import S_IFDIR, S_IFREG
+from perno.sys.posix import AT_FDCWD, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG
 from perno.sys.socket import (
     AF_INET,
     AF_INET6,
     O_CREAT,
+    O_DIRECTORY,
+    O_NOFOLLOW,
     O_TRUNC,
+    POLLIN,
+    POLLOUT,
     iovec,
     make_sockaddr_in_ipv4,
     msghdr,
@@ -742,6 +746,58 @@ def _sim_normalize_path(path: String) -> String:
     return out^
 
 
+def _sim_resolve_segments(path: String) -> String:
+    """Lexically resolves `.` and `..` and collapses duplicate `/` in a virtual path.
+    """
+    var b = path.as_bytes()
+    var is_abs = len(b) > 0 and b[0] == UInt8(ord("/"))
+    var parts = List[String]()
+    var i = 0
+    while i < len(b):
+        while i < len(b) and b[i] == UInt8(ord("/")):
+            i += 1
+        var start = i
+        while i < len(b) and b[i] != UInt8(ord("/")):
+            i += 1
+        var seg_len = i - start
+        if seg_len == 0:
+            continue
+        if seg_len == 1 and b[start] == UInt8(ord(".")):
+            continue
+        if (
+            seg_len == 2
+            and b[start] == UInt8(ord("."))
+            and b[start + 1] == UInt8(ord("."))
+        ):
+            if len(parts) > 0:
+                _ = parts.pop()
+            continue
+        var seg = String(capacity_bytes=seg_len)
+        for k in range(start, i):
+            seg += chr(Int(b[k]))
+        parts.append(seg^)
+    if len(parts) == 0:
+        return String("/") if is_abs else String(".")
+    var out = String(capacity_bytes=len(b) + 1)
+    if is_abs:
+        out += "/"
+    for idx in range(len(parts)):
+        if idx > 0:
+            out += "/"
+        out += parts[idx]
+    return out^
+
+
+def _sim_join_paths(base: String, rel: String) -> String:
+    var rb = rel.as_bytes()
+    if len(rb) > 0 and rb[0] == UInt8(ord("/")):
+        return rel
+    var bb = base.as_bytes()
+    if len(bb) == 0 or (len(bb) == 1 and bb[0] == UInt8(ord("/"))):
+        return String("/") + rel
+    return base + String("/") + rel
+
+
 def _sim_has_child_prefix(path: String, dir_prefix: String) -> Bool:
     var pb = path.as_bytes()
     var db = dir_prefix.as_bytes()
@@ -791,6 +847,7 @@ struct _SimVFile(Copyable, Movable):
     var deleted: Bool
     var mode: UInt32
     var mtime_ns: Int64
+    var symlink_target: String
 
     def __init__(
         out self,
@@ -798,6 +855,7 @@ struct _SimVFile(Copyable, Movable):
         is_dir: Bool = False,
         mode: UInt32 = 0,
         mtime_ns: Int64 = 0,
+        symlink_target: String = String(""),
     ):
         self.path = path
         self.durable_data = List[UInt8]()
@@ -815,6 +873,7 @@ struct _SimVFile(Copyable, Movable):
         else:
             self.mode = S_IFREG | UInt32(0o644)
         self.mtime_ns = mtime_ns
+        self.symlink_target = symlink_target
 
 
 struct _SimFdEntry(Copyable, Movable):
@@ -846,6 +905,13 @@ struct _SimFdEntry(Copyable, Movable):
     var recv_buf_waiters: List[_SimRecvBufWaiter]
     var recv_from_waiters: List[_SimRecvFromWaiter]
     var send_waiters: List[_SimSendWaiter]
+    var poll_read_waiters: List[
+        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ]
+    var poll_write_waiters: List[
+        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ]
+    var is_dir_fd: Bool
 
     def __init__(
         out self,
@@ -854,6 +920,7 @@ struct _SimFdEntry(Copyable, Movable):
         port: UInt16 = 0,
         vfile_idx: Int = -1,
         unix_path: String = String(""),
+        is_dir_fd: Bool = False,
     ):
         self.kind = kind
         self.peer_fd = peer_fd
@@ -883,6 +950,13 @@ struct _SimFdEntry(Copyable, Movable):
         self.recv_buf_waiters = List[_SimRecvBufWaiter]()
         self.recv_from_waiters = List[_SimRecvFromWaiter]()
         self.send_waiters = List[_SimSendWaiter]()
+        self.poll_read_waiters = List[
+            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        ]()
+        self.poll_write_waiters = List[
+            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        ]()
+        self.is_dir_fd = is_dir_fd
 
 
 @fieldwise_init
@@ -1214,6 +1288,104 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             + Int64(self.virtual_now_ns)
             + self.wall_clock_skew_ns
         )
+
+    @inline(.always)
+    def proactor_wall_now_ns(self) -> UInt64:
+        var w = self.wall_now_ns()
+        return UInt64(w) if w > 0 else UInt64(0)
+
+    def fill_random(mut self, buf: Span[mut=True, UInt8, _]) raises IoError:
+        """Deterministically fills `buf` from `SimProactor`'s seeded `Xoshiro256StarStar` PRNG.
+        """
+        var n = len(buf)
+        var i = 0
+        while i + 8 <= n:
+            var r = self.rng.next_u64()
+            for b in range(8):
+                buf[i + b] = UInt8((r >> UInt64(b * 8)) & UInt64(0xFF))
+            i += 8
+        if i < n:
+            var r = self.rng.next_u64()
+            var b = 0
+            while i < n:
+                buf[i] = UInt8((r >> UInt64(b * 8)) & UInt64(0xFF))
+                i += 1
+                b += 1
+
+    def create_virtual_symlink(
+        mut self, path: String, target: String
+    ) raises IoError:
+        """Creates a deterministic virtual symlink in `SimProactor`'s VFS for DST testing.
+        """
+        var norm = _sim_normalize_path(path)
+        if norm == "" or norm == "/" or self._find_vfile(norm) >= 0:
+            raise IoError.EXIST
+        self._vfiles.append(
+            _SimVFile(
+                norm,
+                is_dir=False,
+                mode=S_IFLNK | UInt32(0o777),
+                mtime_ns=Int64(self.virtual_now_ns),
+                symlink_target=target,
+            )
+        )
+
+    def canonicalize_sim_path(self, path: String) raises IoError -> String:
+        """Deterministically resolves `.`, `..`, and virtual symlinks in `SimProactor`'s VFS.
+        """
+        if path.byte_length() == 0:
+            raise IoError.NOENT
+        var cur = _sim_resolve_segments(path)
+        var hops = 0
+        while hops < 40:
+            var norm = _sim_normalize_path(cur)
+            if norm == "/":
+                return String("/")
+            # Check prefix components for symlinks.
+            var b = norm.as_bytes()
+            var pos = 1 if (len(b) > 0 and b[0] == UInt8(ord("/"))) else 0
+            var expanded = False
+            while pos < len(b):
+                var next_slash = pos
+                while next_slash < len(b) and b[next_slash] != UInt8(ord("/")):
+                    next_slash += 1
+                var prefix = String(capacity_bytes=next_slash)
+                for k in range(next_slash):
+                    prefix += chr(Int(b[k]))
+                var pidx = self._find_vfile(prefix)
+                if pidx >= 0 and (
+                    (self._vfiles[pidx].mode & S_IFMT) == S_IFLNK
+                ):
+                    var tgt = self._vfiles[pidx].symlink_target
+                    # Parent of prefix
+                    var parent = String("/")
+                    var last_slash = -1
+                    var pb = prefix.as_bytes()
+                    for k in range(len(pb)):
+                        if pb[k] == UInt8(ord("/")):
+                            last_slash = k
+                    if last_slash > 0:
+                        parent = String(capacity_bytes=last_slash)
+                        for k in range(last_slash):
+                            parent += chr(Int(pb[k]))
+                    var resolved_prefix = _sim_join_paths(parent, tgt)
+                    if next_slash < len(b):
+                        var rest = String(capacity_bytes=len(b) - next_slash)
+                        for k in range(next_slash, len(b)):
+                            rest += chr(Int(b[k]))
+                        cur = _sim_resolve_segments(resolved_prefix + rest)
+                    else:
+                        cur = _sim_resolve_segments(resolved_prefix)
+                    hops += 1
+                    expanded = True
+                    break
+                pos = next_slash + 1
+            if not expanded:
+                var vidx = self._find_vfile(norm)
+                if vidx < 0:
+                    raise IoError.NOENT
+                return norm^
+        raise IoError.LOOP
 
     @inline(.always)
     def set_wall_clock_skew_ns(mut self, skew_ns: Int64):
@@ -2282,6 +2454,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     ) raises IoError -> Int32:
         """Opens or creates a crash-consistent virtual file in `SimProactor`'s virtual FS.
         """
+        if (flags & (O_DIRECTORY | O_NOFOLLOW)) != c_int(0):
+            return self.virtual_file_open_at(Int32(AT_FDCWD), path, flags, mode)
         var norm = _sim_normalize_path(path)
         var vidx = self._find_vfile(norm)
         if vidx < 0:
@@ -2383,6 +2557,22 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 ].accept_waiters[i]
             _ = self._fds[idx].accept_waiters.pop()
             self._schedule_event(aop, UInt64(0), IoError.CANCELED.code, 0)
+        while len(self._fds[idx].poll_read_waiters) > 0:
+            var pop = self._fds[idx].poll_read_waiters[0]
+            for i in range(1, len(self._fds[idx].poll_read_waiters)):
+                self._fds[idx].poll_read_waiters[i - 1] = self._fds[
+                    idx
+                ].poll_read_waiters[i]
+            _ = self._fds[idx].poll_read_waiters.pop()
+            self._schedule_event(pop, UInt64(0), IoError.CANCELED.code, 0)
+        while len(self._fds[idx].poll_write_waiters) > 0:
+            var pop = self._fds[idx].poll_write_waiters[0]
+            for i in range(1, len(self._fds[idx].poll_write_waiters)):
+                self._fds[idx].poll_write_waiters[i - 1] = self._fds[
+                    idx
+                ].poll_write_waiters[i]
+            _ = self._fds[idx].poll_write_waiters.pop()
+            self._schedule_event(pop, UInt64(0), IoError.CANCELED.code, 0)
         if (
             _is_stream_kind(self._fds[idx].kind)
             or self._fds[idx].kind == _SIM_FD_PIPE
@@ -2606,6 +2796,22 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         if dst_idx < 0 or dst_idx >= len(self._fds):
             return
         var cap = self._effective_rx_cap(dst_idx)
+        var avail_space = (
+            cap - len(self._fds[dst_idx].rx_buf) if cap > 0 else 1_000_000
+        )
+        if (
+            avail_space > 0
+            or self._fds[dst_idx].closed
+            or self._fds[dst_idx].rd_closed
+        ):
+            while len(self._fds[dst_idx].poll_write_waiters) > 0:
+                var pop = self._fds[dst_idx].poll_write_waiters[0]
+                for i in range(1, len(self._fds[dst_idx].poll_write_waiters)):
+                    self._fds[dst_idx].poll_write_waiters[i - 1] = self._fds[
+                        dst_idx
+                    ].poll_write_waiters[i]
+                _ = self._fds[dst_idx].poll_write_waiters.pop()
+                self._schedule_event(pop, UInt64(0), Int32(0), 0)
         while len(self._fds[dst_idx].send_waiters) > 0:
             var free_space = (
                 cap - len(self._fds[dst_idx].rx_buf) if cap > 0 else 1_000_000
@@ -2682,6 +2888,20 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             and self._fds[idx].kind != _SIM_FD_PIPE
         ):
             return
+        if (
+            len(self._fds[idx].rx_buf) > 0
+            or self._fds[idx].peer_closed
+            or self._fds[idx].rd_closed
+        ):
+            while len(self._fds[idx].poll_read_waiters) > 0:
+                var pop = self._fds[idx].poll_read_waiters[0]
+                for i in range(1, len(self._fds[idx].poll_read_waiters)):
+                    self._fds[idx].poll_read_waiters[i - 1] = self._fds[
+                        idx
+                    ].poll_read_waiters[i]
+                _ = self._fds[idx].poll_read_waiters.pop()
+                var delay = self._sample_delay()
+                self._schedule_event(pop, delay, Int32(0), 0)
         while (
             len(self._fds[idx].recv_waiters) > 0
             or len(self._fds[idx].recv_buf_waiters) > 0
@@ -3886,7 +4106,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         op[].state = OpStateCode.SUBMITTED
         self._sq_pending += 1
         var delay = self._sample_delay()
-        var norm = _sim_normalize_path(_sim_cstr_to_string(path_cstr))
+        var raw_path = _sim_cstr_to_string(path_cstr)
+        var norm = _sim_normalize_path(raw_path)
+        if follow_symlinks:
+            try:
+                norm = self.canonicalize_sim_path(raw_path)
+            except err:
+                self._schedule_event(op, delay, err.code, 0)
+                return
         if norm == "/":
             stat_buf[].norm = ProactorFileStat(
                 S_IFDIR | UInt32(0o755), 0, UInt64(1), 0, 0
@@ -3909,6 +4136,274 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         )
         stat_buf[].has_norm = True
         self._schedule_event(op, delay, 0, 0)
+
+    def try_recv(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) -> Int32:
+        """Non-blocking deterministic recv probe on a virtual stream/pipe FD."""
+        var idx = Int(fd)
+        if (
+            idx < 0
+            or idx >= len(self._fds)
+            or self._fds[idx].closed
+            or (
+                not _is_stream_kind(self._fds[idx].kind)
+                and self._fds[idx].kind != _SIM_FD_PIPE
+            )
+        ):
+            return IoError.BADF.code
+        if length <= 0:
+            return Int32(0)
+        if self._fds[idx].rd_closed:
+            return Int32(0)
+        var avail = len(self._fds[idx].rx_buf)
+        if avail > 0:
+            var n = length if length <= avail else avail
+            for i in range(n):
+                buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
+            var rem = avail - n
+            for i in range(rem):
+                self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]
+            for _ in range(n):
+                _ = self._fds[idx].rx_buf.pop()
+            self._drain_send_waiters(idx)
+            return Int32(n)
+        if self._fds[idx].peer_closed:
+            return Int32(0)
+        return IoError.AGAIN.code
+
+    def submit_poll_fd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        events: Int16,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var idx = Int(fd)
+        var delay = self._sample_delay()
+        if idx < 0 or idx >= len(self._fds) or self._fds[idx].closed:
+            self._schedule_event(op, delay, IoError.BADF.code, 0)
+            return
+        var want_read = (events & POLLIN) != 0
+        var want_write = (events & POLLOUT) != 0
+        if not want_read and not want_write:
+            self._schedule_event(op, delay, IoError.INVAL.code, 0)
+            return
+        if want_read:
+            if (
+                len(self._fds[idx].rx_buf) > 0
+                or self._fds[idx].peer_closed
+                or self._fds[idx].rd_closed
+            ):
+                self._schedule_event(op, delay, Int32(0), 0)
+                return
+            self._fds[idx].poll_read_waiters.append(op)
+            return
+        # POLLOUT
+        if self._fds[idx].wr_closed or self._fds[idx].peer_closed:
+            self._schedule_event(op, delay, Int32(0), 0)
+            return
+        var peer = Int(self._fds[idx].peer_fd)
+        if peer >= 0 and peer < len(self._fds):
+            var cap = self._effective_rx_cap(peer)
+            if cap > 0 and len(self._fds[peer].rx_buf) >= cap:
+                self._fds[peer].poll_write_waiters.append(op)
+                return
+        self._schedule_event(op, delay, Int32(0), 0)
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var idx = Int(fd)
+        if (
+            idx < 0
+            or idx >= len(self._fds)
+            or self._fds[idx].closed
+            or self._fds[idx].kind != _SIM_FD_FILE
+        ):
+            self._schedule_event(op, delay, IoError.BADF.code, 0)
+            return
+        var vidx = self._fds[idx].vfile_idx
+        if vidx == -2:
+            stat_buf[].norm = ProactorFileStat(
+                S_IFDIR | UInt32(0o755), 0, UInt64(1), 0, 0
+            )
+            stat_buf[].has_norm = True
+            self._schedule_event(op, delay, 0, 0)
+            return
+        if vidx >= 0 and vidx < len(self._vfiles):
+            var sz = Int64(len(self._vfiles[vidx].dirty_data))
+            var mt = self._vfiles[vidx].mtime_ns
+            stat_buf[].norm = ProactorFileStat(
+                self._vfiles[vidx].mode,
+                sz,
+                UInt64(vidx + 2),
+                mt // Int64(1_000_000_000),
+                mt % Int64(1_000_000_000),
+            )
+            stat_buf[].has_norm = True
+            self._schedule_event(op, delay, 0, 0)
+            return
+        var sz = Int64(len(self._fds[idx].disk_buf))
+        stat_buf[].norm = ProactorFileStat(
+            S_IFREG | UInt32(0o644), sz, UInt64(idx + 1000), 0, 0
+        )
+        stat_buf[].has_norm = True
+        self._schedule_event(op, delay, 0, 0)
+
+    def virtual_file_open_at(
+        mut self,
+        dirfd: Int32,
+        rel_path: String,
+        flags: c_int,
+        mode: c_int = 0o644,
+    ) raises IoError -> Int32:
+        """Opens a virtual file or directory relative to `dirfd` (supports `O_NOFOLLOW`/`O_DIRECTORY`).
+        """
+        var full_path: String
+        var rb = rel_path.as_bytes()
+        if (len(rb) > 0 and rb[0] == UInt8(ord("/"))) or c_int(
+            dirfd
+        ) == AT_FDCWD:
+            full_path = _sim_resolve_segments(rel_path)
+        else:
+            var didx = Int(dirfd)
+            if (
+                didx < 0
+                or didx >= len(self._fds)
+                or self._fds[didx].closed
+                or not self._fds[didx].is_dir_fd
+            ):
+                raise IoError.NOTDIR
+            var base = String("/")
+            var dv = self._fds[didx].vfile_idx
+            if dv >= 0 and dv < len(self._vfiles):
+                base = self._vfiles[dv].path
+            full_path = _sim_resolve_segments(_sim_join_paths(base, rel_path))
+
+        var norm = _sim_normalize_path(full_path)
+        var want_dir = (flags & O_DIRECTORY) != c_int(0)
+        var no_follow = (flags & O_NOFOLLOW) != c_int(0)
+
+        if norm == "/":
+            if not want_dir and (flags & O_CREAT) != c_int(0):
+                raise IoError.ISDIR
+            var fd = Int32(len(self._fds))
+            self._fds.append(
+                _SimFdEntry(
+                    kind=_SIM_FD_FILE,
+                    peer_fd=-1,
+                    port=0,
+                    vfile_idx=-2,
+                    is_dir_fd=True,
+                )
+            )
+            return fd
+
+        var vidx = self._find_vfile(norm)
+        if vidx >= 0 and (self._vfiles[vidx].mode & S_IFMT) == S_IFLNK:
+            if no_follow:
+                raise IoError.LOOP
+            var resolved = self.canonicalize_sim_path(norm)
+            norm = resolved
+            if norm == "/":
+                var fd = Int32(len(self._fds))
+                self._fds.append(
+                    _SimFdEntry(
+                        kind=_SIM_FD_FILE,
+                        peer_fd=-1,
+                        port=0,
+                        vfile_idx=-2,
+                        is_dir_fd=True,
+                    )
+                )
+                return fd
+            vidx = self._find_vfile(norm)
+
+        if vidx < 0:
+            if want_dir or (flags & O_CREAT) == c_int(0):
+                raise IoError.NOENT
+            vidx = len(self._vfiles)
+            self._vfiles.append(
+                _SimVFile(
+                    norm,
+                    is_dir=False,
+                    mode=S_IFREG | (UInt32(mode) & UInt32(0o777)),
+                    mtime_ns=Int64(self.virtual_now_ns),
+                )
+            )
+            var fd = Int32(len(self._fds))
+            self._fds.append(
+                _SimFdEntry(
+                    kind=_SIM_FD_FILE, peer_fd=-1, port=0, vfile_idx=vidx
+                )
+            )
+            return fd
+
+        if self._vfiles[vidx].is_dir:
+            if not want_dir and (flags & O_TRUNC) != c_int(0):
+                raise IoError.ISDIR
+            var fd = Int32(len(self._fds))
+            self._fds.append(
+                _SimFdEntry(
+                    kind=_SIM_FD_FILE,
+                    peer_fd=-1,
+                    port=0,
+                    vfile_idx=vidx,
+                    is_dir_fd=True,
+                )
+            )
+            return fd
+
+        if want_dir:
+            raise IoError.NOTDIR
+        if (flags & O_TRUNC) != c_int(0):
+            self._vfiles[vidx].dirty_data.clear()
+            self._vfiles[vidx].has_dirty = True
+            self._vfiles[vidx].last_write_off = 0
+            self._vfiles[vidx].last_write_len = 0
+            self._vfiles[vidx].mtime_ns = Int64(self.virtual_now_ns)
+        var fd = Int32(len(self._fds))
+        self._fds.append(
+            _SimFdEntry(kind=_SIM_FD_FILE, peer_fd=-1, port=0, vfile_idx=vidx)
+        )
+        return fd
+
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        self._sq_pending += 1
+        var delay = self._sample_delay()
+        var path = _sim_cstr_to_string(path_cstr)
+        try:
+            var fd = self.virtual_file_open_at(
+                dirfd, path, c_int(flags), c_int(mode)
+            )
+            self._schedule_event(op, delay, fd, 0)
+        except err:
+            self._schedule_event(op, delay, err.code, 0)
 
     def submit_mkdirat(
         mut self,
@@ -4231,6 +4726,44 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                         aop, UInt64(0), IoError.CANCELED.code, 0
                     )
                 aj -= 1
+
+            var prj = len(self._fds[fidx].poll_read_waiters) - 1
+            while prj >= 0:
+                if (
+                    UInt(Int(self._fds[fidx].poll_read_waiters[prj]))
+                    == target_addr
+                ):
+                    var pop = self._fds[fidx].poll_read_waiters[prj]
+                    for k in range(
+                        prj + 1, len(self._fds[fidx].poll_read_waiters)
+                    ):
+                        self._fds[fidx].poll_read_waiters[k - 1] = self._fds[
+                            fidx
+                        ].poll_read_waiters[k]
+                    _ = self._fds[fidx].poll_read_waiters.pop()
+                    self._schedule_event(
+                        pop, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                prj -= 1
+
+            var pwj = len(self._fds[fidx].poll_write_waiters) - 1
+            while pwj >= 0:
+                if (
+                    UInt(Int(self._fds[fidx].poll_write_waiters[pwj]))
+                    == target_addr
+                ):
+                    var pop = self._fds[fidx].poll_write_waiters[pwj]
+                    for k in range(
+                        pwj + 1, len(self._fds[fidx].poll_write_waiters)
+                    ):
+                        self._fds[fidx].poll_write_waiters[k - 1] = self._fds[
+                            fidx
+                        ].poll_write_waiters[k]
+                    _ = self._fds[fidx].poll_write_waiters.pop()
+                    self._schedule_event(
+                        pop, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                pwj -= 1
 
     def earliest_pending_time(self) -> Optional[UInt64]:
         """Returns the earliest `deliver_at_ns` among pending completions, or `None`.

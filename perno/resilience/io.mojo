@@ -32,6 +32,7 @@ from perno.core.stop import (
     StopCallbackNode,
     StopSource,
     StopToken,
+    TimeoutStopGuard,
 )
 from perno.core.traits import LinearCancelable, Sender, Sync
 from perno.core.waker import ShardWaker, WaitNode
@@ -424,83 +425,6 @@ def recover[
 # ===-----------------------------------------------------------------------===#
 
 
-struct _IoTimeoutGuard(Defaultable, not Movable):
-    """Stack-pinned `TimingWheel` + `StopSource` guard for Layer-1 `timeout`."""
-
-    var timer_hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
-    var timer_node: TimerNode
-    var child_stop: StopSource
-    var outer_stop_node: StopCallbackNode
-    var timed_out: Bool
-    var outer_stopped: Bool
-    var done: Bool
-    var timer_scheduled: Bool
-
-    def __init__(out self):
-        self.timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
-        self.timer_node = TimerNode()
-        self.child_stop = StopSource()
-        self.outer_stop_node = StopCallbackNode()
-        self.timed_out = False
-        self.outer_stopped = False
-        self.done = False
-        self.timer_scheduled = False
-
-    @staticmethod
-    def _on_timer(
-        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        mut worker: WorkerHandle,
-        res: Int32,
-        flags: UInt32,
-    ):
-        var gp = hdr_ptr.unsafe_bitcast[Self]()
-        gp[].timer_hdr.state = OpStateCode.DONE
-        gp[].timer_scheduled = False
-        if gp[].done or gp[].outer_stopped:
-            return
-        gp[].timed_out = True
-        _ = gp[].child_stop.request_stop(worker)
-
-    @staticmethod
-    def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
-    ):
-        var gp = ctx.unsafe_bitcast[Self]()
-        if gp[].done:
-            return
-        gp[].outer_stopped = True
-        if gp[].timer_scheduled:
-            gp[].timer_scheduled = False
-            worker.cancel_timer(
-                Pointer(to=gp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ]()
-            )
-        _ = gp[].child_stop.request_stop(worker)
-
-
-@inline(.always)
-def _disarm_timeout_guard[
-    I: Io
-](
-    gp: MutPointer[_IoTimeoutGuard, MutUntrackedOrigin],
-    mut io: I,
-    stop_token: StopToken,
-):
-    gp[].done = True
-    if gp[].timer_scheduled:
-        gp[].timer_scheduled = False
-        io.worker().cancel_timer(
-            Pointer(to=gp[].timer_node).unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-    if stop_token.stop_possible():
-        stop_token.unregister_callback(
-            Pointer(to=gp[].outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-        )
-
-
 def timeout[
     I: Io,
     V: Movable,
@@ -513,78 +437,141 @@ def timeout[
 ) raises IoError -> V:
     """Runs `op(io, deadline_token)` with a `TimingWheel` deadline and real cancellation.
 
-    Schedules a stack-pinned timer (zero heap allocations, zero extra fibers)
-    that triggers `deadline_token` immediately on expiration so stop-aware
-    in-flight operations (`sleep_stoppable`, `accept_stoppable`, nested `retry`,
-    `race`, etc.) cancel without waiting. Chains any outer `stop_token` and
-    distinguishes outer cancellation (`IoError.STOPPED`) from deadline expiry
-    (`IoError.TIMED_OUT`).
+    Schedules a stack-pinned `TimeoutStopGuard` timer (zero heap allocations,
+    zero extra fibers) that triggers `deadline_token` immediately on expiration
+    so stop-aware in-flight operations cancel without waiting. Chains any outer
+    `stop_token` and distinguishes outer cancellation (`IoError.STOPPED`) from
+    deadline expiry (`IoError.TIMED_OUT`).
+    """
+
+    def _mk_tmo() -> IoError:
+        return IoError.TIMED_OUT
+
+    def _mk_stop() -> IoError:
+        return IoError.STOPPED
+
+    return timeout_with_error[I, V, IoError](
+        io,
+        duration,
+        op^,
+        on_timeout=_mk_tmo,
+        on_stopped=_mk_stop,
+        stop_token=stop_token,
+    )
+
+
+def timeout_with_error[
+    I: Io,
+    V: Movable,
+    E: Movable & Deinitable,
+    F: def(mut I, StopToken) raises E -> V,
+    OnTmo: def() -> E,
+    OnStop: def() -> E,
+](
+    mut io: I,
+    duration: Duration,
+    var op: F,
+    *,
+    var on_timeout: OnTmo,
+    var on_stopped: OnStop,
+    stop_token: StopToken = StopToken(),
+) raises E -> V:
+    """Generic-error Layer-1 `timeout` built on `TimeoutStopGuard`.
+
+    Runs `op(io, deadline_token)` raising any custom error `E` (`IoError`,
+    `TlsError`, `HttpError`, `WebError`, etc.) with zero heap allocations.
+    Invokes `on_stopped()` on outer `StopToken` cancellation and `on_timeout()`
+    on deadline expiry.
     """
     if stop_token.stop_requested():
-        raise IoError.STOPPED
+        raise on_stopped()
 
-    var guard_state = _IoTimeoutGuard()
-    var gp = Pointer(to=guard_state).unsafe_origin_cast[MutUntrackedOrigin]()
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](gp)
+    var guard_state = TimeoutStopGuard()
+    if not guard_state.arm(io.worker(), duration, stop_token):
+        guard_state.disarm(io.worker())
+        raise on_stopped()
 
-    if stop_token.stop_possible():
-        var node_ptr = Pointer(to=gp[].outer_stop_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        node_ptr[].reset(
-            _IoTimeoutGuard._on_outer_stop,
-            gp.unsafe_bitcast[NoneType](),
-        )
-        if not stop_token.register_callback(node_ptr, io.worker()):
-            inlined_assembly[
-                "", NoneType, constraints="r,~{memory}", has_side_effect=True
-            ](gp)
-            _ = guard_state
-            raise IoError.STOPPED
-
-    if not io.worker().is_standalone():
-        gp[].timer_hdr.reset(OpKind.TIMEOUT, _IoTimeoutGuard._on_timer)
-        gp[].timer_hdr.state = OpStateCode.SUBMITTED
-        var tn_ptr = Pointer(to=gp[].timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        tn_ptr[].header = Optional(gp.unsafe_bitcast[IntrusiveOpHeader]())
-        gp[].timer_scheduled = True
-        io.worker().schedule_timer(tn_ptr, duration.as_ns())
-
-    var child_tok = gp[].child_stop.token()
+    var child_tok = guard_state.token()
     try:
         var res = op(io, child_tok)
-        _disarm_timeout_guard(gp, io, stop_token)
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](gp)
-        var was_outer = gp[].outer_stopped or stop_token.stop_requested()
-        var was_tmo = gp[].timed_out
+        guard_state.disarm(io.worker())
+        var was_outer = guard_state.was_outer_stopped()
+        var was_tmo = guard_state.was_timed_out()
         _ = guard_state
         comptime if conforms_to(V, Deinitable):
             if was_outer:
                 _drop_if_deinitable(res^)
-                raise IoError.STOPPED
+                raise on_stopped()
             if was_tmo:
                 _drop_if_deinitable(res^)
-                raise IoError.TIMED_OUT
+                raise on_timeout()
         return res^
     except err:
-        _disarm_timeout_guard(gp, io, stop_token)
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](gp)
-        var was_outer = gp[].outer_stopped or stop_token.stop_requested()
-        var was_tmo = gp[].timed_out
+        guard_state.disarm(io.worker())
+        var was_outer = guard_state.was_outer_stopped()
+        var was_tmo = guard_state.was_timed_out()
         _ = guard_state
         if was_outer:
-            raise IoError.STOPPED
+            raise on_stopped()
         if was_tmo:
-            raise IoError.TIMED_OUT
-        raise err
+            raise on_timeout()
+        raise err^
+
+
+def timeout[
+    I: Io,
+    V: Movable,
+    E: Movable & Deinitable,
+    F: def(mut I, StopToken) raises E -> V,
+](
+    mut io: I,
+    duration: Duration,
+    var op: F,
+    *,
+    var timeout_error: E,
+    var stopped_error: E,
+    stop_token: StopToken = StopToken(),
+) raises E -> V:
+    """Generic-error Layer-1 `timeout` raising caller-supplied `timeout_error` / `stopped_error`.
+    """
+    if stop_token.stop_requested():
+        raise stopped_error^
+
+    var guard_state = TimeoutStopGuard()
+    if not guard_state.arm(io.worker(), duration, stop_token):
+        guard_state.disarm(io.worker())
+        raise stopped_error^
+
+    var child_tok = guard_state.token()
+    var res_box = MaybeUninit[V]()
+    try:
+        res_box.unsafe_ptr().unsafe_write(op(io, child_tok))
+    except err:
+        guard_state.disarm(io.worker())
+        var was_outer = guard_state.was_outer_stopped()
+        var was_tmo = guard_state.was_timed_out()
+        _ = guard_state
+        forget_deinit(res_box^)
+        if was_outer:
+            raise stopped_error^
+        if was_tmo:
+            raise timeout_error^
+        raise err^
+
+    guard_state.disarm(io.worker())
+    var was_outer = guard_state.was_outer_stopped()
+    var was_tmo = guard_state.was_timed_out()
+    _ = guard_state
+    var res = res_box.unsafe_ptr().unsafe_take_pointee()
+    forget_deinit(res_box^)
+    comptime if conforms_to(V, Deinitable):
+        if was_outer:
+            _drop_if_deinitable(res^)
+            raise stopped_error^
+        if was_tmo:
+            _drop_if_deinitable(res^)
+            raise timeout_error^
+    return res^
 
 
 def timeout_sender_io[

@@ -26,9 +26,10 @@
 
 from perno.core.duration import Duration
 from perno.core.error import IoError, IoErrorContext
-from perno.core.stop import StopSource, StopToken
+from perno.core.stop import StopSource, StopToken, TimeoutStopGuard
 from perno.core.timer import Interval, MissedTickBehavior
 from perno.fiber import FiberExecutor as _FiberExecutor, FiberIo
+from perno.mem import LocalRc
 from perno.io import (
     AsyncPipe,
     Child,

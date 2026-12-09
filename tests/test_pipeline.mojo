@@ -19,7 +19,7 @@ from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.sys.arch import cpu_relax
 
-from perno.introspect import (
+from perno_compute.introspect import (
     GraphStats,
     TraceReport,
     TraceSpan,
@@ -31,7 +31,7 @@ from perno.introspect import (
     to_mermaid,
     tracing,
 )
-from perno.pipeline import (
+from perno_compute.pipeline import (
     CancellableExecutor,
     ClosureStage,
     Fn,
@@ -72,7 +72,7 @@ from perno.pipeline import (
     try_stage,
     zip_stages,
 )
-from perno.pipeline.compt import (
+from perno_compute.pipeline.compt import (
     F,
     Id as ComptId,
     Spread as ComptSpread,

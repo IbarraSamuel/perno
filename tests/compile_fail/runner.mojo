@@ -363,5 +363,14 @@ def test_fail_escape_proactor_io_shard() raises:
     )
 
 
+def test_fail_send_local_rc() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_send_local_rc.mojo",
+        "/tmp/perno_cf_send_local_rc",
+        "Send",
+        "does not conform to trait 'Send'",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -2,10 +2,11 @@
 guard registry, sigaltstack save/restore, and ucontext_t crash handler.
 
 Specifications:
-  - Multi-size-class pooling: `64 KiB` (`FIBER_STACK_USABLE_BYTES`, inline hot
-    path), `256 KiB` (`FIBER_STACK_MEDIUM_BYTES`), and `1 MiB`
-    (`FIBER_STACK_LARGE_BYTES`) with 16B-aligned `stack_top` and zero-`mmap`
-    reuse across all three size classes.
+  - Multi-size-class pooling: `64 KiB` (`FIBER_STACK_USABLE_BYTES`) and
+    `256 KiB` (`FIBER_STACK_MEDIUM_BYTES`) both run on inline `@inline(.always)`
+    acquire/release fast paths, alongside `1 MiB` (`FIBER_STACK_LARGE_BYTES`),
+    with 16B-aligned `stack_top` and zero-`mmap` reuse across all three size
+    classes.
   - Bottom guard page: `1 * os_page_size()` (`16 KiB` on Apple Silicon, `4 KiB`
     on Linux) protected via `mprotect(PROT_NONE)`.
   - Lock-free growable chunked `_GuardRegistry` cached in a static BSS atomic
@@ -1188,16 +1189,16 @@ def _stack_pool_acquire_slow(
     pool: MutPointer[_StackPoolState, MutUntrackedOrigin],
     usable_bytes: Int,
 ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
-    """Cold `StackPool.acquire` path (medium/large class pop or fresh `mmap`).
-    """
+    """Cold `StackPool.acquire` path (large class pop or fresh `mmap`)."""
     var target_bytes = _normalize_pooled_stack_bytes(usable_bytes)
 
-    if target_bytes == FIBER_STACK_MEDIUM_BYTES:
-        if pool[]._len_256k > 0:
-            if case .some(buf) = pool[]._buf_256k:
-                pool[]._len_256k -= 1
-                return buf.unsafe_offset(pool[]._len_256k)[]
-    elif target_bytes == FIBER_STACK_LARGE_BYTES:
+    comptime if FIBER_STACK_USABLE_BYTES < FIBER_STACK_MEDIUM_BYTES:
+        if target_bytes == FIBER_STACK_MEDIUM_BYTES:
+            if pool[]._len_256k > 0:
+                if case .some(buf) = pool[]._buf_256k:
+                    pool[]._len_256k -= 1
+                    return buf.unsafe_offset(pool[]._len_256k)[]
+    if target_bytes == FIBER_STACK_LARGE_BYTES:
         if pool[]._len_1m > 0:
             if case .some(buf) = pool[]._buf_1m:
                 pool[]._len_1m -= 1
@@ -1242,8 +1243,7 @@ def _stack_pool_release_slow(
     if usable == FIBER_STACK_MEDIUM_BYTES:
         if pool[]._len_256k < pool[]._max_cached:
             var buf = pool[]._ensure_buf_256k()
-            var wm = pool[]._warm_watermark if pool[]._warm_watermark < 8 else 8
-            if pool[]._len_256k >= wm:
+            if pool[]._len_256k >= pool[]._warm_watermark_256k:
                 stack[].reclaim_pages()
                 pool[]._total_reclaimed += 1
             buf.unsafe_offset(pool[]._len_256k)[] = stack
@@ -1282,6 +1282,7 @@ struct _StackPoolState(Deinitable, not Movable):
     var _len: Int
     var _max_cached: Int
     var _warm_watermark: Int
+    var _warm_watermark_256k: Int
     var _buf_256k: Optional[
         MutPointer[
             MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
@@ -1304,6 +1305,7 @@ struct _StackPoolState(Deinitable, not Movable):
         out self,
         max_cached: Int = 64,
         warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
+        warm_watermark_256k: Int = -1,
     ):
         var cap = max_cached if max_cached > 0 else 1
         var mem = alloc(
@@ -1316,6 +1318,13 @@ struct _StackPoolState(Deinitable, not Movable):
         var wm = warm_watermark if warm_watermark >= 0 else 0
         self._warm_watermark = (
             wm if wm <= self._max_cached else self._max_cached
+        )
+        var wm_256k = (
+            self._warm_watermark if warm_watermark_256k
+            < 0 else warm_watermark_256k
+        )
+        self._warm_watermark_256k = (
+            wm_256k if wm_256k <= self._max_cached else self._max_cached
         )
         self._buf_256k = None
         self._len_256k = 0
@@ -1381,6 +1390,10 @@ struct _StackPoolState(Deinitable, not Movable):
         return self._warm_watermark
 
     @inline(.always)
+    def warm_watermark_256k(self) -> Int:
+        return self._warm_watermark_256k
+
+    @inline(.always)
     def total_allocated(self) -> Int:
         return self._total_allocated
 
@@ -1401,9 +1414,19 @@ struct _StackPoolState(Deinitable, not Movable):
     def acquire(
         mut self, usable_bytes: Int = FIBER_STACK_USABLE_BYTES
     ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
-        if self._len > 0 and usable_bytes <= FIBER_STACK_USABLE_BYTES:
-            self._len -= 1
-            return self._buf.unsafe_offset(self._len)[]
+        if usable_bytes <= FIBER_STACK_USABLE_BYTES:
+            if self._len > 0:
+                self._len -= 1
+                return self._buf.unsafe_offset(self._len)[]
+        else:
+            comptime if FIBER_STACK_USABLE_BYTES < FIBER_STACK_MEDIUM_BYTES:
+                if (
+                    usable_bytes <= FIBER_STACK_MEDIUM_BYTES
+                    and self._len_256k > 0
+                ):
+                    if case .some(buf) = self._buf_256k:
+                        self._len_256k -= 1
+                        return buf.unsafe_offset(self._len_256k)[]
         return _stack_pool_acquire_slow(
             Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
             usable_bytes,
@@ -1414,13 +1437,22 @@ struct _StackPoolState(Deinitable, not Movable):
         mut self,
         stack: MutPointer[VirtualStack, MutUntrackedOrigin],
     ):
-        if (
-            self._len < self._warm_watermark
-            and stack[].usable_bytes() == FIBER_STACK_USABLE_BYTES
-        ):
-            self._buf.unsafe_offset(self._len)[] = stack
-            self._len += 1
-            return
+        var usable = stack[].usable_bytes()
+        if usable == FIBER_STACK_USABLE_BYTES:
+            if self._len < self._warm_watermark:
+                self._buf.unsafe_offset(self._len)[] = stack
+                self._len += 1
+                return
+        else:
+            comptime if FIBER_STACK_USABLE_BYTES < FIBER_STACK_MEDIUM_BYTES:
+                if (
+                    usable == FIBER_STACK_MEDIUM_BYTES
+                    and self._len_256k < self._warm_watermark_256k
+                ):
+                    if case .some(buf) = self._buf_256k:
+                        buf.unsafe_offset(self._len_256k)[] = stack
+                        self._len_256k += 1
+                        return
         _stack_pool_release_slow(
             Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
             stack,
@@ -1460,8 +1492,7 @@ struct _StackPoolState(Deinitable, not Movable):
             self._buf.unsafe_offset(i)[][].reclaim_pages()
             self._total_reclaimed += 1
         if case .some(buf_m) = self._buf_256k:
-            var wm_m = self._warm_watermark if self._warm_watermark < 8 else 8
-            for i in range(wm_m, self._len_256k):
+            for i in range(self._warm_watermark_256k, self._len_256k):
                 buf_m.unsafe_offset(i)[][].reclaim_pages()
                 self._total_reclaimed += 1
         if case .some(buf_l) = self._buf_1m:
@@ -1518,8 +1549,9 @@ struct _StackPoolState(Deinitable, not Movable):
 struct StackPool(Deinitable, not Movable):
     """Per-shard multi-size-class pool of guard-protected `VirtualStack`s.
 
-    Pools three size classes (`64 KiB`, `256 KiB`, `1 MiB`) with zero extra
-    overhead on the default `64 KiB` hot path and lazy array allocation for
+    Pools three size classes (`64 KiB`, `256 KiB`, `1 MiB`) with inline hot
+    paths for both `64 KiB` and `256 KiB` stacks, configurable 256 KiB warm
+    watermark (`warm_watermark_256k`), and lazy array allocation for
     medium/large classes. Supports both standalone owned pools and borrowed
     shard-persistent pools (`borrow_raw`).
     """
@@ -1531,8 +1563,11 @@ struct StackPool(Deinitable, not Movable):
         out self,
         max_cached: Int = 64,
         warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
+        warm_watermark_256k: Int = -1,
     ):
-        var st = Self.alloc_raw_state(max_cached, warm_watermark)
+        var st = Self.alloc_raw_state(
+            max_cached, warm_watermark, warm_watermark_256k
+        )
         self._state = st.unsafe_bitcast[_StackPoolState]()
         self._owned = True
 
@@ -1546,6 +1581,7 @@ struct StackPool(Deinitable, not Movable):
     def alloc_raw_state(
         max_cached: Int = 64,
         warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
+        warm_watermark_256k: Int = -1,
     ) -> MutOpaquePointer[MutUntrackedOrigin]:
         """Allocates a heap-pinned `_StackPoolState` for shard-persistent storage.
         """
@@ -1554,8 +1590,12 @@ struct StackPool(Deinitable, not Movable):
             MutUntrackedOrigin
         ]()
 
-        def _mk_state() {imm max_cached, imm warm_watermark} -> _StackPoolState:
-            return _StackPoolState(max_cached, warm_watermark)
+        def _mk_state() {
+            imm max_cached, imm warm_watermark, imm warm_watermark_256k
+        } -> _StackPoolState:
+            return _StackPoolState(
+                max_cached, warm_watermark, warm_watermark_256k
+            )
 
         st_ptr.unsafe_write(init_with=_mk_state)
         _ = st_alloc^.unsafe_leak()
@@ -1593,6 +1633,10 @@ struct StackPool(Deinitable, not Movable):
     @inline(.always)
     def warm_watermark(self) -> Int:
         return self._state[].warm_watermark()
+
+    @inline(.always)
+    def warm_watermark_256k(self) -> Int:
+        return self._state[].warm_watermark_256k()
 
     @inline(.always)
     def total_allocated(self) -> Int:

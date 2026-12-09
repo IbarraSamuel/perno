@@ -29,7 +29,7 @@ from perno.core.duration import Duration
 from perno.proactor.sim import SimProactor
 from perno.sched.heartbeat import ComputeCtx, DisjointSpan
 from perno.sched.runtime import Runtime, RuntimeConfig
-from perno.simd import (
+from perno_compute.simd import (
     DEFAULT_SIMD_TILE_SIZE,
     AddSimd,
     AxpySimd,

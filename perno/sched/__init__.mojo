@@ -33,6 +33,7 @@ from perno.sched.ops import (
 )
 from perno.sched.runtime import (
     MAX_RUNTIME_SHARDS,
+    ClosingShardTcpAcceptor,
     ComputePool,
     DiagnosticsHandlerFn,
     DrainOutcome,
@@ -44,6 +45,9 @@ from perno.sched.runtime import (
     RuntimePhase,
     ShardFiberHandle,
     ShardLivenessReport,
+    ShardTcpAcceptor,
+    ShardTcpAcceptorHandle,
+    ShardedTcpListener,
     StopSourceGuard,
     TaskPriority,
     compute_pool_config,

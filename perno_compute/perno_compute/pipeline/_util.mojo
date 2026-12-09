@@ -1,4 +1,4 @@
-"""Internal low-level placement initialization and ASAP-pin helpers for `perno.pipeline`."""
+"""Internal low-level placement initialization and ASAP-pin helpers for `perno_compute.pipeline`."""
 
 from std.memory import ImmOpaquePointer
 from std.sys import inlined_assembly

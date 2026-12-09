@@ -279,6 +279,17 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     ):
         self._fail_unsupported(op, worker)
 
+    def try_recv(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) -> Int32:
+        _ = fd
+        _ = buf
+        _ = length
+        return IoError.NOT_SUPPORTED.code
+
     def submit_recv(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],

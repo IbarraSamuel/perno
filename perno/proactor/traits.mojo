@@ -1,20 +1,26 @@
 """Monomorphized `Proactor` trait, capability profile, configuration, and completion types."""
 
 from std.atomic import Atomic
+from std.ffi import c_int
 from std.memory import (
     ImmOpaquePointer,
     ImmPointer,
     MutOpaquePointer,
     MutPointer,
 )
+from std.sys import CompilationTarget
 
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
+from perno.core.linear import BufLease
 from perno.core.traits import AsyncCancelSink, BufferRecycler
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle
+from perno.mem.clock import WallClock
 from perno.sys.linux_uring import statx_t
-from perno.sys.socket import iovec, msghdr
+from perno.sys.posix import errno_val
+from perno.sys.random import fill_random as _sys_fill_random
+from perno.sys.socket import MSG_DONTWAIT, iovec, msghdr, recv
 
 
 comptime FAULT_SHORT_IO: UInt32 = 1 << 0
@@ -658,6 +664,98 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
         """
         run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
 
+    def take_lease_or_raise(
+        mut self, bgid: UInt16, res: Int32, flags: UInt32
+    ) raises IoError -> BufLease:
+        """Materializes a linear `BufLease` from a buffered-recv completion (default: `NOT_SUPPORTED`).
+        """
+        _ = bgid
+        _ = res
+        _ = flags
+        raise IoError.NOT_SUPPORTED
+
+    def proactor_wall_now_ns(self) -> UInt64:
+        """Returns Unix epoch wall-clock time in nanoseconds (virtual on `SimProactor`).
+        """
+        return WallClock.now_unix_ns()
+
+    def fill_random(mut self, buf: Span[mut=True, UInt8, _]) raises IoError:
+        """Fills `buf` with cryptographically secure OS random bytes (deterministic PRNG on `SimProactor`).
+        """
+        _sys_fill_random(buf)
+
+    def try_recv(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) -> Int32:
+        """Non-blocking single `recv` probe (`>0` bytes, `0` EOF, or negative `IoError.code`).
+        """
+        if fd < 0:
+            return IoError.BADF.code
+        if length <= 0:
+            return Int32(0)
+        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+            while True:
+                var n = recv(
+                    c_int(fd),
+                    buf.unsafe_bitcast[NoneType](),
+                    length,
+                    MSG_DONTWAIT,
+                )
+                if n >= 0:
+                    return Int32(n)
+                var err = IoError.from_errno(errno_val())
+                if err == IoError.INTR:
+                    continue
+                return err.code
+        else:
+            return IoError.NOT_SUPPORTED.code
+
+    def submit_poll_fd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        events: Int16,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async readiness poll (`POLLIN`/`POLLOUT`) on `fd` (default: `NOT_SUPPORTED`).
+        """
+        _ = fd
+        _ = events
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `fstat(fd)` populating `stat_buf` (default: `NOT_SUPPORTED`).
+        """
+        _ = fd
+        _ = stat_buf
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `openat(dirfd, path_cstr, flags, mode)` (default: `NOT_SUPPORTED`).
+        """
+        _ = dirfd
+        _ = path_cstr
+        _ = flags
+        _ = mode
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
 
 comptime BlockingWorkFn = def(
     MutOpaquePointer[MutUntrackedOrigin]
@@ -690,11 +788,13 @@ struct ProactorStatBuf(Copyable, Defaultable, Movable):
     var statx: statx_t
     var norm: ProactorFileStat
     var has_norm: Bool
+    var _empty_path: UInt8
 
     def __init__(out self):
         self.statx = statx_t()
         self.norm = ProactorFileStat()
         self.has_norm = False
+        self._empty_path = UInt8(0)
 
     @inline(.always)
     def to_file_stat(self) -> ProactorFileStat:

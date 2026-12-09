@@ -1,5 +1,6 @@
 # Pixi environments
 .pixi/
+perno_compute/.pixi/
 perno_gpu/.pixi/
 
 # Compiled binaries, libraries, packages, and intermediate outputs

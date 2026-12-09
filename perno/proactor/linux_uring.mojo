@@ -155,6 +155,7 @@ from perno.sys.linux_uring import (
     io_uring_setup,
 )
 from perno.sys.posix import (
+    AT_EMPTY_PATH_LINUX,
     MAP_ANONYMOUS,
     MAP_PRIVATE,
     MAP_SHARED,
@@ -224,6 +225,44 @@ def uring_prep_openat(
     sqe.addr = path_addr
     sqe.len = UInt32(mode)
     sqe.op_flags = UInt32(flags)
+    sqe.user_data = user_data
+
+
+@inline(.always)
+def uring_prep_openat_dirfd(
+    mut sqe: io_uring_sqe,
+    dirfd: Int32,
+    path_addr: UInt64,
+    flags: Int32,
+    mode: Int32,
+    user_data: UInt64,
+):
+    """Populates a Linux `io_uring_sqe` for `IORING_OP_OPENAT(dirfd, path, flags, mode)`.
+    """
+    sqe.opcode = IORING_OP_OPENAT
+    sqe.fd = dirfd
+    sqe.addr = path_addr
+    sqe.len = UInt32(mode)
+    sqe.op_flags = UInt32(flags)
+    sqe.user_data = user_data
+
+
+@inline(.always)
+def uring_prep_fstatx(
+    mut sqe: io_uring_sqe,
+    fd: Int32,
+    empty_path_addr: UInt64,
+    statx_addr: UInt64,
+    user_data: UInt64,
+):
+    """Populates a Linux `io_uring_sqe` for `IORING_OP_STATX(fd, "", AT_EMPTY_PATH)`.
+    """
+    sqe.opcode = IORING_OP_STATX
+    sqe.fd = fd
+    sqe.addr = empty_path_addr
+    sqe.len = STATX_BASIC_STATS
+    sqe.off = statx_addr
+    sqe.op_flags = UInt32(AT_EMPTY_PATH_LINUX)
     sqe.user_data = user_data
 
 
@@ -3511,6 +3550,96 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 self._fail_submit_sq_full(op, worker)
         else:
             self._inflight_ops += 1
+
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                uring_prep_openat_dirfd(
+                    sqe[],
+                    dirfd,
+                    UInt64(Int(path_cstr)),
+                    flags,
+                    mode,
+                    UInt64(Int(op)),
+                )
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        stat_buf[].has_norm = False
+        stat_buf[]._empty_path = UInt8(0)
+        comptime if CompilationTarget.is_linux():
+            if fd < 0:
+                run_or_defer(worker, op, IoError.BADF.code, UInt32(0))
+                return
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                var stx_addr = UInt64(Int(Pointer(to=stat_buf[].statx)))
+                var empty_addr = UInt64(Int(Pointer(to=stat_buf[]._empty_path)))
+                uring_prep_fstatx(
+                    sqe[], fd, empty_addr, stx_addr, UInt64(Int(op))
+                )
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    def submit_poll_fd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        events: Int16,
+        mut worker: WorkerHandle,
+    ):
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        comptime if CompilationTarget.is_linux():
+            if fd < 0:
+                run_or_defer(worker, op, IoError.BADF.code, UInt32(0))
+                return
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                sqe[].opcode = IORING_OP_POLL_ADD
+                sqe[].fd = fd
+                sqe[].op_flags = UInt32(UInt16(events))
+                sqe[].user_data = UInt64(Int(op))
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, UInt32(0))
 
     def submit_mkdirat(
         mut self,

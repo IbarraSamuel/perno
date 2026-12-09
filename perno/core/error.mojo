@@ -2,9 +2,11 @@
 
 from std.sys import CompilationTarget
 
+from perno.core.markers import Send, Sync
+
 
 @fieldwise_init
-struct IoError(Equatable, TrivialRegisterPassable, Writable):
+struct IoError(Equatable, Send, Sync, TrivialRegisterPassable, Writable):
     """Compact negative error code normalizing POSIX/Darwin/Linux errors.
 
     Non-negative codes represent success (`OK = 0`), negative codes between
@@ -24,10 +26,13 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
     comptime ACCES = Self(-13)
     comptime FAULT = Self(-14)
     comptime EXIST = Self(-17)
+    comptime NOTDIR = Self(-20)
+    comptime ISDIR = Self(-21)
     comptime INVAL = Self(-22)
     comptime NFILE = Self(-23)
     comptime MFILE = Self(-24)
     comptime PIPE = Self(-32)
+    comptime LOOP = Self(Int32(-62 if CompilationTarget.is_macos() else -40))
 
     comptime AGAIN = Self(Int32(-35 if CompilationTarget.is_macos() else -11))
     comptime WOULDBLOCK = Self.AGAIN
@@ -173,6 +178,12 @@ struct IoError(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("IoError(EFAULT)")
             case == Self.EXIST.code:
                 writer.write("IoError(EEXIST)")
+            case == Self.NOTDIR.code:
+                writer.write("IoError(ENOTDIR)")
+            case == Self.ISDIR.code:
+                writer.write("IoError(EISDIR)")
+            case == Self.LOOP.code:
+                writer.write("IoError(ELOOP)")
             case == Self.AGAIN.code:
                 writer.write("IoError(EAGAIN)")
             case == Self.INVAL.code:

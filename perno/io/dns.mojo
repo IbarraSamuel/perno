@@ -27,6 +27,7 @@ from std.sys import CompilationTarget, inlined_assembly, size_of
 
 from perno.core.duration import Duration
 from perno.core.error import IoError
+from perno.core.stop import StopToken, TimeoutStopGuard
 from perno.io.tcp import SockAddr, TcpStream
 from perno.io.traits import Io
 from perno.io.udp import UdpSocket
@@ -291,6 +292,72 @@ def resolve_host[
     ](ctx)
     _ = req
     return results^
+
+
+def resolve_host_with[
+    I: Io
+](
+    mut io: I,
+    host: String,
+    port: UInt16,
+    family: Int32 = Int32(AF_UNSPEC),
+    timeout: Optional[Duration] = None,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> List[SockAddr]:
+    """Resolves `host:port` asynchronously with optional `timeout` and `stop_token`.
+
+    - Literal IPv4/IPv6 addresses return immediately with zero syscalls.
+    - Checks `stop_token` before starting and after lookup, and enforces
+      `timeout` via `TimeoutStopGuard` / `io.io_now_ns()`.
+    """
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
+    if host.byte_length() == 0:
+        raise IoError.INVAL
+
+    # Literal IPv4 / IPv6 fast path (zero syscalls, no worker offload).
+    try:
+        var lit = SockAddr.parse_ip(host, port)
+        if family != Int32(AF_UNSPEC):
+            if family == Int32(AF_INET) and not lit.is_ipv4():
+                raise IoError.NOENT
+            if family == Int32(AF_INET6) and not lit.is_ipv6():
+                raise IoError.NOENT
+            if family != Int32(AF_INET) and family != Int32(AF_INET6):
+                raise IoError.NOT_SUPPORTED
+        var out = List[SockAddr](capacity=1)
+        out.append(lit^)
+        return out^
+    except err:
+        if err != IoError.INVAL:
+            raise err
+
+    var deadline_ns: Optional[UInt64] = None
+    if case .some(dur) = timeout:
+        deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+
+    var tmo_guard = TimeoutStopGuard()
+    if not tmo_guard.arm_optional(io.worker(), timeout, stop_token):
+        tmo_guard.disarm(io.worker())
+        raise IoError.STOPPED
+    try:
+        var addrs = resolve_host(io, host, port, family)
+        tmo_guard.disarm(io.worker())
+        if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
+            raise IoError.STOPPED
+        if tmo_guard.was_timed_out():
+            raise IoError.TIMED_OUT
+        if case .some(dl) = deadline_ns:
+            if io.io_now_ns() >= dl:
+                raise IoError.TIMED_OUT
+        return addrs^
+    except err:
+        tmo_guard.disarm(io.worker())
+        if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
+            raise IoError.STOPPED
+        if tmo_guard.was_timed_out():
+            raise IoError.TIMED_OUT
+        raise err
 
 
 def connect_host[
@@ -1194,3 +1261,51 @@ struct AsyncDnsResolver(Copyable, Movable):
         var out = List[SockAddr](capacity=4)
         _ = self.resolve_into(io, host, port, out, family)
         return out^
+
+    def resolve_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        host: String,
+        port: UInt16,
+        family: Int32 = Int32(AF_UNSPEC),
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> List[SockAddr]:
+        """Resolves `host:port` via async UDP/TCP + TTL cache with `timeout` and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var saved_tmo = self.timeout
+        if case .some(dur) = timeout:
+            if dur.as_ns() < self.timeout.as_ns():
+                self.timeout = dur
+        var tmo_guard = TimeoutStopGuard()
+        if not tmo_guard.arm_optional(io.worker(), timeout, stop_token):
+            tmo_guard.disarm(io.worker())
+            self.timeout = saved_tmo
+            raise IoError.STOPPED
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+        try:
+            var out = self.resolve(io, host, port, family)
+            tmo_guard.disarm(io.worker())
+            self.timeout = saved_tmo
+            if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
+                raise IoError.STOPPED
+            if tmo_guard.was_timed_out():
+                raise IoError.TIMED_OUT
+            if case .some(dl) = deadline_ns:
+                if io.io_now_ns() >= dl:
+                    raise IoError.TIMED_OUT
+            return out^
+        except err:
+            tmo_guard.disarm(io.worker())
+            self.timeout = saved_tmo
+            if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
+                raise IoError.STOPPED
+            if tmo_guard.was_timed_out():
+                raise IoError.TIMED_OUT
+            raise err

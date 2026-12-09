@@ -23,7 +23,8 @@ from std.memory import (
 )
 from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
-from perno.core.combinators import PinnedSlot
+from perno.core.combinators import PinnedSlot, SleepSender, WithTimeout
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -66,6 +67,8 @@ from perno.io.traits import (
     Io,
     IoSpawnEntryFn,
     _IoAcceptSender,
+    _IoConnectSender,
+    _IoPollFdSender,
     _IoProcExitSender,
     _IoRecvBufferedSender,
     _IoRecvBufferedTimeoutSender,
@@ -75,6 +78,8 @@ from perno.io.traits import (
     _IoRecvTimeoutSender,
     _IoSendSender,
     _IoSendTimeoutSender,
+    _IoWritevSender,
+    _TraitsCanonicalizeCtx,
     _TraitsReadDirCtx,
     _WaitOpReceiver,
     _WaitOpState,
@@ -84,8 +89,10 @@ from perno.io.traits import (
     _posix_shutdown,
     _posix_tcp_bind,
     _posix_tcp_connect,
+    _posix_tcp_connect_with,
     _posix_udp_bind,
     _posix_udp_unbound,
+    _traits_canonicalize_cb,
     _traits_read_dir_cb,
     take_proactor_lease_or_raise,
 )
@@ -113,6 +120,8 @@ from perno.sched.worker import COOP_BUDGET, LIFO_STREAK_CAP, CoreShard
 from perno.sys.arch import cpu_relax
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.socket import (
+    POLLIN,
+    POLLOUT,
     AF_INET,
     AF_INET6,
     iovec,
@@ -3204,6 +3213,44 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             return _posix_tcp_connect(self, addr_storage, addr_len)
 
     @inline(.always)
+    def io_tcp_connect_with(
+        mut self,
+        addr_storage: sockaddr_storage,
+        addr_len: UInt32,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int32:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            var vfd = sim[].virtual_tcp_connect_addr(addr_storage)
+            var addr_copy = addr_storage.copy()
+            var raw_addr = (
+                Pointer(to=addr_copy)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            try:
+                self.io_connect_with(
+                    vfd, raw_addr, addr_len, timeout, stop_token
+                )
+            except err:
+                deinit(addr_copy^)
+                try:
+                    self.io_close(vfd)
+                except:
+                    pass
+                raise err
+            deinit(addr_copy^)
+            return vfd
+        else:
+            return _posix_tcp_connect_with(
+                self, addr_storage, addr_len, timeout, stop_token
+            )
+
+    @inline(.always)
     def io_file_open(
         mut self, path: String, flags: c_int, mode: c_int = 0o644
     ) raises IoError -> Int32:
@@ -3909,6 +3956,333 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 return clock_gettime_nsec_np(CLOCK_MONOTONIC)
             else:
                 return 0
+
+    @inline(.always)
+    def io_wall_now_ns(mut self) -> UInt64:
+        return self._proactor[].proactor_wall_now_ns()
+
+    def io_fill_random(mut self, buf: Span[mut=True, UInt8, _]) raises IoError:
+        self._proactor[].fill_random(buf)
+
+    def io_try_recv(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+    ) raises IoError -> Int:
+        var rc = self._proactor[].try_recv(fd, buf, length)
+        if rc < 0:
+            raise IoError(rc)
+        return Int(rc)
+
+    def io_poll_readable(
+        mut self,
+        fd: Int32,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if case .some(dur) = timeout:
+            var s = WithTimeout(
+                _IoPollFdSender[Self.P](self._proactor, fd, POLLIN), dur
+            )
+            if stop_token.stop_possible():
+                _ = self.async_op_stoppable(s^, stop_token)
+            else:
+                _ = self.async_op(s^)
+            return
+        var s = _IoPollFdSender[Self.P](self._proactor, fd, POLLIN)
+        if stop_token.stop_possible():
+            _ = self.async_op_stoppable(s^, stop_token)
+        else:
+            _ = self.async_op(s^)
+
+    def io_poll_writable(
+        mut self,
+        fd: Int32,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if case .some(dur) = timeout:
+            var s = WithTimeout(
+                _IoPollFdSender[Self.P](self._proactor, fd, POLLOUT), dur
+            )
+            if stop_token.stop_possible():
+                _ = self.async_op_stoppable(s^, stop_token)
+            else:
+                _ = self.async_op(s^)
+            return
+        var s = _IoPollFdSender[Self.P](self._proactor, fd, POLLOUT)
+        if stop_token.stop_possible():
+            _ = self.async_op_stoppable(s^, stop_token)
+        else:
+            _ = self.async_op(s^)
+
+    def io_recv_with(
+        mut self,
+        fd: Int32,
+        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        length: Int,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if case .some(dur) = timeout:
+            var s = WithTimeout(
+                _IoRecvSender[Self.P](self._proactor, fd, buf, length), dur
+            )
+            if stop_token.stop_possible():
+                return self.async_op_stoppable(s^, stop_token)
+            return self.async_op(s^)
+        if stop_token.stop_possible():
+            return self.io_recv_stoppable(fd, buf, length, stop_token)
+        return self.io_recv(fd, buf, length)
+
+    def io_send_with(
+        mut self,
+        fd: Int32,
+        buf: ImmPointer[UInt8, _],
+        length: Int,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if case .some(dur) = timeout:
+            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var s = WithTimeout(
+                _IoSendSender[Self.P](self._proactor, fd, raw_buf, length), dur
+            )
+            if stop_token.stop_possible():
+                return self.async_op_stoppable(s^, stop_token)
+            return self.async_op(s^)
+        if stop_token.stop_possible():
+            return self.io_send_stoppable(fd, buf, length, stop_token)
+        return self.io_send(fd, buf, length)
+
+    def io_writev_with(
+        mut self,
+        fd: Int32,
+        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iovcnt: Int,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if case .some(dur) = timeout:
+            var s = WithTimeout(
+                _IoWritevSender[Self.P](self._proactor, fd, iov, iovcnt), dur
+            )
+            if stop_token.stop_possible():
+                return self.async_op_stoppable(s^, stop_token)
+            return self.async_op(s^)
+        if stop_token.stop_possible():
+            return self.async_op_stoppable(
+                _IoWritevSender[Self.P](self._proactor, fd, iov, iovcnt),
+                stop_token,
+            )
+        return self.io_writev(fd, iov, iovcnt)
+
+    def io_connect_with(
+        mut self,
+        fd: Int32,
+        addr_ptr: ImmOpaquePointer[_],
+        addr_len: UInt32,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        if case .some(dur) = timeout:
+            var s = WithTimeout(
+                _IoConnectSender[Self.P](
+                    self._proactor, fd, raw_addr, addr_len
+                ),
+                dur,
+            )
+            if stop_token.stop_possible():
+                _ = self.async_op_stoppable(s^, stop_token)
+            else:
+                _ = self.async_op(s^)
+            return
+        if stop_token.stop_possible():
+            _ = self.async_op_stoppable(
+                _IoConnectSender[Self.P](
+                    self._proactor, fd, raw_addr, addr_len
+                ),
+                stop_token,
+            )
+            return
+        self.io_connect(fd, addr_ptr, addr_len)
+
+    def io_sleep_with(
+        mut self,
+        duration: Duration,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError:
+        self._exec[]._ensure_pinned()
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if stop_token.stop_possible():
+            _ = self.async_op_stoppable(
+                SleepSender(duration.as_ns()), stop_token
+            )
+            return
+        self.io_sleep_ns(duration.as_ns())
+
+    def io_openat(
+        mut self,
+        dirfd: Int32,
+        rel_path: String,
+        flags: c_int,
+        mode: c_int = 0o644,
+    ) raises IoError -> Int32:
+        self._exec[]._ensure_pinned()
+        var p = rel_path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res: Int32
+        if case .some(f) = self._fiber:
+            var wn_ptr = Self._prep_fiber_wait_node(
+                f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
+            )
+            var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_openat_dirfd(
+                hdr_ptr,
+                dirfd,
+                cstr,
+                Int32(flags),
+                Int32(mode),
+                self._exec[]._wh,
+            )
+            if not wn_ptr[].is_done():
+                fiber_suspend(f, wn_ptr)
+            res = Int32(wn_ptr[].result)
+        else:
+            var fb = WaitNode()
+            fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
+            fb.header.state = OpStateCode.SUBMITTED
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_openat_dirfd(
+                hdr_ptr,
+                dirfd,
+                cstr,
+                Int32(flags),
+                Int32(mode),
+                self._exec[]._wh,
+            )
+            if not fb.is_done():
+                self._exec[].run_until_done(wn_ptr)
+            res = Int32(fb.result)
+            deinit(fb^)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        deinit(p^)
+        if res < 0:
+            raise IoError(res)
+        return res
+
+    def io_fstat(mut self, fd: Int32) raises IoError -> ProactorFileStat:
+        self._exec[]._ensure_pinned()
+        var sbuf = ProactorStatBuf()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](sbuf_ptr)
+        var res: Int32
+        if case .some(f) = self._fiber:
+            var wn_ptr = Self._prep_fiber_wait_node(
+                f, OpKind.TASK, _fiber_io_op_cb, Self._fd_wait_tag(fd)
+            )
+            var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_fstat(
+                hdr_ptr, fd, sbuf_ptr, self._exec[]._wh
+            )
+            if not wn_ptr[].is_done():
+                fiber_suspend(f, wn_ptr)
+            res = Int32(wn_ptr[].result)
+        else:
+            var fb = WaitNode()
+            fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
+            fb.header.state = OpStateCode.SUBMITTED
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_fstat(
+                hdr_ptr, fd, sbuf_ptr, self._exec[]._wh
+            )
+            if not fb.is_done():
+                self._exec[].run_until_done(wn_ptr)
+            res = Int32(fb.result)
+            deinit(fb^)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](sbuf_ptr)
+        var out = sbuf.to_file_stat()
+        deinit(sbuf^)
+        if res < 0:
+            raise IoError(res)
+        return out
+
+    def io_canonicalize(mut self, path: String) raises IoError -> String:
+        comptime if Self.P == SimProactor:
+            return self._proactor.unsafe_bitcast[
+                SimProactor
+            ]()[].canonicalize_sim_path(path)
+        else:
+            var ctx = _TraitsCanonicalizeCtx(path)
+            var ctx_ptr = (
+                Pointer(to=ctx)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ctx_ptr)
+            _ = self.io_blocking(_traits_canonicalize_cb, ctx_ptr)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ctx_ptr)
+            var out = String(
+                StringSpan(
+                    unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+                        unsafe_ptr=ctx.out_buf.unsafe_ptr()
+                        .unsafe_mut_cast[False]()
+                        .unsafe_origin_cast[ImmUntrackedOrigin](),
+                        length=ctx.out_len,
+                    )
+                )
+            )
+            deinit(ctx^)
+            return out^
 
     # ===-------------------------------------------------------------------===#
     # Gap 1.1: Zero-Alloc Fiber Offload (`spawn_blocking` & `async_compute`)

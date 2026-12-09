@@ -461,6 +461,7 @@ comptime AT_FDCWD: c_int = -2 if CompilationTarget.is_macos() else -100
 comptime AT_SYMLINK_NOFOLLOW: c_int = (
     0x0020 if CompilationTarget.is_macos() else 0x0100
 )
+comptime AT_EMPTY_PATH_LINUX: c_int = 0x1000
 
 # Linux generic-ABI (`asm-generic/unistd.h`, aarch64) vs x86_64
 # (`arch/x86/entry/syscalls/syscall_64.tbl`) syscall numbers. Raw syscalls
@@ -721,6 +722,30 @@ def dirent_name(ent: MutOpaquePointer[MutUntrackedOrigin]) -> String:
     return String(
         StringSpan(unsafe_from_utf8=Span(unsafe_ptr=name_ptr, length=n))
     )
+
+
+def realpath_buf(
+    path: String, out_buf: MutPointer[UInt8, MutUntrackedOrigin]
+) -> c_int:
+    """POSIX `realpath(path, out_buf)` into a caller-provided >= 4096B buffer.
+
+    Returns the resolved byte length (>= 0) on success, or `-errno` on failure.
+    Must be invoked off P-core reactor threads (e.g., via `io_blocking`).
+    """
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        var res = external_call[
+            "realpath", Optional[MutPointer[UInt8, MutUntrackedOrigin]]
+        ](p.as_c_string_span(), out_buf)
+        if case .some(ptr) = res:
+            var n = 0
+            while n < 4095 and ptr[unsafe_offset=n] != 0:
+                n += 1
+            return c_int(n)
+        var err = errno_val()
+        return -err if err > 0 else c_int(-5)
+    else:
+        return c_int(-78)
 
 
 @inline(.always)

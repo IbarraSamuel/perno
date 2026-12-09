@@ -2,8 +2,17 @@
 
 from std.atomic import Atomic, Ordering
 from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.sys import inlined_assembly
 
-from perno.core.header import WorkerHandle
+from perno.core.duration import Duration
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    TimerNode,
+    WorkerHandle,
+)
+from perno.core.markers import Send, Sync
 from perno.sys.arch import cpu_relax
 from perno.sys.thread import pthread_self
 
@@ -250,8 +259,18 @@ struct StopState(Defaultable, not Movable):
 
 
 @fieldwise_init
-struct StopToken(Copyable, Defaultable, Movable):
-    """Lightweight copyable handle observing a `StopSource`'s `StopState`."""
+struct StopToken(Copyable, Defaultable, Movable, Send, Sync):
+    """Lightweight copyable, thread-safe (`Send` + `Sync`) handle observing a
+    `StopSource`'s `StopState`.
+
+    Lifetime contract:
+        `StopToken` holds a non-owning pointer to its parent `StopSource`'s
+        inline `StopState` (zero heap allocation). Callers must ensure the
+        parent `StopSource` outlives every derived `StopToken` and that all
+        registered `StopCallbackNode`s unregister before the `StopSource` is
+        destroyed (enforced structurally by `ScopedIoGroup`, `Runtime`,
+        `TimeoutStopGuard`, and `WithStopToken`).
+    """
 
     var _state: Optional[MutPointer[StopState, MutUntrackedOrigin]]
 
@@ -416,3 +435,224 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
                 Pointer(to=self._tok).unsafe_bitcast[
                     StopToken
                 ]()[].unregister_callback(cb_ptr)
+
+
+# ===-----------------------------------------------------------------------===#
+# Stack-Pinned `TimeoutStopGuard` (TimingWheel + Outer StopToken Chaining)
+# ===-----------------------------------------------------------------------===#
+
+
+struct TimeoutStopGuard(Defaultable, not Movable):
+    """Zero-allocation stack-pinned guard chaining a `TimingWheel` deadline and
+    an optional outer `StopToken` into a child `StopSource`.
+
+    Intended for scoped request/operation deadlines across `perno.resilience`,
+    `perno-tls`, `perno-http`, and `perno-web` (retiring ad-hoc intrusive
+    `TimerNode`/`StopCallbackNode` boilerplate).
+
+    Usage:
+    ```mojo
+    var tmo_guard = TimeoutStopGuard()
+    if not tmo_guard.arm(io.worker(), duration, outer_tok):
+        ... # already cancelled by outer_tok
+    try:
+        var res = op(io, tmo_guard.token())
+        tmo_guard.disarm(io.worker())
+        ...
+    except err:
+        tmo_guard.disarm(io.worker())
+        ...
+    ```
+    """
+
+    var _timer_hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
+    var _timer_node: TimerNode
+    var _child_stop: StopSource
+    var _outer_stop_node: StopCallbackNode
+    var _outer_tok: StopToken
+    var _timed_out: Bool
+    var _outer_stopped: Bool
+    var _done: Bool
+    var _timer_scheduled: Bool
+
+    @inline(.always)
+    def __init__(out self):
+        self._timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
+        self._timer_node = TimerNode()
+        self._child_stop = StopSource()
+        self._outer_stop_node = StopCallbackNode()
+        self._outer_tok = StopToken()
+        self._timed_out = False
+        self._outer_stopped = False
+        self._done = True
+        self._timer_scheduled = False
+
+    @staticmethod
+    def _on_timer(
+        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        _ = res
+        _ = flags
+        var gp = hdr_ptr.unsafe_bitcast[Self]()
+        gp[]._timer_hdr.state = OpStateCode.DONE
+        gp[]._timer_scheduled = False
+        if gp[]._done or gp[]._outer_stopped:
+            return
+        gp[]._timed_out = True
+        _ = gp[]._child_stop.request_stop(worker)
+
+    @staticmethod
+    def _on_outer_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var gp = ctx.unsafe_bitcast[Self]()
+        if gp[]._done:
+            return
+        gp[]._outer_stopped = True
+        if gp[]._timer_scheduled:
+            gp[]._timer_scheduled = False
+            worker.cancel_timer(
+                Pointer(to=gp[]._timer_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+            )
+        _ = gp[]._child_stop.request_stop(worker)
+
+    @inline(.always)
+    def arm(
+        mut self,
+        mut worker: WorkerHandle,
+        duration: Duration,
+        outer_stop_token: StopToken = StopToken(),
+    ) -> Bool:
+        """Arms the deadline timer and chains `outer_stop_token`.
+
+        Returns `False` if `outer_stop_token` is already stopped (caller should
+        abort without invoking the guarded operation). Must be paired with
+        `disarm(worker)` before `self` is destroyed.
+        """
+        self._outer_tok = outer_stop_token.copy()
+        self._timed_out = False
+        self._outer_stopped = False
+        self._done = False
+        self._timer_scheduled = False
+
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](gp)
+
+        if outer_stop_token.stop_requested():
+            self._outer_stopped = True
+            self._done = True
+            return False
+
+        if outer_stop_token.stop_possible():
+            var node_ptr = Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            node_ptr[].reset(
+                Self._on_outer_stop,
+                gp.unsafe_bitcast[NoneType](),
+            )
+            if not outer_stop_token.register_callback(node_ptr, worker):
+                self._outer_stopped = True
+                self._done = True
+                return False
+
+        if not worker.is_standalone():
+            gp[]._timer_hdr.reset(OpKind.TIMEOUT, Self._on_timer)
+            gp[]._timer_hdr.state = OpStateCode.SUBMITTED
+            var tn_ptr = Pointer(to=gp[]._timer_node).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            tn_ptr[].header = Optional(gp.unsafe_bitcast[IntrusiveOpHeader]())
+            gp[]._timer_scheduled = True
+            worker.schedule_timer(tn_ptr, duration.as_ns())
+
+        return True
+
+    @inline(.always)
+    def arm_optional(
+        mut self,
+        mut worker: WorkerHandle,
+        timeout: Optional[Duration],
+        outer_stop_token: StopToken = StopToken(),
+    ) -> Bool:
+        """Arms an optional deadline timer plus `outer_stop_token` chaining."""
+        if case .some(dur) = timeout:
+            return self.arm(worker, dur, outer_stop_token)
+        self._outer_tok = outer_stop_token.copy()
+        self._timed_out = False
+        self._outer_stopped = False
+        self._done = False
+        self._timer_scheduled = False
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](gp)
+        if outer_stop_token.stop_requested():
+            self._outer_stopped = True
+            self._done = True
+            return False
+        if outer_stop_token.stop_possible():
+            var node_ptr = Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            node_ptr[].reset(
+                Self._on_outer_stop,
+                gp.unsafe_bitcast[NoneType](),
+            )
+            if not outer_stop_token.register_callback(node_ptr, worker):
+                self._outer_stopped = True
+                self._done = True
+                return False
+        return True
+
+    @inline(.always)
+    def disarm(mut self, mut worker: WorkerHandle):
+        """Cancels any pending timer and unregisters any outer stop callback.
+
+        Idempotent and ASAP-pinned; must be called before `self` leaves scope.
+        """
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        if not gp[]._done:
+            gp[]._done = True
+            if gp[]._timer_scheduled:
+                gp[]._timer_scheduled = False
+                worker.cancel_timer(
+                    Pointer(to=gp[]._timer_node).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
+            if gp[]._outer_tok.stop_possible():
+                gp[]._outer_tok.unregister_callback(
+                    Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](gp)
+
+    @inline(.always)
+    def token(mut self) -> StopToken:
+        """Returns the child `StopToken` triggered on deadline or outer stop."""
+        return self._child_stop.token()
+
+    @inline(.always)
+    def was_timed_out(self) -> Bool:
+        """Returns `True` if the deadline timer fired before disarm."""
+        return self._timed_out
+
+    @inline(.always)
+    def was_outer_stopped(self) -> Bool:
+        """Returns `True` if the outer `StopToken` fired before disarm."""
+        return self._outer_stopped or self._outer_tok.stop_requested()
+
+    @inline(.always)
+    def is_armed(self) -> Bool:
+        return not self._done

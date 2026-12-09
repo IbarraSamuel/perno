@@ -9,6 +9,7 @@ from perno.io.dns import (
     encode_dns_query,
     parse_dns_response,
     resolve_host,
+    resolve_host_with,
     skip_dns_name,
 )
 from perno.io.fs import (
@@ -20,6 +21,7 @@ from perno.io.fs import (
     FileSyncSender,
     FileWriteAtSender,
     OpenOptions,
+    canonicalize,
     create_dir,
     metadata,
     read_dir,
@@ -45,11 +47,14 @@ from perno.io.process import (
 from perno.io.stream import (
     DEFAULT_BUF_CAPACITY,
     AsyncBufRead,
+    AsyncClose,
     AsyncRead,
     AsyncWrite,
+    AsyncWriteVectored,
     BufReader,
     BufWriter,
     MemStream,
+    SplittableStream,
     read_exact,
     write_all,
 )

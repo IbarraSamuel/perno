@@ -33,8 +33,8 @@ def _compile_doc_block(
         with open(src_path, "w") as f:
             f.write(code)
         var cmd = String(
-            t"mojo build --Werror -O1 -I . -I perno_gpu {src_path} -o"
-            t" {out_bin} 2>&1; echo \"{marker}$?\""
+            t"mojo build --Werror -O1 -I . -I perno_compute -I perno_gpu"
+            t" {src_path} -o {out_bin} 2>&1; echo \"{marker}$?\""
         )
         var output = run(cmd)
         var parts = output.split(marker)

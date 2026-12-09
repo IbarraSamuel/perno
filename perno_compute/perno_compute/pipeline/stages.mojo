@@ -24,16 +24,16 @@ from perno.proactor.traits import Proactor
 from perno.sched.heartbeat import ComputeCtx
 from perno.sched.runtime import Runtime
 
-from perno.pipeline._util import _pin_keep_alive, _uninit
-from perno.pipeline.executors import (
+from perno_compute.pipeline._util import _pin_keep_alive, _uninit
+from perno_compute.pipeline.executors import (
     BranchTracingExecutor,
     HeartbeatExecutor,
     InlineExecutor,
     PipelineExecutor,
     TracingExecutor,
 )
-from perno.pipeline.introspect import GraphBuilder, GraphStats
-from perno.pipeline.tracing import BranchTraceBuffer, TraceReport
+from perno_compute.pipeline.introspect import GraphBuilder, GraphStats
+from perno_compute.pipeline.tracing import BranchTraceBuffer, TraceReport
 
 
 # ===-----------------------------------------------------------------------===#

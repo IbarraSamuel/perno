@@ -2,10 +2,18 @@
 
 from std.sys import size_of
 
+from perno.core.markers import Send, Sync
+
 
 @fieldwise_init
 struct Duration(
-    Comparable, Defaultable, Equatable, TrivialRegisterPassable, Writable
+    Comparable,
+    Defaultable,
+    Equatable,
+    Send,
+    Sync,
+    TrivialRegisterPassable,
+    Writable,
 ):
     """Non-negative nanosecond duration with zero-overhead `UInt64` layout.
 

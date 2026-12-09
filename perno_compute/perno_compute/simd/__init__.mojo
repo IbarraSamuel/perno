@@ -1,6 +1,6 @@
-"""Perno Option B Register-Fused SIMD Compute (`perno.simd`).
+"""Perno Option A Register-Fused SIMD Compute (`perno_compute.simd`).
 
-Opt-in submodule (zero dependency from core `perno/`) providing:
+Standalone sibling package submodule (zero dependency from core `perno/`) providing:
   - `SimdKernel` trait with `SIMDLength` inference, `FusedSimd[K1, K2]` (`k1 | k2`),
     hardware FMA fusion (`ScaleSimd | BiasSimd -> LinearSimd`), and fluent
     dtype-propagating chaining (`.scale/.bias/.linear/.clamp/.cast`)
@@ -17,7 +17,7 @@ Opt-in submodule (zero dependency from core `perno/`) providing:
     `find_crlf_crlf`, `ascii_to_lower_inplace`)
 """
 
-from perno.simd.kernels import (
+from perno_compute.simd.kernels import (
     AddSimd,
     AxpySimd,
     BiasSimd,
@@ -38,7 +38,7 @@ from perno.simd.kernels import (
     simd_binary_width,
     simd_kernel_width,
 )
-from perno.simd.par_span import (
+from perno_compute.simd.par_span import (
     DEFAULT_SIMD_TILE_SIZE,
     ParSpanStage,
     WelfordState,

@@ -21,9 +21,15 @@ from std.memory import ImmPointer, MutPointer, Pointer
 from std.reflection import reflect
 from std.sys.info import simd_width_of, size_of
 
+from perno.bytes import (
+    ascii_to_lower_in_place as _bytes_ascii_to_lower_in_place,
+    find_crlf as _bytes_find_crlf,
+    find_crlf_crlf as _bytes_find_crlf_crlf,
+    memchr as _bytes_memchr,
+)
 from perno.sched.heartbeat import ComputeCtx, DisjointSpan
 from perno.sched.runtime import Runtime
-from perno.simd.kernels import (
+from perno_compute.simd.kernels import (
     AxpySimd,
     BinarySimdKernel,
     FusedSimd,
@@ -2663,138 +2669,29 @@ def simd_variance_welford[
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.always)
 def memchr(data: Span[UInt8, _], needle: UInt8) -> Int:
-    """SIMD byte scan returning first index of `needle` in `data`, or `-1` (0 allocs).
+    """SIMD byte scan returning first index of `needle` in `data`, or `-1` (delegates to `perno.bytes`).
     """
-    var n = len(data)
-    if n == 0:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = simd_width_of[DType.uint8]()
-    var target = SIMD[DType.uint8, w](needle)
-    var i = 0
-    while i + w <= n:
-        var chunk = ptr.unsafe_load[width=w, invariant=True](i)
-        var eq = chunk.eq(target)
-        if eq.reduce_or():
-            for lane in range(w):
-                if eq[lane]:
-                    keep(data)
-                    return i + lane
-        i += w
-    while i < n:
-        if ptr[unsafe_offset=i] == needle:
-            keep(data)
-            return i
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_memchr(data, needle)
 
 
+@inline(.always)
 def find_crlf(data: Span[UInt8, _]) -> Int:
-    """SIMD scan returning first index of `\\r\\n` in `data`, or `-1` (0 allocs).
+    """SIMD scan returning first index of `\\r\\n` in `data`, or `-1` (delegates to `perno.bytes`).
     """
-    var n = len(data)
-    if n < 2:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = simd_width_of[DType.uint8]()
-    var cr_v = SIMD[DType.uint8, w](UInt8(13))
-    var lf_v = SIMD[DType.uint8, w](UInt8(10))
-    var limit = n - 1
-    var i = 0
-    while i + w <= limit:
-        var c0 = ptr.unsafe_load[width=w, invariant=True](i)
-        var c1 = ptr.unsafe_load[width=w, invariant=True](i + 1)
-        var hit = c0.eq(cr_v) & c1.eq(lf_v)
-        if hit.reduce_or():
-            for lane in range(w):
-                if hit[lane]:
-                    keep(data)
-                    return i + lane
-        i += w
-    while i < limit:
-        if ptr[unsafe_offset=i] == UInt8(13) and ptr[
-            unsafe_offset=i + 1
-        ] == UInt8(10):
-            keep(data)
-            return i
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_find_crlf(data)
 
 
+@inline(.always)
 def find_crlf_crlf(data: Span[UInt8, _]) -> Int:
-    """SIMD scan returning first index of HTTP header end `\\r\\n\\r\\n`, or `-1` (0 allocs).
+    """SIMD scan returning first index of HTTP header end `\\r\\n\\r\\n`, or `-1` (delegates to `perno.bytes`).
     """
-    var n = len(data)
-    if n < 4:
-        return -1
-    var ptr = (
-        data.unsafe_ptr()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
-    )
-    comptime w = simd_width_of[DType.uint8]()
-    var cr_v = SIMD[DType.uint8, w](UInt8(13))
-    var lf_v = SIMD[DType.uint8, w](UInt8(10))
-    var limit = n - 3
-    var i = 0
-    while i + w <= limit:
-        var c0 = ptr.unsafe_load[width=w, invariant=True](i)
-        var c1 = ptr.unsafe_load[width=w, invariant=True](i + 1)
-        var hit0 = c0.eq(cr_v) & c1.eq(lf_v)
-        if hit0.reduce_or():
-            var c2 = ptr.unsafe_load[width=w, invariant=True](i + 2)
-            var c3 = ptr.unsafe_load[width=w, invariant=True](i + 3)
-            var hit = hit0 & c2.eq(cr_v) & c3.eq(lf_v)
-            if hit.reduce_or():
-                for lane in range(w):
-                    if hit[lane]:
-                        keep(data)
-                        return i + lane
-        i += w
-    while i < limit:
-        if (
-            ptr[unsafe_offset=i] == UInt8(13)
-            and ptr[unsafe_offset=i + 1] == UInt8(10)
-            and ptr[unsafe_offset=i + 2] == UInt8(13)
-            and ptr[unsafe_offset=i + 3] == UInt8(10)
-        ):
-            keep(data)
-            return i
-        i += 1
-    keep(data)
-    return -1
+    return _bytes_find_crlf_crlf(data)
 
 
+@inline(.always)
 def ascii_to_lower_inplace(data: MutSpan[UInt8, _]):
-    """Branchless SIMD ASCII uppercase -> lowercase conversion in-place (0 allocs).
+    """Branchless SIMD ASCII uppercase -> lowercase conversion in-place (delegates to `perno.bytes`).
     """
-    var n = len(data)
-    if n == 0:
-        return
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    comptime w = simd_width_of[DType.uint8]()
-
-    @inline(.always)
-    def _body[width: Int](idx: Int) {imm ptr}:
-        var v = ptr.unsafe_load[width=width](idx)
-        var is_upper = v.ge(SIMD[DType.uint8, width](UInt8(65))) & v.le(
-            SIMD[DType.uint8, width](UInt8(90))
-        )
-        var lowered = is_upper.select(
-            v | SIMD[DType.uint8, width](UInt8(32)), v
-        )
-        ptr.unsafe_store(idx, lowered)
-
-    vectorize[w, unroll_factor=_SIMD_UNROLL](n, _body)
-    keep(data)
+    _bytes_ascii_to_lower_in_place(data)

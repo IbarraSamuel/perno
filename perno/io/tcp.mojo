@@ -18,8 +18,9 @@ from std.memory import (
     forget_deinit,
 )
 from std.net import Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6
-from std.sys import CompilationTarget, inlined_assembly, size_of
+from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
+from perno.bytes import BufChain
 from perno.core.algebra import ComposableSender
 from perno.core.duration import Duration
 from perno.core.error import IoError
@@ -38,8 +39,15 @@ from perno.core.stop import (
     StopTokenProvider,
 )
 from perno.core.traits import OperationState, Receiver, Sender
-from perno.io.stream import AsyncRead, AsyncWrite
+from perno.io.stream import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    SplittableStream,
+)
 from perno.io.traits import Deadline, Io, take_proactor_lease_or_raise
+from perno.mem.slab import SlabAllocator, size_class_for_bytes
 from perno.proactor.traits import Proactor
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.posix import errno_val
@@ -48,7 +56,6 @@ from perno.sys.socket import (
     AF_INET6,
     AF_UNIX,
     MSG_DONTWAIT,
-    MSG_NOSIGNAL,
     O_CLOEXEC,
     O_RDONLY,
     SHUT_RD,
@@ -68,14 +75,10 @@ from perno.sys.socket import (
     make_sockaddr_in6,
     make_sockaddr_in_ipv4,
     make_sockaddr_un,
-    msghdr,
-    msghdr_linux,
-    msghdr_macos,
     ntohl,
     ntohs,
     open_file,
     recv as sys_recv,
-    sendmsg,
     set_ipv6_only,
     set_keepalive as sys_set_keepalive,
     set_keepalive_params as sys_set_keepalive_params,
@@ -720,6 +723,127 @@ struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
             octets[0], octets[1], octets[2], octets[3], UInt16(port_val)
         )
 
+    @staticmethod
+    def is_ipv4_literal(bytes: Span[UInt8, _]) -> Bool:
+        """Zero-allocation predicate for canonical dotted-quad IPv4 literals (rejects leading zeros).
+        """
+        var n = len(bytes)
+        if n < 7 or n > 15:
+            return False
+        var octets = 0
+        var cur = 0
+        var digits = 0
+        for i in range(n):
+            var b = bytes[i]
+            if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+                if digits == 1 and cur == 0:
+                    return False
+                cur = cur * 10 + Int(b - UInt8(ord("0")))
+                digits += 1
+                if cur > 255 or digits > 3:
+                    return False
+            elif b == UInt8(ord(".")):
+                if digits == 0 or octets >= 3:
+                    return False
+                octets += 1
+                cur = 0
+                digits = 0
+            else:
+                return False
+        return digits > 0 and octets == 3
+
+    @staticmethod
+    @inline(.always)
+    def is_ipv4_literal(host: StringSpan) -> Bool:
+        """Zero-allocation predicate for canonical dotted-quad IPv4 literals."""
+        return Self.is_ipv4_literal(host.as_bytes())
+
+    @staticmethod
+    def is_ipv6_literal(bytes: Span[UInt8, _]) -> Bool:
+        """Zero-allocation predicate for bare RFC 4291 IPv6 literals (supports `::` and IPv4 tails).
+        """
+        var n = len(bytes)
+        if n < 2 or n > 45:
+            return False
+        var colons = 0
+        var double_colons = 0
+        var groups = 0
+        var i = 0
+        if bytes[0] == UInt8(ord(":")):
+            if n < 2 or bytes[1] != UInt8(ord(":")):
+                return False
+            double_colons = 1
+            colons = 2
+            i = 2
+        while i < n:
+            var has_dot = False
+            var scan = i
+            while scan < n and bytes[scan] != UInt8(ord(":")):
+                if bytes[scan] == UInt8(ord(".")):
+                    has_dot = True
+                    break
+                scan += 1
+            if has_dot:
+                if not Self.is_ipv4_literal(bytes[i:n]):
+                    return False
+                groups += 2
+                break
+            var digits = 0
+            while i < n and _hex_nibble(bytes[i]) >= 0:
+                digits += 1
+                if digits > 4:
+                    return False
+                i += 1
+            if digits == 0:
+                return False
+            groups += 1
+            if i < n:
+                if bytes[i] != UInt8(ord(":")):
+                    return False
+                colons += 1
+                i += 1
+                if i == n:
+                    return False
+                if bytes[i] == UInt8(ord(":")):
+                    if double_colons > 0:
+                        return False
+                    double_colons = 1
+                    colons += 1
+                    i += 1
+                    if i < n and bytes[i] == UInt8(ord(":")):
+                        return False
+        if colons < 2:
+            return False
+        if double_colons > 0:
+            return groups < 8
+        return groups == 8
+
+    @staticmethod
+    @inline(.always)
+    def is_ipv6_literal(host: StringSpan) -> Bool:
+        """Zero-allocation predicate for bare RFC 4291 IPv6 literals."""
+        return Self.is_ipv6_literal(host.as_bytes())
+
+    @staticmethod
+    def is_ip_literal(bytes: Span[UInt8, _]) -> Bool:
+        """Zero-allocation predicate for IPv4, bare IPv6, or bracketed `[ipv6]` literals.
+        """
+        var n = len(bytes)
+        if (
+            n >= 4
+            and bytes[0] == UInt8(ord("["))
+            and bytes[n - 1] == UInt8(ord("]"))
+        ):
+            return Self.is_ipv6_literal(bytes[1 : n - 1])
+        return Self.is_ipv4_literal(bytes) or Self.is_ipv6_literal(bytes)
+
+    @staticmethod
+    @inline(.always)
+    def is_ip_literal(host: StringSpan) -> Bool:
+        """Zero-allocation predicate for IPv4, bare IPv6, or bracketed `[ipv6]` literals.
+        """
+        return Self.is_ip_literal(host.as_bytes())
+
     @inline(.always)
     def family(self) -> UInt16:
         comptime if CompilationTarget.is_macos():
@@ -982,25 +1106,6 @@ def _query_peer_addr(fd: Int32) raises IoError -> SockAddr:
         raise IoError.NOT_SUPPORTED
 
 
-@inline(.always)
-def _make_msghdr(
-    iov_ptr: MutPointer[iovec, MutUntrackedOrigin], iov_count: Int
-) -> msghdr:
-    comptime if CompilationTarget.is_macos():
-        var m = msghdr_macos()
-        m.msg_iov = Optional(iov_ptr)
-        m.msg_iovlen = c_int(iov_count)
-        return rebind[msghdr](m).copy()
-    else:
-        var m = msghdr_linux()
-        m.msg_iov = Optional(iov_ptr)
-        m.msg_iovlen = c_size_t(iov_count)
-        return rebind[msghdr](m).copy()
-
-
-comptime _TCP_SENDMSG_FLAGS: c_int = (
-    c_int(0) if CompilationTarget.is_macos() else MSG_NOSIGNAL
-)
 comptime _VECTORED_STACK_CAP: Int = 16
 
 
@@ -3158,8 +3263,18 @@ struct TcpListener(Movable):
             io.io_close(self.fd)
 
 
-struct TcpStream(AsyncRead, AsyncWrite, Movable):
+struct TcpStream(
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+    Movable,
+    SplittableStream,
+):
     """TCP stream supporting Layer 0 Senders & Layer 5 `Io`."""
+
+    comptime ReadHalf = OwnedReadHalf
+    comptime WriteHalf = OwnedWriteHalf
 
     var fd: Int32
     var _closed: Bool
@@ -3181,6 +3296,22 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
         """Connects a TCP stream via `io` (supports both POSIX backends and `SimProactor` DST).
         """
         var fd = io.io_tcp_connect(addr.storage, addr.addr_len)
+        return TcpStream(fd)
+
+    @staticmethod
+    def connect_with[
+        I: Io
+    ](
+        mut io: I,
+        addr: SockAddr,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> TcpStream:
+        """Connects a TCP stream honoring optional `timeout` and `stop_token`.
+        """
+        var fd = io.io_tcp_connect_with(
+            addr.storage, addr.addr_len, timeout, stop_token
+        )
         return TcpStream(fd)
 
     def recv_sender[
@@ -3412,6 +3543,28 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
         return n
 
     @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Reads up to `len(buf)` bytes honoring optional `timeout` and `stop_token`.
+        """
+        var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_recv_with(self.fd, ptr, len(buf), timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    @inline(.always)
     def write[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
@@ -3430,6 +3583,84 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
         return n
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Writes up to `len(data)` bytes honoring optional `timeout` and `stop_token`.
+        """
+        var ptr = (
+            data.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_send_with(self.fd, ptr, len(data), timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    def write_all_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Writes every byte in `data` under a single shared `timeout` deadline and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var total = len(data)
+        if total == 0:
+            return 0
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+        var offset = 0
+        var ptr = (
+            data.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        while offset < total:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            var rem_opt: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    raise IoError.TIMED_OUT
+                rem_opt = Optional(Duration.from_ns(dl - now))
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            var n = io.io_send_with(
+                self.fd,
+                ptr.unsafe_offset(offset),
+                total - offset,
+                rem_opt,
+                stop_token,
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](ptr)
+            if n == 0:
+                raise IoError.EOF
+            offset += n
+        return offset
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -3938,7 +4169,7 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
     def writev[
         I: Io
     ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
-        """Vectored scatter-gather write (`sendmsg` fast path + true `io_writev` async path, 0 heap allocs).
+        """Vectored scatter-gather write routed cleanly through `io.io_writev` (0 heap allocs).
         """
         var n_iov = len(iovs)
         if n_iov == 0:
@@ -3953,46 +4184,11 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
             k += 1
         if cnt == 0:
             return 0
-        var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            if not io.io_is_simulated():
-                var msg = _make_msghdr(iov_ptr, cnt)
-                while True:
-                    inlined_assembly[
-                        "",
-                        NoneType,
-                        constraints="r,~{memory}",
-                        has_side_effect=True,
-                    ](iov_ptr)
-                    var rc = sendmsg(
-                        c_int(self.fd),
-                        Pointer(to=msg),
-                        _TCP_SENDMSG_FLAGS,
-                    )
-                    inlined_assembly[
-                        "",
-                        NoneType,
-                        constraints="r,~{memory}",
-                        has_side_effect=True,
-                    ](iov_ptr)
-                    if rc >= 0:
-                        deinit(msg^)
-                        deinit(local_iov^)
-                        return rc
-                    var err = IoError.from_errno(errno_val())
-                    if err == IoError.INTR:
-                        continue
-                    if err.is_would_block():
-                        break
-                    deinit(msg^)
-                    deinit(local_iov^)
-                    raise err
-                deinit(msg^)
-        var iov_imm = iov_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
-            ImmUntrackedOrigin
-        ]()
+        var iov_imm = (
+            local_iov.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](iov_imm)
@@ -4003,12 +4199,91 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
         deinit(local_iov^)
         return n
 
+    def writev_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Vectored write routed through `io.io_writev_with` honoring `timeout` and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var n_iov = len(iovs)
+        if n_iov == 0:
+            return 0
+        var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+        var cnt = 0
+        var k = 0
+        while k < n_iov and cnt < _VECTORED_STACK_CAP:
+            if Int(iovs[k].iov_len) > 0:
+                local_iov[cnt] = iovs[k].copy()
+                cnt += 1
+            k += 1
+        if cnt == 0:
+            return 0
+        var iov_imm = (
+            local_iov.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        var n = io.io_writev_with(self.fd, iov_imm, cnt, timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        deinit(local_iov^)
+        return n
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """`AsyncWriteVectored` conformance delegating to `writev`."""
+        return self.writev(io, iovs)
+
+    @inline(.always)
+    def write_vectored_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Vectored write honoring optional `timeout` and `stop_token`."""
+        return self.writev_with(io, iovs, timeout, stop_token)
+
     def writev_all[
         I: Io
     ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
-        """Vectored write looping until every byte across all `iovs` is sent (0 heap allocs).
+        """Vectored write looping via `io.io_writev` until every byte across `iovs` is sent (0 heap allocs).
         """
+        return self.writev_all_with(io, iovs, None, StopToken())
+
+    def writev_all_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Vectored write looping until every byte across `iovs` is sent under a single deadline and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
         var n_iov = len(iovs)
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
         var idx = 0
         var slice_off = 0
         var total_sent = 0
@@ -4018,6 +4293,8 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
                 idx += 1
                 slice_off = 0
                 continue
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
             var local_iov = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
             var cnt = 0
             var k = idx
@@ -4039,70 +4316,36 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
                 idx += 1
                 slice_off = 0
                 continue
-            var iov_ptr = local_iov.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            var sent = 0
-            var need_async = True
-            comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-                if not io.io_is_simulated():
-                    var msg = _make_msghdr(iov_ptr, cnt)
-                    while True:
-                        inlined_assembly[
-                            "",
-                            NoneType,
-                            constraints="r,~{memory}",
-                            has_side_effect=True,
-                        ](iov_ptr)
-                        var rc = sendmsg(
-                            c_int(self.fd),
-                            Pointer(to=msg),
-                            _TCP_SENDMSG_FLAGS,
-                        )
-                        inlined_assembly[
-                            "",
-                            NoneType,
-                            constraints="r,~{memory}",
-                            has_side_effect=True,
-                        ](iov_ptr)
-                        if rc > 0:
-                            sent = rc
-                            need_async = False
-                            break
-                        if rc == 0:
-                            deinit(msg^)
-                            deinit(local_iov^)
-                            raise IoError.EOF
-                        var err = IoError.from_errno(errno_val())
-                        if err == IoError.INTR:
-                            continue
-                        if err.is_would_block():
-                            break
-                        deinit(msg^)
-                        deinit(local_iov^)
-                        raise err
-                    deinit(msg^)
-            if need_async:
-                var iov_imm = iov_ptr.unsafe_mut_cast[
-                    False
-                ]().unsafe_origin_cast[ImmUntrackedOrigin]()
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](iov_imm)
-                sent = io.io_writev(self.fd, iov_imm, cnt)
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](iov_imm)
-                if sent == 0:
+            var rem_opt: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
                     deinit(local_iov^)
-                    raise IoError.EOF
+                    raise IoError.TIMED_OUT
+                rem_opt = Optional(Duration.from_ns(dl - now))
+            var iov_imm = (
+                local_iov.unsafe_ptr()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            inlined_assembly[
+                "",
+                NoneType,
+                constraints="r,~{memory}",
+                has_side_effect=True,
+            ](iov_imm)
+            var sent = io.io_writev_with(
+                self.fd, iov_imm, cnt, rem_opt, stop_token
+            )
+            inlined_assembly[
+                "",
+                NoneType,
+                constraints="r,~{memory}",
+                has_side_effect=True,
+            ](iov_imm)
             deinit(local_iov^)
+            if sent == 0:
+                raise IoError.EOF
             total_sent += sent
             var adv = sent
             while adv > 0 and idx < n_iov:
@@ -4119,6 +4362,70 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
                     idx += 1
                     slice_off = 0
         return total_sent
+
+    def write_chain_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Drains `chain` via vectored `io.io_writev_with` under a single shared deadline and `stop_token` (0 heap allocs).
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if chain.is_empty():
+            return 0
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+        var total = 0
+        var iov_buf = Array[iovec, _VECTORED_STACK_CAP](fill=iovec())
+        var iov_ptr = iov_buf.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var iov_imm = iov_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        while not chain.is_empty():
+            if stop_token.stop_requested():
+                deinit(iov_buf^)
+                raise IoError.STOPPED
+            var cnt = chain.fill_iovecs(iov_ptr, _VECTORED_STACK_CAP)
+            if cnt == 0:
+                break
+            var rem_opt: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    deinit(iov_buf^)
+                    raise IoError.TIMED_OUT
+                rem_opt = Optional(Duration.from_ns(dl - now))
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov_imm)
+            var n = io.io_writev_with(
+                self.fd, iov_imm, cnt, rem_opt, stop_token
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov_imm)
+            if n <= 0:
+                deinit(iov_buf^)
+                raise IoError.EOF
+            chain.advance(n)
+            total += n
+        deinit(iov_buf^)
+        return total
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        """Drains `chain` via vectored `io.io_writev` (0 heap allocs)."""
+        return self.write_chain_with(io, chain, None, StopToken())
 
     def send_vectored[
         I: Io, origin: Origin
@@ -4347,22 +4654,55 @@ struct TcpStream(AsyncRead, AsyncWrite, Movable):
     ) raises IoError -> Int:
         return self.send_all_until(io, data.as_bytes(), deadline)
 
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
+        OwnedReadHalf, OwnedWriteHalf
+    ]:
+        """Splits this `TcpStream` into owned read & write halves via shard slab (`alloc_spy == 0`).
+
+        Allocates `_SplitStreamState` from `io.io_shard_slab_ptr()` when
+        available (falling back to heap `alloc` if the `Io` has no slab).
+        Conforms to `SplittableStream`.
+        """
+        var fd_val = self.fd
+        var closed_val = self._closed
+        if closed_val or fd_val < 0:
+            raise IoError.BADF
+        var alloc_res = _alloc_split_state(io)
+        var sp = alloc_res[0]
+        var slab_opt = alloc_res[1]
+
+        def _mk_state() {
+            imm fd_val, imm closed_val, imm slab_opt
+        } -> _SplitStreamState:
+            return _SplitStreamState(fd_val, closed_val, slab_opt)
+
+        sp.unsafe_write(init_with=_mk_state)
+        return (
+            OwnedReadHalf(fd_val, Optional(sp)),
+            OwnedWriteHalf(fd_val, Optional(sp)),
+        )
+
     def into_split(
         deinit self,
     ) -> Tuple[OwnedReadHalf, OwnedWriteHalf]:
-        """Splits this `TcpStream` into independent owned read & write halves (`13.4`).
+        """Legacy 0-arg overload splitting this `TcpStream` via heap allocation (`13.4`).
 
-        Enables concurrent reader and writer fibers on the same full-duplex
-        socket without aliasing `mut self`. The underlying socket FD is closed
-        when the last half calls `.close(io)` (or reunited via `.reunite(...)`).
+        Prefer `into_split(io)` for zero-malloc (`alloc_spy == 0`) shard-slab allocation.
         """
         var sa = alloc(Layout[_SplitStreamState](length=1))
         var sp = sa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var fd_val = self.fd
         var closed_val = self._closed
+        var no_slab = Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](
+            None
+        )
 
-        def _mk_state() {imm fd_val, imm closed_val} -> _SplitStreamState:
-            return _SplitStreamState(fd_val, closed_val)
+        def _mk_state() {
+            imm fd_val, imm closed_val, imm no_slab
+        } -> _SplitStreamState:
+            return _SplitStreamState(fd_val, closed_val, no_slab)
 
         sp.unsafe_write(init_with=_mk_state)
         _ = sa^.unsafe_leak()
@@ -4388,17 +4728,51 @@ struct _SplitStreamState(not Movable):
     var ref_count: Atomic[UInt8]
     var fd: Int32
     var closed: Bool
+    var slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
 
     @inline(.always)
-    def __init__(out self, fd: Int32, closed: Bool):
+    def __init__(
+        out self,
+        fd: Int32,
+        closed: Bool,
+        slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]] = None,
+    ):
         self.ref_count = Atomic[UInt8](UInt8(2))
         self.fd = fd
         self.closed = closed
+        self.slab = slab
+
+
+@inline(.always)
+def _alloc_split_state[
+    I: Io
+](mut io: I) -> Tuple[
+    MutPointer[_SplitStreamState, MutUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+]:
+    comptime assert size_of[_SplitStreamState]() <= 64
+    comptime cls = size_class_for_bytes(size_of[_SplitStreamState]())
+    comptime if cls >= 0 and align_of[_SplitStreamState]() <= 64:
+        var slab_opt = io.io_shard_slab_ptr()
+        if case .some(slab) = slab_opt:
+            if case .some(blk) = slab[].alloc_class(cls):
+                return (blk.unsafe_bitcast[_SplitStreamState](), slab_opt)
+    var sa = alloc(Layout[_SplitStreamState](length=1))
+    return (
+        sa^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin](),
+        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+    )
 
 
 @inline(.always)
 def _free_split_state(sp: MutPointer[_SplitStreamState, MutUntrackedOrigin]):
+    var slab_opt = sp[].slab
     sp.unsafe_deinit_pointee()
+    comptime cls = size_class_for_bytes(size_of[_SplitStreamState]())
+    comptime if cls >= 0 and align_of[_SplitStreamState]() <= 64:
+        if case .some(slab) = slab_opt:
+            slab[].free_class(cls, sp.unsafe_bitcast[NoneType]())
+            return
     dealloc(
         Allocation(
             unsafe_owned_ptr=sp,
@@ -4407,7 +4781,7 @@ def _free_split_state(sp: MutPointer[_SplitStreamState, MutUntrackedOrigin]):
     )
 
 
-struct OwnedReadHalf(AsyncRead, Deinitable, Movable):
+struct OwnedReadHalf(AsyncClose, AsyncRead, Deinitable, Movable):
     """Owned read half from `TcpStream.into_split()` (`13.4`)."""
 
     var fd: Int32
@@ -4454,6 +4828,19 @@ struct OwnedReadHalf(AsyncRead, Deinitable, Movable):
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
         return n
+
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.read_with(io, buf, timeout, stop_token)
 
     @inline(.always)
     def recv[
@@ -4614,7 +5001,9 @@ struct OwnedReadHalf(AsyncRead, Deinitable, Movable):
         return ClosingReadHalf[io_origin=io_origin, I=I](self^, io)
 
 
-struct OwnedWriteHalf(AsyncWrite, Deinitable, Movable):
+struct OwnedWriteHalf(
+    AsyncClose, AsyncWrite, AsyncWriteVectored, Deinitable, Movable
+):
     """Owned write half from `TcpStream.into_split()` (`13.4`)."""
 
     var fd: Int32
@@ -4665,6 +5054,32 @@ struct OwnedWriteHalf(AsyncWrite, Deinitable, Movable):
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
         return n
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def write_all_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_all_with(io, data, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](mut self, mut io: I) raises IoError:
@@ -4848,11 +5263,77 @@ struct OwnedWriteHalf(AsyncWrite, Deinitable, Movable):
         return s.writev(io, iovs)
 
     @inline(.always)
+    def writev_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.writev_with(io, iovs, timeout, stop_token)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_vectored(io, iovs)
+
+    @inline(.always)
+    def write_vectored_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_vectored_with(io, iovs, timeout, stop_token)
+
+    @inline(.always)
     def writev_all[
         I: Io
     ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
         var s = TcpStream(self.fd)
         return s.writev_all(io, iovs)
+
+    @inline(.always)
+    def writev_all_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.writev_all_with(io, iovs, timeout, stop_token)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        var s = TcpStream(self.fd)
+        return s.write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def send_vectored[
@@ -4963,6 +5444,18 @@ struct ReadHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
         I: Io
     ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self._ptr[].read(io, buf)
+
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].read_with(io, buf, timeout, stop_token)
 
     @inline(.always)
     def recv[
@@ -5082,6 +5575,54 @@ struct WriteHalfHandle[origin: MutOrigin](TrivialRegisterPassable):
         I: Io
     ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def write_all_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_all_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self._ptr[].write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:
@@ -5440,10 +5981,70 @@ struct StreamHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].read(io, buf)
 
     @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].read_with(io, buf, timeout, stop_token)
+
+    @inline(.always)
     def write[
         I: Io
     ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
         return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def write_all_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_all_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self._ptr[].write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def flush[I: Io](self, mut io: I) raises IoError:

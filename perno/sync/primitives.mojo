@@ -73,14 +73,29 @@ comptime _WAITER_STOPPED: UInt8 = 4
 comptime _WAITER_DROPPED: UInt8 = 5
 
 
-struct _SpinLock(Defaultable, not Movable):
-    """Lightweight TTAS spinlock guarding primitive state and waiter queues."""
+struct SpinLock(Defaultable, not Movable, Sync):
+    """Lightweight zero-TLS TTAS spinlock (`perno.spi.SpinLock`).
+
+    Suitable for ultra-short, non-blocking critical sections (such as session
+    cache updates or config pointer swaps). Never hold across async suspension
+    points.
+    """
 
     var _locked: Atomic[UInt8]
 
     @inline(.always)
     def __init__(out self):
         self._locked = Atomic[UInt8](UInt8(0))
+
+    @inline(.always)
+    def try_lock(mut self) -> Bool:
+        """Attempts to acquire the lock without spinning; returns `True` on success.
+        """
+        var expected: UInt8 = 0
+        return self._locked.compare_exchange[
+            success_ordering=.acquire,
+            failure_ordering=.relaxed,
+        ](expected, UInt8(1))
 
     @inline(.always)
     def lock(mut self):
@@ -97,6 +112,9 @@ struct _SpinLock(Defaultable, not Movable):
     @inline(.always)
     def unlock(mut self):
         self._locked.store[ordering=.release](UInt8(0))
+
+
+comptime _SpinLock = SpinLock
 
 
 struct _SyncWaiterNode(Defaultable, not Movable):

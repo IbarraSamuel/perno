@@ -28,9 +28,9 @@ from perno import (
     TcpListener,
     TcpStream,
 )
-from perno.bytes import BytesMut
-from perno.simd import LinearSimd, find_crlf_crlf
+from perno.bytes import BytesMut, find_crlf_crlf
 from perno.spi import CoreShard, DefaultProactor, FiberExecutor
+from perno_compute.simd import LinearSimd
 from perno_gpu import (
     DynamicBatcher,
     GpuBackendKind,

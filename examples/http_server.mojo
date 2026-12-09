@@ -23,8 +23,7 @@ from perno import (
     StopToken,
     TcpStream,
 )
-from perno.bytes import BytesMut
-from perno.simd import find_crlf_crlf
+from perno.bytes import BytesMut, find_crlf_crlf
 from perno.spi import CoreShard, FiberExecutor
 
 

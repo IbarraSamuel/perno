@@ -24,8 +24,12 @@ from perno.sched.heartbeat import (
     parallel_for_pure as _hb_parallel_for_pure,
     parallel_reduce as _hb_parallel_reduce,
 )
-from perno.pipeline._util import _pin_keep_alive
-from perno.pipeline.tracing import BranchTraceBuffer, TraceReport, TraceSpan
+from perno_compute.pipeline._util import _pin_keep_alive
+from perno_compute.pipeline.tracing import (
+    BranchTraceBuffer,
+    TraceReport,
+    TraceSpan,
+)
 
 
 # ===-----------------------------------------------------------------------===#

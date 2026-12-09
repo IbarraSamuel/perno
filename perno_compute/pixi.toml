@@ -1,0 +1,38 @@
+[workspace]
+name = "perno_compute"
+version = "0.1.0"
+description = "Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno."
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[package]
+name = "perno-compute"
+version = "0.1.0"
+description = "Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno."
+license = "Apache-2.0"
+homepage = "https://github.com/IbarraSamuel/perno"
+repository = "https://github.com/IbarraSamuel/perno"
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }
+
+[package.build.config.pkg]
+name = "perno_compute"
+path = "perno_compute"
+extra-args = ["--Werror"]
+
+[package.host-dependencies]
+mojo-compiler = "==1.3.0.dev2026120805"
+perno = { path = ".." }
+
+[package.run-dependencies]
+perno = { path = ".." }
+
+[dependencies]
+mojo = "==1.3.0.dev2026120805"
+perno = { path = ".." }
+
+[tasks]
+test = "mojo run --Werror -I .. -I . ../tests/test_pipeline.mojo && mojo run --Werror -I .. -I . ../tests/test_simd.mojo"
+format = "mojo format perno_compute"

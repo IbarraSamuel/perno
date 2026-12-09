@@ -57,15 +57,15 @@ from perno.sched.heartbeat import ComputeCtx
 from perno.sched.runtime import Runtime
 from perno.sched.worker import CoreShard
 
-from perno.pipeline._util import _pin_keep_alive
-from perno.pipeline.executors import (
+from perno_compute.pipeline._util import _pin_keep_alive
+from perno_compute.pipeline.executors import (
     CancellableExecutor,
     HeartbeatExecutor,
     InlineExecutor,
     PipelineExecutor,
     cancellable,
 )
-from perno.pipeline.stages import Stage
+from perno_compute.pipeline.stages import Stage
 
 
 # ===-----------------------------------------------------------------------===#

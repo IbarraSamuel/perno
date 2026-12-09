@@ -237,7 +237,7 @@ from std.collections import List
 from std.testing import assert_equal
 
 from perno import Runtime, RuntimeConfig
-from perno.pipeline import (
+from perno_compute.pipeline import (
     Fn,
     OwnedSequence,
     branch,
@@ -370,7 +370,7 @@ Every composed `ComptStage` supports **dual compile-time & parallel Heartbeat ex
 from std.testing import assert_equal
 
 from perno import Runtime, RuntimeConfig
-from perno.pipeline.compt import F, Id, Spread, Unit, group
+from perno_compute.pipeline.compt import F, Id, Spread, Unit, group
 
 
 def _inc(x: Int) -> Int:
@@ -504,7 +504,7 @@ Audited via `mojo build -O3 --emit=asm` on Apple Silicon (`arm64-apple-darwin`) 
 from std.testing import assert_equal, assert_true
 
 from perno import Runtime, RuntimeConfig
-from perno.introspect import (
+from perno_compute.introspect import (
     GraphStats,
     Tracing,
     graph_stats,
@@ -512,7 +512,7 @@ from perno.introspect import (
     to_dot,
     to_mermaid,
 )
-from perno.pipeline import (
+from perno_compute.pipeline import (
     HeartbeatExecutor,
     InlineExecutor,
     fn_stage,
@@ -651,7 +651,7 @@ from std.math import abs
 from std.testing import assert_true
 
 from perno import Runtime, RuntimeConfig
-from perno.simd import (
+from perno_compute.simd import (
     BiasSimd,
     CastSimd,
     ClampSimd,

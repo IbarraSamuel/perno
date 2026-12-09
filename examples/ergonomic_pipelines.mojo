@@ -27,19 +27,7 @@ from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.stop import StopToken
 from perno.fiber.executor import FiberExecutor, FiberIo
-from perno.introspect import GraphStats, graph_stats, to_mermaid
 from perno.mem import SlabAllocator, StatsSlabAllocator
-from perno.pipeline import (
-    as_try,
-    fn_stage,
-    named,
-    rt_run_traced,
-    rt_try_run,
-    spread,
-    stage,
-    try_stage,
-)
-from perno.pipeline.compt import F, Spread as ComptSpread
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import ProactorConfig
 from perno.resilience import (
@@ -52,7 +40,25 @@ from perno.resilience import (
 )
 from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
-from perno.simd import BiasSimd, CastSimd, ClampSimd, ScaleSimd, par_span
+from perno_compute.introspect import GraphStats, graph_stats, to_mermaid
+from perno_compute.pipeline import (
+    as_try,
+    fn_stage,
+    named,
+    rt_run_traced,
+    rt_try_run,
+    spread,
+    stage,
+    try_stage,
+)
+from perno_compute.pipeline.compt import F, Spread as ComptSpread
+from perno_compute.simd import (
+    BiasSimd,
+    CastSimd,
+    ClampSimd,
+    ScaleSimd,
+    par_span,
+)
 
 
 # ===-----------------------------------------------------------------------===#

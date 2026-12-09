@@ -13,6 +13,7 @@ from std.memory import (
 from std.sys import CompilationTarget, inlined_assembly
 
 from perno.core.algebra import ComposableSender
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import (
     IntrusiveOpHeader,
@@ -23,11 +24,11 @@ from perno.core.header import (
 from perno.core.stop import (
     OptionalStopSlot,
     StopAwareSender,
+    StopToken,
     StopTokenProvider,
 )
 from perno.core.traits import OperationState, Receiver, Sender
-from perno.io.traits import Io, ProactorIo
-from perno.proactor.sim import SimProactor
+from perno.io.traits import Io
 from perno.proactor.traits import Proactor, ProactorFileStat
 from perno.sys.posix import (
     S_IFDIR,
@@ -35,7 +36,6 @@ from perno.sys.posix import (
     S_IFMT,
     S_IFREG,
     errno_val,
-    fstat as posix_fstat,
     sendfile as posix_sendfile,
     stat_t,
 )
@@ -43,6 +43,8 @@ from perno.sys.socket import (
     O_APPEND,
     O_CLOEXEC,
     O_CREAT,
+    O_DIRECTORY,
+    O_NOFOLLOW,
     O_RDONLY,
     O_RDWR,
     O_TRUNC,
@@ -94,52 +96,6 @@ struct FileMetadata(Defaultable, Equatable, TrivialRegisterPassable, Writable):
         return (self.mode & S_IFMT) == S_IFLNK
 
 
-def _sim_probe_file_size[I: Io](mut io: I, fd: Int32) raises IoError -> Int64:
-    """Determines virtual file length under generic simulated `Io` via 1-byte `io_file_read` probes.
-    """
-    var b: UInt8 = 0
-    var ptr = Pointer(to=b).unsafe_origin_cast[MutUntrackedOrigin]()
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](ptr)
-    var first = io.io_file_read(fd, ptr, 1, Int64(0))
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](ptr)
-    if first <= 0:
-        _ = b
-        return 0
-    var lo: Int64 = 0
-    var hi: Int64 = 1
-    while True:
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](ptr)
-        var n = io.io_file_read(fd, ptr, 1, hi)
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](ptr)
-        if n <= 0:
-            break
-        lo = hi
-        hi *= 2
-    while lo + 1 < hi:
-        var mid = lo + (hi - lo) // 2
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](ptr)
-        var n = io.io_file_read(fd, ptr, 1, mid)
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](ptr)
-        if n > 0:
-            lo = mid
-        else:
-            hi = mid
-    _ = b
-    return hi
-
-
 struct OpenOptions(Copyable, Defaultable, Movable):
     """Builder for POSIX file open flags and creation mode."""
 
@@ -148,6 +104,8 @@ struct OpenOptions(Copyable, Defaultable, Movable):
     var create: Bool
     var truncate: Bool
     var append: Bool
+    var no_follow: Bool
+    var directory: Bool
     var mode: c_int
 
     def __init__(out self):
@@ -156,6 +114,8 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         self.create = False
         self.truncate = False
         self.append = False
+        self.no_follow = False
+        self.directory = False
         self.mode = c_int(0o644)
 
     @staticmethod
@@ -227,6 +187,19 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         copy_self.append = enabled
         return copy_self^
 
+    def with_no_follow(self, enabled: Bool = True) -> Self:
+        """Sets `O_NOFOLLOW` so opening a symlink fails with `IoError.LOOP`."""
+        var copy_self = self.copy()
+        copy_self.no_follow = enabled
+        return copy_self^
+
+    def with_directory(self, enabled: Bool = True) -> Self:
+        """Sets `O_DIRECTORY` so opening a non-directory fails with `IoError.NOTDIR`.
+        """
+        var copy_self = self.copy()
+        copy_self.directory = enabled
+        return copy_self^
+
     def with_mode(self, mode: c_int) -> Self:
         var copy_self = self.copy()
         copy_self.mode = mode
@@ -250,6 +223,10 @@ struct OpenOptions(Copyable, Defaultable, Movable):
             flags |= O_TRUNC
         if self.append:
             flags |= O_APPEND
+        if self.no_follow:
+            flags |= O_NOFOLLOW
+        if self.directory:
+            flags |= O_DIRECTORY
         flags |= O_CLOEXEC
         return flags
 
@@ -770,6 +747,52 @@ struct File(Movable):
         """
         return File.open_async(io, path, opts.to_posix_flags(), opts.mode)
 
+    @staticmethod
+    def open_at[
+        I: Io
+    ](
+        mut io: I,
+        dirfd: Int32,
+        rel_path: String,
+        opts: OpenOptions = OpenOptions.read_only(),
+    ) raises IoError -> File:
+        """Opens `rel_path` asynchronously relative to directory descriptor `dirfd`.
+
+        Supports `OpenOptions.with_no_follow()` (`O_NOFOLLOW`) and
+        `with_directory()` (`O_DIRECTORY`) for TOCTOU-free directory traversal.
+        """
+        return File(
+            io.io_openat(dirfd, rel_path, opts.to_posix_flags(), opts.mode)
+        )
+
+    @staticmethod
+    def open_dir[
+        I: Io
+    ](mut io: I, path: String, no_follow: Bool = True) raises IoError -> File:
+        """Opens directory `path` asynchronously with `O_DIRECTORY` (and `O_NOFOLLOW` by default).
+        """
+        var opts = (
+            OpenOptions.read_only()
+            .with_directory(True)
+            .with_no_follow(no_follow)
+        )
+        return File.open_async(io, path, opts)
+
+    @staticmethod
+    def open_dir_at[
+        I: Io
+    ](
+        mut io: I, dirfd: Int32, rel_path: String, no_follow: Bool = True
+    ) raises IoError -> File:
+        """Opens child directory `rel_path` relative to `dirfd` with `O_DIRECTORY` + `O_NOFOLLOW`.
+        """
+        var opts = (
+            OpenOptions.read_only()
+            .with_directory(True)
+            .with_no_follow(no_follow)
+        )
+        return File.open_at(io, dirfd, rel_path, opts)
+
     def read_at_sender[
         P: Proactor
     ](
@@ -1116,51 +1139,16 @@ struct File(Movable):
     ) raises IoError -> Int:
         return self.write_all_at(io, Int64(offset), data.as_bytes())
 
-    def metadata[
-        origin: MutOrigin
-    ](
-        self, mut io: ProactorIo[origin=origin, P=SimProactor]
-    ) raises IoError -> FileMetadata:
-        """Returns virtual file metadata directly via `SimProactor.file_size`.
-        """
-        if self._closed:
-            raise IoError.BADF
-        var sz = io.proactor_ptr()[].file_size(self.fd)
-        return FileMetadata(Int64(sz), Int64(0), S_IFREG | UInt32(0o644))
-
     def metadata[I: Io](self, mut io: I) raises IoError -> FileMetadata:
-        """Returns file metadata via inline `fstat` (or virtual size in `SimProactor`).
+        """Returns file metadata asynchronously via `io.io_fstat(self.fd)` (live + `SimProactor`).
         """
         if self._closed:
             raise IoError.BADF
-        if io.io_is_simulated():
-            var sz = _sim_probe_file_size(io, self.fd)
-            return FileMetadata(sz, Int64(0), S_IFREG | UInt32(0o644))
-        comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var st = stat_t()
-            while True:
-                var rc = posix_fstat(c_int(self.fd), Pointer(to=st))
-                if rc == 0:
-                    return FileMetadata.from_stat(st)
-                var err = IoError.from_errno(errno_val())
-                if err == IoError.INTR:
-                    continue
-                raise err
-        else:
-            raise IoError.NOT_SUPPORTED
-
-    @inline(.always)
-    def size[
-        origin: MutOrigin
-    ](
-        self, mut io: ProactorIo[origin=origin, P=SimProactor]
-    ) raises IoError -> Int64:
-        """Returns virtual file size directly via `SimProactor.file_size`."""
-        return self.metadata(io).size
+        return FileMetadata.from_proactor_stat(io.io_fstat(self.fd))
 
     @inline(.always)
     def size[I: Io](self, mut io: I) raises IoError -> Int64:
-        """Returns file byte length via `fstat` (or virtual size in `SimProactor`).
+        """Returns file byte length asynchronously via `io.io_fstat(self.fd)`.
         """
         return self.metadata(io).size
 
@@ -1510,24 +1498,8 @@ struct FileHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].write_all_at(io, offset, data)
 
     @inline(.always)
-    def metadata[
-        io_origin: MutOrigin
-    ](
-        self, mut io: ProactorIo[origin=io_origin, P=SimProactor]
-    ) raises IoError -> FileMetadata:
-        return self._ptr[].metadata(io)
-
-    @inline(.always)
     def metadata[I: Io](self, mut io: I) raises IoError -> FileMetadata:
         return self._ptr[].metadata(io)
-
-    @inline(.always)
-    def size[
-        io_origin: MutOrigin
-    ](
-        self, mut io: ProactorIo[origin=io_origin, P=SimProactor]
-    ) raises IoError -> Int64:
-        return self._ptr[].size(io)
 
     @inline(.always)
     def size[I: Io](self, mut io: I) raises IoError -> Int64:
@@ -1662,9 +1634,28 @@ comptime _ENOTSOCK_ERR = IoError(
 )
 comptime _ESPIPE_ERR = IoError(-29)
 comptime _EOPNOTSUPP_DARWIN_ERR = IoError(-102)
-comptime _SENDFILE_YIELD_SPINS: Int = 2
-comptime _SENDFILE_MIN_SLEEP_NS: UInt64 = 50_000
-comptime _SENDFILE_MAX_SLEEP_NS: UInt64 = 1_000_000
+
+
+def canonicalize[I: Io](mut io: I, path: String) raises IoError -> String:
+    """Resolves a canonical filesystem path without stalling the reactor thread.
+
+    - Live backends: offloads POSIX `realpath` onto `io.io_blocking`.
+    - `SimProactor` DST: deterministically resolves `.`, `..`, and virtual symlinks.
+    """
+    return io.io_canonicalize(path)
+
+
+def _remaining_timeout[
+    I: Io
+](mut io: I, deadline_ns: Optional[UInt64]) raises IoError -> Optional[
+    Duration
+]:
+    if case .some(dl) = deadline_ns:
+        var now = io.io_now_ns()
+        if now >= dl:
+            raise IoError.TIMED_OUT
+        return Optional(Duration.ns(dl - now))
+    return None
 
 
 @inline(.always)
@@ -1692,10 +1683,14 @@ def _sendfile_bounce[
     out_fd: Int32,
     offset: Int64,
     count: Int,
+    deadline_ns: Optional[UInt64] = None,
+    stop_token: StopToken = StopToken(),
 ) raises IoError -> Int:
-    """Heap-buffered `read_at` + `io_send` fallback for `sendfile_to`."""
+    """Heap-buffered `read_at` + `io_send_with` fallback for `sendfile_to`."""
     if count <= 0:
         return 0
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
     comptime BOUNCE_CAP: Int = 32768
     var cap = count if count < BOUNCE_CAP else BOUNCE_CAP
     var buf = List[UInt8]()
@@ -1703,6 +1698,10 @@ def _sendfile_bounce[
     var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var sent = 0
     while sent < count:
+        if stop_token.stop_requested():
+            _ = buf
+            raise IoError.STOPPED
+        _ = _remaining_timeout(io, deadline_ns)
         var want = count - sent
         if want > cap:
             want = cap
@@ -1717,6 +1716,10 @@ def _sendfile_bounce[
             break
         var off = 0
         while off < n:
+            if stop_token.stop_requested():
+                _ = buf
+                raise IoError.STOPPED
+            var rem_tmo = _remaining_timeout(io, deadline_ns)
             var send_ptr = (
                 ptr.unsafe_offset(off)
                 .unsafe_mut_cast[False]()
@@ -1725,7 +1728,9 @@ def _sendfile_bounce[
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](send_ptr)
-            var w = io.io_send(out_fd, send_ptr, n - off)
+            var w = io.io_send_with(
+                out_fd, send_ptr, n - off, rem_tmo, stop_token
+            )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](send_ptr)
@@ -1746,35 +1751,44 @@ def sendfile_to[
     out_fd: Int32,
     offset: Int64,
     count: Int,
+    timeout: Optional[Duration] = None,
+    stop_token: StopToken = StopToken(),
 ) raises IoError -> Int:
     """Zero-copy transfers up to `count` bytes from `file` at `offset` to `out_fd`.
 
-    Loops partial transfers and yields/backs off cooperatively on `EAGAIN`.
-    Falls back to a `read_at` + `io_send` bounce loop under `SimProactor` or
-    when the OS rejects `sendfile` for the given descriptor pair.
+    Loops partial transfers and awaits event-driven write readiness
+    (`io.io_poll_writable`, zero sleep polling) on `EAGAIN`, honoring optional
+    `timeout` and cooperative `stop_token`. Falls back to `read_at` +
+    `io_send_with` under `SimProactor` or when the OS rejects `sendfile`.
     """
     if file._closed:
         raise IoError.BADF
     if offset < 0 or count < 0:
         raise IoError.INVAL
+    if stop_token.stop_requested():
+        raise IoError.STOPPED
     if count == 0:
         return 0
+    var deadline_ns: Optional[UInt64] = None
+    if case .some(dur) = timeout:
+        deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
     if io.io_is_simulated():
-        return _sendfile_bounce(io, file.fd, out_fd, offset, count)
+        return _sendfile_bounce(
+            io, file.fd, out_fd, offset, count, deadline_ns, stop_token
+        )
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var in_fd = c_int(file.fd)
         var dst_fd = c_int(out_fd)
         var total_sent = 0
         var cur_off = offset
-        var eagain_streak = 0
-        var backoff_ns = _SENDFILE_MIN_SLEEP_NS
         while total_sent < count:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            var rem_tmo = _remaining_timeout(io, deadline_ns)
             var rc = posix_sendfile(dst_fd, in_fd, cur_off, count - total_sent)
             if rc > 0:
                 total_sent += rc
                 cur_off += Int64(rc)
-                eagain_streak = 0
-                backoff_ns = _SENDFILE_MIN_SLEEP_NS
                 continue
             if rc == 0:
                 break
@@ -1784,26 +1798,32 @@ def sendfile_to[
             if err.is_would_block():
                 if not io.supports_concurrency():
                     return total_sent + _sendfile_bounce(
-                        io, file.fd, out_fd, cur_off, count - total_sent
+                        io,
+                        file.fd,
+                        out_fd,
+                        cur_off,
+                        count - total_sent,
+                        deadline_ns,
+                        stop_token,
                     )
-                if eagain_streak < _SENDFILE_YIELD_SPINS:
-                    io.yield_now()
-                else:
-                    io.io_sleep_ns(backoff_ns)
-                    if backoff_ns < _SENDFILE_MAX_SLEEP_NS:
-                        backoff_ns *= 2
-                        if backoff_ns > _SENDFILE_MAX_SLEEP_NS:
-                            backoff_ns = _SENDFILE_MAX_SLEEP_NS
-                eagain_streak += 1
+                io.io_poll_writable(out_fd, rem_tmo, stop_token)
                 continue
             if _is_sendfile_unsupported(err):
                 return total_sent + _sendfile_bounce(
-                    io, file.fd, out_fd, cur_off, count - total_sent
+                    io,
+                    file.fd,
+                    out_fd,
+                    cur_off,
+                    count - total_sent,
+                    deadline_ns,
+                    stop_token,
                 )
             raise err
         return total_sent
     else:
-        return _sendfile_bounce(io, file.fd, out_fd, offset, count)
+        return _sendfile_bounce(
+            io, file.fd, out_fd, offset, count, deadline_ns, stop_token
+        )
 
 
 @inline(.always)
@@ -1815,7 +1835,11 @@ def sendfile_to[
     out_fd: Int32,
     offset: Int,
     count: Int,
+    timeout: Optional[Duration] = None,
+    stop_token: StopToken = StopToken(),
 ) raises IoError -> Int:
     """Zero-copy transfers up to `count` bytes from `file` at `offset` to `out_fd`.
     """
-    return sendfile_to(io, file, out_fd, Int64(offset), count)
+    return sendfile_to(
+        io, file, out_fd, Int64(offset), count, timeout, stop_token
+    )

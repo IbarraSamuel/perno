@@ -14,8 +14,16 @@ from std.memory import (
 )
 from std.sys import CompilationTarget, inlined_assembly, size_of
 
+from perno.bytes import BufChain
+from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.stop import StopToken
+from perno.io.stream import (
+    AsyncClose,
+    AsyncRead,
+    AsyncWrite,
+    AsyncWriteVectored,
+)
 from perno.io.tcp import (
     SockAddr,
     _query_local_addr,
@@ -300,7 +308,9 @@ struct UnixListener(Movable):
             io.io_close(self.fd)
 
 
-struct UnixStream(Movable):
+struct UnixStream(
+    AsyncClose, AsyncRead, AsyncWrite, AsyncWriteVectored, Movable
+):
     """Monomorphized non-blocking `AF_UNIX` stream socket (`Int32` FDs, `2.3`).
     """
 
@@ -456,6 +466,35 @@ struct UnixStream(Movable):
     ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
         return self.recv(io, buf.unsafe_ptr(), len(buf))
 
+    @inline(.always)
+    def read[
+        I: Io
+    ](mut self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        """`AsyncRead` conformance delegating to `io.io_recv`."""
+        return self.recv(io, buf.unsafe_ptr(), len(buf))
+
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Reads up to `len(buf)` bytes honoring optional `timeout` and `stop_token`.
+        """
+        var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_recv_with(self.fd, ptr, len(buf), timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
     def recv_exact[
         I: Io
     ](
@@ -516,6 +555,158 @@ struct UnixStream(Movable):
         I: Io
     ](mut self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self.send(io, data.as_bytes())
+
+    @inline(.always)
+    def write[
+        I: Io
+    ](mut self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        """`AsyncWrite` conformance delegating to `io.io_send`."""
+        return self.send(
+            io, data.unsafe_ptr().unsafe_mut_cast[False](), len(data)
+        )
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Writes up to `len(data)` bytes honoring optional `timeout` and `stop_token`.
+        """
+        var ptr = (
+            data.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        var n = io.io_send_with(self.fd, ptr, len(data), timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](ptr)
+        return n
+
+    @inline(.always)
+    def flush[I: Io](mut self, mut io: I) raises IoError:
+        """`AsyncWrite` flush (no-op on unbuffered `UnixStream`)."""
+        pass
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """`AsyncWriteVectored` conformance via `io.io_writev` (0 heap allocs).
+        """
+        return self.write_vectored_with(io, iovs, None, StopToken())
+
+    def write_vectored_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        iovs: Span[iovec, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Vectored write via `io.io_writev_with` honoring `timeout` and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        var n_iov = len(iovs)
+        if n_iov == 0:
+            return 0
+        var local_iov = Array[iovec, 16](fill=iovec())
+        var cnt = 0
+        var k = 0
+        while k < n_iov and cnt < 16:
+            if Int(iovs[k].iov_len) > 0:
+                local_iov[cnt] = iovs[k].copy()
+                cnt += 1
+            k += 1
+        if cnt == 0:
+            return 0
+        var iov_imm = (
+            local_iov.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        var n = io.io_writev_with(self.fd, iov_imm, cnt, timeout, stop_token)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](iov_imm)
+        deinit(local_iov^)
+        return n
+
+    def write_chain_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Drains `chain` via vectored `io.io_writev_with` under a single shared deadline and `stop_token`.
+        """
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        if chain.is_empty():
+            return 0
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+        var total = 0
+        var iov_buf = Array[iovec, 16](fill=iovec())
+        var iov_ptr = iov_buf.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var iov_imm = iov_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        while not chain.is_empty():
+            if stop_token.stop_requested():
+                deinit(iov_buf^)
+                raise IoError.STOPPED
+            var cnt = chain.fill_iovecs(iov_ptr, 16)
+            if cnt == 0:
+                break
+            var rem_opt: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    deinit(iov_buf^)
+                    raise IoError.TIMED_OUT
+                rem_opt = Optional(Duration.from_ns(dl - now))
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov_imm)
+            var n = io.io_writev_with(
+                self.fd, iov_imm, cnt, rem_opt, stop_token
+            )
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](iov_imm)
+            if n <= 0:
+                deinit(iov_buf^)
+                raise IoError.EOF
+            chain.advance(n)
+            total += n
+        deinit(iov_buf^)
+        return total
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        """Drains `chain` via vectored `io.io_writev`."""
+        return self.write_chain_with(io, chain, None, StopToken())
 
     def send_all[
         I: Io
@@ -1003,6 +1194,24 @@ struct UnixStreamHandle[origin: MutOrigin](TrivialRegisterPassable):
         return self._ptr[].recv(io, buf)
 
     @inline(.always)
+    def read[
+        I: Io
+    ](self, mut io: I, buf: Span[mut=True, UInt8, _]) raises IoError -> Int:
+        return self._ptr[].read(io, buf)
+
+    @inline(.always)
+    def read_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        buf: Span[mut=True, UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].read_with(io, buf, timeout, stop_token)
+
+    @inline(.always)
     def recv_exact[
         I: Io
     ](self, mut io: I, buf: MutPointer[UInt8, _], length: Int) raises IoError:
@@ -1031,6 +1240,52 @@ struct UnixStreamHandle[origin: MutOrigin](TrivialRegisterPassable):
     @inline(.always)
     def send[I: Io](self, mut io: I, data: StringSpan) raises IoError -> Int:
         return self._ptr[].send(io, data)
+
+    @inline(.always)
+    def write[
+        I: Io
+    ](self, mut io: I, data: Span[UInt8, _]) raises IoError -> Int:
+        return self._ptr[].write(io, data)
+
+    @inline(.always)
+    def write_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        data: Span[UInt8, _],
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_with(io, data, timeout, stop_token)
+
+    @inline(.always)
+    def flush[I: Io](self, mut io: I) raises IoError:
+        self._ptr[].flush(io)
+
+    @inline(.always)
+    def write_vectored[
+        I: Io
+    ](self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        return self._ptr[].write_vectored(io, iovs)
+
+    @inline(.always)
+    def write_chain[
+        I: Io
+    ](self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        return self._ptr[].write_chain(io, chain)
+
+    @inline(.always)
+    def write_chain_with[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        return self._ptr[].write_chain_with(io, chain, timeout, stop_token)
 
     @inline(.always)
     def send_all[

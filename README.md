@@ -120,12 +120,12 @@ def main() raises:
 
 ---
 
-### 3. Compute DAG Pipelines, `comptime_run`, Mermaid & Zero-Cost Tracing (`perno.pipeline` + `perno.introspect`)
+### 3. Compute DAG Pipelines, `comptime_run`, Mermaid & Zero-Cost Tracing (`perno_compute.pipeline` + `perno_compute.introspect`)
 
 ```mojo
 from perno import Runtime, RuntimeConfig
-from perno.introspect import rt_run_traced, to_mermaid
-from perno.pipeline import (
+from perno_compute.introspect import rt_run_traced, to_mermaid
+from perno_compute.pipeline import (
     ComptSpread,
     F,
     fn_stage,
@@ -205,13 +205,13 @@ def main() raises:
 
 ---
 
-### 4. Register-Fused SIMD Compute (`perno.simd` + `par_span`)
+### 4. Register-Fused SIMD Compute (`perno_compute.simd` + `par_span`)
 
 ```mojo
 from std.collections import MutSpan
 
 from perno import Runtime, RuntimeConfig
-from perno.simd import BiasSimd, CastSimd, ClampSimd, ScaleSimd, par_span
+from perno_compute.simd import BiasSimd, CastSimd, ClampSimd, ScaleSimd, par_span
 
 
 def main() raises:

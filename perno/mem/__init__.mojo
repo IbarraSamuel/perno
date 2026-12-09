@@ -15,6 +15,7 @@ from perno.mem.clock import (
     SystemTime,
     WallClock,
 )
+from perno.mem.local_rc import LocalRc
 from perno.mem.slab import (
     DEFAULT_SLAB_STATS,
     ENABLE_SLAB_STATS,

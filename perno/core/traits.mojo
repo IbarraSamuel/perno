@@ -8,18 +8,7 @@ from std.reflection import reflect
 
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, WorkerHandle
-
-
-trait Send(Movable):
-    """Marker trait for values safe to transfer across shard threads."""
-
-    pass
-
-
-trait Sync:
-    """Marker trait for values safe to share across shard threads."""
-
-    pass
+from perno.core.markers import Send, Sync
 
 
 # ===-----------------------------------------------------------------------===#

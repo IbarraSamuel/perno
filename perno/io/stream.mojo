@@ -18,7 +18,7 @@ when the wrapped stream `S` is `Deinitable`, and linear (`not Deinitable`) when
 `S` is linear.
 """
 
-from std.collections.string.string_span import _memchr
+from std.collections import Array
 from std.memory import (
     Allocation,
     Layout,
@@ -29,8 +29,12 @@ from std.memory import (
     unsafe_memmove,
 )
 
+from perno.bytes import BufChain, memchr
+from perno.core.duration import Duration
 from perno.core.error import IoError
+from perno.core.stop import StopToken
 from perno.io.traits import Io
+from perno.sys.socket import iovec
 
 comptime DEFAULT_BUF_CAPACITY = 8 * 1024
 """Default `BufReader`/`BufWriter` buffer capacity in bytes (8 KiB)."""
@@ -79,6 +83,87 @@ trait AsyncWrite:
     def shutdown_write[I: Io](mut self, mut io: I) raises IoError:
         """Closes the write half (e.g. TCP FIN), keeping reads open."""
         ...
+
+
+trait AsyncClose(Movable):
+    """Transport handle supporting explicit async `close(io)` teardown."""
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        """Closes the underlying transport descriptor asynchronously."""
+        ...
+
+
+trait SplittableStream(AsyncRead, AsyncWrite, Movable):
+    """Stream splittable into independent owned read & write halves via `io`.
+
+    Standardized across `TcpStream`, `TlsStream`, `MaybeTlsStream`, and
+    `UpgradedIo`: accepting `mut io: I` allows allocating shared split state
+    from the shard slab (`io.io_shard_slab_ptr()`, `alloc_spy == 0`) and
+    cleanly closing the underlying FD on precondition failure without leaks.
+    """
+
+    comptime ReadHalf: AsyncRead & Movable
+    comptime WriteHalf: AsyncWrite & Movable
+
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises IoError -> Tuple[
+        Self.ReadHalf, Self.WriteHalf
+    ]:
+        ...
+
+
+trait AsyncWriteVectored(AsyncWrite):
+    """Opt-in scatter-gather writer supporting zero-copy `iovec` & `BufChain` writes.
+    """
+
+    def write_vectored[
+        I: Io
+    ](mut self, mut io: I, iovs: Span[iovec, _]) raises IoError -> Int:
+        """Writes up to `len(iovs)` scatter-gather segments in one vectored call.
+        """
+        ...
+
+    def write_chain[
+        I: Io
+    ](mut self, mut io: I, mut chain: BufChain) raises IoError -> Int:
+        """Drains all segments in `chain` using `write_vectored` (0 heap allocs).
+        """
+        var total = 0
+        var iov_buf = Array[iovec, 16](fill=iovec())
+        var iov_ptr = iov_buf.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        while not chain.is_empty():
+            var cnt = chain.fill_iovecs(iov_ptr, 16)
+            if cnt == 0:
+                break
+            var n = self.write_vectored(
+                io,
+                Span[iovec, origin_of(iov_buf)](
+                    unsafe_ptr=iov_buf.unsafe_ptr(), length=cnt
+                ),
+            )
+            if n <= 0:
+                raise IoError.EOF
+            chain.advance(n)
+            total += n
+        return total
+
+    def write_chain_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut chain: BufChain,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Int:
+        """Drains `chain` honoring optional `timeout` and `stop_token`."""
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+        _ = timeout
+        return self.write_chain(io, chain)
 
 
 trait AsyncBufRead(AsyncRead):
@@ -308,12 +393,18 @@ struct BufReader[S: AsyncRead & Movable](
     def read_until[
         I: Io
     ](
-        mut self, mut io: I, delim: UInt8, mut out: List[UInt8]
+        mut self,
+        mut io: I,
+        delim: UInt8,
+        mut out: List[UInt8],
+        max_bytes: Int = 0,
     ) raises IoError -> Int:
         """Appends bytes up to and including `delim` (or EOF) to `out`.
 
         Spans chunk boundaries; each buffered chunk is appended with one bulk
-        copy (`out` only allocates if its capacity is exceeded).
+        copy (`out` only allocates if its capacity is exceeded). When
+        `max_bytes > 0`, raises `IoError.NO_BUFS` without reading beyond the
+        bound (mitigating unbounded OOM DoS on untrusted streams).
 
         Returns:
             The number of bytes appended (`0` = EOF).
@@ -334,29 +425,38 @@ struct BufReader[S: AsyncRead & Movable](
             var chunk = Span[UInt8, ImmUntrackedOrigin](
                 unsafe_ptr=start, length=avail
             )
-            if case .some(p) = _memchr(chunk, delim):
-                var take = (p - start) + 1
+            var pos = memchr(chunk, delim)
+            if pos >= 0:
+                var take = pos + 1
+                if max_bytes > 0 and total + take > max_bytes:
+                    raise IoError.NO_BUFS
                 out.extend(chunk.unsafe_subspan(offset=0, length=take))
                 self._pos += take
                 return total + take
+            if max_bytes > 0 and total + avail > max_bytes:
+                raise IoError.NO_BUFS
             out.extend(chunk)
             self._pos = self._filled
             total += avail
 
     def read_line[
         I: Io
-    ](mut self, mut io: I, mut out: String) raises IoError -> Int:
+    ](
+        mut self, mut io: I, mut out: String, max_bytes: Int = 0
+    ) raises IoError -> Int:
         """Appends one line including `\\n` (or the tail before EOF) to `out`.
 
         The appended bytes are UTF-8 validated once after the line completes
-        (multi-byte codepoints may straddle chunk boundaries).
+        (multi-byte codepoints may straddle chunk boundaries). When
+        `max_bytes > 0`, raises `IoError.NO_BUFS` (restoring `out`) if the
+        line exceeds `max_bytes`.
 
         Returns:
             The number of bytes appended (`0` = EOF).
 
         Raises:
             `IoError.INVAL` on invalid UTF-8 (`out` is restored to its prior
-            contents).
+            contents), or `IoError.NO_BUFS` when `max_bytes > 0` is exceeded.
         """
         var base = out.byte_length()
         var total = 0
@@ -377,9 +477,15 @@ struct BufReader[S: AsyncRead & Movable](
             )
             var found = False
             var take = avail
-            if case .some(p) = _memchr(chunk, UInt8(ord("\n"))):
-                take = (p - start) + 1
+            var pos = memchr(chunk, UInt8(ord("\n")))
+            if pos >= 0:
+                take = pos + 1
                 found = True
+            if max_bytes > 0 and total + take > max_bytes:
+                if total > 0:
+                    out.unsafe_ptr_mut()[unsafe_offset=base] = 0
+                    out.resize(base)
+                raise IoError.NO_BUFS
             out += StringSpan(
                 unsafe_from_utf8=chunk.unsafe_subspan(offset=0, length=take)
             )

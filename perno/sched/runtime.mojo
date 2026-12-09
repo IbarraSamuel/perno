@@ -46,7 +46,7 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import OperationState, Receiver, Send, Sender
+from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
 from perno.core.trampoline import dispatch_deferred
 from perno.core.waker import (
     PARK_PARKED,
@@ -60,7 +60,7 @@ from perno.fiber.executor import (
 )
 from perno.fiber.stack_pool import FIBER_STACK_USABLE_BYTES
 from perno.io.tcp import SockAddr, TcpListener, TcpStream
-from perno.io.traits import IoGroup
+from perno.io.traits import Io, IoGroup
 from perno.mem.clock import CalibratedClock
 from perno.proactor import DefaultProactor
 from perno.proactor.linux_epoll import (
@@ -92,12 +92,14 @@ from perno.sched.worker import (
     StallWatchdogHook,
     _ECoreWorkerState,
 )
+from perno.service import MakeService
 from perno.sync.channels import (
     CoreSpscChannel,
     OneshotReceiver,
     OneshotSender,
     oneshot_channel,
 )
+from perno.sync.primitives import Notify, SpinLock
 from perno.sync.spsc import RigtorpSpsc
 from perno.sys.arch import CpuTopology, cpu_relax
 from perno.sys.posix import (
@@ -2587,6 +2589,527 @@ struct MultiShardServer[
                 )
             st[]._mark_decremented()
             deinit(st^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Generalized Multi-Shard TCP Acceptor (`ShardedTcpListener` / `ShardTcpAcceptor`)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _ShardedTcpShared(not Movable):
+    """Cross-shard listener bind barrier & macOS Shard-0 `RigtorpSpsc` FD handoff state.
+    """
+
+    var addr: SockAddr
+    var reuse_port: Bool
+    var backlog: Int32
+    var n_shards: Int
+    var use_mac_handoff: Bool
+    var bound_addr: SockAddr
+    var bound_ready: Atomic[UInt8]
+    var bound_failed: Atomic[UInt8]
+    var shards_ready: Atomic[Int]
+    var total_accepted: Atomic[UInt64]
+    var handoff_slots: List[OwnedPointer[_FdHandoffSlot]]
+    var bound_notifies: List[OwnedPointer[Notify]]
+    var shard_wakers: List[ShardWaker]
+    var on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]]
+    var ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
+
+    def __init__(
+        out self,
+        addr: SockAddr,
+        reuse_port: Bool,
+        backlog: Int32,
+        n_shards: Int,
+        use_mac_handoff: Bool,
+        var shard_wakers: List[ShardWaker],
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]],
+        ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]],
+    ):
+        self.addr = addr.copy()
+        self.reuse_port = reuse_port
+        self.backlog = backlog
+        self.n_shards = n_shards
+        self.use_mac_handoff = use_mac_handoff
+        self.bound_addr = addr.copy()
+        self.bound_ready = Atomic[UInt8](UInt8(0))
+        self.bound_failed = Atomic[UInt8](UInt8(0))
+        self.shards_ready = Atomic[Int](0)
+        self.total_accepted = Atomic[UInt64](UInt64(0))
+        self.handoff_slots = List[OwnedPointer[_FdHandoffSlot]](
+            capacity=n_shards
+        )
+        self.bound_notifies = List[OwnedPointer[Notify]](capacity=n_shards)
+        self.shard_wakers = shard_wakers^
+        self.on_bound = on_bound
+        self.ready_flag = ready_flag
+
+        for i in range(n_shards):
+
+            def _mk_slot() -> _FdHandoffSlot:
+                return _FdHandoffSlot()
+
+            var hs = OwnedPointer[_FdHandoffSlot](init_with=_mk_slot)
+            if i < len(self.shard_wakers):
+                hs[].waker = Optional(self.shard_wakers[i].copy())
+            self.handoff_slots.append(hs^)
+
+            def _mk_notify() -> Notify:
+                return Notify()
+
+            self.bound_notifies.append(
+                OwnedPointer[Notify](init_with=_mk_notify)
+            )
+
+    def _mark_shard_ready(mut self):
+        var prev = self.shards_ready.fetch_add[ordering=Ordering.sequential](1)
+        if prev + 1 == self.n_shards:
+            if case .some(bp) = self.on_bound:
+                bp[] = self.bound_addr.copy()
+            if case .some(rf) = self.ready_flag:
+                fence[ordering=Ordering.sequential]()
+                rf[].store[ordering=Ordering.release](UInt8(1))
+
+    def _notify_bind_done(mut self):
+        for k in range(1, self.n_shards):
+            self.bound_notifies[k][].notify_one()
+
+    def _signal_bind_failed(mut self):
+        self.bound_failed.store[ordering=Ordering.release](UInt8(1))
+        for k in range(1, self.n_shards):
+            self.bound_notifies[k][].notify_one()
+            self.handoff_slots[k][].close()
+
+
+struct ShardTcpAcceptor(Movable):
+    """Per-shard TCP acceptor yielding `(TcpStream, SockAddr)` on every P-core shard.
+
+    - On Linux (`SO_REUSEPORT`): accepts directly from this shard's listener.
+    - On macOS (`kqueue`, `n_shards > 1`): Shard 0 accepts and distributes FDs
+      round-robin via zero-alloc `RigtorpSpsc` + Dekker wakeups; Shards `1..N-1`
+      receive handed-off connections seamlessly from `.accept(io, stop_token)`.
+    """
+
+    var _shared: MutPointer[_ShardedTcpShared, MutUntrackedOrigin]
+    var _shard_idx: Int
+    var _is_handoff_worker: Bool
+    var _listener: Optional[TcpListener]
+    var _rr: Int
+    var _closed: Bool
+
+    def __init__(
+        out self,
+        shared: MutPointer[_ShardedTcpShared, MutUntrackedOrigin],
+        shard_idx: Int,
+        is_handoff_worker: Bool,
+        var listener: Optional[TcpListener],
+    ):
+        self._shared = shared
+        self._shard_idx = shard_idx
+        self._is_handoff_worker = is_handoff_worker
+        self._listener = listener^
+        self._rr = 0
+        self._closed = False
+
+    def __init__(out self, *, deinit move: Self):
+        self._shared = move._shared
+        self._shard_idx = move._shard_idx
+        self._is_handoff_worker = move._is_handoff_worker
+        self._listener = move._listener^
+        self._rr = move._rr
+        self._closed = move._closed
+
+    @inline(.always)
+    def shard_idx(self) -> Int:
+        return self._shard_idx
+
+    @inline(.always)
+    def local_addr(self) -> SockAddr:
+        return self._shared[].bound_addr.copy()
+
+    def accept[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Tuple[TcpStream, SockAddr]:
+        """Accepts the next `(TcpStream, peer_addr)` destined for this shard."""
+        if self._closed:
+            raise IoError.BADF
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
+
+        if self._is_handoff_worker:
+            var slot_ptr = Pointer(
+                to=self._shared[].handoff_slots[self._shard_idx][]
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            while True:
+                if case .some(fd) = slot_ptr[].ring.try_pop():
+                    if stop_token.stop_requested():
+                        try:
+                            io.io_close(fd)
+                        except _:
+                            pass
+                        continue
+                    var stream = TcpStream.from_fd(fd)
+                    var peer = SockAddr()
+                    try:
+                        peer = stream.peer_addr(io)
+                    except _:
+                        pass
+                    return (stream^, peer^)
+
+                if (
+                    stop_token.stop_requested()
+                    or slot_ptr[].closed.load[ordering=Ordering.acquire]() != 0
+                ):
+                    while case .some(rem_fd) = slot_ptr[].ring.try_pop():
+                        try:
+                            io.io_close(rem_fd)
+                        except _:
+                            pass
+                    raise IoError.STOPPED
+
+                io.async_op_stoppable(
+                    _FdHandoffWaitSender(slot_ptr), stop_token
+                )
+
+        if not self._listener:
+            raise IoError.BADF
+        var use_mac = self._shared[].use_mac_handoff
+        var n_shards = self._shared[].n_shards
+        while True:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            var stream = self._listener.value().accept_resilient(io, stop_token)
+            _ = self._shared[].total_accepted.fetch_add[
+                ordering=Ordering.relaxed
+            ](UInt64(1))
+            if use_mac and n_shards > 1 and self._shard_idx == 0:
+                var dst = self._rr % n_shards
+                self._rr += 1
+                if dst > 0:
+                    var raw_fd = stream.fd
+                    if self._shared[].handoff_slots[dst][].push_fd(raw_fd):
+                        continue
+            var peer = SockAddr()
+            try:
+                peer = stream.peer_addr(io)
+            except _:
+                pass
+            return (stream^, peer^)
+
+    @inline(.always)
+    def closing[
+        io_origin: MutOrigin, //, I: Io
+    ](var self, ref[io_origin] io: I) -> ClosingShardTcpAcceptor[
+        io_origin=io_origin, I=I
+    ]:
+        """Moves this acceptor into a linear `with` guard closing listeners & rings on exit.
+        """
+        return ClosingShardTcpAcceptor[io_origin=io_origin, I=I](self^, io)
+
+    def close[I: Io](deinit self, mut io: I) raises IoError:
+        if self._closed:
+            return
+        if self._shard_idx == 0 and self._shared[].use_mac_handoff:
+            for k in range(1, self._shared[].n_shards):
+                self._shared[].handoff_slots[k][].close()
+        if self._is_handoff_worker:
+            var slot_ptr = Pointer(
+                to=self._shared[].handoff_slots[self._shard_idx][]
+            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            while case .some(rem_fd) = slot_ptr[].ring.try_pop():
+                try:
+                    io.io_close(rem_fd)
+                except _:
+                    pass
+        if case .some(var l) = self._listener^:
+            l^.close(io)
+
+
+struct ShardTcpAcceptorHandle[origin: MutOrigin](TrivialRegisterPassable):
+    """Zero-cost 8-byte `[]`-free forwarding view over a guarded `ShardTcpAcceptor`.
+    """
+
+    var _ptr: MutPointer[ShardTcpAcceptor, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[ShardTcpAcceptor, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def __getitem__(self) -> ref[Self.origin] ShardTcpAcceptor:
+        return self._ptr[]
+
+    @inline(.always)
+    def shard_idx(self) -> Int:
+        return self._ptr[].shard_idx()
+
+    @inline(.always)
+    def local_addr(self) -> SockAddr:
+        return self._ptr[].local_addr()
+
+    @inline(.always)
+    def accept[
+        I: Io
+    ](
+        self, mut io: I, stop_token: StopToken = StopToken()
+    ) raises IoError -> Tuple[TcpStream, SockAddr]:
+        return self._ptr[].accept(io, stop_token)
+
+
+struct ClosingShardTcpAcceptor[io_origin: MutOrigin, //, I: Io](
+    not Deinitable else (
+        "ClosingShardTcpAcceptor must be consumed via a `with` statement or"
+        " `.close()`"
+    ),
+    Movable,
+):
+    """Linear (`not Deinitable`), origin-tracked `with` guard for `ShardTcpAcceptor`.
+    """
+
+    var acceptor: ShardTcpAcceptor
+    var _io: MutPointer[Self.I, Self.io_origin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var acceptor: ShardTcpAcceptor,
+        ref[Self.io_origin] io: Self.I,
+    ):
+        self.acceptor = acceptor^
+        self._io = Pointer(to=io)
+
+    @inline(.always)
+    def __enter__(
+        mut self,
+    ) -> ShardTcpAcceptorHandle[origin_of(self.acceptor)] __accesses(
+        none Self.io_origin
+    ):
+        return ShardTcpAcceptorHandle[origin_of(self.acceptor)](
+            Pointer(to=self.acceptor)
+        )
+
+    @inline(.always)
+    def __exit__(deinit self):
+        try:
+            self.acceptor^.close(self._io[])
+        except _:
+            pass
+
+    @inline(.always)
+    def close(deinit self) raises IoError:
+        self.acceptor^.close(self._io[])
+
+
+struct ShardedTcpListener(Movable):
+    """Reusable multi-shard TCP bind barrier & accept coordinator (`perno.spi`).
+
+    Absorbs Linux `SO_REUSEPORT` port-0 bind coordination and macOS Shard-0
+    `RigtorpSpsc` FD handoff so higher-level servers (`perno-http`, `perno-tls`,
+    custom TCP protocols) can run their own shard-local state & off-loop TLS
+    handshakes over `(TcpStream, SockAddr)` without duplicating platform
+    distribution logic.
+    """
+
+    var _shared: OwnedPointer[_ShardedTcpShared]
+
+    def __init__(out self, var shared: OwnedPointer[_ShardedTcpShared]):
+        self._shared = shared^
+
+    def __init__(out self, *, deinit move: Self):
+        self._shared = move._shared^
+
+    @staticmethod
+    def create[
+        P: Proactor
+    ](
+        mut rt: Runtime[P],
+        addr: SockAddr,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) -> ShardedTcpListener:
+        """Creates a `ShardedTcpListener` configured for `rt`'s active P-core shards.
+        """
+        var n_shards = rt.num_p_shards() if rt._started else 1
+        if n_shards < 1:
+            n_shards = 1
+        var use_mac = False
+        comptime if CompilationTarget.is_macos() and P != SimProactor:
+            use_mac = n_shards > 1
+        var wakers = List[ShardWaker](capacity=n_shards)
+        for i in range(n_shards):
+            wakers.append(rt.waker(i))
+        var wakers_box = MaybeUninit[List[ShardWaker]](wakers^)
+        var wakers_ptr = wakers_box.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var a_copy = addr.copy()
+        var a_ptr = Pointer(to=a_copy).unsafe_origin_cast[MutUntrackedOrigin]()
+
+        def _mk_shared() {
+            imm a_ptr,
+            imm reuse_port,
+            imm backlog,
+            imm n_shards,
+            imm use_mac,
+            imm wakers_ptr,
+            imm on_bound,
+            imm ready_flag,
+        } -> _ShardedTcpShared:
+            return _ShardedTcpShared(
+                a_ptr[].copy(),
+                reuse_port,
+                backlog,
+                n_shards,
+                use_mac,
+                wakers_ptr.unsafe_take_pointee(),
+                on_bound,
+                ready_flag,
+            )
+
+        var shared = OwnedPointer[_ShardedTcpShared](init_with=_mk_shared)
+        forget_deinit(wakers_box^)
+        deinit(a_copy^)
+        return ShardedTcpListener(shared^)
+
+    @inline(.always)
+    def local_addr(self) -> SockAddr:
+        return self._shared[].bound_addr.copy()
+
+    @inline(.always)
+    def num_shards(self) -> Int:
+        return self._shared[].n_shards
+
+    @inline(.always)
+    def total_accepted(self) -> UInt64:
+        return self._shared[].total_accepted.load[ordering=Ordering.acquire]()
+
+    @inline(.always)
+    def is_bound(self) -> Bool:
+        return self._shared[].bound_ready.load[ordering=Ordering.acquire]() != 0
+
+    @inline(.always)
+    def use_macos_handoff(self) -> Bool:
+        return self._shared[].use_mac_handoff
+
+    def open_shard[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        shard_idx: Int,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> ShardTcpAcceptor:
+        """Opens this shard's acceptor, coordinating port-0 bind barrier across shards.
+        """
+        var sh = (
+            Pointer(to=self._shared[])
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var my_waker: Optional[ShardWaker] = None
+        if shard_idx < len(sh[].shard_wakers):
+            my_waker = Optional(sh[].shard_wakers[shard_idx].copy())
+
+        if sh[].use_mac_handoff and shard_idx > 0:
+            while (
+                sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
+                and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
+                and not stop_token.stop_requested()
+            ):
+                io.async_op_stoppable(
+                    sh[].bound_notifies[shard_idx][].notified(my_waker.copy()),
+                    stop_token,
+                )
+            if sh[].bound_failed.load[ordering=Ordering.acquire]() != 0:
+                raise IoError.ADDRINUSE
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            sh[]._mark_shard_ready()
+            return ShardTcpAcceptor(
+                sh, shard_idx, True, Optional[TcpListener](None)
+            )
+
+        if shard_idx > 0:
+            while (
+                sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
+                and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
+                and not stop_token.stop_requested()
+            ):
+                io.async_op_stoppable(
+                    sh[].bound_notifies[shard_idx][].notified(my_waker.copy()),
+                    stop_token,
+                )
+            if sh[].bound_failed.load[ordering=Ordering.acquire]() != 0:
+                raise IoError.ADDRINUSE
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+
+        var target_addr = (
+            sh[].addr.copy() if shard_idx == 0 else sh[].bound_addr.copy()
+        )
+        var listener: TcpListener
+        try:
+            listener = TcpListener.bind(
+                io,
+                target_addr,
+                reuse_port=sh[].reuse_port,
+                backlog=sh[].backlog,
+            )
+        except bind_err:
+            if shard_idx == 0:
+                sh[]._signal_bind_failed()
+            raise bind_err
+
+        if shard_idx == 0:
+            try:
+                sh[].bound_addr = listener.local_addr()
+            except _:
+                sh[].bound_addr = listener.addr.copy()
+            sh[].bound_ready.store[ordering=Ordering.release](UInt8(1))
+            sh[]._notify_bind_done()
+
+        sh[]._mark_shard_ready()
+        return ShardTcpAcceptor(sh, shard_idx, False, Optional(listener^))
+
+
+struct _ServiceConnArg[S: Copyable & Deinitable](Deinitable, Movable):
+    var stream: TcpStream
+    var peer_addr: SockAddr
+    var svc: Self.S
+
+    def __init__(
+        out self,
+        var stream: TcpStream,
+        peer_addr: SockAddr,
+        var svc: Self.S,
+    ):
+        self.stream = stream^
+        self.peer_addr = peer_addr.copy()
+        self.svc = svc^
+
+    def into_parts(deinit self) -> Tuple[TcpStream, SockAddr, Self.S]:
+        return (self.stream^, self.peer_addr^, self.svc^)
+
+
+struct _PeerConnArg(Deinitable, Movable):
+    var stream: TcpStream
+    var peer_addr: SockAddr
+
+    def __init__(out self, var stream: TcpStream, peer_addr: SockAddr):
+        self.stream = stream^
+        self.peer_addr = peer_addr.copy()
+
+    def into_parts(deinit self) -> Tuple[TcpStream, SockAddr]:
+        return (self.stream^, self.peer_addr^)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -5087,6 +5610,281 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             on_bound=on_bound,
             ready_flag=ready_flag,
         )
+
+    def serve_all_shards[
+        H: def(
+            mut FiberIo[Self.P], var TcpStream, SockAddr, Int, StopToken
+        ) raises -> None,
+    ](
+        mut self,
+        addr: SockAddr,
+        handler: H,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+        max_connections_per_shard: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        """Multi-shard TCP server yielding `(TcpStream, peer_addr, shard_idx, stop_token)`.
+        """
+        var sharded = ShardedTcpListener.create(
+            self,
+            addr,
+            reuse_port=reuse_port,
+            backlog=backlog,
+            on_bound=on_bound,
+            ready_flag=ready_flag,
+        )
+        var sharded_ptr = Pointer(to=sharded).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var hp = (
+            Pointer(to=handler)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var shards_ptr = self._shards.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var n_shards_total = self._num_p
+
+        def _shard_fn(
+            mut sio: FiberIo[Self.P], sid: Int, tok: StopToken
+        ) raises {
+            var sharded_ptr,
+            var hp,
+            var shards_ptr,
+            var n_shards_total,
+            var max_connections_per_shard,
+            var usable_stack_bytes,
+        }:
+            var grp = IoGroup.for_io(sio)
+            var cap = max_connections_per_shard
+            if cap <= 0 and sid < n_shards_total:
+                cap = shards_ptr[unsafe_offset=sid][].limits.connection_cap()
+            if cap > 0:
+                grp.set_max_concurrency(cap)
+            var tok_copy = tok.copy()
+            var tok_ptr = Pointer(to=tok_copy).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var loop_err: Optional[Error] = None
+            try:
+                var acc = sharded_ptr[].open_shard(sio, sid, tok)
+                with acc^.closing(sio) as a:
+                    while not tok.stop_requested():
+                        var accepted: Tuple[TcpStream, SockAddr]
+                        try:
+                            accepted = a.accept(sio, tok)
+                        except acc_err:
+                            if (
+                                acc_err == IoError.STOPPED
+                                or acc_err == IoError.CANCELED
+                            ):
+                                break
+                            raise acc_err.to_error()
+                        var s_val, peer_val = accepted^
+                        if (
+                            sid < n_shards_total
+                            and not shards_ptr[
+                                unsafe_offset=sid
+                            ][].within_slab_limit()
+                        ):
+                            try:
+                                s_val^.close(sio)
+                            except _:
+                                pass
+                            continue
+                        var arg = _PeerConnArg(s_val^, peer_val)
+
+                        def _conn_entry(
+                            mut cio: FiberIo[Self.P], var a_arg: _PeerConnArg
+                        ) raises {var hp, var sid, var tok_ptr}:
+                            var c, p = a_arg^.into_parts()
+                            try:
+                                hp.unsafe_bitcast[H]()[](
+                                    cio, c^, p, sid, tok_ptr[].copy()
+                                )
+                            except _:
+                                pass
+
+                        grp.spawn(sio, arg^, _conn_entry, usable_stack_bytes)
+                        _ = grp.reap_completed(sio.worker())
+            except e:
+                loop_err = Optional(e^)
+            _ = grp^.wait_all(sio)
+            deinit(tok_copy^)
+            if case .some(ref err) = loop_err:
+                raise err.copy()
+
+        self.run_on_all_shards(_shard_fn, usable_stack_bytes=usable_stack_bytes)
+        _ = sharded^
+
+    def serve_service_all_shards[
+        M: MakeService & Sync,
+        H: def(
+            mut FiberIo[Self.P],
+            var TcpStream,
+            SockAddr,
+            var M.Svc,
+            Int,
+            StopToken,
+        ) raises -> None,
+    ](
+        mut self,
+        addr: SockAddr,
+        mut make_service: M,
+        conn_handler: H,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+        max_connections_per_shard: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        """Multi-shard TCP server integrating `MakeService` init + `on_shard_shutdown` hooks.
+
+        On every P-core shard:
+        1. Calls `make_service.make_service(shard_idx)` under a lock.
+        2. Coordinates Linux `SO_REUSEPORT` port-0 bind or macOS Shard-0 FD
+           handoff via `ShardedTcpListener`, yielding `(TcpStream, SockAddr)`.
+        3. Runs `conn_handler(cio, stream^, peer_addr, svc.copy(), shard_idx, tok)`
+           in a bounded `IoGroup`.
+        4. Drains all active connection fibers via `grp^.wait_all(sio)` and
+           invokes `make_service.on_shard_shutdown(sio, svc)` before dropping
+           `svc` on its owning shard thread.
+        """
+        var sharded = ShardedTcpListener.create(
+            self,
+            addr,
+            reuse_port=reuse_port,
+            backlog=backlog,
+            on_bound=on_bound,
+            ready_flag=ready_flag,
+        )
+        var make_lock = SpinLock()
+        var sharded_ptr = Pointer(to=sharded).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var make_ptr = Pointer(to=make_service).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var lock_ptr = Pointer(to=make_lock).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var hp = (
+            Pointer(to=conn_handler)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+        var shards_ptr = self._shards.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var n_shards_total = self._num_p
+
+        def _shard_fn(
+            mut sio: FiberIo[Self.P], sid: Int, tok: StopToken
+        ) raises {
+            var sharded_ptr,
+            var make_ptr,
+            var lock_ptr,
+            var hp,
+            var shards_ptr,
+            var n_shards_total,
+            var max_connections_per_shard,
+            var usable_stack_bytes,
+        }:
+            lock_ptr[].lock()
+            var svc: M.Svc
+            try:
+                svc = make_ptr[].make_service(sid)
+            except mk_err:
+                lock_ptr[].unlock()
+                raise mk_err^
+            lock_ptr[].unlock()
+
+            var grp = IoGroup.for_io(sio)
+            var cap = max_connections_per_shard
+            if cap <= 0 and sid < n_shards_total:
+                cap = shards_ptr[unsafe_offset=sid][].limits.connection_cap()
+            if cap > 0:
+                grp.set_max_concurrency(cap)
+            var tok_copy = tok.copy()
+            var tok_ptr = Pointer(to=tok_copy).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var loop_err: Optional[Error] = None
+            try:
+                var acc = sharded_ptr[].open_shard(sio, sid, tok)
+                with acc^.closing(sio) as a:
+                    while not tok.stop_requested():
+                        var accepted: Tuple[TcpStream, SockAddr]
+                        try:
+                            accepted = a.accept(sio, tok)
+                        except acc_err:
+                            if (
+                                acc_err == IoError.STOPPED
+                                or acc_err == IoError.CANCELED
+                            ):
+                                break
+                            raise acc_err.to_error()
+                        var s_val, peer_val = accepted^
+                        if (
+                            sid < n_shards_total
+                            and not shards_ptr[
+                                unsafe_offset=sid
+                            ][].within_slab_limit()
+                        ):
+                            try:
+                                s_val^.close(sio)
+                            except _:
+                                pass
+                            continue
+                        var arg = _ServiceConnArg[M.Svc](
+                            s_val^, peer_val, svc.copy()
+                        )
+
+                        def _conn_entry(
+                            mut cio: FiberIo[Self.P],
+                            var a_arg: _ServiceConnArg[M.Svc],
+                        ) raises {var hp, var sid, var tok_ptr}:
+                            var c, p, conn_svc = a_arg^.into_parts()
+                            try:
+                                hp.unsafe_bitcast[H]()[](
+                                    cio,
+                                    c^,
+                                    p,
+                                    conn_svc^,
+                                    sid,
+                                    tok_ptr[].copy(),
+                                )
+                            except _:
+                                pass
+
+                        grp.spawn(sio, arg^, _conn_entry, usable_stack_bytes)
+                        _ = grp.reap_completed(sio.worker())
+            except e:
+                loop_err = Optional(e^)
+
+            # Wait for ALL active connection fibers, then invoke on_shard_shutdown
+            # BEFORE dropping the shard-local `!Send` service instance!
+            _ = grp^.wait_all(sio)
+            make_ptr[].on_shard_shutdown(sio, svc)
+            deinit(tok_copy^)
+            _ = svc^
+            if case .some(ref err) = loop_err:
+                raise err.copy()
+
+        self.run_on_all_shards(_shard_fn, usable_stack_bytes=usable_stack_bytes)
+        _ = sharded^
+        _ = make_lock^
 
     def _drain_quiesce(
         mut self,

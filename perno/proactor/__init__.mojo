@@ -8,10 +8,12 @@ from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.noop import NoopProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import (
+    BlockingWorkFn,
     CompletionEvent,
     KernelCaps,
     Proactor,
     ProactorConfig,
+    ProactorFileStat,
     RingProfile,
     SimFaultConfig,
 )

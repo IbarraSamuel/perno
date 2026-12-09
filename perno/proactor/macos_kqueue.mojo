@@ -753,6 +753,44 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
             op, path_cstr, follow_symlinks, stat_buf, worker
         )
 
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_openat_dirfd(
+            op, dirfd, path_cstr, flags, mode, worker
+        )
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_fstat(op, fd, stat_buf, worker)
+
+    def submit_poll_fd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        events: Int16,
+        mut worker: WorkerHandle,
+    ):
+        comptime if CompilationTarget.is_macos():
+            if self._kq < 0:
+                self._fail_uninit(op, worker)
+                return
+        var mask = self.adapter.submit_poll_fd(op, fd, events, worker)
+        self._queue_arm_mask(fd, mask)
+
     def submit_mkdirat(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],

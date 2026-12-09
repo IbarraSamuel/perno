@@ -7,7 +7,7 @@ that compose directly with `|` and `&` with zero heap allocations, plus
 
 from std.memory import Pointer
 
-from perno.pipeline.stages import ComposableStage
+from perno_compute.pipeline.stages import ComposableStage
 
 
 struct ClosureStage[

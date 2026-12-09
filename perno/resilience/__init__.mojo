@@ -41,6 +41,7 @@ from perno.resilience.io import (
     sleep_stoppable,
     timeout,
     timeout_sender_io,
+    timeout_with_error,
 )
 from perno.resilience.senders import (
     AfterDelay,

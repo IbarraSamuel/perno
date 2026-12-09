@@ -90,6 +90,21 @@ comptime O_CREAT: c_int = 0x0200 if CompilationTarget.is_macos() else 0x0040
 comptime O_TRUNC: c_int = 0x0400 if CompilationTarget.is_macos() else 0x0200
 comptime O_APPEND: c_int = 0x0008 if CompilationTarget.is_macos() else 0x0400
 comptime O_CLOEXEC: c_int = 0x1000000 if CompilationTarget.is_macos() else 0x80000
+comptime O_DIRECTORY: c_int = c_int(
+    0x100000 if CompilationTarget.is_macos() else (
+        0x10000 if CompilationTarget.is_x86() else 0x4000
+    )
+)
+comptime O_NOFOLLOW: c_int = c_int(
+    0x0100 if CompilationTarget.is_macos() else (
+        0x20000 if CompilationTarget.is_x86() else 0x8000
+    )
+)
+
+comptime POLLIN: Int16 = 0x0001
+comptime POLLOUT: Int16 = 0x0004
+comptime POLLERR: Int16 = 0x0008
+comptime POLLHUP: Int16 = 0x0010
 
 comptime SHUT_RD: c_int = 0
 comptime SHUT_WR: c_int = 1
@@ -1107,6 +1122,36 @@ def open_file(path: String, flags: c_int, mode: c_int = 0o644) -> c_int:
         var p = path
         return external_call["open", c_int, num_fixed_args=2](
             p.as_c_string_span(), flags, mode
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def openat_cstr(
+    dirfd: c_int,
+    path_cstr: ImmPointer[UInt8, _],
+    flags: c_int,
+    mode: c_int = 0o644,
+) -> c_int:
+    """POSIX variadic `openat` (`num_fixed_args=3` required on ARM64 Darwin)."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["openat", c_int, num_fixed_args=3](
+            dirfd, path_cstr, flags, mode
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def openat_file(
+    dirfd: c_int, path: String, flags: c_int, mode: c_int = 0o644
+) -> c_int:
+    """POSIX variadic `openat(dirfd, path, flags, mode)`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        return external_call["openat", c_int, num_fixed_args=3](
+            dirfd, p.as_c_string_span(), flags, mode
         )
     else:
         return -1

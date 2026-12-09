@@ -1,19 +1,27 @@
-"""Option B zero-vtable, zero-TLS composable `Service` and `Layer` middleware.
+"""Option B zero-vtable, zero-TLS composable `Service`, `Layer`, and `MakeService` middleware.
 
 Monomorphized request/response abstraction for Perno servers and protocol
-ecosystems (`perno-http`, `perno-rpc`, `perno-grpc`, etc.):
+ecosystems (`perno-http`, `perno-web`, `perno-rpc`, `perno-grpc`, etc.):
 
 - **Zero vtables / zero heap boxing**: every `Layer` wraps the inner `Service`
   as a static concrete struct, so the Mojo compiler fully inlines middleware
   chains into a single hot function (`alloc_spy == 0`).
 - **Zero ambient TLS (`LD-5`)**: every `Service.call` receives `mut io: I`
   (`I: Io`) and an explicit `StopToken` in registers.
+- **Shard-aware multi-core factories (`MakeService`)**:
+  - `MakeService.make_service(mut self, shard_idx: Int)` builds a per-shard
+    `Svc: Service & Copyable & Deinitable` (which may be `!Send`).
+  - `Layer.layer_for_shard(deinit self, var inner: S, shard_idx: Int)` and
+    `LayeredMakeService` propagate `shard_idx` through composed `StackLayer`
+    chains (`layer_a | layer_b`) to shard-aware layers (e.g. `RequestIdLayer`).
+  - `Service.on_shard_shutdown[I: Io]` and `MakeService.on_shard_shutdown[I: Io]`
+    propagate graceful per-shard shutdown through arbitrary middleware stacks.
 - **Pipeable composition (`|`)**:
   - `svc | layer` wraps a `Service` with a `Layer`.
   - `layer_a | layer_b` composes two `Layer`s into a reusable `StackLayer`
     (`inner_layer | outer_layer`: `outer_layer` executes first on request and
     last on response).
-  - `ServiceBuilder` provides fluent outer-to-inner assembly.
+  - `ServiceBuilder` provides fluent assembly.
 
 ```mojo
 var svc = (
@@ -31,6 +39,7 @@ from std.memory import Pointer, forget_deinit
 
 from perno.core.error import IoError
 from perno.core.stop import StopToken
+from perno.core.traits import Send, Sync
 from perno.io.traits import Io
 
 
@@ -46,7 +55,7 @@ def _drop_if_deinitable[T: Movable](var val: T):
 
 
 # ===-----------------------------------------------------------------------===#
-# Core Traits: `Service` & `Layer`
+# Core Traits: `Service`, `Layer`, & `MakeService`
 # ===-----------------------------------------------------------------------===#
 
 
@@ -57,6 +66,19 @@ trait Layer(Movable):
 
     def layer[S: Service](deinit self, var inner: S) -> Self.Wrapped[S]:
         ...
+
+    @inline(.always)
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> Self.Wrapped[S]:
+        """Shard-aware middleware instantiation hook invoked by `LayeredMakeService`.
+
+        Defaults to `self^.layer(inner^)`. Shard-aware middleware layers (such
+        as `RequestIdLayer`) override this to incorporate `shard_idx` without
+        breaking existing `Layer` implementations.
+        """
+        _ = shard_idx
+        return self^.layer(inner^)
 
     @inline(.always)
     def __or__[
@@ -89,6 +111,15 @@ trait Service(Movable):
         ...
 
     @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        """Optional per-shard graceful shutdown hook invoked before dropping `self`.
+
+        Wrapper middleware services forward this to `self._inner.on_shard_shutdown(io)`.
+        Defaults to a no-op so existing `Service` implementations need no boilerplate.
+        """
+        _ = io
+
+    @inline(.always)
     def __or__[
         _SvcLayer: Layer
     ](deinit self, var layer: _SvcLayer) -> _SvcLayer.Wrapped[Self]:
@@ -96,12 +127,150 @@ trait Service(Movable):
         return layer^.layer(self^)
 
 
+trait MakeService(Movable):
+    """Per-shard factory creating a shard-confined `Svc: Service & Copyable & Deinitable`.
+
+    Invoked once per P-core shard by multi-shard servers; the returned `Svc`
+    may be `!Send`, receives `on_shard_shutdown(io, svc)` once active
+    connections drain, and is destroyed on that same shard thread.
+    """
+
+    comptime Svc: Service & Copyable & Deinitable
+
+    def make_service(mut self, shard_idx: Int) raises -> Self.Svc:
+        ...
+
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I, mut svc: Self.Svc):
+        """Graceful per-shard shutdown hook invoked before dropping `svc`.
+
+        Non-raising so servers can call it unconditionally inside `finally:`
+        cleanup paths. Defaults to `svc.on_shard_shutdown(io)`, allowing
+        composed middleware stacks (`LayeredMakeService`) to forward shutdown
+        automatically down to leaf services.
+        """
+        svc.on_shard_shutdown(io)
+
+    @inline(.always)
+    def with_layer[
+        Next: Layer & Copyable & Deinitable
+    ](deinit self, var next: Next) -> LayeredMakeService[Self, Next]:
+        """Wraps this `MakeService` with an outer `Layer` applied per shard."""
+        return LayeredMakeService[Self, Next](self^, next^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Per-Shard Factories: `SharedMakeService` & `LayeredMakeService`
+# ===-----------------------------------------------------------------------===#
+
+
+struct SharedMakeService[S: Service & Copyable & Deinitable & Send](
+    Copyable, Deinitable, MakeService, Movable, Send, Sync
+):
+    """Ergonomic `MakeService` cloning a `Copyable + Send` `Service` onto every shard.
+    """
+
+    comptime Svc = Self.S
+
+    var _svc: Self.S
+
+    @inline(.always)
+    def __init__(out self, var svc: Self.S):
+        self._svc = svc^
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        self._svc = copy._svc.copy()
+
+    @inline(.always)
+    def make_service(mut self, shard_idx: Int) raises -> Self.S:
+        _ = shard_idx
+        return self._svc.copy()
+
+
+@inline(.always)
+def shared_make_service[
+    S: Service & Copyable & Deinitable & Send
+](var svc: S) -> SharedMakeService[S]:
+    """Wraps a `Copyable + Send` `Service` in a `SharedMakeService`."""
+    return SharedMakeService[S](svc^)
+
+
+struct LayeredMakeService[
+    M: MakeService,
+    L: Layer & Copyable & Deinitable,
+](
+    Copyable where conforms_to(M, Copyable),
+    Deinitable where conforms_to(M, Deinitable),
+    MakeService,
+    Movable,
+    Send where conforms_to(M, Send) and conforms_to(L, Send),
+    Sync where conforms_to(M, Sync) and conforms_to(L, Sync),
+):
+    """Wraps a `MakeService` with a `Layer`, instantiating the layer per shard.
+
+    Propagates `shard_idx` through `Layer.layer_for_shard(svc^, shard_idx)` and
+    forwards `on_shard_shutdown` through the wrapped service stack.
+    """
+
+    comptime Svc = downcast[
+        Self.L.Wrapped[Self.M.Svc], Service & Copyable & Deinitable
+    ]
+
+    var _inner: Self.M
+    var _layer: Self.L
+
+    @inline(.always)
+    def __init__(out self, var inner: Self.M, var layer: Self.L):
+        comptime assert conforms_to(
+            Self.L.Wrapped[Self.M.Svc], Copyable & Deinitable
+        ), (
+            "LayeredMakeService requires Layer.Wrapped[M.Svc] to be Copyable &"
+            " Deinitable"
+        )
+        self._inner = inner^
+        self._layer = layer^
+
+    @inline(.always)
+    def make_service(mut self, shard_idx: Int) raises -> Self.Svc:
+        comptime assert conforms_to(
+            Self.L.Wrapped[Self.M.Svc], Copyable & Deinitable
+        ), (
+            "LayeredMakeService requires Layer.Wrapped[M.Svc] to be Copyable &"
+            " Deinitable"
+        )
+        var svc = self._inner.make_service(shard_idx)
+        return rebind_var[Self.Svc](
+            self._layer.copy().layer_for_shard(svc^, shard_idx)
+        )
+
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I, mut svc: Self.Svc):
+        comptime if Self.L == IdentityLayer:
+            self._inner.on_shard_shutdown(
+                io, Pointer(to=svc).unsafe_bitcast[Self.M.Svc]()[]
+            )
+        else:
+            svc.on_shard_shutdown(io)
+
+
+@inline(.always)
+def layer_make_service[
+    M: MakeService,
+    L: Layer & Copyable & Deinitable,
+](var inner: M, var layer: L) -> LayeredMakeService[M, L]:
+    """Wraps `inner` with a shard-aware `Layer` (`LayeredMakeService[M, L]`)."""
+    return LayeredMakeService[M, L](inner^, layer^)
+
+
 # ===-----------------------------------------------------------------------===#
 # Layer Composition: `IdentityLayer`, `StackLayer`, `ServiceBuilder`
 # ===-----------------------------------------------------------------------===#
 
 
-struct IdentityLayer(Copyable, Defaultable, Deinitable, Layer):
+struct IdentityLayer(
+    Copyable, Defaultable, Deinitable, Layer, Movable, Send, Sync
+):
     """No-op identity middleware (`svc | IdentityLayer()` returns `svc`)."""
 
     comptime Wrapped[S: Service] = S
@@ -116,15 +285,22 @@ struct IdentityLayer(Copyable, Defaultable, Deinitable, Layer):
 
 
 struct StackLayer[Inner: Layer, Outer: Layer](
+    Copyable where conforms_to(Inner, Copyable) and conforms_to(
+        Outer, Copyable
+    ),
     Deinitable where conforms_to(Inner, Deinitable) and conforms_to(
         Outer, Deinitable
     ),
     Layer,
+    Movable,
+    Send where conforms_to(Inner, Send) and conforms_to(Outer, Send),
+    Sync where conforms_to(Inner, Sync) and conforms_to(Outer, Sync),
 ):
     """Static composition of two layers (`inner | outer`).
 
     Applying `StackLayer(inner, outer)` to `svc` produces
-    `outer.layer(inner.layer(svc))` with zero indirection.
+    `outer.layer(inner.layer(svc))` with zero indirection, and `layer_for_shard`
+    propagates `shard_idx` through both `inner` and `outer`.
     """
 
     comptime Wrapped[S: Service] = Self.Outer.Wrapped[Self.Inner.Wrapped[S]]
@@ -141,10 +317,21 @@ struct StackLayer[Inner: Layer, Outer: Layer](
     def layer[S: Service](deinit self, var inner: S) -> Self.Wrapped[S]:
         return self._outer^.layer(self._inner^.layer(inner^))
 
+    @inline(.always)
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> Self.Wrapped[S]:
+        return self._outer^.layer_for_shard(
+            self._inner^.layer_for_shard(inner^, shard_idx), shard_idx
+        )
+
 
 struct ServiceBuilder[L: Layer = IdentityLayer](
+    Copyable where conforms_to(L, Copyable),
     Deinitable where conforms_to(L, Deinitable),
     Movable,
+    Send where conforms_to(L, Send),
+    Sync where conforms_to(L, Sync),
 ):
     """Zero-cost builder assembling a stack of `Layer`s around a leaf `Service`.
     """
@@ -173,6 +360,18 @@ struct ServiceBuilder[L: Layer = IdentityLayer](
         """Applies the accumulated layer stack to `inner`."""
         return self._layer^.layer(inner^)
 
+    @inline(.always)
+    def service_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> Self.L.Wrapped[S]:
+        """Applies the accumulated layer stack to `inner` for `shard_idx`."""
+        return self._layer^.layer_for_shard(inner^, shard_idx)
+
+    @inline(.always)
+    def into_layer(deinit self) -> Self.L:
+        """Extracts the accumulated `Layer` stack from this builder."""
+        return self._layer^
+
 
 # ===-----------------------------------------------------------------------===#
 # Leaf Services: `PureService` (`service_fn`) & `TryService` (`try_service_fn`)
@@ -184,8 +383,12 @@ struct PureService[
     Resp: Movable,
     F: def(var Req) -> Resp,
 ](
+    Copyable where conforms_to(F, Copyable),
     Deinitable where conforms_to(F, Deinitable),
+    Movable,
+    Send where conforms_to(F, Send),
     Service,
+    Sync where conforms_to(F, Sync),
 ):
     """Lifts a pure `def(var Req) -> Resp` function/closure into a `Service`.
 
@@ -233,8 +436,12 @@ struct TryService[
     E: Movable & Deinitable,
     F: def(var Req, StopToken) raises E -> Resp,
 ](
+    Copyable where conforms_to(F, Copyable),
     Deinitable where conforms_to(F, Deinitable),
+    Movable,
+    Send where conforms_to(F, Send),
     Service,
+    Sync where conforms_to(F, Sync),
 ):
     """Lifts a fallible, stop-aware `def(var Req, StopToken) raises E -> Resp` into a `Service`.
     """
@@ -281,8 +488,12 @@ struct MapRequestService[
     InnerReq: Movable,
     F: def(var OuterReq) -> InnerReq,
 ](
+    Copyable where conforms_to(S, Copyable) and conforms_to(F, Copyable),
     Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    Movable,
+    Send where conforms_to(S, Send) and conforms_to(F, Send),
     Service,
+    Sync where conforms_to(S, Sync) and conforms_to(F, Sync),
 ):
     """Transforms incoming `OuterReq` into `S.Request` before calling `S`."""
 
@@ -313,14 +524,22 @@ struct MapRequestService[
         var mapped = self._f(req^)
         return self._inner.call(io, rebind_var[Self.S.Request](mapped^), tok)
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
 
 struct MapRequestLayer[
     OuterReq: Movable,
     InnerReq: Movable,
     F: def(var OuterReq) -> InnerReq,
 ](
+    Copyable where conforms_to(F, Copyable),
     Deinitable where conforms_to(F, Deinitable),
     Layer,
+    Movable,
+    Send where conforms_to(F, Send),
+    Sync where conforms_to(F, Sync),
 ):
     """Middleware `Layer` transforming requests via `f` (`svc | map_request(f)`).
     """
@@ -361,8 +580,12 @@ struct MapResponseService[
     OuterResp: Movable,
     F: def(var InnerResp) -> OuterResp,
 ](
+    Copyable where conforms_to(S, Copyable) and conforms_to(F, Copyable),
     Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    Movable,
+    Send where conforms_to(S, Send) and conforms_to(F, Send),
     Service,
+    Sync where conforms_to(S, Sync) and conforms_to(F, Sync),
 ):
     """Transforms `S.Response` into `OuterResp` after calling `S`."""
 
@@ -393,14 +616,22 @@ struct MapResponseService[
         var resp = self._inner.call(io, req^, tok)
         return self._f(rebind_var[Self.InnerResp](resp^))
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
 
 struct MapResponseLayer[
     InnerResp: Movable,
     OuterResp: Movable,
     F: def(var InnerResp) -> OuterResp,
 ](
+    Copyable where conforms_to(F, Copyable),
     Deinitable where conforms_to(F, Deinitable),
     Layer,
+    Movable,
+    Send where conforms_to(F, Send),
+    Sync where conforms_to(F, Sync),
 ):
     """Middleware `Layer` transforming responses via `f` (`svc | map_response(f)`).
     """
@@ -441,8 +672,12 @@ struct MapErrorService[
     OuterErr: Movable & Deinitable,
     F: def(var InnerErr) -> OuterErr,
 ](
+    Copyable where conforms_to(S, Copyable) and conforms_to(F, Copyable),
     Deinitable where conforms_to(S, Deinitable) and conforms_to(F, Deinitable),
+    Movable,
+    Send where conforms_to(S, Send) and conforms_to(F, Send),
     Service,
+    Sync where conforms_to(S, Sync) and conforms_to(F, Sync),
 ):
     """Transforms `S.Error` into `OuterErr` on failure."""
 
@@ -475,14 +710,22 @@ struct MapErrorService[
         except err:
             raise self._f(rebind_var[Self.InnerErr](err^))
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
 
 struct MapErrorLayer[
     InnerErr: Movable & Deinitable,
     OuterErr: Movable & Deinitable,
     F: def(var InnerErr) -> OuterErr,
 ](
+    Copyable where conforms_to(F, Copyable),
     Deinitable where conforms_to(F, Deinitable),
     Layer,
+    Movable,
+    Send where conforms_to(F, Send),
+    Sync where conforms_to(F, Sync),
 ):
     """Middleware `Layer` transforming errors via `f` (`svc | map_error(f)`)."""
 
@@ -517,8 +760,12 @@ def map_error[
 
 
 struct StopCheckService[S: Service](
+    Copyable where conforms_to(S, Copyable),
     Deinitable where conforms_to(S, Deinitable),
+    Movable,
+    Send where conforms_to(S, Send),
     Service,
+    Sync where conforms_to(S, Sync),
 ):
     """Short-circuits calls with `IoError.STOPPED` when `tok.stop_requested()`.
     """
@@ -554,8 +801,14 @@ struct StopCheckService[S: Service](
         except err:
             raise rebind_var[IoError](err^)
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
 
-struct StopCheckLayer(Copyable, Defaultable, Deinitable, Layer):
+
+struct StopCheckLayer(
+    Copyable, Defaultable, Deinitable, Layer, Movable, Send, Sync
+):
     """Middleware `Layer` rejecting requests when `StopToken` is already stopped.
     """
 
@@ -583,12 +836,28 @@ struct ObserveService[
     OnReq: def(Req) -> None,
     OnResp: def(Resp) -> None,
 ](
+    Copyable where (
+        conforms_to(S, Copyable)
+        and conforms_to(OnReq, Copyable)
+        and conforms_to(OnResp, Copyable)
+    ),
     Deinitable where (
         conforms_to(S, Deinitable)
         and conforms_to(OnReq, Deinitable)
         and conforms_to(OnResp, Deinitable)
     ),
+    Movable,
+    Send where (
+        conforms_to(S, Send)
+        and conforms_to(OnReq, Send)
+        and conforms_to(OnResp, Send)
+    ),
     Service,
+    Sync where (
+        conforms_to(S, Sync)
+        and conforms_to(OnReq, Sync)
+        and conforms_to(OnResp, Sync)
+    ),
 ):
     """Zero-alloc request/response observer middleware (metrics, tracing, logging).
     """
@@ -635,6 +904,10 @@ struct ObserveService[
         self._on_resp(rebind[Self.Resp](resp))
         return resp^
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
 
 struct ObserveLayer[
     Req: Movable,
@@ -642,10 +915,16 @@ struct ObserveLayer[
     OnReq: def(Req) -> None,
     OnResp: def(Resp) -> None,
 ](
+    Copyable where conforms_to(OnReq, Copyable) and conforms_to(
+        OnResp, Copyable
+    ),
     Deinitable where conforms_to(OnReq, Deinitable) and conforms_to(
         OnResp, Deinitable
     ),
     Layer,
+    Movable,
+    Send where conforms_to(OnReq, Send) and conforms_to(OnResp, Send),
+    Sync where conforms_to(OnReq, Sync) and conforms_to(OnResp, Sync),
 ):
     """Middleware `Layer` invoking zero-alloc observers around `inner.call`."""
 

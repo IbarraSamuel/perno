@@ -6,19 +6,18 @@ source files), under both `mojo run` and `mojo build -O3` with `alloc_spy == 0`.
 """
 
 from std.benchmark import keep
-from std.collections import Array, MutSpan
+from std.collections import Array
 from std.ffi import OwnedDLHandle
-from std.math import abs
 from std.memory import Pointer
 from std.os import getenv
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
-from std.time import sleep
 
 from perno import (
     Duration,
     FiberIo,
     IoError,
     IoGroup,
+    LocalRc,
     Runtime,
     RuntimeConfig,
     SockAddr,
@@ -26,12 +25,30 @@ from perno import (
     StopToken,
     TcpListener,
     TcpStream,
+    TimeoutStopGuard,
     run,
     sim_run,
 )
 from perno._compat import PERNO_VERSION, TESTED_MOJO_MIN_VERSION
+from perno.bytes import Bytes, BytesMut, find_crlf_crlf, validate_utf8
 from perno.experimental import UringTier as ExpUringTier
+from perno.resilience import (
+    RetryPolicy,
+    delay_by,
+    fallback,
+    fallback_to,
+    hedged_race,
+    hedged_with,
+    race,
+    recover,
+    recover_with,
+    retry,
+    sleep_stoppable,
+    timeout,
+    timeout_after,
+)
 from perno.spi import (
+    AnyIo,
     BufLease,
     BufferRecycler,
     ComputeCtx,
@@ -49,10 +66,12 @@ from perno.spi import (
     SimProactor,
     SlabAllocator,
     SleepSender,
+    SpinLock,
     StatsSlabAllocator,
     Then,
     TickPollHook as SpiTickPollHook,
     WithStopToken,
+    fill_random,
     group,
     let_value,
     pipe,
@@ -61,73 +80,10 @@ from perno.spi import (
     with_default_runtime,
     with_stop_token,
 )
-from perno.introspect import (
-    GraphStats,
-    Tracing,
-    graph_stats,
-    rt_run_traced,
-    to_dot,
-    to_mermaid,
-)
-from perno.pipeline import (
-    InlineExecutor,
-    fn_stage,
-    group as pipe_group,
-    named,
-    spread,
-)
-from perno.pipeline.compt import F as ComptF, Spread as ComptSpread
-from perno.resilience import (
-    RetryPolicy,
-    delay_by,
-    fallback,
-    fallback_to,
-    hedged_race,
-    hedged_with,
-    race,
-    recover,
-    recover_with,
-    retry,
-    sleep_stoppable,
-    timeout,
-    timeout_after,
-)
-from perno.simd import (
-    BiasSimd,
-    CastSimd,
-    ClampSimd,
-    LinearSimd,
-    ScaleSimd,
-    par_span,
-)
 
 
 def _inc(var x: Int) -> Int:
     return x + 1
-
-
-def _p_inc(x: Int) -> Int:
-    return x + 1
-
-
-def _p_dbl(x: Int) -> Int:
-    return x * 2
-
-
-def _p_sq(x: Int) -> Int:
-    return x * x
-
-
-def _p_add10(x: Int) -> Int:
-    return x + 10
-
-
-def _p_sum3(a: Int, b: Int, c: Int) -> Int:
-    return a + b + c
-
-
-def _p_sum_grouped(v: Tuple[Tuple[Int, Int], Int]) -> Int:
-    return v[0][0] + v[0][1] + v[1]
 
 
 def _recover_20(err: IoError) -> Int:
@@ -465,106 +421,6 @@ def test_mojoc_hybrid_slab_allocator() raises:
     assert_equal(stats_slab.local_frees(), 2)
 
 
-def _run_optin_simd[P: Proactor](mut rt: Runtime[P]) raises -> Int:
-    var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
-    var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
-    if require_spy:
-        assert_true(spy_active, "alloc_spy required for SIMD span check")
-
-    var n = 1023
-    var inp = List[Float32](capacity=n)
-    var out = List[Float64](capacity=n)
-    var ip_buf = List[Float32](capacity=n)
-    for i in range(n):
-        var v = Float32((i % 31) - 15) * Float32(0.5)
-        inp.append(v)
-        out.append(0.0)
-        ip_buf.append(v)
-
-    var fused = (
-        ScaleSimd[DType.float32](2.0)
-        | BiasSimd[DType.float32](-1.0)
-        | ClampSimd[DType.float32](-4.0, 10.0)
-        | CastSimd[DType.float32, DType.float64]()
-    )
-    var ip_kernel = LinearSimd[DType.float32](2.0, 0.5)
-    var stage_oop = par_span(fused, tile_size=256)
-    var stage_ip = par_span(ip_kernel, tile_size=256)
-
-    assert_true(rt.is_ready())
-    # Wait for all P-shard threads (including `_WorkerSigAltStack` startup)
-    # to complete their first tick before arming process-wide `alloc_spy`.
-    var startup_spins = 0
-    while (
-        rt.liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
-        and startup_spins < 2000
-    ):
-        sleep(0.0005)
-        startup_spins += 1
-    assert_true(
-        rt.liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
-        "Runtime P-shards did not finish startup before alloc_spy check",
-    )
-
-    # Warm once before arming alloc_spy.
-    stage_oop.run_spans(rt, Span(inp), MutSpan(out))
-    var idle_spins = 0
-    while rt.global_idle_workers() < 2 and idle_spins < 1000:
-        sleep(0.0005)
-        idle_spins += 1
-    if spy_active:
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
-        for _ in range(20):
-            reset_fn()
-            sleep(0.001)
-            if count_fn() == UInt64(0):
-                break
-        reset_fn()
-
-    stage_oop.run_spans(rt, Span(inp), MutSpan(out))
-    stage_ip.run_inplace(rt, MutSpan(ip_buf))
-
-    if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
-        if allocs != UInt64(0) and dl.check_symbol(
-            "perno_alloc_spy_dump_recent"
-        ):
-            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
-        assert_equal(
-            allocs,
-            UInt64(0),
-            String(t"perno.simd par_span via .mojoc allocated {allocs} times!"),
-        )
-
-    for i in range(n):
-        var y = inp[i] * Float32(2.0) - Float32(1.0)
-        if y < Float32(-4.0):
-            y = Float32(-4.0)
-        if y > Float32(10.0):
-            y = Float32(10.0)
-        assert_true(abs(out[i] - Float64(y)) <= Float64(1e-5))
-        assert_true(
-            abs(ip_buf[i] - (inp[i] * Float32(2.0) + Float32(0.5)))
-            <= Float32(1e-5)
-        )
-    return n
-
-
-def test_mojoc_optin_simd() raises:
-    """Verify opt-in `perno.simd` (`FusedSimd` + `par_span`) via `.mojoc` with `alloc_spy == 0`.
-    """
-    assert_equal(
-        with_default_runtime[Int, _run_optin_simd](
-            RuntimeConfig(num_p_shards=2, num_e_workers=0)
-        ),
-        1023,
-    )
-
-
 def _run_layer0_algebra[P: Proactor](mut rt: Runtime[P]) raises -> Int:
     var dl = OwnedDLHandle()
     var thread_spy = dl.check_symbol(
@@ -728,143 +584,6 @@ def test_mojoc_layer0_algebra_and_linear_buflease() raises:
             RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
         ),
         128 * 4,
-    )
-
-
-def _run_optin_pipeline[P: Proactor](mut rt: Runtime[P]) raises -> Int:
-    comptime cpipe = (
-        ComptF[_p_inc]
-        | (ComptF[_p_dbl] & ComptF[_p_sq] & ComptF[_p_add10])
-        | ComptSpread[_p_sum3]
-    )
-    comptime CT_VAL = cpipe.comptime_run[3]
-
-    var s_in = named["prep"](fn_stage(_p_inc))
-    var s_a = named["dbl"](fn_stage(_p_dbl))
-    var s_b = named["sq"](fn_stage(_p_sq))
-    var s_c = named["add10"](fn_stage(_p_add10))
-    var s_out = named["sum3"](spread(_p_sum3))
-    var dag = s_in | (s_a & s_b & s_c) | s_out
-
-    var g_inner = s_a & s_b
-    var grouped_dag = (
-        s_in | (pipe_group(g_inner) & s_c) | fn_stage(_p_sum_grouped)
-    )
-
-    var dl = OwnedDLHandle()
-    var spy_active = dl.check_symbol(
-        "perno_alloc_spy_count"
-    ) and dl.check_symbol("perno_alloc_spy_reset")
-    var require_spy = getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1"
-    if require_spy:
-        assert_true(spy_active, "alloc_spy required for pipeline check")
-
-    assert_true(rt.is_ready())
-    var startup_spins = 0
-    while (
-        rt.liveness_report(Duration.secs(10)).min_tick_seq < UInt64(1)
-        and startup_spins < 2000
-    ):
-        sleep(0.0005)
-        startup_spins += 1
-    assert_true(
-        rt.liveness_report(Duration.secs(10)).min_tick_seq >= UInt64(1),
-        "Runtime P-shards did not finish startup before alloc_spy check",
-    )
-
-    # Warm once before arming alloc_spy.
-    assert_equal(dag.run(rt, 3), 38)
-    assert_equal(cpipe.run(rt, 3), CT_VAL)
-    assert_equal(grouped_dag.run(rt, 3), 38)
-
-    var idle_spins = 0
-    while rt.global_idle_workers() < 2 and idle_spins < 1000:
-        sleep(0.0005)
-        idle_spins += 1
-
-    if spy_active:
-        var reset_fn = dl.get_function[NoneType]("perno_alloc_spy_reset")
-        var count_fn = dl.get_function[UInt64]("perno_alloc_spy_count")
-        for _ in range(20):
-            reset_fn()
-            sleep(0.001)
-            if count_fn() == UInt64(0):
-                break
-        reset_fn()
-    var acc = 0
-    for _ in range(64):
-        acc += dag.run(rt, 3)
-        acc += grouped_dag.run(rt, 3)
-        acc += cpipe.run(rt, 3)
-    assert_equal(acc, 64 * 3 * 38)
-    if spy_active:
-        var allocs = dl.get_function[UInt64]("perno_alloc_spy_count")()
-        if allocs != UInt64(0) and dl.check_symbol(
-            "perno_alloc_spy_dump_recent"
-        ):
-            dl.get_function[NoneType]("perno_alloc_spy_dump_recent")()
-        assert_equal(
-            allocs,
-            UInt64(0),
-            String(t"perno.pipeline via .mojoc allocated {allocs} times!"),
-        )
-
-    # Traced execution via lock-free per-branch capture.
-    var traced = rt_run_traced(rt, dag, 3)
-    assert_equal(traced[0], 38)
-    ref rep = traced[1]
-    assert_equal(rep.span_count(), 5)
-    assert_equal(String(rep.spans[0].stage), "prep")
-    assert_equal(String(rep.spans[4].stage), "sum3")
-    assert_true("PipelineTrace(spans=5" in rep.format_trace())
-    return acc
-
-
-def test_mojoc_optin_pipeline_introspect_and_tracing() raises:
-    """Verify opt-in `perno.pipeline` + `perno.introspect` (`|`/`&`/`group`, `comptime_run`, `to_mermaid`, `GraphStats`, `Tracing`) via `.mojoc` with `alloc_spy == 0`.
-    """
-    comptime assert not InlineExecutor.IS_TRACING
-    comptime assert Tracing[InlineExecutor].IS_TRACING
-
-    # 1. Compile-time `comptime_run` + Heartbeat parity.
-    comptime cpipe = (
-        ComptF[_p_inc]
-        | (ComptF[_p_dbl] & ComptF[_p_sq] & ComptF[_p_add10])
-        | ComptSpread[_p_sum3]
-    )
-    comptime CT_VAL = cpipe.comptime_run[3]
-    # 3 -> 4 -> (8, 16, 14) -> 38
-    comptime assert CT_VAL == 38
-    assert_equal(CT_VAL, 38)
-
-    # 2. Runtime `|` / flat `&` / `group(...)` + static introspection (`GraphStats`, `to_mermaid`, `to_dot`).
-    var s_in = named["prep"](fn_stage(_p_inc))
-    var s_a = named["dbl"](fn_stage(_p_dbl))
-    var s_b = named["sq"](fn_stage(_p_sq))
-    var s_c = named["add10"](fn_stage(_p_add10))
-    var s_out = named["sum3"](spread(_p_sum3))
-    var dag = s_in | (s_a & s_b & s_c) | s_out
-
-    assert_equal(graph_stats(dag), GraphStats(5, 3, 3, 0))
-    var mmd = to_mermaid(dag)
-    assert_true("flowchart LR" in mmd)
-    assert_true("prep" in mmd and "sum3" in mmd)
-    var dot = to_dot(dag)
-    assert_true("digraph PernoPipeline {" in dot)
-
-    var g_inner = s_a & s_b
-    var grouped_dag = (
-        s_in | (pipe_group(g_inner) & s_c) | fn_stage(_p_sum_grouped)
-    )
-    assert_equal(graph_stats(grouped_dag), GraphStats(5, 3, 3, 1))
-    assert_true("subgraph g0" in to_mermaid(grouped_dag))
-
-    # 3. Heartbeat `Runtime` execution via `with_default_runtime` (zero-alloc untraced + lock-free traced spans).
-    assert_equal(
-        with_default_runtime[Int, _run_optin_pipeline](
-            RuntimeConfig(num_p_shards=2, num_e_workers=0)
-        ),
-        64 * 3 * 38,
     )
 
 
@@ -1057,6 +776,37 @@ def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
         return 55
 
     assert_equal(run(_live_fn, config=RuntimeConfig(num_p_shards=1)), 55)
+
+    # Verify Wave-1 Tier-1/Tier-2/bytes additions via `perno.mojoc`.
+    var rc = LocalRc[Int](42)
+    var rc2 = rc.copy()
+    assert_equal(rc.strong_count(), 2)
+    assert_equal(rc2.get(), 42)
+    var lk = SpinLock()
+    assert_true(lk.try_lock())
+    lk.unlock()
+    var bm = BytesMut(capacity=64)
+    bm.write("GET / HTTP/1.1\r\n\r\n")
+    var frozen = bm^.freeze()
+    assert_equal(find_crlf_crlf(frozen.as_span()), 14)
+    assert_true(validate_utf8(frozen.as_span()))
+    assert_true(SockAddr.is_ip_literal("127.0.0.1"))
+    assert_true(SockAddr.is_ip_literal("[::1]"))
+    var rbuf = List[UInt8](length=16, fill=UInt8(0))
+    fill_random(Span(rbuf))
+
+    def _any_io_sim(mut io: FiberIo[SimProactor]) raises -> Int:
+        var any = AnyIo.from_io(io)
+        var tg = TimeoutStopGuard()
+        assert_true(tg.arm(any.worker(), Duration.ms(50), StopToken()))
+        any.io_sleep_with(Duration.ms(5), tg.token())
+        tg.disarm(any.worker())
+        assert_true(not tg.was_timed_out())
+        return 19
+
+    var any_res = sim_run(_any_io_sim, seed=UInt64(999))
+    assert_equal(any_res.value, 19)
+    assert_true(any_res.zero_leaks)
 
 
 def main() raises:

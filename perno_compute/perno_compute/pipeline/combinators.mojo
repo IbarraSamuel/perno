@@ -14,15 +14,15 @@ from std.reflection import reflect
 from perno.mem.clock import CalibratedClock
 from perno.sched.heartbeat import ComputeCtx
 
-from perno.pipeline._util import _pin_keep_alive, _uninit
-from perno.pipeline.executors import (
+from perno_compute.pipeline._util import _pin_keep_alive, _uninit
+from perno_compute.pipeline.executors import (
     BranchTracingExecutor,
     HeartbeatExecutor,
     InlineExecutor,
     PipelineExecutor,
 )
-from perno.pipeline.introspect import GraphBuilder
-from perno.pipeline.stages import (
+from perno_compute.pipeline.introspect import GraphBuilder
+from perno_compute.pipeline.stages import (
     ComposableStage,
     Stage,
     StageToOut,
@@ -33,7 +33,7 @@ from perno.pipeline.stages import (
     _SumNodeCount,
     _init_branch_bufs,
 )
-from perno.pipeline.tracing import BranchTraceBuffer
+from perno_compute.pipeline.tracing import BranchTraceBuffer
 
 
 comptime _CopyMovVal = Copyable & Deinitable

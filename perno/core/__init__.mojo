@@ -67,6 +67,7 @@ from perno.core.stop import (
     StopState,
     StopToken,
     StopTokenProvider,
+    TimeoutStopGuard,
 )
 from perno.core.traits import (
     AsyncCancelSink,
@@ -81,6 +82,9 @@ from perno.core.traits import (
     SendBytes,
     Sender,
     SendInt,
+    SendList,
+    SendOptional,
+    SendResult,
     SendScalar,
     SendString,
     Sync,

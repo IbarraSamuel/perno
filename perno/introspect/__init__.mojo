@@ -1,11 +1,13 @@
-"""Perno Option B Graph & Live Fiber Introspection + Zero-Cost Tracing Re-Exports.
+"""Perno Live Fiber Introspection & Runtime Metrics Re-Exports.
 
 Thin acyclic Level 7a facade re-exporting:
-- Static pipeline DAG introspection & zero-cost tracing from `perno.pipeline`
-  (`GraphStats`, `GraphBuilder`, `to_mermaid`, `to_dot`, `TraceSpan`,
-  `TraceReport`, `BranchTraceBuffer`, `TracingExecutor`, `Tracing`).
 - Live Layer 1 fiber introspection from `perno.fiber` (Gap 12.7:
   `FiberSnapshot`, `fiber_state_name`, `op_kind_name`, `dump_executor_fibers`).
+- Zero-allocation latency histograms and shard/proactor snapshots from
+  `perno.introspect.metrics` (`HdrLatencyHistogram`, `RuntimeMetricsSnapshot`).
+
+Pipeline DAG introspection (`GraphStats`, `to_mermaid`, `to_dot`, `Tracing`)
+lives in the standalone Option-A `perno_compute.introspect` package.
 """
 
 from perno.fiber.executor import (
@@ -27,25 +29,6 @@ from perno.introspect.metrics import (
     snapshot_proactor,
     snapshot_runtime,
     snapshot_shard,
-)
-from perno.pipeline.executors import (
-    BranchTracingExecutor,
-    Tracing,
-    TracingExecutor,
-    tracing,
-)
-from perno.pipeline.introspect import GraphBuilder, GraphStats
-from perno.pipeline.stages import (
-    graph_stats,
-    rt_run_traced,
-    to_dot,
-    to_mermaid,
-)
-from perno.pipeline.tracing import (
-    INLINE_BRANCH_SPANS,
-    BranchTraceBuffer,
-    TraceReport,
-    TraceSpan,
 )
 from perno.proactor.traits import Proactor
 

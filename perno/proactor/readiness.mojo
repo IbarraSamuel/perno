@@ -62,9 +62,16 @@ from perno.sys.linux_uring import (
     IORING_CQE_BUFFER_SHIFT,
     IORING_CQE_F_BUFFER,
 )
-from perno.sys.posix import errno_val, ftruncate as posix_ftruncate, stat_t
+from perno.sys.posix import (
+    errno_val,
+    fstat as posix_fstat,
+    ftruncate as posix_ftruncate,
+    stat_t,
+)
 from perno.sys.socket import (
     MSG_NOSIGNAL,
+    POLLIN,
+    POLLOUT,
     SO_ERROR,
     SOCK_CLOEXEC_LINUX,
     SOCK_NONBLOCK_LINUX,
@@ -78,6 +85,7 @@ from perno.sys.socket import (
     getsockopt,
     iovec,
     msghdr,
+    openat_cstr,
     pread,
     pwrite,
     readv,
@@ -118,6 +126,44 @@ comptime _PIPE_READ_OP: UInt8 = 17
 comptime _PIPE_WRITE_OP: UInt8 = 18
 comptime _READV_OP: UInt8 = 19
 comptime _WRITEV_OP: UInt8 = 20
+comptime _POLL_READ_OP: UInt8 = 21
+comptime _POLL_WRITE_OP: UInt8 = 22
+
+
+@fieldwise_init
+struct _ReadyPollFd(Defaultable, TrivialRegisterPassable):
+    var fd: c_int
+    var events: Int16
+    var revents: Int16
+
+    def __init__(out self):
+        self.fd = 0
+        self.events = 0
+        self.revents = 0
+
+
+@inline(.always)
+def _poll_fd_now(fd: c_int, events: Int16) -> Int32:
+    """Non-blocking `poll(&pfd, 1, 0)` readiness probe; returns >0 ready, 0 not ready, <0 -errno.
+    """
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var pfd = _ReadyPollFd(fd, events, Int16(0))
+        while True:
+            var ptr = Pointer(to=pfd).unsafe_bitcast[NoneType]()
+            var rc: c_int
+            comptime if CompilationTarget.is_macos():
+                rc = external_call["poll", c_int](ptr, c_uint(1), c_int(0))
+            else:
+                rc = external_call["poll", c_int](ptr, c_size_t(1), c_int(0))
+            _ = pfd
+            if rc >= 0:
+                return Int32(rc)
+            var err = IoError.from_errno(errno_val())
+            if err == IoError.INTR:
+                continue
+            return err.code
+    else:
+        return Int32(0)
 
 
 @inline(.always)
@@ -671,6 +717,8 @@ struct _FileJobKind:
     comptime UNLINKAT: UInt8 = 8
     comptime RENAMEAT: UInt8 = 9
     comptime FTRUNCATE: UInt8 = 10
+    comptime OPENAT_DIRFD: UInt8 = 11
+    comptime FSTAT: UInt8 = 12
 
 
 comptime _POOL_NR_NEWFSTATAT: c_long = (
@@ -1137,6 +1185,49 @@ def _blocking_file_worker_entry(
                     continue
                 res_code = err.code
                 break
+        elif job.kind == _FileJobKind.OPENAT_DIRFD:
+            if case .some(path_cstr) = job.imm_buf:
+                while True:
+                    var raw_fd = openat_cstr(
+                        c_int(job.fd),
+                        path_cstr,
+                        c_int(job.flags),
+                        c_int(job.mode),
+                    )
+                    if raw_fd >= 0:
+                        res_code = Int32(raw_fd)
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+            else:
+                res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.FSTAT:
+            if case .some(sbuf) = job.stat_buf:
+                var st = stat_t()
+                while True:
+                    var rc = posix_fstat(c_int(job.fd), Pointer(to=st))
+                    if rc == 0:
+                        sbuf[].norm = ProactorFileStat(
+                            st.st_mode(),
+                            st.st_size(),
+                            st.st_ino(),
+                            st.st_mtime_sec(),
+                            st.st_mtime_nsec(),
+                        )
+                        sbuf[].has_norm = True
+                        res_code = 0
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+                _ = st
+            else:
+                res_code = IoError.INVAL.code
 
         if case .some(op_ptr) = job.op:
             op_ptr[].res = res_code
@@ -1448,6 +1539,42 @@ struct BlockingFilePool(Deinitable, not Movable):
         job.op = op
         job.fd = fd
         job.offset = size
+        self._submit_job(job^, op, worker)
+
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.OPENAT_DIRFD
+        job.op = op
+        job.fd = dirfd
+        job.imm_buf = path_cstr
+        job.flags = flags
+        job.mode = mode
+        self._submit_job(job^, op, worker)
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.FSTAT
+        job.op = op
+        job.fd = fd
+        job.stat_buf = stat_buf
         self._submit_job(job^, op, worker)
 
     def shutdown(mut self):
@@ -2548,6 +2675,68 @@ struct ReadinessAdapter(Deinitable, not Movable):
     ):
         self.file_pool.submit_ftruncate(op, fd, size, worker)
 
+    def submit_openat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        flags: Int32,
+        mode: Int32,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_openat_dirfd(
+            op, dirfd, path_cstr, flags, mode, worker
+        )
+
+    def submit_fstat(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_fstat(op, fd, stat_buf, worker)
+
+    def submit_poll_fd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        fd: Int32,
+        events: Int16,
+        mut worker: WorkerHandle,
+    ) -> UInt8:
+        op[].op_kind = OpKind.POLL
+        op[].state = OpStateCode.SUBMITTED
+        op[].user_tag = UInt32(fd)
+        if fd < 0:
+            run_or_defer(worker, op, IoError.BADF.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var want_read = (events & POLLIN) != 0
+        var want_write = (events & POLLOUT) != 0
+        if not want_read and not want_write:
+            run_or_defer(worker, op, IoError.INVAL.code, 0)
+            return ReadinessArmMask.NONE.bits
+        var probe = _poll_fd_now(c_int(fd), events)
+        if probe > 0:
+            run_or_defer(worker, op, Int32(0), 0)
+            return ReadinessArmMask.NONE.bits
+        if probe < 0:
+            run_or_defer(worker, op, probe, 0)
+            return ReadinessArmMask.NONE.bits
+        var slot = self.fd_table.ensure_slot(fd, is_listener=False)
+        if want_read:
+            slot[].read_ready = False
+            slot[].push_read_waiter(PendingIo(op, None, 0, 0, _POLL_READ_OP))
+            if not slot[].read_armed:
+                slot[].read_armed = True
+                return ReadinessArmMask.ARM_READ.bits
+            return ReadinessArmMask.NONE.bits
+        slot[].write_ready = False
+        slot[].push_write_waiter(PendingIo(op, None, 0, 0, _POLL_WRITE_OP))
+        if not slot[].write_armed:
+            slot[].write_armed = True
+            return ReadinessArmMask.ARM_WRITE.bits
+        return ReadinessArmMask.NONE.bits
+
     def submit_close(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -2982,6 +3171,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     else:
                         run_or_defer(worker, op, IoError.INVAL.code, 0)
                         dispatched += 1
+                elif item.op_kind == _POLL_READ_OP:
+                    run_or_defer(worker, op, Int32(0), 0)
+                    dispatched += 1
 
         if can_write or has_error:
             if case .some(slot) = self.fd_table.get_slot(fd):
@@ -3055,6 +3247,10 @@ struct ReadinessAdapter(Deinitable, not Movable):
                     break
                 var item = slot[].pop_write_waiter()
                 guard case .some(op) = item.op else:
+                    continue
+                if item.op_kind == _POLL_WRITE_OP:
+                    run_or_defer(worker, op, Int32(0), 0)
+                    dispatched += 1
                     continue
                 if case .some(ibuf) = item.buf:
                     if item.op_kind == OpKind.SEND.raw_value():
