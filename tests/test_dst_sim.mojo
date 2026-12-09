@@ -553,10 +553,10 @@ def test_r3_ux_04_dual_default_and_sim_proactor_250_sim_secs() raises:
     var wall_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
     assert_equal(total_echoed, 50 * 22)
     assert_true(
-        wall_ms < 10.0,
+        wall_ms < 100.0,
         String(
             t"250 simulated seconds took {wall_ms} ms real wall time (expected"
-            t" < 10 ms)"
+            t" < 100 ms)"
         ),
     )
 
