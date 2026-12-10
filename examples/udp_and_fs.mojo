@@ -4,12 +4,11 @@ Demonstrates:
 - Proactor-backed `UdpSocket` (`recv_from`, `recv_from_timeout`, `send_to`, zero polling spin)
   with linear `ClosingUdpSocket` (`.closing(io)`), `SockAddr.localhost(0)`, and `Equatable`
 - `File` + `ClosingFile` (`.closing(io)`), `OpenOptions` presets & `.with_mode(0o600)`,
-  and `File.metadata(io)` (`fstat` size & regular-file check)
+  TOCTOU-free `File.open_dir` / `File.open_at(..., with_no_follow(True))`, off-reactor
+  `canonicalize(io, path)`, and `File.metadata(io)` (`io_fstat`)
 - Zero-copy `StringSpan` write overloads and short-I/O-safe `write_all_at` / `read_exact_at`
 """
 
-from std.os import remove
-from std.os.path import exists
 from std.testing import assert_equal, assert_true
 
 from perno import (
@@ -21,7 +20,15 @@ from perno import (
     SockAddr,
     UdpSocket,
 )
-from perno.spi import CoreShard, FiberExecutor
+from perno.spi import (
+    CoreShard,
+    FiberExecutor,
+    canonicalize,
+    create_dir,
+    random_u64,
+    remove_dir,
+    remove_file,
+)
 
 
 def _udp_and_fs_demo(
@@ -63,59 +70,78 @@ def _udp_and_fs_demo(
             except err:
                 udp_timed_out = err == IoError.TIMED_OUT
 
-    # 2. Async file write + sync + `File.metadata(io)` + read with `OpenOptions` and `ClosingFile`
-    var opts = OpenOptions.read_write_create().with_mode(0o600)
-    var header: StringSpan = "perno-fs:"
-    var body = String("zero-alloc-io")
-    var total_len = header.byte_length() + body.byte_length()
-
-    with File.open(io, path, opts).closing(io) as f:
-        var n1 = f[].write_all_at(io, 0, header)
-        var n2 = f[].write_all_at(io, n1, body)
-        assert_equal(n1 + n2, total_len)
-        f[].sync_all(io, full_sync=False)
-
+    # 2. Async file write + sync + TOCTOU-free `File.open_dir` / `File.open_at`
+    #    (`with_no_follow(True)`) + `canonicalize(io, ...)` + `File.metadata(io)`.
+    var dir_path = path
+    var file_name = String("demo.dat")
+    var full_path = dir_path + "/" + file_name
+    create_dir(io, dir_path)
     var file_bytes: Int
-    with File.open_read(io, path).closing(io) as f_ro:
-        var meta = f_ro[].metadata(io)
-        assert_true(meta.is_file())
-        assert_equal(meta.size, Int64(total_len))
+    try:
+        var opts = OpenOptions.read_write_create().with_mode(0o600)
+        var header: StringSpan = "perno-fs:"
+        var body = String("zero-alloc-io")
+        var total_len = header.byte_length() + body.byte_length()
 
-        var buf = List[UInt8](length=Int(meta.size), fill=UInt8(0))
-        f_ro[].read_exact_at(io, 0, Span(buf))
-        assert_equal(
-            StringSpan(unsafe_from_utf8=Span(buf)),
-            "perno-fs:zero-alloc-io",
-        )
-        file_bytes = len(buf)
+        with File.open(io, full_path, opts).closing(io) as f:
+            var n1 = f[].write_all_at(io, 0, header)
+            var n2 = f[].write_all_at(io, n1, body)
+            assert_equal(n1 + n2, total_len)
+            f[].sync_all(io, full_sync=False)
+
+        var canon = canonicalize(io, full_path)
+        assert_true(canon.endswith("/demo.dat"))
+
+        with File.open_dir(io, dir_path).closing(io) as dir_f:
+            with File.open_at(
+                io,
+                dir_f.fd(),
+                file_name,
+                OpenOptions.read_only().with_no_follow(True),
+            ).closing(io) as f_ro:
+                var meta = f_ro[].metadata(io)
+                assert_true(meta.is_file())
+                assert_equal(meta.size, Int64(total_len))
+
+                var buf = List[UInt8](length=Int(meta.size), fill=UInt8(0))
+                f_ro[].read_exact_at(io, 0, Span(buf))
+                assert_equal(
+                    StringSpan(unsafe_from_utf8=Span(buf)),
+                    "perno-fs:zero-alloc-io",
+                )
+                file_bytes = len(buf)
+    finally:
+        try:
+            remove_file(io, full_path)
+        except _:
+            pass
+        try:
+            remove_dir(io, dir_path)
+        except _:
+            pass
 
     return (udp_bytes, file_bytes, udp_timed_out)
 
 
 def main() raises:
-    var path = String("/tmp/perno_example_udp_fs.dat")
+    var dir_path = String(t"/tmp/perno_example_udp_fs_{random_u64()}")
     var shard = CoreShard()
     var exec = FiberExecutor(shard)
 
-    def _entry(mut io: FiberIo[]) raises {imm path} -> Tuple[Int, Int, Bool]:
-        return _udp_and_fs_demo(io, path)
+    def _entry(
+        mut io: FiberIo[],
+    ) raises {imm dir_path} -> Tuple[Int, Int, Bool]:
+        return _udp_and_fs_demo(io, dir_path)
 
-    try:
-        var res = exec.run_fiber(_entry)
-        assert_equal(res[0], 14)
-        assert_equal(res[1], 22)
-        assert_true(res[2], "expected idle UDP recv_from_timeout to time out")
-        print(
-            "udp_and_fs OK: udp_bytes=",
-            res[0],
-            "file_bytes=",
-            res[1],
-            "udp_timed_out=",
-            res[2],
-        )
-    finally:
-        if exists(path):
-            try:
-                remove(path)
-            except:
-                pass
+    var res = exec.run_fiber(_entry)
+    assert_equal(res[0], 14)
+    assert_equal(res[1], 22)
+    assert_true(res[2], "expected idle UDP recv_from_timeout to time out")
+    print(
+        "udp_and_fs OK: udp_bytes=",
+        res[0],
+        "file_bytes=",
+        res[1],
+        "udp_timed_out=",
+        res[2],
+    )

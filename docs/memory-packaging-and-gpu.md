@@ -192,11 +192,11 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` (supporting up to `MAX_RUNTI
 - **Default P-core shards**: `detect_p_core_count()` queries `hw.perflevel0.physicalcpu` on macOS (e.g., `4` P-cores on Apple M1; `hw.cachelinesize = 128 B`, `os_page_size() = 16384 B`) and steers reactor threads to **`QOS_CLASS_USER_INITIATED` (`0x19`)** — or **`QOS_CLASS_USER_INTERACTIVE` (`0x21`)** when `RuntimeConfig(minimal_spin=True)` is set for parked `kqueue` shards. On Linux, `CpuTopology` reads NUMA node affinity (`CoreShard.numa_node`) and pins shards via `set_current_thread_affinity(cpu_id)` (`sched_setaffinity`, 128-byte `cpu_set_t`) while work-stealing prefers same-NUMA siblings first.
 - **Opt-in E-core offload pool**: `detect_e_core_count()` queries `hw.perflevel1.physicalcpu`. Setting `RuntimeConfig(enable_ecore_offload=True)` (or `num_e_workers > 0`) spawns dedicated background offload workers at **`QOS_CLASS_UTILITY` (`0x11`)** (OS-parked at ~0% idle CPU, with **`QOS_CLASS_BACKGROUND` (`0x09`)** also available via `set_current_thread_qos`).
 
-> **Live Multi-Platform CI Coverage (`origin/main` `0bea0e7`):** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()`. All **9 strict push/PR GitHub Actions CI jobs** (plus **2 weekly/dispatch jobs** `soak-o3` and `tested-mojo-version`) execute live and pass on `origin/main` (`0bea0e7`, Run `47737313007`):
-> - **`Test (macOS ARM64, macos-15)`**: Full native `KqueueProactor` + `SimProactor` + `perno_gpu` + `.mojoc` (`PERNO_REQUIRE_ALLOC_SPY=1`) + `test-prelude` + `bench-footprint` + `test-fuzz` + `test-slab-stats` + `test-conformance` + `test-stress` + `test-compile-fail` (34/34) + `test-cross` (8/8) + `test-docs` + `test-pixi-build`.
-> - **`Test (Linux x86_64, ubuntu-24.04)` & `Test (Linux ARM64, ubuntu-24.04-arm)`**: Full `test-linux-core` (27 suites incl. `LD_PRELOAD` `alloc_spy == 0`, native x86_64/ARM64 fiber inline & `.s` asm oracle, `test-compile-fail` 34/34, `test-cross` 8/8, `test-docs`) **plus** all **14 live native Linux `io_uring` integration suites** (`test-linux-policy`, `test-conformance`, `test-stress`, `test-challenger`, `test-resilience`, `test-runtime-loop`, `test-iogroup-zero-alloc`, `test-dns-fs`, `test-vectored-process`, `test-udp-batch`, `test-unix-scm`, `test-quickstart`, `test-examples`, `test-mojoc-core`) + `test-prelude` + `bench-footprint` + `test-pixi-build`.
-> - **`Linux LD-3 Seccomp Fallback (epoll)` (`linux-ld3-seccomp`)**: Runs inside Docker `ubuntu:24.04` where default seccomp blocks `io_uring_setup` with `EPERM`, verifying core/DST/`test-conformance`, `LD-3` loud failure (`test-linux-policy`), and `PERNO_ALLOW_EPOLL_FALLBACK=1 pixi run test-mojoc-core` live.
-> - **`Sanitizers` (`macos-15` & `ubuntu-24.04`)**: Executes `pixi run test-asan` (8 suites + `alloc_spy.c` UBSAN) and `pixi run test-tsan` (6 suites) on both macOS ARM64 and Linux x86_64.
+> **Live Multi-Platform CI Coverage (`origin/main` `6a76028`):** Every OS-specific `external_call` is guarded by `comptime if CompilationTarget.is_macos()` / `is_linux()`. All **9 strict push/PR GitHub Actions CI jobs** (plus **2 weekly/dispatch jobs** `soak-o3` and `tested-mojo-version`) execute live and pass on `origin/main` (`6a76028`, Run `48489344672`):
+> - **`Test (macOS ARM64, macos-15)`**: Full native `KqueueProactor` + `SimProactor` + `perno_compute` + `perno_gpu` + `.mojoc` (`core`, `compute`, `gpu` with `PERNO_REQUIRE_ALLOC_SPY=1`) + `test-prelude` (53/55) + `bench-footprint` + `test-fuzz` + `test-slab-stats` + `test-conformance` + `test-stress` + `test-compile-fail` (35/35) + `test-cross` (8/8) + `test-docs` + `test-pixi-build`.
+> - **`Test (Linux x86_64, ubuntu-24.04)` & `Test (Linux ARM64, ubuntu-24.04-arm)`**: Full `test-linux-core` (29 suites incl. `test-bytes`, `test-service`, `LD_PRELOAD` `alloc_spy == 0`, native x86_64/ARM64 fiber inline & `.s` asm oracle, `test-compile-fail` 35/35, `test-cross` 8/8, `test-docs`) **plus** all **16 live native Linux `io_uring` integration suites** (`test-linux-policy`, `test-conformance`, `test-stress`, `test-challenger`, `test-resilience`, `test-runtime-loop`, `test-iogroup-zero-alloc`, `test-dns-fs`, `test-vectored-process`, `test-udp-batch`, `test-unix-scm`, `test-wave1`, `test-quickstart`, `test-examples`, `test-mojoc-core`, `test-mojoc-compute`) + `test-prelude` + `bench-footprint` + `test-pixi-build`.
+> - **`Linux LD-3 Seccomp Fallback (epoll)` (`linux-ld3-seccomp`)**: Runs inside Docker `ubuntu:24.04` where default seccomp blocks `io_uring_setup` with `EPERM`, verifying core/DST/`test-conformance`, `LD-3` loud failure (`test-linux-policy`), and `PERNO_ALLOW_EPOLL_FALLBACK=1` `test-mojoc-core` + `test-mojoc-compute` live.
+> - **`Sanitizers` (`macos-15` & `ubuntu-24.04`)**: Executes `pixi run test-asan` (11 suites incl. `test_bytes`, `test_service_local_rc_stack`, `test_wave1_io_spi_runtime` + `alloc_spy.c` UBSAN) and `pixi run test-tsan` (8 suites) on both macOS ARM64 and Linux x86_64.
 > - **`Package` (3-way `macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`)**: Builds and smoke-tests `.conda` packages via `rattler-build`.
 >
 > Only live `max.gpu.host` GPU device execution (`-D PERNO_GPU_ENABLE_MAX_DEVICE=1`) requires MAX GPU drivers/hardware (core `perno/` itself retains strictly zero `max` imports under `LD-6`).
@@ -209,9 +209,9 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` (supporting up to `MAX_RUNTI
 
 | Pattern | Modules / Types | Unused Cost | Works from `.mojoc` without `-D`? |
 | :--- | :--- | :---: | :---: |
-| **Option B (Opt-in submodules + `comptime if` DCE)** | `perno.pipeline`, `perno.introspect` (`Tracing` & metrics), `perno.simd`, `perno.resilience`, `perno.bytes`, `perno.service`, Layer-0 `\|`/`&`/`group` | `0 B` / `0 ns` | **Yes** — auto-included in `perno.mojoc`, zero core prelude bloat |
+| **Option B (Opt-in submodules + `comptime if` DCE)** | `perno.introspect` (live fibers & metrics), `perno.resilience`, `perno.bytes` (buffers + SIMD byte scanners), `perno.service`, Layer-0 `\|`/`&`/`group` | `0 B` / `0 ns` | **Yes** — auto-included in `perno.mojoc`, zero core prelude bloat |
 | **Hybrid (Defaulted `Bool` param + `-D` default)** | `SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS]`, `StatsSlabAllocator` | `0` extra insns on `[False]` | **Yes** — `SlabAllocator[]` (`False`) & `StatsSlabAllocator` (`True`) coexist |
-| **Option A (Standalone packages)** | `perno_gpu/` (optional, deferred last-layer Modular MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) | `0` `max` / `std.python` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_gpu.mojoc` |
+| **Option A (Standalone sibling packages)** | **`perno_compute/`** (`perno_compute.{pipeline,simd,introspect}` compute DAGs & numeric SIMD) and **`perno_gpu/`** (optional deferred last-layer Modular MAX GPU bridge, `PinnedBufPool`, `DynamicBatcher`) | `0` compute-DAG bloat and `0` `max`/`std.python` imports in `perno/` (`LD-6`) | **Yes** — separate `perno_compute.mojoc` & `perno_gpu.mojoc` |
 
 ### Licensing Boundary
 
@@ -252,27 +252,30 @@ Because Mojo 1.3's `.mojoc` format preserves **non-elaborated Mojo IR**, downstr
 # 1. Verify end-to-end external `pixi-build-mojo` consumer installation & execution
 pixi run test-pixi-build
 
-# 2. Precompile core `perno` (and optional last-layer `perno_gpu`) manually
-pixi run build-package        # mojo precompile --Werror perno -o package/perno.mojoc
-pixi run build-gpu-package    # mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc
+# 2. Precompile core `perno` and Option-A sibling packages (`perno_compute`, `perno_gpu`) manually
+pixi run build-package          # mojo precompile --Werror perno -o package/perno.mojoc
+pixi run build-compute-package  # mojo precompile --Werror -I package perno_compute/perno_compute -o package/perno_compute.mojoc
+pixi run build-gpu-package      # mojo precompile --Werror -I package perno_gpu/perno_gpu -o package/perno_gpu.mojoc
 
 # 3. Consume a local `.mojoc` directory manually (no raw `.mojo` sources needed)
 mojo run -I /path/to/package app.mojo
 mojo build -O3 -I /path/to/package app.mojo -o app
 
-# 4. Optional: build a local core `perno` Conda package via rattler-build
-#    (`conda.recipe/recipe.yaml` pins `mojo-compiler` exact)
+# 4. Optional: build local Conda packages via rattler-build
+#    (pins `mojo-compiler` exact)
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml
+pixi exec rattler-build build --recipe perno_compute/conda.recipe/recipe.yaml
 
-# 5. Run isolated user-perspective `.mojoc` consumer tests
+# 5. Run isolated user-perspective `.mojoc` consumer tests (`core`, `compute`, `gpu`)
 pixi run test-mojoc
 ```
 
 What `pixi run test-pixi-build` and `pixi run test-mojoc` verify (see [`COMPATIBILITY.md`](../COMPATIBILITY.md) for the full `pixi-build-mojo`, `uv`, and local `rattler-build` guides and three-tier `perno` / `perno.spi` / `perno.experimental` stability contract):
 - **`test-pixi-build`**: Creates an isolated external Pixi project depending on `perno` via `pixi-build-mojo`, installs `lib/mojo/perno.mojoc`, and executes real `perno` APIs under both `pixi run mojo run --Werror` and `pixi run mojo build --Werror -O3` with zero `-I` source flags.
-- **`test-mojoc-core`**: Copies **only** `package/perno.mojoc` into a clean `/tmp/perno_mojoc_user_test/package` directory (asserting zero raw `.mojo` files and passing no `-I .`), then executes all **10** user journeys in [`tests/test_mojoc_consumer.mojo`](../tests/test_mojoc_consumer.mojo) (TCP echo, `Runtime.compute`, `SimProactor` DST, live `alloc_spy == 0` enforcement, coexisting `SlabAllocator()` + `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, `perno.simd`, Layer-0 algebra + `BufLease`, `perno.pipeline` + `perno.introspect` + `Tracing`, `perno.resilience`, and `perno.run`/`perno.sim_run` + three-tier exports) under **both** `mojo run --Werror` (**10/10**) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (**10/10**, `alloc_spy == 0`).
+- **`test-mojoc-core`**: Copies **only** `package/perno.mojoc` into a clean `/tmp/perno_mojoc_user_test/package` directory (asserting zero raw `.mojo` files and passing no `-I .`), then executes all **8** core user journeys in [`tests/test_mojoc_consumer.mojo`](../tests/test_mojoc_consumer.mojo) (TCP echo, `Runtime.compute`, `SimProactor` DST, live `alloc_spy == 0` enforcement, coexisting `SlabAllocator()` + `StatsSlabAllocator()` without `-D PERNO_SLAB_STATS=1`, Layer-0 algebra + `BufLease`, `perno.resilience`, and `perno.run`/`perno.sim_run` + `perno.bytes` + three-tier exports) under **both** `mojo run --Werror` (**8/8**) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (**8/8**, `alloc_spy == 0`).
+- **`test-mojoc-compute`**: Copies **only** `perno.mojoc` + `perno_compute.mojoc` into `/tmp/perno_compute_mojoc_user_test/package` and runs compute DAG pipelines (`perno_compute.pipeline` + `perno_compute.introspect` `Tracing`) and register-fused SIMD (`perno_compute.simd`) in [`tests/test_mojoc_compute_consumer.mojo`](../tests/test_mojoc_compute_consumer.mojo) under both `mojo run --Werror` (**2/2**) and `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1` (**2/2**, `alloc_spy == 0`).
 - **`test-mojoc-gpu`**: Copies **only** `perno.mojoc` + `perno_gpu.mojoc` into `/tmp/perno_gpu_mojoc_user_test/package` and runs a fused GPU pipeline through `CoreShard[SimProactor]` + `GpuCompletionBridge` under both `mojo run --Werror` and `mojo build --Werror -O3`.
-- **Binary & archive footprint (`pixi run bench-footprint`, `0bea0e7`, CI-gated `<= 8 MB` `.mojoc` / `<= 1.5 MB` binary)**: `perno.mojoc = 4,953,488 B` (`~11 s` precompile), `bench_micro -O3` binary = `552,896 B` (`__TEXT = 229,376 B`, `__DATA = 16,384 B`).
+- **Binary & archive footprint (`pixi run bench-footprint`, CI-gated `<= 8 MB` `.mojoc` / `<= 1.5 MB` binary)**: `perno.mojoc = 4,663,416 B` (`4.45 MiB`, lean after extracting `perno_compute/`), `bench_micro -O3` binary = `~553 KB`.
 
 ---
 
@@ -314,7 +317,7 @@ flowchart LR
 - **Zero-TLS Cross-Fiber `DynamicBatcher[Req, Resp]` (`perno_gpu/perno_gpu/batcher.mojo`, `Gap 13.2`)**:
   - Coalesces concurrent fiber requests into GPU-sized batches bounded by `max_batch`, `token_budget`, and `max_wait_ns`, with pre-dispatch `StopToken` eviction so canceled callers never consume GPU slots.
 - **Optional Streaming SSE Gateway Example (`examples/ai_sse_gateway.mojo`)**:
-  - Demonstrates end-to-end HTTP request framing (`perno.simd.find_crlf_crlf`) → register-fused SIMD normalization → `DynamicBatcher` coalescing → `perno_gpu` fused pipeline over `PinnedBufPool` → streaming Server-Sent Events (`text/event-stream`).
+  - Demonstrates end-to-end HTTP request framing (`perno.bytes.find_crlf_crlf`) → register-fused SIMD normalization (`perno_compute.simd`) → `DynamicBatcher` coalescing → `perno_gpu` fused pipeline over `PinnedBufPool` → streaming Server-Sent Events (`text/event-stream`).
 - **`GpuPipelineExecutor` Backends & Guarded `-D PERNO_GPU_ENABLE_MAX_DEVICE=1`**:
   - `GpuBackendKind.HOST_DMA_INLINE`: deterministic 1-pass SIMD over 4096 B `MaxHostBuffer` (`alloc_spy == 0`).
   - `GpuBackendKind.HOST_DMA_DEFERRED`: manual `GpuPendingDispatch.complete()` for deterministic tick-by-tick `SimProactor` DST.
@@ -388,12 +391,12 @@ def main() raises:
 ## Behavioral Notes & Further Reading
 
 - **`CoreShard` 9-Step Reactor Integration**: Step C drains `RigtorpSpsc` (`non_empty_senders` `ctz64`), `VyukovMpscQueue`, and `TickPollHook` (`GpuCompletionBridge`, with `pending_poll_interval_ns` clamping parked poll deadlines when GPU ops are pending); Step D refreshes `CalibratedClock.now_ns()`, advances `TimingWheel`, and reaps `CancelQuarantine`; Step E calls `SlabAllocator.reclaim_remote_frees()`; Step I runs the Dekker `fence(sequential)` park protocol before `proactor.poll_and_wait(wheel.next_deadline_ns(now_ns), worker)`.
-- **Verified Gate Coverage (`origin/main` `0bea0e7`)**: `test-mem` (14/14), `test-slab-hybrid` (8/8), `test-slab-stats` (`-D PERNO_SLAB_STATS=1`, 14/14 + 8/8), `test-sync` (23/23), `test-kqueue` (16/16), `test-linux-policy` (22/22, live on Linux `x86_64`/`ARM64` `io_uring` and Docker seccomp `epoll`), `test-uring-bundles` (5/5), `test-conformance` (4/4), `test-stress` (4/4, OS `fd_delta == 0`), `test-fuzz` (4/4, 12,000 iters each), `test-dst` (11/11), `test-compile-fail` (34/34), `test-cross` (8/8 incl. fiber switch zero-prologue ASM check), `test-docs` (27 compiled + 8 compile-fail snippets), `test-prelude` (51 Tier-1 symbols), `test-asan` (8/8 suites), `test-tsan` (6/6 suites), `test-gpu` (17/17), `test-gpu-pipeline` (13/13), isolated `test-mojoc-core` (10/10 `mojo run --Werror` + 10/10 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`), isolated `test-mojoc-gpu`, and `test-pixi-build` all pass with `0` warnings and `alloc_spy == 0`.
+- **Verified Gate Coverage (`origin/main` `6a76028`)**: `test-mem` (14/14), `test-slab-hybrid` (8/8), `test-slab-stats` (`-D PERNO_SLAB_STATS=1`, 14/14 + 8/8), `test-sync` (23/23), `test-bytes` (11/11), `test-service` (7/7), `test-wave1` (8/8), `test-kqueue` (16/16), `test-linux-policy` (22/22, live on Linux `x86_64`/`ARM64` `io_uring` and Docker seccomp `epoll`), `test-uring-bundles` (5/5), `test-conformance` (4/4), `test-stress` (4/4, OS `fd_delta == 0`), `test-fuzz` (4/4, 12,000 iters each), `test-dst` (11/11), `test-compile-fail` (35/35), `test-cross` (8/8 incl. fiber switch zero-prologue ASM check), `test-docs` (27 compiled + 8 compile-fail snippets), `test-prelude` (53 Tier-1 symbols), `test-asan` (11/11 suites), `test-tsan` (8/8 suites), `test-gpu` (17/17), `test-gpu-pipeline` (13/13), isolated `test-mojoc-core` (8/8 `mojo run --Werror` + 8/8 `mojo build --Werror -O3` with `PERNO_REQUIRE_ALLOC_SPY=1`), isolated `test-mojoc-compute` (2/2 + `alloc_spy == 0`), isolated `test-mojoc-gpu`, and `test-pixi-build` all pass with `0` warnings and `alloc_spy == 0`.
 
 **Related Guides:**
 - [README.md](../README.md) — Quickstarts, layer selection matrix, and runnable examples
 - [COMPATIBILITY.md](../COMPATIBILITY.md) — Three-tier API stability contract, `.mojoc` exact-pin policy, `pixi-build-mojo` GitHub / `uv` / `rattler-build` guides
 - [Layer-0 P2300 Senders, Operator Algebra & Linear Safety](layer0-p2300-and-linear-safety.md) — `Sender`/`Receiver`, `IntrusiveOpHeader`, `|`/`&`/`group`, linear `BufLease`/`InFlightOp`, and `StopToken`
-- [Compute Pipelines, Introspection & Register-Fused SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, `perno.pipeline`, `comptime_run`, `Tracing`, and `perno.simd`
+- [Compute Pipelines, Introspection & Register-Fused SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, standalone `perno_compute.pipeline`, `comptime_run`, `Tracing`, and `perno_compute.simd`
 - [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md) — Layer-1 `FiberExecutor` / `Io` / `IoGroup`, `perno.resilience`, and `SimProactor` DST
 - [DESIGN.md](../DESIGN.md) — Full living architecture & ABI specification

@@ -7,8 +7,8 @@ This guide covers Perno's three composable compute layers:
 | Layer / Module | Role | Feature Gating | Key Overhead / Scaling |
 | :--- | :--- | :--- | :--- |
 | **`perno.sched.heartbeat` + `Runtime` / `ComputePool`** *(Level 5, re-exported in `perno`)* | Zero-TLS Heartbeat fork-join with lock-free Chase-Lev deque (`ComputeCtx`, `join_pure`, `join_recurse`, `DisjointSpan[T]`, `Runtime.compute`/`parallel_for`/`parallel_reduce`, zero-FD `ComputePool = Runtime[NoopProactor]`, `SpawnBlocking*`/`AsyncCompute*`) | Core runtime | `0.92–0.93 ns` unpromoted `join_pure`, `0.45–0.51 µs` `Runtime.compute()` RTT, `4.13×–4.41×` 4-core tree-sum (`1.806 ms` cooled / `542 QPS` macro), `246 QPS` quicksort (`3.23×`) |
-| **`perno.pipeline` + `perno.introspect`** *(Level 6b / 7a)* | Single-entry Heartbeat compute DAGs (`\|`, flat `&`, `group`), fallible/cancellable `TryStage` & I/O-compute bridge (`on_compute`/`pipeline_sender`), `comptime_run`, Mermaid/DOT diagrams, zero-cost `Tracing`, pull-only `RuntimeMetricsSnapshot` & `HdrLatencyHistogram` | Opt-in **Option B** (`0 B` when unused) | `0` tracing/clock/cancel insns when off (`5` insns inline/comptime; `<= 1` shard-0 wake per DAG) |
-| **`perno.simd`** *(Level 6b / 7a)* | Register-fused unary & binary `SimdKernel` (`\|`, hardware FMA `ScaleSimd \| BiasSimd -> LinearSimd`), 4×-unrolled cache-tiled `ParSpanStage` / `ZipSpanStage`, fused reductions (`simd_sum`/`simd_dot`), prefix scan, and SIMD byte scanners (`memchr`/`find_crlf_crlf`) | Opt-in **Option B** (`0 B` when unused) | Single `11`-insn ARM64 NEON loop for 5-stage chain, `0` intermediate buffers, `alloc_spy == 0` |
+| **`perno_compute.pipeline` + `perno_compute.introspect`** *(Option A sibling package; live fiber/metrics in `perno.introspect`)* | Single-entry Heartbeat compute DAGs (`\|`, flat `&`, `group`), fallible/cancellable `TryStage` & I/O-compute bridge (`on_compute`/`pipeline_sender`), `comptime_run`, Mermaid/DOT diagrams, zero-cost `Tracing` (+ pull-only `RuntimeMetricsSnapshot` & `HdrLatencyHistogram` in core `perno.introspect`) | Standalone **Option A** (`perno_compute.mojoc`) | `0` tracing/clock/cancel insns when off (`5` insns inline/comptime; `<= 1` shard-0 wake per DAG) |
+| **`perno_compute.simd`** *(Option A sibling package; byte scanners in `perno.bytes`)* | Register-fused unary & binary `SimdKernel` (`\|`, hardware FMA `ScaleSimd \| BiasSimd -> LinearSimd`), 4×-unrolled cache-tiled `ParSpanStage` / `ZipSpanStage`, fused reductions (`simd_sum`/`simd_dot`), stream compaction (`filter_span`), and parallel prefix scan (byte scanners live in core `perno.bytes`) | Standalone **Option A** (`perno_compute.mojoc`) | Single `11`-insn ARM64 NEON loop for 5-stage chain, `0` intermediate buffers, `alloc_spy == 0` |
 
 > **Related Guides:** [README](../README.md) · [COMPATIBILITY.md](../COMPATIBILITY.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
 
@@ -32,7 +32,7 @@ Every `CoreShard` embeds an `@align(128)` `ComputeWorkerSlot` containing a **128
 
 Submitting work from an external thread into a running `Runtime` crosses an MPSC inbox + adaptive clock-paced spin wait (`_wait_compute_done`: `50 µs` `CalibratedClock.now_raw()` spin with sibling doorbell wakes deferred to `~4 µs`). On Apple M1 (`-O3`), that external round-trip is **`0.447 µs`**—fast for a full job, but **`~488×` more expensive than an unpromoted `0.915 ns` Heartbeat split**.
 
-Therefore, both hand-written compute kernels and `perno.pipeline` obey the **Single Front-Door Rule**:
+Therefore, both hand-written compute kernels and `perno_compute.pipeline` obey the **Single Front-Door Rule**:
 
 > **Enter `rt[].compute(...)` ONCE for the entire DAG or divide-and-conquer tree.** Keep every nested fork-join split, `|`, `&`, `Zip`, `Map`, `Reduce`, and `MapReduce` inside the single `ComputeCtx` passed in registers—never re-enter `rt[].compute(...)` per stage.
 
@@ -160,9 +160,9 @@ def main() raises:
 
 ---
 
-## 2. `perno.pipeline` Algebra & Combinators
+## 2. `perno_compute.pipeline` Algebra & Combinators
 
-`perno.pipeline` is an opt-in **Level 6b Option B** submodule (`0` imports from core `perno/`, `0` ambient TLS, `0` `std.runtime._asyncrt`). It builds statically-typed compute DAGs using three operators:
+`perno_compute.pipeline` lives in the standalone **Option A** sibling package [`perno_compute/`](../perno_compute/README.md) (`0` imports from core `perno/`, `0` ambient TLS, `0` `std.runtime._asyncrt`; pass `-I perno_compute` or consume `perno_compute.mojoc`). It builds statically-typed compute DAGs using three operators:
 
 - **`|`** (`Sequence` / `OwnedSequence`): Sequential pipe (`T1.O == T2.I` checked at compile time).
 - **`&`** (`Parallel` / `OwnedParallel`): Associatively flattened parallel fan-out broadcasting the same input `I` to every branch over Heartbeat `ComputeCtx`. Left-nested `(a & b) & c`, right-nested `a & (b & c)`, and balanced `(a & b) & (c & d)` all produce a single **flat** `Tuple[O0, O1, ...]` dispatched in one `fork_join`.
@@ -194,7 +194,7 @@ flowchart LR
 
 ### 2.1 Stage Wrappers, Capturing Closures & Value-Owning Factories
 
-| API (`from perno.pipeline import ...`) | Input / Output | Ownership & Use Case |
+| API (`from perno_compute.pipeline import ...`) | Input / Output | Ownership & Use Case |
 | :--- | :--- | :--- |
 | `Fn(func)` / `fn_stage(func)` | `In -> Out` | Wraps a `thin` function pointer (`Copyable, Movable`, zero alloc) |
 | `UnitFn(func)` | `NoneType -> NoneType` | Wraps a void `def() thin` function |
@@ -206,7 +206,7 @@ flowchart LR
 
 ### 2.2 Built-In Dataflow Combinators
 
-| Combinator (`perno.pipeline`) | Factory | Type Transformation | Heartbeat Execution & Notes |
+| Combinator (`perno_compute.pipeline`) | Factory | Type Transformation | Heartbeat Execution & Notes |
 | :--- | :--- | :--- | :--- |
 | **`Id[T]`** | `identity[T]()` | `T -> T` | Returns `arg.copy()`; useful inside `identity[Int]() & transform` to keep the input alongside derived values |
 | **`Select[Idx, *Ts]`** | `select[Idx, *Ts]()` | `Tuple[*Ts] -> Ts[Idx]` | Compile-time bounds-checked tuple projection (`0 <= Idx < Ts.length`) |
@@ -226,7 +226,7 @@ Every `Stage` supports four execution entry points:
 - `dag.run_inline(arg)` or `dag(arg)` — Deterministic single-threaded execution on `InlineExecutor` (`0` thread overhead).
 - `dag.run_with(exec, arg)` or `run_with(exec, dag, arg)` — Runs under any custom `PipelineExecutor` (e.g., `TracingExecutor`, `CancellableExecutor`).
 
-**Fallible, `StopToken`-Cancellable & Async-I/O-Bridged Pipelines (`perno.pipeline.fallible`, re-exported from `perno.pipeline`)**:
+**Fallible, `StopToken`-Cancellable & Async-I/O-Bridged Pipelines (`perno_compute.pipeline.fallible`, re-exported from `perno_compute.pipeline`)**:
 - **Fallible stages (`TryStage` / `ComposableTryStage`)**: `try_stage(f)` (`TryFn`), `as_try(s)` (`TryLiftStage`), `try_map_stage(f, min_chunk=64)` (`TryMapStage`), `try_reduce_stage(...)` (`TryReduce`), `try_map_reduce_stage(...)` (`TryMapReduce`), `TrySequence` (`|`), and `TryParallel` (`&`), executed via `rt_try_run` or `run_cancellable(rt[], stage, arg, stop_token)` (`CancellableExecutor` / `cancellable(...)`). Cancellation checks gate on `Exec.IS_CANCELLABLE`, compiling away 100% on default non-cancellable executors.
 - **Unified Async I/O + Parallel Compute Bridge**: `pipeline_sender(stage^, arg^, shard)` (`ComputeStageSender`), `try_pipeline_sender(try_stage^, arg^, shard)` (`TryComputeStageSender`), and the pipeable `SenderAdaptor` **`on_compute(stage^, shard)`** (`ComputeStageAdaptor`) let Layer-0 async I/O pipelines flow straight into Heartbeat compute and back to the caller's shard with zero heap allocations: `io_sender | on_compute(stage^, shard) | then(...)`.
 
@@ -351,9 +351,9 @@ def main() raises:
 
 ---
 
-## 3. Compile-Time Evaluation (`perno.pipeline.compt`)
+## 3. Compile-Time Evaluation (`perno_compute.pipeline.compt`)
 
-`perno.pipeline.compt` encodes the entire pipeline DAG directly into zero-sized `ComptStage` types (`TrivialRegisterPassable`, `0` runtime graph memory):
+`perno_compute.pipeline.compt` encodes the entire pipeline DAG directly into zero-sized `ComptStage` types (`TrivialRegisterPassable`, `0` runtime graph memory):
 
 - **`F[fn]`** (`Function[fn]()`): Wraps a stateless `def(In) thin -> Out` function.
 - **`Unit[fn]`** (`ComptUnit[fn]`): Wraps a void `def() thin` function (`NoneType -> NoneType`).
@@ -427,7 +427,7 @@ def main() raises:
 
 ---
 
-## 4. Static Introspection (`perno.introspect`) & Zero-Cost `Tracing`
+## 4. Static Introspection (`perno_compute.introspect` & `perno.introspect`) & Zero-Cost `Tracing`
 
 ### 4.1 Static Topology Metrics & Mermaid / Graphviz DOT Export
 
@@ -438,11 +438,11 @@ Every runtime `Stage` and compile-time `ComptStage` carries four compile-time st
 - **`MAX_FANOUT`**: Maximum simultaneous parallel branch width (sums across `&`/`Zip`, takes `max` across `|`).
 - **`GROUP_COUNT`**: Count of explicit `group(...)` / `owned_group(...)` wrappers.
 
-`perno.introspect` (Level 7a facade over `perno.pipeline`, `perno.fiber`, and `perno.introspect.metrics`) exports:
-- **Static DAG Introspection**: `GraphStats`, `graph_stats(dag)`, `to_mermaid(dag)`, and `to_dot(dag)` (also available as methods `.stats()`, `.to_mermaid()`, `.to_dot()`):
+`perno_compute.introspect` (DAG introspection & tracing) and core `perno.introspect` (live fiber & pull-only runtime metrics) export:
+- **Static DAG Introspection (`perno_compute.introspect`)**: `GraphStats`, `graph_stats(dag)`, `to_mermaid(dag)`, `to_dot(dag)`, and zero-cost `Tracing`/`rt_run_traced` (also available as methods `.stats()`, `.to_mermaid()`, `.to_dot()`):
   - `to_mermaid()` emits a `flowchart LR` diagram with `subgraph g0["..."]` blocks for `Group` / `Map` / multi-node `Named` stages and diamond `{"Branch (...)"}` decision nodes.
   - `to_dot()` emits a Graphviz `digraph PernoPipeline` (`rankdir=LR;`) with `subgraph cluster_0` blocks and `[shape=diamond]` decision nodes.
-- **Live Fiber & Pull-Only Runtime Telemetry (`perno.introspect.metrics`)**:
+- **Live Fiber & Pull-Only Runtime Telemetry (core `perno.introspect` / `perno.introspect.metrics`)**:
   - `dump_executor_fibers(exec, writer)` / `FiberSnapshot` for live suspended-fiber inspection.
   - Pull-only zero-hot-path-cost telemetry snapshots: `snapshot_runtime(rt)` → `RuntimeMetricsSnapshot`, `snapshot_shard(shard)` → `ShardMetricsSnapshot`, and `snapshot_proactor(proactor)` → `ProactorStatsSnapshot` (reading existing proactor/shard/slab/timer/stall counters on demand via compile-time `comptime if` backend dispatch).
   - Stack-resident, zero-allocation **`HdrLatencyHistogram`** supporting open-loop `record_open_loop(scheduled_ns, completed_ns)` (eliminating coordinated omission) and lock-free `merge()` across per-shard histograms.
@@ -494,7 +494,7 @@ Audited via `mojo build -O3 --emit=asm` on Apple Silicon (`arm64-apple-darwin`) 
 | :--- | :---: | :---: | :--- |
 | Direct hand-written arithmetic (`probe_direct`) | **`5`** | **`0`** | Baseline (`add`/`madd`/`add`/`add`/`ret`) |
 | `InlineExecutor` runtime DAG (`probe_inline_pipe`) | **`5`** | **`0`** | **Byte-identical** to direct arithmetic |
-| `perno.pipeline.compt` (`probe_compt_pipe`) | **`5`** | **`0`** | **Byte-identical** to direct arithmetic |
+| `perno_compute.pipeline.compt` (`probe_compt_pipe`) | **`5`** | **`0`** | **Byte-identical** to direct arithmetic |
 | Untraced `HeartbeatExecutor` (`probe_hb_untraced`) | **`42`** | **`0`** | **0 `CalibratedClock` / `cntvct_el0` / `BranchTraceBuffer` insns** |
 | Traced `TracingExecutor(HeartbeatExecutor)` (`probe_hb_traced`) | `628` | Present | Full lock-free per-branch span capture active only when opted in |
 
@@ -583,15 +583,15 @@ def main() raises:
 
 ---
 
-## 5. `perno.simd` Register-Fused SIMD Compute
+## 5. `perno_compute.simd` Register-Fused SIMD Compute
 
-`perno.simd` is an opt-in **Level 6b / 7a Option B** submodule that fuses arbitrary elementwise SIMD chains directly in hardware vector registers and tiles them across Perno's Heartbeat compute pool over `DisjointSpan[T]`—with **zero intermediate memory buffers** and **`alloc_spy == 0`** on all span APIs.
+`perno_compute.simd` lives in the standalone **Option A** sibling package [`perno_compute/`](../perno_compute/README.md) and fuses arbitrary elementwise SIMD chains directly in hardware vector registers, tiling them across Perno's Heartbeat compute pool over `DisjointSpan[T]`—with **zero intermediate memory buffers** and **`alloc_spy == 0`** on all span APIs. Portable SIMD byte scanners (`validate_utf8`, `memchr`, `memrchr`, `find_crlf`, `find_crlf_crlf`, `find_subslice`, `ascii_to_lower`, `ascii_to_lower_in_place`) live in core `perno.bytes` (with compatible re-export wrappers in `perno_compute.simd`).
 
 ### 5.1 `SimdKernel`, `BinarySimdKernel`, Hardware FMA Fusion & Built-In Kernels
 
 Every unary kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declaring `comptime dtype: DType`, `comptime out_dtype: DType = Self.dtype`, and `def apply[width: SIMDLength](self, v: SIMD[Self.dtype, width]) -> SIMD[Self.out_dtype, width]`. Chaining `k1 | k2` (or fluent `.with_scale(...)` / `.with_bias(...)` / `.with_linear(...)` / `.clamp(...)` / `.cast[dst_dt]()`) builds a `FusedSimd[K1, K2]` that evaluates `k2.apply(k1.apply(v))` inside SIMD registers—and **`ScaleSimd | BiasSimd`** (as well as `ScaleSimd.bias(offset)` / `.with_bias(offset)`) fuses directly into hardware FMA **`LinearSimd[dt]`** at compile time!
 
-| Kernel / Primitive (`from perno.simd import ...`) | Elementwise / Span Formula | Notes |
+| Kernel / Primitive (`from perno_compute.simd import ...`) | Elementwise / Span Formula | Notes |
 | :--- | :--- | :--- |
 | **`ScaleSimd[dt](scale)`** / **`BiasSimd[dt](bias)`** | `v * scale` / `v + bias` | `TrivialRegisterPassable`; `ScaleSimd \| BiasSimd` auto-fuses to `LinearSimd` |
 | **`LinearSimd[dt](scale, bias)`** | `v.fma(scale, bias)` (floats) / `v * scale + bias` (ints) | True IEEE-754 hardware FMA (`fmla`/`fmadd`) for floating-point dtypes |
@@ -601,7 +601,7 @@ Every unary kernel conforms to `trait SimdKernel(Copyable, Deinitable)` declarin
 | **`FusedSimd[K1, K2]`** (`k1 \| k2`) | `k2.apply(k1.apply(v))` | Arbitrarily deep register-fused chains; also fuses `ParSpanStage \| ParSpanStage` |
 | **Binary Kernels (`BinarySimdKernel`)** | `AddSimd`, `SubSimd`, `MulSimd`, `MinSimd`, `MaxSimd`, `AxpySimd(alpha)`, `BinarySimdFn[func]` | Two-input register-fused vector ops executed via `ZipSpanStage` / `zip_with(kernel)` / `axpy(...)` |
 | **Fused Reductions, Compaction & Prefix Scan** | `simd_sum`, `simd_min`, `simd_max`, `simd_dot`, `simd_l2_norm`, `simd_variance_welford`, `filter_span`, `simd_prefix_sum`, `simd_prefix_sum_inplace` | 4×-unrolled register-accumulated reductions (single-thread and `Runtime` parallel), branchless `filter_span` stream compaction, numerically stable Welford variance / L2 norm, and single-thread + multi-core parallel inclusive prefix scan |
-| **SIMD Byte Scanners** | `memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace` | Vectorized protocol framing & HTTP header helpers (`examples/ai_sse_gateway.mojo` uses `find_crlf_crlf`) |
+| **SIMD Byte Scanners** *(canonical in `perno.bytes`)* | `memchr`, `find_crlf`, `find_crlf_crlf`, `ascii_to_lower_inplace` *(delegating to `perno.bytes`; plus `validate_utf8`, `memrchr`, `find_subslice`, `ascii_to_lower` in `perno.bytes`)* | Vectorized protocol framing & HTTP header helpers (`examples/http_server.mojo` and `examples/ai_sse_gateway.mojo` import `perno.bytes.find_crlf_crlf`) |
 
 **Portable SIMD Lane Width**: `simd_kernel_width[K]()` (and `simd_binary_width[K]()`) chooses `min(simd_width_of[K.dtype](), simd_width_of[K.out_dtype]())` so widening or narrowing `CastSimd` chains fit cleanly in hardware vector registers without register spilling on any target CPU.
 

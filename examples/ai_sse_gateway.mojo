@@ -2,8 +2,8 @@
 
 End-to-end single-binary Perno + `perno_gpu` inference gateway demonstrating:
   1. HTTP/1.1 POST framing over loopback TCP (`TcpListener` / `TcpStream` +
-     `BytesMut` + SIMD `find_crlf_crlf` header boundary scan from `perno.simd`).
-  2. Register-fused SIMD input normalization (`perno.simd` `LinearSimd.clamp`).
+     `BytesMut` + SIMD `find_crlf_crlf` header boundary scan from `perno.bytes`).
+  2. Register-fused SIMD input normalization (`perno_compute.simd` `LinearSimd.clamp`).
   3. Zero-TLS cross-fiber `DynamicBatcher[InferRequest, InferResponse]` coalescing
      concurrent client fibers up to `max_batch` / `token_budget` / `max_wait_ns`.
   4. Non-blocking fused `perno_gpu` pipeline (`gpu_scale | gpu_bias | gpu_silu |

@@ -24,9 +24,10 @@ perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
 ```
 
 Perno organizes its exports across three stability tiers (see [COMPATIBILITY.md](../COMPATIBILITY.md)):
-- **`perno` (Tier 1)**: Curated application prelude (`run`, `sim_run`, `Runtime`, `RuntimeConfig`, `FiberIo`, `IoGroup`, `TcpListener`, `TcpStream`, `UdpSocket`, `File`, `UnixListener`, `UnixStream`, `Command`, `Closing*` guards, `Duration`, `IoError`, `StopSource`, `AsyncMutex`, `AsyncRwLock`, `Broadcast`, `OneshotChannel`, etc.).
-- **`perno.spi` (Tier 2)**: Systems Programming Interface (`CoreShard`, `FiberExecutor`, `Proactor`, `SlabAllocator`, `TimingWheel`, `IntrusiveOpHeader`, `WorkerHandle`, `BufLease`, `InFlightOp`, `Just`, `Then`, `split_disjoint_mut`).
+- **`perno` (Tier 1, 53/55 allowlisted symbols)**: Curated application prelude (`run`, `sim_run`, `Runtime`, `RuntimeConfig`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`, `TcpStream`, `UdpSocket`, `File`, `UnixListener`, `UnixStream`, `Command`, `Closing*` guards, `Duration`, `IoError`, `StopSource`, `StopToken`, `TimeoutStopGuard`, `LocalRc`, `AsyncMutex`, `AsyncRwLock`, `Broadcast`, `OneshotChannel`, etc.), plus core opt-in submodules (`perno.bytes`, `perno.service`, `perno.resilience`, `perno.introspect`).
+- **`perno.spi` (Tier 2)**: Systems Programming Interface (`AnyIo`, `ShardedTcpListener`, `SpinLock`, `Send`/`Sync`, `SendList`/`SendResult`, `fill_random`/`random_u64`, `AsyncClose`, `SplittableStream`, `AsyncWriteVectored`, `MakeService`/`SharedMakeService`/`LayeredMakeService`, `canonicalize`, `sendfile_to`, `resolve_host_with`, `CoreShard`, `FiberExecutor`, `Proactor`, `SlabAllocator`, `TimingWheel`, `IntrusiveOpHeader`, `WorkerHandle`, `BufLease`, `InFlightOp`, `Just`, `Then`, `split_disjoint_mut`).
 - **`perno.experimental` (Tier 3)**: Diagnostic and kernel previews (`FiberSnapshot`, `UringTier`, `probe_linux_proactor_kind`).
+- **Standalone sibling packages (Option A)**: `perno_compute/` (`perno_compute.{pipeline,simd,introspect}` for compute DAGs & numeric SIMD) and optional deferred `perno_gpu/` (MAX GPU bridge).
 
 ---
 
@@ -150,7 +151,7 @@ def main() raises:
 
 ## 5. UDP Datagrams & Async File I/O
 
-`UdpSocket` and `File` follow the same `.closing(io)` pattern and zero-copy `Span` / `StringSpan` APIs:
+`UdpSocket` and `File` follow the same `.closing(io)` pattern and zero-copy `Span` / `StringSpan` APIs (for TOCTOU-free directory traversal and symlink rejection, `File.open_dir`, `File.open_at(..., OpenOptions.read_only().with_no_follow(True))`, and off-reactor `canonicalize(io, path)` in `perno.spi` build on the same `Io` trait — see `examples/udp_and_fs.mojo`):
 
 ```mojo
 from std.os import remove
@@ -316,4 +317,4 @@ def main() raises:
 - Hit a linear-type, origin, or `Send` compiler error? See **[Troubleshooting & Compiler Errors](troubleshooting.md)**.
 - Building zero-allocation protocol parsers? See **[Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md)**.
 - Exploring `IoGroup`, `perno.resilience`, and fault-injected DST? See **[Fibers, Resilience & DST](fibers-resilience-and-dst.md)**.
-- Parallel compute DAGs & register-fused SIMD? See **[Compute Pipelines & SIMD](compute-pipelines-and-simd.md)**.
+- Parallel compute DAGs & register-fused numeric SIMD (`perno_compute`)? See **[Compute Pipelines & SIMD](compute-pipelines-and-simd.md)**.

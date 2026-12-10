@@ -4,8 +4,9 @@ Demonstrates:
 - `with Runtime(RuntimeConfig(num_p_shards=2)) as rt:` + `rt[].start_serving_all_shards(...)`
   (Linux `SO_REUSEPORT` per-shard listeners / macOS multi-shard FD handoff + `accept_resilient`)
 - Zero-copy `BufLease` reads via `RecvStream.next_scoped(io)` into `BytesMut`
-- SIMD `find_crlf_crlf` request boundary scanning + O(1) `BytesMut.advance(...)` framing
-- Zero-copy `StringSpan` responses over keep-alive and HTTP/1.1 pipelined requests
+- SIMD `perno.bytes.find_crlf_crlf` request boundary scanning + O(1) `BytesMut.advance(...)`
+- `BytesMut` as a zero-allocation `Writer` (`resp_buf.write(...)` + `reclaim_if_unique()`)
+- Unified `TcpStream.write_all_with(io, span, timeout, tok)` + shard-local `LocalRc` `Service`
 - Graceful two-phase shutdown via `MultiShardStopSource` & `rt[].drain(...)`
 """
 
@@ -16,7 +17,9 @@ from std.testing import assert_equal, assert_true
 from perno import (
     Duration,
     FiberIo,
+    IoError,
     IoGroup,
+    LocalRc,
     Runtime,
     RuntimeConfig,
     SockAddr,
@@ -24,7 +27,43 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import BytesMut, find_crlf_crlf
-from perno.spi import CoreShard, FiberExecutor
+from perno.service import MakeService, Service
+from perno.spi import CoreShard, FiberExecutor, Io, Sync
+
+
+struct _ShardRouterService(Copyable, Deinitable, Movable, Service):
+    """Zero-atomic shard-local HTTP router using `!Send` `LocalRc[Int]`."""
+
+    comptime Request = String
+    comptime Response = StaticString
+    comptime Error = IoError
+
+    var shard_id: Int
+    var hits: LocalRc[Int]
+
+    def __init__(out self, shard_id: Int):
+        self.shard_id = shard_id
+        self.hits = LocalRc[Int](0)
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: String, tok: StopToken
+    ) raises IoError -> StaticString:
+        _ = io
+        _ = tok
+        self.hits.as_mut_ptr()[] += 1
+        return _route_response(StringSpan(req))
+
+
+struct _MakeRouterService(MakeService, Movable, Sync):
+    comptime Svc = _ShardRouterService
+
+    def __init__(out self):
+        pass
+
+    def make_service(mut self, shard_idx: Int) raises -> _ShardRouterService:
+        return _ShardRouterService(shard_idx)
 
 
 def _route_response(req_line: StringSpan) -> StaticString:
@@ -80,24 +119,39 @@ def main() raises:
             with conn^.closing(cio) as c:
                 var rstream = c[].recv_stream()
                 var pending = BytesMut(capacity=512)
+                var resp_buf = BytesMut(capacity=256)
+                var maker = _MakeRouterService()
+                var svc = maker.make_service(shard_idx)
                 while case .some(var chunk) = rstream.next_scoped(cio):
                     with chunk^ as data:
                         pending.extend(data)
 
                     # Parse all complete pipelined requests in `pending` using
-                    # SIMD `find_crlf_crlf` + O(1) `BytesMut.advance(...)`.
+                    # SIMD `find_crlf_crlf` + O(1) `BytesMut.advance(...)`,
+                    # formatting into reusable `BytesMut` via `Writer`.
                     while True:
                         var hdr_end = find_crlf_crlf(pending.as_span())
                         if hdr_end < 0:
                             break
                         var end = hdr_end + 4
-                        var req_slice = StringSpan(
-                            unsafe_from_utf8=pending.as_span()[0:end]
+                        var req_line = String(
+                            StringSpan(
+                                unsafe_from_utf8=pending.as_span()[0:end]
+                            )
                         )
-                        var resp = _route_response(req_slice)
-                        _ = c[].send_all(cio, resp)
+                        var resp = svc.call(cio, req_line^, tok)
+                        resp_buf.clear()
+                        _ = resp_buf.reclaim_if_unique()
+                        resp_buf.write(resp)
+                        _ = c[].write_all_with(
+                            cio,
+                            resp_buf.as_span(),
+                            Optional(Duration.secs(2)),
+                            tok,
+                        )
                         _ = served_ptr[].fetch_add[ordering=Ordering.relaxed](1)
                         pending.advance(end)
+                svc.on_shard_shutdown(cio)
 
         var srv = rt[].start_serving_all_shards(
             SockAddr.localhost(0), _serve_conn

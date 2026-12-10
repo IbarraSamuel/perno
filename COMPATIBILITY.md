@@ -7,8 +7,9 @@ downstream consumption workflows (primary GitHub repository dependency via
 
 Perno is a **fast, safe, and robust pure-Mojo async runtime** built as a foundation
 for web frameworks, RPC services, and network/data systems on top (not a web
-framework itself). Standalone `perno_gpu/` is an optional, deferred last-layer
-extension.
+framework itself). Standalone `perno_compute/` (compute DAG pipelines & numeric
+SIMD) and optional deferred `perno_gpu/` (MAX GPU bridge) are separate Option-A
+sibling packages.
 
 ---
 
@@ -52,7 +53,7 @@ compatibility module:
 | Tier | Import Path | Audience & Scope | Stability Commitment (`0.x` → `1.0`) |
 | :---: | :--- | :--- | :--- |
 | **Tier 1** | `perno` | Strictly allowlisted application prelude (**53** symbols enforced by `pixi run test-prelude`): `perno.run`, `perno.sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `ComputePool`, `TaskPriority`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`/`TcpStream`/`UnixListener`/`UnixStream`/`UdpSocket`/`File`/`Command`/`Child`/`AsyncPipe`/`AsyncDnsResolver`, `Duration`, `Interval`, `IoError`, `IoErrorContext`, `StopSource`/`StopToken`/`TimeoutStopGuard`, `LocalRc`, `Bytes`/`BytesMut`/`BufChain`, `Service`/`Layer`/`MakeService`, `AsyncMutex`/`AsyncRwLock`/`AsyncSemaphore`/`Notify`/`Watch`/`Broadcast`/`BoundedChannel`/`OneshotChannel`, plus opt-in submodules (`perno.introspect`, `perno.resilience`, `perno.bytes`, `perno.service`). | Breaking changes require deprecation notes and migration guidance; core signatures stabilize first for `1.0`. |
-| **Tier 2** | `perno.spi` | Systems Programming Interface: `AnyIo`, `ShardedTcpListener`, `SpinLock`, `fill_random`, `random_u64`, `SplittableStream`, `AsyncClose`, `AsyncWriteVectored`, `CoreShard`, `Proactor`, `DefaultProactor`, `SimProactor`, `NoopProactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `WallClock`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, `ComputeCtx`, `DisjointSpan`, `join_recurse`, `split_disjoint_mut`, `SpawnBlockingSender`/`AsyncComputeSender`, Layer-0 `Sender`/`Receiver`/`OperationState`/`Just`/`Then`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
+| **Tier 2** | `perno.spi` | Systems Programming Interface: 16B `AnyIo`, `ShardedTcpListener`/`ShardTcpAcceptor*`/`ClosingShardTcpAcceptor`, `SpinLock`, `Send`/`Sync`, `SendList`/`SendResult`/`is_structurally_send`, `fill_random`/`random_u64`/`cpu_relax`, `DrainOutcome`/`RuntimePhase`, `SplittableStream`, `AsyncClose`, `AsyncRead`/`AsyncWrite`/`AsyncBufRead`/`AsyncWriteVectored`, `BufReader`/`BufWriter`/`MemStream`, `AsyncDnsResolver`/`resolve_host*`/`connect_host`, `FileMetadata`/`canonicalize`/`sendfile_to`, `O_DIRECTORY`/`O_NOFOLLOW`/`POLLIN`/`POLLOUT`/`FIBER_STACK_*`, `CoreShard`, `Proactor`, `DefaultProactor`, `SimProactor`, `NoopProactor`, `IntrusiveOpHeader`, `WorkerHandle`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `WallClock`, `IoBuffer`, `IoBufferDomain`, `TickPollHook`, `DoorbellHandle`, `ShardWaker`, `StackPool`, `FiberExecutor`, `ComputeCtx`, `DisjointSpan`, `join_recurse`, `split_disjoint_mut`, `SpawnBlockingSender`/`AsyncComputeSender`, `MakeService`/`SharedMakeService`/`LayeredMakeService`/`Service`/`Layer`/`StackLayer`, Layer-0 `Sender`/`Receiver`/`OperationState`/`Just`/`Then`, and linear `BufLease`/`InFlightOp`. | ABI-locked within a minor release (`0.x`); may evolve across minor releases to track kernel/Mojo advances. |
 | **Tier 3** | `perno.experimental` | Evolving diagnostics & kernel previews: `FiberSnapshot`, `dump_executor_fibers`, `UringTier`, `LinuxProactorKind`, `probe_linux_proactor_kind`, `asan_fiber_hooks_enabled`, `guard_registry_active_count`, `use_asm_oracle`, `save_fp_ctrl`, plus optional standalone `perno_gpu` MAX device hooks (deferred last-layer extension). | May change between minor releases while graduating to Tier 1 or Tier 2. |
 | **Internal** | `perno._compat` | Mojo nightly compiler/stdlib compatibility shim (`TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`). | Private to Perno; not part of the public compatibility contract. |
 
@@ -118,7 +119,8 @@ virtual environment using Modular's nightly wheel index):
 
 ```bash
 # Option 1: Precompile from a local checkout with Pixi
-pixi run build-package        # -> package/perno.mojoc
+pixi run build-package          # -> package/perno.mojoc
+pixi run build-compute-package  # -> package/perno_compute.mojoc
 pixi run mojo run -I /path/to/perno/package app.mojo
 pixi run mojo build -O3 -I /path/to/perno/package app.mojo -o app
 
@@ -129,6 +131,7 @@ uv pip install --prerelease=allow \
   "mojo==1.3.0.dev2026120805"
 
 uv run mojo precompile --Werror /path/to/perno/perno -o .mojoc/perno.mojoc
+uv run mojo precompile --Werror -I .mojoc /path/to/perno/perno_compute/perno_compute -o .mojoc/perno_compute.mojoc
 uv run mojo run -I .mojoc app.mojo
 ```
 
@@ -136,11 +139,15 @@ uv run mojo run -I .mojoc app.mojo
 
 ### C. Local Conda Package Build (`rattler-build`)
 
-For building a local `.conda` archive of core `perno` with exact `mojo-compiler` pinning and
-smoke tests:
+For building local `.conda` archives of core `perno` (and optionally `perno-compute`) with exact `mojo-compiler` pinning and smoke tests:
 
 ```bash
 pixi exec rattler-build build \
   -c https://conda.modular.com/max-nightly -c conda-forge \
   --recipe conda.recipe/recipe.yaml
+
+# Optional standalone `perno-compute` sibling package:
+pixi exec rattler-build build \
+  -c https://conda.modular.com/max-nightly -c conda-forge \
+  --recipe perno_compute/conda.recipe/recipe.yaml
 ```

@@ -21,15 +21,14 @@ from std.math import abs
 from std.memory import MutOpaquePointer
 from std.testing import assert_equal, assert_false, assert_true
 
-from perno.core.algebra import sender_group, then
-from perno.core.combinators import Just
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.stop import StopToken
-from perno.fiber.executor import FiberExecutor, FiberIo
-from perno.mem import SlabAllocator, StatsSlabAllocator
-from perno.proactor.sim import SimProactor
-from perno.proactor.traits import ProactorConfig
+from perno import (
+    Duration,
+    FiberIo,
+    IoError,
+    Runtime,
+    RuntimeConfig,
+    StopToken,
+)
 from perno.resilience import (
     RetryPolicy,
     fallback,
@@ -38,10 +37,21 @@ from perno.resilience import (
     sleep_stoppable,
     timeout,
 )
-from perno.sched.runtime import Runtime, RuntimeConfig
-from perno.sched.worker import CoreShard
+from perno.spi import (
+    CoreShard,
+    FiberExecutor,
+    Just,
+    ProactorConfig,
+    SimProactor,
+    SlabAllocator,
+    StatsSlabAllocator,
+    group as sender_group,
+    then,
+)
 from perno_compute.introspect import GraphStats, graph_stats, to_mermaid
 from perno_compute.pipeline import (
+    ComptSpread,
+    F,
     as_try,
     fn_stage,
     named,
@@ -51,7 +61,6 @@ from perno_compute.pipeline import (
     stage,
     try_stage,
 )
-from perno_compute.pipeline.compt import F, Spread as ComptSpread
 from perno_compute.simd import (
     BiasSimd,
     CastSimd,

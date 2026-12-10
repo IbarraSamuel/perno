@@ -1,9 +1,10 @@
-"""Client/server RPC with `Duration`, `recv_timeout`, `WithStopToken`, and `accept_resilient`.
+"""Client/server RPC with `Duration`, `read_with`, `TimeoutStopGuard`, `WithStopToken`, and `accept_resilient`.
 
 Demonstrates:
 - Zero-cost `Duration.ms(...)` / `Duration.secs(...)`
 - Cooperative `Io.sleep(Duration)`
-- Per-call `TcpStream.recv_timeout(io, buf, Duration)` timing out slow RPCs
+- Unified `TcpStream.read_with(io, buf, Optional(Duration), tok)` timing out slow RPCs
+- Stack-pinned `TimeoutStopGuard` chaining an outer `StopToken` with a per-call deadline
 - `WithStopToken(SleepSender(...), tok)` canceling a 10-second timer in milliseconds
 - Resilient server accept loop (`TcpListener.accept_resilient`) with `StopSource` shutdown
   and zero-leak `IoGroup.reap_completed`
@@ -21,6 +22,7 @@ from perno import (
     StopToken,
     TcpListener,
     TcpStream,
+    TimeoutStopGuard,
 )
 from perno.spi import (
     CalibratedClock,
@@ -74,25 +76,33 @@ def _rpc_demo(mut io: FiberIo[]) raises -> Tuple[Int, Bool, Bool]:
 
         srv_grp.spawn(io, stop_src.token(), _rpc_server)
 
-        # 1. Fast RPC succeeds well before the 500ms deadline.
+        # 1. Fast RPC succeeds well before the 500ms deadline using `read_with`.
         var fast_bytes: Int
         with TcpStream.connect(io, addr).closing(io) as cli_fast:
             _ = cli_fast[].send_all(io, "fast")
             var reply = List[UInt8](length=4, fill=UInt8(0))
-            fast_bytes = cli_fast[].recv_timeout(
-                io, Span(reply), Duration.ms(500)
+            fast_bytes = cli_fast[].read_with(
+                io, Span(reply), Optional(Duration.ms(500)), stop_src.token()
             )
             assert_equal(StringSpan(unsafe_from_utf8=Span(reply)), "PONG")
 
-        # 2. Slow RPC exceeds the 15ms timeout and raises `IoError.TIMED_OUT`.
+        # 2. Slow RPC exceeds the 15ms deadline via stack-pinned `TimeoutStopGuard`
+        #    and `read_with`, distinguishing deadline expiry (`TIMED_OUT`) from stop.
         var saw_timeout = False
         with TcpStream.connect(io, addr).closing(io) as cli_slow:
             _ = cli_slow[].send_all(io, "slow")
             var reply = List[UInt8](length=4, fill=UInt8(0))
-            try:
-                _ = cli_slow[].recv_timeout(io, Span(reply), Duration.ms(15))
-            except err:
-                saw_timeout = err == IoError.TIMED_OUT
+            var tmo_guard = TimeoutStopGuard()
+            if tmo_guard.arm(io.worker(), Duration.ms(15), stop_src.token()):
+                try:
+                    _ = cli_slow[].read_with(
+                        io, Span(reply), None, tmo_guard.token()
+                    )
+                except err:
+                    saw_timeout = tmo_guard.was_timed_out() or (
+                        err == IoError.TIMED_OUT
+                    )
+            tmo_guard.disarm(io.worker())
 
         # 3. `WithStopToken` cancels a 10-second `SleepSender` and stops the accept loop.
         var sleep_stopped = False

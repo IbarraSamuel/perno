@@ -213,11 +213,11 @@ def main() raises:
 
 ## 5. Cross-Shard `!Send` Violation
 
-- **Fixtures:** `fail_send_nonsend.mojo`, `fail_send_local_oneshot.mojo`, `fail_send_optional_nonsend.mojo`
+- **Fixtures:** `fail_send_nonsend.mojo`, `fail_send_local_oneshot.mojo`, `fail_send_local_rc.mojo`, `fail_send_optional_nonsend.mojo`
 - **Compiler diagnostics:**
   - `does not conform to trait 'Send'`
   - `SendOptional` / `has 'Send' type`
-- **Cause:** Cross-shard channels (`CoreMpscChannel`, `CoreSpscChannel`, `oneshot_channel`) require `T: Send`. Local primitives (`local_oneshot_channel`, raw pointers, `Local*` sync types) intentionally do not implement `Send`.
+- **Cause:** Cross-shard channels (`CoreMpscChannel`, `CoreSpscChannel`, `oneshot_channel`) require `T: Send`. Shard-local primitives (`LocalRc[T]`, `local_oneshot_channel`, raw pointers, `Local*` sync types) intentionally do not implement `Send` or `Sync`.
 
 **Broken:**
 <!-- doc-test: compile-fail -->
@@ -234,7 +234,7 @@ def main():
     _require_send(non_send_list^)
 ```
 
-**Fixed:** Use Perno's cross-shard `Send` types (`SendInt`, `SendScalar`, `SendString`, `SendBytes`, `SendOptional[T]`, `Bytes`) or `oneshot_channel`:
+**Fixed:** Use Perno's cross-shard `Send` types (`SendInt`, `SendScalar`, `SendString`, `SendBytes`, `SendList[T]`, `SendOptional[T]`, `SendResult[V, E]`, `Bytes`, `Duration`, `IoError`, `StopToken`) or `oneshot_channel`:
 
 ```mojo
 from std.testing import assert_equal
@@ -398,7 +398,9 @@ def main() raises:
 
 ---
 
-## 10. Tier-1 `perno` vs Tier-2 `perno.spi` Import Errors
+## 10. Tier-1 `perno` vs Tier-2 `perno.spi` & `perno_compute` Import Errors
 
-- **Cause:** Starting in `Gap 13.8`, `perno/__init__.mojo` exports only the curated Tier-1 application prelude (`run`, `sim_run`, `Runtime`, `RuntimeConfig`, `FiberIo`, `IoGroup`, `TcpListener`, `TcpStream`, `UdpSocket`, `File`, `Closing*`, `Duration`, `IoError`, `StopSource`, `AsyncMutex`, `Broadcast`, `OneshotChannel`, etc.).
-- **Fix:** Import systems-level internals (`CoreShard`, `FiberExecutor`, `Proactor`, `DefaultProactor`, `SimProactor`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `IntrusiveOpHeader`, `WorkerHandle`, `BufLease`, `InFlightOp`, `Just`, `Then`, `split_disjoint_mut`, `with_default_runtime`) from `perno.spi`.
+- **Cause:** Starting in `Gap 13.8`, `perno/__init__.mojo` exports only the curated Tier-1 application prelude (53/55 allowlisted symbols: `run`, `sim_run`, `Runtime`, `RuntimeConfig`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`, `TcpStream`, `UdpSocket`, `File`, `Closing*`, `Duration`, `IoError`, `StopSource`, `StopToken`, `TimeoutStopGuard`, `LocalRc`, `AsyncMutex`, `Broadcast`, `OneshotChannel`, etc.), and compute DAGs / numeric SIMD live in standalone Option-A package `perno_compute/`.
+- **Fix:**
+  - Import systems-level primitives (`AnyIo`, `ShardedTcpListener`, `SpinLock`, `Send`/`Sync`, `SplittableStream`, `AsyncClose`, `AsyncWriteVectored`, `fill_random`/`random_u64`, `canonicalize`, `sendfile_to`, `resolve_host_with`, `CoreShard`, `FiberExecutor`, `Proactor`, `DefaultProactor`, `SimProactor`, `SlabAllocator`, `StatsSlabAllocator`, `TimingWheel`, `CalibratedClock`, `IntrusiveOpHeader`, `WorkerHandle`, `BufLease`, `InFlightOp`, `Just`, `Then`, `split_disjoint_mut`, `with_default_runtime`) from `perno.spi`.
+  - Import compute DAGs (`pipeline`), DAG introspection/tracing (`introspect`), and numeric SIMD (`simd`) from `perno_compute.{pipeline,introspect,simd}` (with `-I perno_compute` or `perno_compute.mojoc`); portable SIMD byte scanners (`validate_utf8`, `memchr`, `find_crlf`, `find_crlf_crlf`, `find_subslice`, `ascii_to_lower`) live in core `perno.bytes`.
