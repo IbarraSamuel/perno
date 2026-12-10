@@ -22,7 +22,7 @@ from std.atomic import Atomic, Ordering
 from std.collections import Array, List
 from std.ffi import OwnedDLHandle, c_int, external_call
 from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.os import getenv
+from std.os import getenv, mkdir as std_mkdir, rmdir as std_rmdir
 from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
@@ -57,6 +57,7 @@ from perno.spi import (
     BufReader,
     CoreShard,
     DefaultProactor,
+    EagerIo,
     FiberExecutor,
     Io,
     MemStream,
@@ -1136,6 +1137,63 @@ def test_sharded_tcp_listener_and_serve_service_all_shards() raises:
             RuntimeConfig(num_p_shards=2, num_e_workers=0)
         ),
         8,
+    )
+
+
+def test_any_io_eager_fiber_and_std_os_mkdir_coexistence() raises:
+    """Regression: `AnyIo(EagerIo)` + `AnyIo(FiberIo[DefaultProactor])` + `std.os.mkdir`
+    must share identical LLVM IR FFI signatures for `mkdir` and `openat` in the same TU.
+    """
+    var tag = random_u64()
+    var dir_std = String(t"/tmp/perno_mkdir_std_{tag}")
+    var dir_eager = String(t"/tmp/perno_mkdir_eager_{tag}")
+
+    # 1. std.os.mkdir
+    std_mkdir(dir_std)
+    std_rmdir(dir_std)
+
+    # 2. AnyIo wrapping EagerIo (calls perno.sys.posix.mkdir & openat_file)
+    var eager = EagerIo()
+    var any_eager = AnyIo.from_io(eager)
+    create_dir(any_eager, dir_eager)
+    var df_e = File.open_dir(any_eager, dir_eager)
+    var f_e = File.open_at(
+        any_eager,
+        df_e.fd,
+        "a.txt",
+        OpenOptions.write_create().with_no_follow(True),
+    )
+    f_e^.close(any_eager)
+    df_e^.close(any_eager)
+    remove_file(any_eager, dir_eager + "/a.txt")
+    remove_dir(any_eager, dir_eager)
+
+    # 3. AnyIo wrapping FiberIo[DefaultProactor] (calls readiness _cstr_mkdir & openat_cstr)
+    def _fiber_coexist[P: Proactor](mut rt: Runtime[P]) raises -> Int:
+        def _body(mut io: FiberIo[P]) raises -> Int:
+            var dir_fiber = String(t"/tmp/perno_mkdir_fiber_{random_u64()}")
+            var any_fiber = AnyIo.from_io(io)
+            create_dir(any_fiber, dir_fiber)
+            var df_f = File.open_dir(any_fiber, dir_fiber)
+            var f_f = File.open_at(
+                any_fiber,
+                df_f.fd,
+                "b.txt",
+                OpenOptions.write_create().with_no_follow(True),
+            )
+            f_f^.close(any_fiber)
+            df_f^.close(any_fiber)
+            remove_file(any_fiber, dir_fiber + "/b.txt")
+            remove_dir(any_fiber, dir_fiber)
+            return 1
+
+        return rt.run_fiber(_body)
+
+    assert_equal(
+        with_default_runtime[Int, _fiber_coexist](
+            RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+        ),
+        1,
     )
 
 

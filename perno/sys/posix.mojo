@@ -625,13 +625,11 @@ def lstat(path: String, buf: MutPointer[stat_t, _]) -> c_int:
 
 @inline(.always)
 def mkdir(path: String, mode: Int) -> c_int:
-    """POSIX `mkdir`."""
-    comptime if CompilationTarget.is_macos():
+    """POSIX `mkdir` (passes `Int` mode to match `std.os.mkdir` and readiness pool).
+    """
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = path
-        return external_call["mkdir", c_int](p.as_c_string_span(), UInt16(mode))
-    elif CompilationTarget.is_linux():
-        var p = path
-        return external_call["mkdir", c_int](p.as_c_string_span(), UInt32(mode))
+        return external_call["mkdir", c_int](p.as_c_string_span(), mode)
     else:
         return -1
 

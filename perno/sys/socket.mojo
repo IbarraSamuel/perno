@@ -1,7 +1,15 @@
 """OS-divergent BSD/POSIX socket ABI structs, constants, and syscall wrappers."""
 
 from std.collections import Array
-from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
+from std.ffi import (
+    CStringSpan,
+    c_char,
+    c_int,
+    c_size_t,
+    c_ssize_t,
+    c_uint,
+    external_call,
+)
 from std.memory import (
     ImmOpaquePointer,
     ImmPointer,
@@ -1137,7 +1145,10 @@ def openat_cstr(
     """POSIX variadic `openat` (`num_fixed_args=3` required on ARM64 Darwin)."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["openat", c_int, num_fixed_args=3](
-            dirfd, path_cstr, flags, mode
+            dirfd,
+            CStringSpan(unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()),
+            flags,
+            mode,
         )
     else:
         return -1
