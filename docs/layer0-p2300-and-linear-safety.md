@@ -35,7 +35,7 @@ flowchart LR
 | `BufferRecycler` / `AsyncCancelSink` / `ProactorDrainer` / `IoBufferDomain` | `recycle_buf(...)`, `submit_cancel(...)`, `harvest_completions(...)`, `poll_and_wait(...)`, `IoBufferDomain.{HEAP, REGISTERED, SLAB, GPU_PINNED}` | Leaf traits and buffer-domain constants in Level 2 (`perno.core`, canonically exported via `perno.spi`) refined by Level 4 `Proactor`, Level 7 `Io`, and Level 8 `perno_gpu`, keeping the import DAG strictly acyclic. |
 | `Send` / `Sync` + Whitelisted `Send*` (`perno/core/markers.mojo`) | `Send`, `Sync`, `SendInt`, `SendScalar[dt]`, `SendString`, `SendBytes`, `SendList[T: Send]`, `SendOptional[T: Send]`, `SendResult[V: Send, E: Send]`; `Duration`, `IoError`, `StopToken: Send & Sync`; `!Send !Sync` `LocalRc[T]` | Explicit cross-shard transfer markers (`SendInt` is `2 vs 2` insns vs `Int`, with no blanket `TrivialRegisterPassable` pointer-smuggling loophole; `fail_send_local_rc.mojo` enforces `!Send` on `LocalRc[T]`). |
 | `Duration` / `Interval` / `IoError` / `IoErrorContext` | `Duration` (`8 B` `TrivialRegisterPassable`); `Interval` + native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`); `IoError` (`4 B` hot-path errno + `NOTDIR`/`ISDIR`/`LOOP`, `is_transient`/`is_retryable`/`is_transient_accept_error`); cold `IoErrorContext` (`err.with_context(...)`); stack-pinned `TimeoutStopGuard` | Zero-cost time (`4 vs 4` insns vs `UInt64`), drift-free periodic timers (`Interval.tick()` `IntervalTickSender`), stack-pinned `TimingWheel` + outer `StopToken` chaining, and zero-bloat error context across macOS and Linux. |
-| `LinearCancelable` / Conditional `Deinitable` | `Just[T]`, `Then`, `SelectValue`, `FallbackStage` propagate `not Deinitable` whenever holding linear `BufLease` | Prevents silent dropping of unconsumed linear `BufLease`s wrapped inside senders or combinator values at compile time (verified by **35/35** compile-fail fixtures including `Closing*`, `!Send` `LocalRc`, and `BL-07` escape guards). |
+| `LinearCancelable` / Conditional `Deinitable` | `Just[T]`, `Then`, `SelectValue`, `FallbackStage` propagate `not Deinitable` whenever holding linear `BufLease` | Prevents silent dropping of unconsumed linear `BufLease`s wrapped inside senders or combinator values at compile time (verified by **37/37** compile-fail fixtures including `Closing*`, `ClosingTempFile`, `!Send` `LocalRc`, and `BL-07` escape guards). |
 
 ---
 
@@ -422,7 +422,7 @@ def main() raises:
 
 ### Compile-Fail Safety Guarantee Table
 
-All **34/34** compile-fail fixtures in `tests/compile_fail/` are CI-verified via `pixi run test-compile-fail`, alongside `_AllValuesDeinitable` comptime assertions in `tests/test_core_algebra.mojo` and **8** `doc-test: compile-fail` snippets in `docs/troubleshooting.md`:
+All **37/37** compile-fail fixtures in `tests/compile_fail/` are CI-verified via `pixi run test-compile-fail`, alongside `_AllValuesDeinitable` comptime assertions in `tests/test_core_algebra.mojo` and **8** `doc-test: compile-fail` snippets in `docs/troubleshooting.md`:
 
 | Violation Prevented | Fixture / Mechanism | Exact Compiler Diagnostic Substrings |
 | :--- | :--- | :--- |
@@ -433,8 +433,8 @@ All **34/34** compile-fail fixtures in `tests/compile_fail/` are CI-verified via
 | Use-after-release of `BufLease.as_span()` | `fail_buf_lease_uaf.mojo` | `uninitialized value` (`lease`) |
 | Dropping `BufLeaseScope` outside `with` | `fail_drop_buf_lease_scope.mojo` | ``BufLeaseScope must be consumed via a `with` statement`` |
 | Dropping `ScopedInFlightOp` outside `with` | `fail_drop_scoped_inflight.mojo` | ``ScopedInFlightOp must be consumed via a `with` statement`` |
-| Dropping linear `Closing*` guards outside `with` (7 fixtures) | `fail_drop_closing_{file,listener,pipe,stream,udp_socket,unix_listener,unix_stream}.mojo` | `abandoned without being explicitly destroyed` / linear `Closing*` must be consumed via `with` |
-| Raising an error over an unconsumed `Closing*` guard (3 fixtures) | `fail_raise_over_closing_{file,stream,udp_socket}.mojo` | `abandoned without being explicitly destroyed` / `value was not consumed when an error is thrown` |
+| Dropping linear `Closing*` guards outside `with` (8 fixtures) | `fail_drop_closing_{file,listener,pipe,stream,temp_file,udp_socket,unix_listener,unix_stream}.mojo` | `abandoned without being explicitly destroyed` / linear `Closing*` (`ClosingTempFile`) must be consumed via `with` / `cleanup()` / `persist()` / `into_parts()` |
+| Raising an error over an unconsumed `Closing*` guard (4 fixtures) | `fail_raise_over_closing_{file,stream,temp_file,udp_socket}.mojo` | `abandoned without being explicitly destroyed` / `value was not consumed when an error is thrown` |
 | Escaping `FiberExecutor` / `ProactorIo` past borrowed `CoreShard` / `Proactor` (`BL-07`, 4 fixtures) | `fail_escape_proactor_{fiber_executor,fiber_executor_sim,io,io_shard}.mojo` | `origin` / cannot outlive borrowed `CoreShard` or `Proactor` |
 | Dropping `Just[BufLease]` unconsumed | `fail_drop_just_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `Just[T] holding a linear non-Deinitable value` |
 | Dropping `Then(Just[BufLease], ...)` unconsumed | `fail_drop_then_just_buf_lease.mojo` | `abandoned without being explicitly destroyed` / `Then` |
@@ -443,6 +443,7 @@ All **34/34** compile-fail fixtures in `tests/compile_fail/` are CI-verified via
 | Moving a pinned `OperationState` | `fail_move_opstate.mojo` | `Movable` / `cannot transfer value` |
 | Transferring a `!Send` value across shards | `fail_send_nonsend.mojo` | `does not conform to trait 'Send'` |
 | Sending a `!Send` `LocalOneshotSender` across shards | `fail_send_local_oneshot.mojo` | `Send` / `does not conform to trait 'Send'` |
+| Sending a `!Send` `LocalRc[T]` across shards | `fail_send_local_rc.mojo` | `Send` / `does not conform to trait 'Send'` |
 | Wrapping a `!Send` type in `SendOptional[T]` | `fail_send_optional_nonsend.mojo` | `SendOptional` / `has 'Send' type` |
 | Mismatched `Error` types in `WhenAll` | `fail_when_all_error_mismatch.mojo` | `constraint failed` / `WhenAll requires S1.Error == S2.Error` |
 | Non-`IoError` sender in `WithTimeout` | `fail_with_timeout_error_mismatch.mojo` | `constraint failed` / `WithTimeout requires S.Error == IoError` |

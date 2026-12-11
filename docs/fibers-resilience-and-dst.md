@@ -10,7 +10,7 @@ Perno's Layer-1 fiber runtime delivers sequential `try` / `with` / loop control 
 
 ### 1.1 Monomorphized `Io` Capability & Backends (`perno.io` + `perno.fiber`)
 
-Following Locked Decision 5 (**`LD-5`: Zero Ambient TLS**), Perno never hides an event loop or fiber context in thread-local storage. Every async function accepts an explicit capability `mut io: I` (`I: Io`) in registers with zero vtable dispatch (or via 16-byte `perno.spi.AnyIo` when type-erasure across heterogeneous middleware/routes is needed). `trait Io(BufferRecycler)` refines `BufferRecycler` directly (so `lease^.release(io)` and `with lease^.scope(io) as data:` compile on any `I: Io`) and exposes a unified surface across every backend (`FiberIo`, `ProactorIo`, `EagerIo`, `AnyIo`, and `SimProactor` DST): `sleep(Duration)`, `io_sleep_with`, `yield_now()`, `worker()`, `async_op`, `async_op_stoppable`, `io_wall_now_ns()`, `io_fill_random(Span)`, `io_try_recv`, `io_poll_readable`/`io_poll_writable`, unified `io_{recv,send,writev,connect,tcp_connect}_with(..., timeout, stop_token)`, `io_fstat`, 4-arg `io_openat(dirfd, ...)`, `io_canonicalize`, structured task spawning (`io_spawn_raw` / `io_await_wait_node`), and socket/file hooks (`io_tcp_bind`, `io_accept_stoppable`).
+Following Locked Decision 5 (**`LD-5`: Zero Ambient TLS**), Perno never hides an event loop or fiber context in thread-local storage. Every async function accepts an explicit capability `mut io: I` (`I: Io`) in registers with zero vtable dispatch (or via 16-byte `perno.spi.AnyIo` when type-erasure across heterogeneous middleware/routes is needed). `trait Io(BufferRecycler)` refines `BufferRecycler` directly (so `lease^.release(io)` and `with lease^.scope(io) as data:` compile on any `I: Io`) and exposes a unified surface across every backend (`FiberIo`, `ProactorIo`, `EagerIo`, `AnyIo`, and `SimProactor` DST): `sleep(Duration)`, `io_sleep_with`, `yield_now()`, `worker()`, `io_shard_id()`, `io_now_ns()`, `async_op`, `async_op_stoppable`, `io_wall_now_ns()`, `io_fill_random(Span)`, `io_try_recv`, `io_poll_readable`/`io_poll_writable`, unified `io_{recv,send,writev,connect,tcp_connect}_with(..., timeout, stop_token)`, `io_fstat`, 4-arg `io_openat(dirfd, ...)`, dirfd `io_unlinkat(dirfd, rel_path, is_dir=False)`, `io_canonicalize`, structured task spawning (`io_spawn_raw` / `io_await_wait_node`), and socket/file hooks (`io_tcp_bind`, `io_accept_stoppable`).
 
 | `Io` Implementation | Backing Engine | Concurrency | Best For |
 | :--- | :--- | :---: | :--- |
@@ -47,10 +47,10 @@ Key architectural invariants in `perno/fiber/executor.mojo`:
 | :--- | :--- |
 | **`IoGroup.for_io(io)`** (`TaskTracker`) & **`ScopedIoGroup`** (`with io.scope() as grp:`) | Infers `IoGroup[I]` automatically, allocates task boxes out of `CoreShard.slab` (`alloc_spy == 0` in steady state), moves `Arg: Movable & Deinitable` inline via `grp.spawn(io, arg^, handler)`, **reaps completed task slots in O(1)** (`reap_completed`, keeping memory O(active connections)), supports `set_max_concurrency(limit)` & `wait_one(io)`, and `ScopedIoGroup` cancels + drains all child fibers automatically on scope exit. Join manually with `grp^.wait_all(io)` / `close_and_wait(io)` / `wait_all_raising(io)`. |
 | **`Deadline`** & **`IdleTracker` / `IdleEntry`** | Monotonic deadline calculations (`Deadline.after(io, dur)`) and O(1) intrusive LRU idle-connection eviction on `TimingWheel` (`register`, `touch`, `evict_expired`). |
-| **`ClosingListener` (`ClosingTcpListener`)**, **`ClosingStream` (`ClosingTcpStream`)**, **`ClosingFile`**, **`ClosingUdpSocket`**, **`ClosingUnixListener`/`Stream`**, **`ClosingPipe`** | Linear `not Deinitable` `with` guards created via `.closing(io)`. `__enter__` returns a zero-cost `[]`-free forwarding view (`ListenerHandle`, `StreamHandle`, `FileHandle`, `UdpHandle`, `UnixStreamHandle`, `UnixListenerHandle`, `PipeHandle`; `Runtime.__enter__` returns `RuntimeHandle`) and `__exit__(deinit self)` unconditionally closes the FD on normal return, `break`, or `raise`. |
+| **`ClosingListener` (`ClosingTcpListener`)**, **`ClosingStream` (`ClosingTcpStream`)**, **`ClosingFile`**, **`ClosingTempFile`**, **`ClosingUdpSocket`**, **`ClosingUnixListener`/`Stream`**, **`ClosingPipe`** | Linear `not Deinitable` `with` guards created via `.closing(io)` (or `ClosingTempFile.create_at(io, dirfd, ...)`). `__enter__` returns a zero-cost `[]`-free forwarding view (`ListenerHandle`, `StreamHandle`, `FileHandle`, `TempFileHandle`, `UdpHandle`, `UnixStreamHandle`, `UnixListenerHandle`, `PipeHandle`; `Runtime.__enter__` returns `RuntimeHandle`) and `__exit__(deinit self)` unconditionally closes the FD (and `remove_file_at`-unlinks temp files unless persisted/taken via `.persist()`, `.into_parts()`, `.mark_persisted()`, or `.take_parts()`) on normal return, `break`, or `raise`. |
 | **`RecvStream.next_scoped(io)`**, **`TcpStream.into_split(io)`**, **`*_with`**, **`write_chain_with`**, **`readv`/`writev`**, **`accept_resilient`**, **`SendTimeoutSender`** | `next_scoped(io)` yields `Optional[ScopedIoLease]` for zero-leak buffered loops; slab-backed `into_split(io)` (`SplittableStream`, `alloc_spy == 0`) splits full-duplex TCP into `OwnedReadHalf` + `OwnedWriteHalf` (`ClosingReadHalf`/`ClosingWriteHalf`); unified `connect_with`/`read_with`/`write_with`/`write_all_with`/`writev_with`/`write_chain_with` honor optional `Duration` + `StopToken` across every proactor; `TcpStream`/`Owned{Read,Write}Half`/`UnixStream` conform to `AsyncClose`, `AsyncRead`/`AsyncWrite`, `AsyncWriteVectored`; `accept_resilient(io, tok)` auto-retries transient `ECONNABORTED`/`EINTR` errors (`IoError.is_transient_accept_error()`). |
 | **Streams, Wire Buffers & Middleware** (`perno.io.stream`, `perno.bytes`, `perno.service`) | Monomorphized `AsyncClose`/`SplittableStream`/`AsyncRead`/`AsyncWrite`/`AsyncBufRead`/`AsyncWriteVectored` + `BufReader` (`read_until`/`read_line` `max_bytes` OOM cap returning `IoError.NO_BUFS`)/`BufWriter`/`MemStream`; upgraded `perno.bytes` (`ImmPointer` `Bytes`, empty-slice slab release, single-atomic `begin_slice_batch`/`BytesBatch`, `try_mut`/`try_into_mut`, `Hashable`, `BytesMut: Writer`/`writable_spare_span`/`commit_written`/`reclaim_if_unique`/`split_to_batch`, `BytesSlabPool`, incremental-compaction `BufChain` with `pop_front()`, portable SIMD `validate_utf8`/`memchr`/`memrchr`/`find_crlf`/`find_crlf_crlf`/`find_subslice`/`ascii_to_lower`); canonical zero-vtable `perno.service` (`Service`/`Layer`/`MakeService`/`SharedMakeService`/`LayeredMakeService`/`Layer.layer_for_shard`/`Service.on_shard_shutdown`/conditional `Copyable`/`Send`/`Sync` combinators). |
-| **IPv6, Unix `SCM_RIGHTS`, Async DNS, Batch UDP, Async FS & Event-Driven Subprocesses** | `SockAddr` supports IPv4, IPv6 (`ipv6`, `ipv6_loopback`, `parse("[::1]:8080")`, `is_{ipv4,ipv6,ip}_literal()`), `AF_UNIX` (`SockAddr.unix`), and zero-alloc `std.net.SocketAddr` conversions; `UnixListener`/`UnixStream` (`AsyncWriteVectored`, `*_with`, `SCM_RIGHTS` FD passing `send_fd`/`recv_fd`/`send_fds`/`recv_fds` + `MSG_CTRUNC` cleanup); pure-async RFC 1035 UDP/TCP + LRU TTL-cached `AsyncDnsResolver` (`resolve_with`) & `BlockingFilePool` `resolve_host`/`resolve_host_with`/`connect_host`; native proactor `UdpSocket` (`RecvFromSender`/`SendToSender`, Linux `recvmmsg`/`sendmmsg` batch UDP, IPv6 dispatch, multicast/broadcast); `File` + native `io_uring` path SQEs & `BlockingFilePool` async FS (`OpenOptions.with_{no_follow,directory}`, TOCTOU-free `File.{open_dir,open_at,open_dir_at}`, `File.metadata` via `io_fstat`, off-reactor `canonicalize(io, path)`, `read_dir`, bounded `sendfile_to` with `timeout` & `StopToken`); event-driven async subprocesses (`Command`, `Child` via `pidfd_open`/`EVFILT_PROC`, `AsyncPipe`, native `__enum Stdio`, non-blocking `async_stdin`/`async_stdout`/`async_stderr`). |
+| **IPv6, CIDR, Unix `SCM_RIGHTS`, Async DNS, Batch UDP, Async FS & Event-Driven Subprocesses** | `SockAddr` supports IPv4, IPv6 (`ipv6`, `ipv6_loopback`, `parse("[::1]:8080")`, zero-alloc extractors `ipv4_bits`/`ipv4_octets`/`ipv6_octets`/`unmap_ipv4`/`is_loopback`, `is_{ipv4,ipv6,ip}_literal()`), `AF_UNIX` (`SockAddr.unix`), and zero-alloc `std.net.SocketAddr` conversions, paired with `CidrRange` (`Send, Sync, TrivialRegisterPassable`, `parse`, `contains` unmapping `::ffff:a.b.c.d` by default, `contains_ipv4`/`contains_ipv6`, `alloc_spy == 0`); `UnixListener`/`UnixStream` (`AsyncWriteVectored`, `*_with`, `SCM_RIGHTS` FD passing `send_fd`/`recv_fd`/`send_fds`/`recv_fds` + `MSG_CTRUNC` cleanup); pure-async RFC 1035 UDP/TCP + LRU TTL-cached `AsyncDnsResolver` (`resolve_with`) & `BlockingFilePool` `resolve_host`/`resolve_host_with`/`connect_host`; native proactor `UdpSocket` (`RecvFromSender`/`SendToSender`, Linux `recvmmsg`/`sendmmsg` batch UDP, IPv6 dispatch, multicast/broadcast); `File` + native `io_uring` path SQEs & `BlockingFilePool` async FS (`OpenOptions.{exclusive,with_exclusive,with_create_new,create_new(0o600),with_no_follow,with_directory}`, TOCTOU-free `File.{open_dir,open_at,open_dir_at,create_unique_at}`, linear `ClosingTempFile`, dirfd `remove_file_at`/`remove_dir_at`, `File.metadata` via `io_fstat`, off-reactor `canonicalize(io, path)`, `read_dir`, bounded `sendfile_to` with `timeout` & `StopToken`); event-driven async subprocesses (`Command`, `Child` via `pidfd_open`/`EVFILT_PROC`, `AsyncPipe`, native `__enum Stdio`, non-blocking `async_stdin`/`async_stdout`/`async_stderr`). |
 | **Shard-Local `LocalRc`, `TimeoutStopGuard`, `SpinLock`, Sync Primitives & `Interval`** (`perno`, `perno.spi`, `perno.sync`) | Zero-atomic `!Send !Sync` `LocalRc[T]` (compile-fail guarded) for shard-local shared state; stack-pinned `TimeoutStopGuard` chaining `TimingWheel` deadlines with outer `StopToken`s; `SpinLock` (`perno.spi`); cross-shard & fiber-aware `AsyncSemaphore`, `AsyncMutex`, `AsyncRwLock`, `Notify`, `Watch`, `Broadcast`, `BoundedChannel`, `OneshotChannel` plus zero-atomic single-shard `Local*` variants; drift-free `Interval` with native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`). |
 | **Multi-Shard Servers, OS Signals, Diagnostics, Fairness & Graceful Drain** (`perno.sched`, `perno.spi`) | Generalized `ShardedTcpListener`/`ShardTcpAcceptor`/`ClosingShardTcpAcceptor` (Linux `SO_REUSEPORT` port-0 `Notify` barrier + macOS Shard-0 `RigtorpSpsc` FD handoff), `rt.start_serving_all_shards` / 5-arg `serve_all_shards` (yielding `(TcpStream, SockAddr)`) / `serve_service_all_shards` (`MakeService.make_service(shard_idx)` + `on_shard_shutdown` after connection drain), `MultiShardStopSource`, native `SignalWatcher` (`EVFILT_SIGNAL` / `signalfd`, `RuntimeConfig(enable_signal_handler=True)`), `Runtime.dump_diagnostics()` + `enable_sigusr1_diagnostics()`, `RuntimeLimits` admission caps, `TaskPriority.{LATENCY, BACKGROUND}`, `250 µs` soft tick budget, `liveness_report`/`liveness_check`, two-phase `rt.drain(readiness_delay, drain_timeout) -> DrainOutcome` (dumping wedged fibers on timeout before teardown), and `SpawnBlocking*Sender` / `AsyncCompute*Sender` / `Io.submit_blocking` (`BlockingPoolHandle`). |
 
@@ -332,8 +332,8 @@ For fiber and generic `def proto[I: Io](mut io: I)` code, `perno.resilience` pro
 | **`timeout`** | `(mut io, duration: Duration, op: def(mut I, StopToken) raises IoError -> V, stop_token = StopToken())` and generic-error `timeout[I, V, E](mut io, duration, op: def(mut I, StopToken) raises E -> V, timeout_error: E, stopped_error: E, stop_token = StopToken())` | Uses stack-pinned zero-alloc `TimeoutStopGuard` (chaining `TimingWheel` deadline + outer `StopToken` into a child `StopSource`)—zero heap allocations and zero extra fibers; works for both `IoError` and custom domain error types (`TlsError`, `HttpError`, `Rejection`) while distinguishing outer stop from deadline expiry |
 | **`race`** & **`hedged_race`** | `(mut io, primary, backup, [hedge_delay], stop_token = StopToken())` | **Structured concurrency** over stack-pinned `_IoRaceShared[V]` + `_IoRaceBranchBox` + `WaitNode`s (`done1`, `done2`). Spawns branches via `io_spawn_raw`, cancels `hedge_stop` early if primary wins or fails, cancels losing branch via `branch_stop`, and **always joins** every spawned fiber via `io_await_wait_node` before stack-pinned boxes leave scope |
 | **Sender Bridges** | `timeout_sender_io`, `race_senders`, `hedged_race_senders`, `hedged_select` | Awaits Layer-0 `Timeout`, `Race`, or `IoSelect[S1, AfterDelay[S2]]` directly inside any `Io` function with optional outer `StopToken` |
-| **`circuit_breaker_call`** | `(mut io, mut breaker, op, [stop_token])` | Guards Layer-1 `Io` calls with `CircuitBreaker` (`CLOSED`/`OPEN`/`HALF_OPEN`), recording successes/failures without counting `IoError.STOPPED` against breaker health |
-| **`TokenBucket` & `GcraRateLimiter`** | `try_acquire(now_ns)`, `wait_time(now_ns)`, `acquire(io, [cost/count], [stop_token])` | Zero-alloc rate limiters (token bucket and `TrivialRegisterPassable` GCRA virtual-scheduling limiter) sleeping cooperatively on `TimingWheel` via `sleep_stoppable` |
+| **`circuit_breaker_call`** | `(mut io, mut breaker, op, [stop_token])` | Guards Layer-1 `Io` calls with `CircuitBreaker` (`CLOSED`/`OPEN`/`HALF_OPEN`) clocked via `io.io_now_ns()` (working identically under `AnyIo` & `SimProactor`), recording successes/failures without counting `IoError.STOPPED` against breaker health |
+| **`TokenBucket` & `GcraRateLimiter`** | `check(now_ns, [cost/count]) -> RateLimitDecision`, `GcraRateLimiter.{remaining,reset_after_ns}(now_ns)`, `try_acquire(now_ns)`, `wait_time(now_ns)`, `acquire(io, [cost/count], [stop_token])` | Zero-alloc `Send, Sync` rate limiters returning single-pass `RateLimitDecision` (`{allowed, limit, remaining, retry_after_ns, reset_after_ns}`, `alloc_spy == 0`) and sleeping cooperatively on `TimingWheel` via `io.io_now_ns()` + `sleep_stoppable` |
 | **`Bulkhead`** | `try_acquire(n)`, `acquire(io, n, [stop_token])`, `call(io, op, [stop_token])`, `try_call(io, op)` | Concurrency-isolation limiter built over `AsyncSemaphore` bounding in-flight requests per downstream dependency with cancel-safe permit release |
 
 ---
@@ -355,7 +355,72 @@ flowchart LR
 ```
 
 - **Zero-cost production monomorphization**: Both `CoreShard` and `FiberExecutor` wire `SimProactor.virtual_now_ns` behind `@inline(.always)` `comptime if Self.P == SimProactor:`. Verified at `-O3` ARM64 ASM: **`DefaultProactor` emits `0` extra instructions (`10 vs 10` insns) and `0 ns` runtime overhead**.
-- **Full virtual I/O, network chaos & crash-consistent storage**: `SimProactor` models virtual TCP, UDP (`virtual_udp_*`), Unix sockets (`virtual_unix_*`), pipes (`virtual_pipe_pair`), virtual wall-clock skew/jumps (`wall_now_ns`, `set_wall_clock_skew_ns`, `advance_wall_clock_jump`, exposed uniformly via `io.io_wall_now_ns()`), deterministic seeded `io.io_fill_random(...)`, virtual signal injection (`inject_signal`), directional network partitions & blackholes (`partition_fd`, `heal_partition`, `blackhole_fd`, `set_rx_buf_cap`), virtual symlinks & path resolution (`create_virtual_symlink`, `canonicalize_sim_path`, `O_DIRECTORY`/`O_NOFOLLOW`, `io_fstat`), and a **crash-consistent virtual filesystem** separating dirty page-cache writes from `submit_fsync`-committed durable sectors (`simulate_power_loss(tear_sectors=True)`, `crash_and_recover`, `durable_file_size`, `is_file_dirty`).
+- **Full virtual I/O, network chaos & crash-consistent storage**: `SimProactor` models virtual TCP, UDP (`virtual_udp_*`), Unix sockets (`virtual_unix_*`), pipes (`virtual_pipe_pair`), virtual wall-clock skew/jumps (`wall_now_ns`, `set_wall_clock_skew_ns`, `advance_wall_clock_jump`, exposed uniformly via `io.io_wall_now_ns()`), deterministic seeded `io.io_fill_random(...)`, virtual signal injection (`inject_signal`), directional network partitions & blackholes (`partition_fd`, `heal_partition`, `blackhole_fd`, `set_rx_buf_cap`), virtual symlinks & path resolution (`create_virtual_symlink`, `canonicalize_sim_path`, `O_DIRECTORY`/`O_NOFOLLOW`, `O_EXCL -> IoError.EXIST` across files/dirs/symlinks, dirfd `virtual_unlink_at`, `io_fstat`), and a **crash-consistent virtual filesystem** separating dirty page-cache writes from `submit_fsync`-committed durable sectors (`simulate_power_loss(tear_sectors=True)`, `crash_and_recover`, `durable_file_size`, `is_file_dirty`).
+
+### 5.1b Runnable Example: `0.2.0` Foundation Primitives Under `sim_run` (`CidrRange`, `RateLimitDecision`, `ClosingTempFile`, `constant_time_eq`, `HdrLatencyHistogram`)
+
+```mojo
+from std.collections import Array
+from std.testing import assert_equal, assert_false, assert_true
+
+from perno import Duration, FiberIo, File, SockAddr, sim_run
+from perno.introspect import HdrLatencyHistogram
+from perno.resilience import GcraRateLimiter, RateLimitDecision, TokenBucket
+from perno.spi import (
+    CidrRange,
+    ClosingTempFile,
+    SimProactor,
+    constant_time_eq,
+    create_dir,
+    remove_file_at,
+    secure_zero,
+)
+
+
+def main() raises:
+    def _v02_demo(mut io: FiberIo[SimProactor]) raises -> Int:
+        assert_equal(io.io_shard_id(), 0)
+
+        # Zero-alloc CIDR matching (unmaps ::ffff:a.b.c.d by default)
+        var cidr = CidrRange.parse("10.0.0.0/8")
+        assert_true(cidr.contains(SockAddr.parse("[::ffff:10.1.2.3]:443")))
+
+        # Single-pass rate-limit decision over virtual io.io_now_ns()
+        var gcra = GcraRateLimiter.from_interval(Duration.ms(10), burst=2)
+        var d1: RateLimitDecision = gcra.check(io.io_now_ns())
+        assert_true(d1.allowed)
+        assert_equal(d1.remaining, 1)
+        var tb = TokenBucket(100.0, 2.0, start_ns=io.io_now_ns())
+        assert_true(tb.check(io.io_now_ns()).allowed)
+
+        # Compiler-barriered constant-time comparison & zeroization
+        var k1 = Array[UInt8, 16](fill=UInt8(0x5A))
+        var k2 = Array[UInt8, 16](fill=UInt8(0x5A))
+        assert_true(constant_time_eq(Span(k1), Span(k2)))
+        secure_zero(Span(k1))
+        assert_equal(Int(k1[0]), 0)
+
+        # Prometheus-ready HDR latency sum & cumulative bucket query
+        var hist = HdrLatencyHistogram()
+        hist.record_ns(UInt64(500))
+        assert_equal(hist.sum_ns(), UInt64(500))
+        assert_equal(hist.count_le_ns(UInt64(500)), UInt64(1))
+
+        # TOCTOU-free O_EXCL temp files + linear ClosingTempFile
+        create_dir(io, "/spool", 0o700)
+        with File.open_dir(io, "/spool").closing(io) as d:
+            var f, rel = File.create_unique_at(io, d.fd(), "part_")
+            f^.close(io)
+            remove_file_at(io, d.fd(), rel)
+            with ClosingTempFile.create_at(io, d.fd(), "tmp_") as tmp:
+                _ = tmp.write_all_at(io, 0, "ephemeral")
+        return 1
+
+    var res = sim_run(_v02_demo, seed=UInt64(42), strict_fds=True)
+    assert_equal(res.value, 1)
+    assert_true(res.zero_leaks)
+    assert_equal(res.open_fds, 0)
+```
 
 ### 5.2 Fault Injection (`SimFaultConfig`, Swarm Testing, Flight Recorder & Shrinkers)
 

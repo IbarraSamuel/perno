@@ -3,9 +3,10 @@
 Demonstrates:
 - Proactor-backed `UdpSocket` (`recv_from`, `recv_from_timeout`, `send_to`, zero polling spin)
   with linear `ClosingUdpSocket` (`.closing(io)`), `SockAddr.localhost(0)`, and `Equatable`
-- `File` + `ClosingFile` (`.closing(io)`), `OpenOptions` presets & `.with_mode(0o600)`,
-  TOCTOU-free `File.open_dir` / `File.open_at(..., with_no_follow(True))`, off-reactor
-  `canonicalize(io, path)`, and `File.metadata(io)` (`io_fstat`)
+- `File` + `ClosingFile` (`.closing(io)`), `OpenOptions` presets (`create_new(0o600)` with
+  `O_EXCL | O_NOFOLLOW`), TOCTOU-free `File.open_dir` / `File.open_at(..., with_no_follow(True))`,
+  `File.create_unique_at`, linear `ClosingTempFile`, dirfd-relative `remove_file_at`,
+  off-reactor `canonicalize(io, path)`, and `File.metadata(io)` (`io_fstat`)
 - Zero-copy `StringSpan` write overloads and short-I/O-safe `write_all_at` / `read_exact_at`
 """
 
@@ -21,6 +22,7 @@ from perno import (
     UdpSocket,
 )
 from perno.spi import (
+    ClosingTempFile,
     CoreShard,
     FiberExecutor,
     canonicalize,
@@ -28,6 +30,7 @@ from perno.spi import (
     random_u64,
     remove_dir,
     remove_file,
+    remove_file_at,
 )
 
 
@@ -110,6 +113,27 @@ def _udp_and_fs_demo(
                     "perno-fs:zero-alloc-io",
                 )
                 file_bytes = len(buf)
+
+            # 3. TOCTOU-free unique temp files (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0o600)
+            #    plus linear `ClosingTempFile` (auto-close + `remove_file_at` on exit).
+            var spool_f, spool_name = File.create_unique_at(
+                io, dir_f.fd(), "spool_", 0o600
+            )
+            _ = spool_f.write_all_at(io, 0, "spooled")
+            spool_f^.close(io)
+            remove_file_at(io, dir_f.fd(), spool_name)
+
+            var ephemeral_name: String
+            with ClosingTempFile.create_at(io, dir_f.fd(), "tmp_") as tmp:
+                ephemeral_name = tmp.rel_name()
+                _ = tmp.write_all_at(io, 0, "auto-cleaned")
+            var unlinked = False
+            try:
+                var check_f = File.open_at(io, dir_f.fd(), ephemeral_name)
+                check_f^.close(io)
+            except err:
+                unlinked = err == IoError.NOENT
+            assert_true(unlinked, "ClosingTempFile must unlink on scope exit")
     finally:
         try:
             remove_file(io, full_path)
