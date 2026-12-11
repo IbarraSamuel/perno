@@ -1131,10 +1131,22 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
         c_int(0),
     )
     var closed_port = sockaddr_in_port(bound_sa)
-    _ = close(tmp_fd)
 
+    # Bind cli_fd to a distinct ephemeral port BEFORE closing tmp_fd so Darwin
+    # cannot assign closed_port as cli_fd's source port (TCP simultaneous-open
+    # self-connect returning OK instead of ECONNREFUSED).
     var cli_fd = sys_socket(AF_INET, SOCK_STREAM, 0)
     assert_true(cli_fd >= 0)
+    var cli_bind_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(0))
+    assert_equal(
+        bind(
+            cli_fd,
+            Pointer(to=cli_bind_sa).unsafe_bitcast[NoneType](),
+            c_uint(size_of[sockaddr_in]()),
+        ),
+        c_int(0),
+    )
+    _ = close(tmp_fd)
     var target_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), closed_port)
 
     var tx_buf = _TestBuf[UInt8](16)
