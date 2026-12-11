@@ -1,6 +1,7 @@
 """Layer 5 monomorphized async `File` API (`open`, `OpenOptions`, `read_at`, `write_at`, `sync_all`)."""
 
 from std.builtin.rebind import downcast
+from std.collections import Array
 from std.ffi import c_int
 from std.memory import (
     ImmPointer,
@@ -44,6 +45,7 @@ from perno.sys.socket import (
     O_CLOEXEC,
     O_CREAT,
     O_DIRECTORY,
+    O_EXCL,
     O_NOFOLLOW,
     O_RDONLY,
     O_RDWR,
@@ -106,6 +108,7 @@ struct OpenOptions(Copyable, Defaultable, Movable):
     var append: Bool
     var no_follow: Bool
     var directory: Bool
+    var exclusive: Bool
     var mode: c_int
 
     def __init__(out self):
@@ -116,6 +119,7 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         self.append = False
         self.no_follow = False
         self.directory = False
+        self.exclusive = False
         self.mode = c_int(0o644)
 
     @staticmethod
@@ -162,6 +166,24 @@ struct OpenOptions(Copyable, Defaultable, Movable):
             .with_append(True)
         )
 
+    @staticmethod
+    @inline(.always)
+    def create_new(mode: Int = 0o600) -> Self:
+        """Atomically creates a new file (`O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`).
+
+        Fails with `IoError.EXIST` if the target path (including a symlink or
+        directory) already exists. Defaults to owner-only permissions `0o600`.
+        """
+        return (
+            Self()
+            .with_read(True)
+            .with_write(True)
+            .with_create(True)
+            .with_exclusive(True)
+            .with_no_follow(True)
+            .with_mode(mode)
+        )
+
     def with_read(self, enabled: Bool = True) -> Self:
         var copy_self = self.copy()
         copy_self.read = enabled
@@ -200,6 +222,20 @@ struct OpenOptions(Copyable, Defaultable, Movable):
         copy_self.directory = enabled
         return copy_self^
 
+    def with_exclusive(self, enabled: Bool = True) -> Self:
+        """Sets `O_EXCL` so creating an existing path fails with `IoError.EXIST`.
+        """
+        var copy_self = self.copy()
+        copy_self.exclusive = enabled
+        return copy_self^
+
+    def with_create_new(self, enabled: Bool = True) -> Self:
+        """Sets both `O_CREAT` and `O_EXCL` (`create_new` semantics)."""
+        var copy_self = self.copy()
+        copy_self.create = enabled
+        copy_self.exclusive = enabled
+        return copy_self^
+
     def with_mode(self, mode: c_int) -> Self:
         var copy_self = self.copy()
         copy_self.mode = mode
@@ -219,6 +255,8 @@ struct OpenOptions(Copyable, Defaultable, Movable):
             flags = O_RDONLY
         if self.create:
             flags |= O_CREAT
+        if self.exclusive:
+            flags |= O_EXCL
         if self.truncate:
             flags |= O_TRUNC
         if self.append:
@@ -792,6 +830,52 @@ struct File(Movable):
             .with_no_follow(no_follow)
         )
         return File.open_at(io, dirfd, rel_path, opts)
+
+    @staticmethod
+    def create_unique_at[
+        I: Io
+    ](
+        mut io: I,
+        dirfd: Int32,
+        prefix: StringSpan = "perno_tmp_",
+        mode: Int = 0o600,
+        max_attempts: Int = 32,
+    ) raises IoError -> Tuple[File, String]:
+        """Atomically creates a unique temp file relative to `dirfd` (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+
+        Generates 128-bit random hex suffixes via `io.io_fill_random` (OS CSPRNG
+        live, deterministic seeded PRNG under `SimProactor` DST) and retries
+        only on `IoError.EXIST` up to `max_attempts`. Rejects prefixes
+        containing `/` or NUL bytes with `IoError.INVAL`.
+        """
+        if max_attempts <= 0:
+            raise IoError.INVAL
+        var pbytes = prefix.as_bytes()
+        for i in range(len(pbytes)):
+            if pbytes[i] == UInt8(ord("/")) or pbytes[i] == UInt8(0):
+                raise IoError.INVAL
+        var opts = OpenOptions.create_new(mode)
+        var rand_bytes = Array[UInt8, 16](fill=UInt8(0))
+        comptime HEX = "0123456789abcdef"
+        var hex_bytes = HEX.as_bytes()
+        for _ in range(max_attempts):
+            io.io_fill_random(Span(rand_bytes))
+            var name_buf = List[UInt8](capacity=len(pbytes) + 32)
+            for i in range(len(pbytes)):
+                name_buf.append(pbytes[i])
+            for i in range(16):
+                var b = Int(rand_bytes[i])
+                name_buf.append(hex_bytes[(b >> 4) & 0xF])
+                name_buf.append(hex_bytes[b & 0xF])
+            var rel_name = String(from_utf8_lossy=Span(name_buf))
+            try:
+                var f = File.open_at(io, dirfd, rel_name, opts)
+                return (f^, rel_name^)
+            except err:
+                if err == IoError.EXIST:
+                    continue
+                raise err
+        raise IoError.EXIST
 
     def read_at_sender[
         P: Proactor
@@ -1572,6 +1656,286 @@ struct ClosingFile[io_origin: MutOrigin, //, I: Io](
             self._io[].io_close(fd)
 
 
+struct _TempFileState(Movable):
+    var file: File
+    var dirfd: Int32
+    var rel_name: String
+    var persisted: Bool
+
+    def __init__(out self, var file: File, dirfd: Int32, var rel_name: String):
+        self.file = file^
+        self.dirfd = dirfd
+        self.rel_name = rel_name^
+        self.persisted = False
+
+
+struct TempFileHandle[origin: MutOrigin](Copyable, Movable):
+    """Borrowed handle yielded by `with ClosingTempFile.create_at(...) as tmp:`.
+    """
+
+    var _ptr: MutPointer[_TempFileState, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, ptr: MutPointer[_TempFileState, Self.origin]):
+        self._ptr = ptr
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._ptr[].file.fd
+
+    @inline(.always)
+    def dirfd(self) -> Int32:
+        return self._ptr[].dirfd
+
+    @inline(.always)
+    def rel_name(self) -> String:
+        return self._ptr[].rel_name
+
+    @inline(.always)
+    def mark_persisted(self):
+        """Prevents automatic `remove_file_at` unlink on `with` exit (FD is still closed).
+        """
+        self._ptr[].persisted = True
+
+    def take_parts(self) -> Tuple[File, String]:
+        """Transfers `(File, rel_name)` ownership out of the `with` guard (no close/unlink on exit).
+        """
+        var f = File(self._ptr[].file.fd)
+        f._closed = self._ptr[].file._closed
+        self._ptr[].file.fd = Int32(-1)
+        self._ptr[].file._closed = True
+        self._ptr[].persisted = True
+        var name = self._ptr[].rel_name
+        return (f^, name^)
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.read_at(io, offset, buf)
+
+    @inline(.always)
+    def read_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.read_at(io, offset, buf)
+
+    @inline(.always)
+    def read_exact_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        buf: Span[mut=True, UInt8, _],
+    ) raises IoError:
+        self._ptr[].file.read_exact_at(io, offset, buf)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.write_at(io, offset, data)
+
+    @inline(.always)
+    def write_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.write_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int64,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.write_all_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        offset: Int,
+        data: Span[UInt8, _],
+    ) raises IoError -> Int:
+        return self._ptr[].file.write_all_at(io, offset, data)
+
+    @inline(.always)
+    def write_all_at[
+        I: Io
+    ](self, mut io: I, offset: Int, data: StringSpan) raises IoError -> Int:
+        return self._ptr[].file.write_all_at(io, offset, data)
+
+    @inline(.always)
+    def metadata[I: Io](self, mut io: I) raises IoError -> FileMetadata:
+        return self._ptr[].file.metadata(io)
+
+    @inline(.always)
+    def size[I: Io](self, mut io: I) raises IoError -> Int64:
+        return self._ptr[].file.size(io)
+
+    @inline(.always)
+    def set_len[I: Io](self, mut io: I, size: Int64) raises IoError:
+        self._ptr[].file.set_len(io, size)
+
+    @inline(.always)
+    def read_to_end[
+        I: Io
+    ](self, mut io: I, mut out: List[UInt8]) raises IoError -> Int:
+        return self._ptr[].file.read_to_end(io, out)
+
+    @inline(.always)
+    def sync_all[I: Io](self, mut io: I, full_sync: Bool = True) raises IoError:
+        self._ptr[].file.sync_all(io, full_sync)
+
+
+struct ClosingTempFile[io_origin: MutOrigin, //, I: Io](
+    not Deinitable else (
+        "ClosingTempFile must be consumed via a `with` statement, `cleanup()`,"
+        " `persist()`, or `into_parts()` so the temp FD is closed and unlinked"
+        " on normal and `raise` exits"
+    ),
+    Movable,
+):
+    """Linear, origin-tracked RAII temp-file guard closing FD and unlinking via `remove_file_at`.
+    """
+
+    var _state: _TempFileState
+    var _io: MutPointer[Self.I, Self.io_origin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        var file: File,
+        dirfd: Int32,
+        var rel_name: String,
+        ref[Self.io_origin] io: Self.I,
+    ):
+        self._state = _TempFileState(file^, dirfd, rel_name^)
+        self._io = Pointer(to=io)
+
+    @staticmethod
+    def create_at(
+        ref[Self.io_origin] io: Self.I,
+        dirfd: Int32,
+        prefix: StringSpan = "perno_tmp_",
+        mode: Int = 0o600,
+        max_attempts: Int = 32,
+    ) raises IoError -> Self:
+        """Creates a unique temp file relative to `dirfd` wrapped in a linear `ClosingTempFile`.
+        """
+        var f, rel_name = File.create_unique_at(
+            io, dirfd, prefix, mode, max_attempts
+        )
+        return Self(f^, dirfd, rel_name^, io)
+
+    @inline(.always)
+    def fd(self) -> Int32:
+        return self._state.file.fd
+
+    @inline(.always)
+    def rel_name(self) -> String:
+        return self._state.rel_name
+
+    @inline(.always)
+    def write_all_at(
+        mut self, offset: Int, data: Span[UInt8, _]
+    ) raises IoError -> Int:
+        return self._state.file.write_all_at(self._io[], offset, data)
+
+    @inline(.always)
+    def write_all_at(
+        mut self, offset: Int, data: StringSpan
+    ) raises IoError -> Int:
+        return self._state.file.write_all_at(self._io[], offset, data)
+
+    @inline(.always)
+    def read_at(
+        mut self, offset: Int, buf: Span[mut=True, UInt8, _]
+    ) raises IoError -> Int:
+        return self._state.file.read_at(self._io[], offset, buf)
+
+    @inline(.always)
+    def __enter__(
+        mut self,
+    ) -> TempFileHandle[origin_of(self._state)] __accesses(none Self.io_origin):
+        return TempFileHandle[origin_of(self._state)](Pointer(to=self._state))
+
+    @inline(.always)
+    def __exit__(deinit self):
+        if not self._state.file._closed:
+            var fd = self._state.file.fd
+            try:
+                self._io[].io_close(fd)
+            except:
+                pass
+        if not self._state.persisted:
+            try:
+                self._io[].io_unlinkat(
+                    self._state.dirfd, self._state.rel_name, is_dir=False
+                )
+            except:
+                pass
+
+    def persist(deinit self) raises IoError -> String:
+        """Consumes the guard, closes the FD, keeps the file on disk, and returns `rel_name`.
+        """
+        if not self._state.file._closed:
+            var fd = self._state.file.fd
+            self._io[].io_close(fd)
+        return self._state.rel_name
+
+    def into_parts(deinit self) -> Tuple[File, String]:
+        """Consumes the guard without closing or unlinking, transferring `(File, rel_name)`.
+        """
+        var f = File(self._state.file.fd)
+        f._closed = self._state.file._closed
+        var name = self._state.rel_name
+        return (f^, name^)
+
+    def cleanup(deinit self) raises IoError:
+        """Explicitly consumes the guard, closing the FD and unlinking via `remove_file_at`.
+        """
+        var close_err = Optional[IoError](None)
+        if not self._state.file._closed:
+            var fd = self._state.file.fd
+            try:
+                self._io[].io_close(fd)
+            except err:
+                close_err = Optional(err)
+        if not self._state.persisted:
+            self._io[].io_unlinkat(
+                self._state.dirfd, self._state.rel_name, is_dir=False
+            )
+        if case .some(err) = close_err:
+            raise err
+
+
 # ===-----------------------------------------------------------------------===#
 # Async Path Operations & Zero-Copy `sendfile_to`
 # ===-----------------------------------------------------------------------===#
@@ -1616,6 +1980,22 @@ def remove_dir[I: Io](mut io: I, path: String) raises IoError:
 def remove_file[I: Io](mut io: I, path: String) raises IoError:
     """Unlinks a file or symlink at `path` asynchronously."""
     io.io_unlinkat(path, is_dir=False)
+
+
+def remove_file_at[
+    I: Io
+](mut io: I, dirfd: Int32, rel_path: String) raises IoError:
+    """Unlinks a file or symlink `rel_path` relative to `dirfd` asynchronously (TOCTOU-free).
+    """
+    io.io_unlinkat(dirfd, rel_path, is_dir=False)
+
+
+def remove_dir_at[
+    I: Io
+](mut io: I, dirfd: Int32, rel_path: String) raises IoError:
+    """Removes an empty directory `rel_path` relative to `dirfd` asynchronously.
+    """
+    io.io_unlinkat(dirfd, rel_path, is_dir=True)
 
 
 def rename[I: Io](mut io: I, src: String, dst: String) raises IoError:

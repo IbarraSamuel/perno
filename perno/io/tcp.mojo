@@ -38,7 +38,7 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
 from perno.io.stream import (
     AsyncClose,
     AsyncRead,
@@ -864,6 +864,83 @@ struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
         return self.family() == UInt16(AF_UNIX)
 
     @inline(.always)
+    def ipv4_bits(self) -> Optional[UInt32]:
+        """Returns host-order 32-bit IPv4 address if `AF_INET`, else `None` (0 allocs).
+        """
+        if not self.is_ipv4():
+            return None
+        comptime if CompilationTarget.is_macos():
+            ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                sockaddr_in_macos
+            ]()[]
+            return Optional(ntohl(sa.sin_addr.s_addr))
+        else:
+            ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                sockaddr_in_linux
+            ]()[]
+            return Optional(ntohl(sa.sin_addr.s_addr))
+
+    @inline(.always)
+    def ipv4_octets(self) -> Optional[Array[UInt8, 4]]:
+        """Returns 4 network-order IPv4 octets `[a, b, c, d]` if `AF_INET`, else `None` (0 allocs).
+        """
+        if case .some(bits) = self.ipv4_bits():
+            var out = Array[UInt8, 4](fill=UInt8(0))
+            out[0] = UInt8((bits >> 24) & 0xFF)
+            out[1] = UInt8((bits >> 16) & 0xFF)
+            out[2] = UInt8((bits >> 8) & 0xFF)
+            out[3] = UInt8(bits & 0xFF)
+            return Optional(out^)
+        return None
+
+    @inline(.always)
+    def ipv6_octets(self) -> Optional[Array[UInt8, 16]]:
+        """Returns 16 network-order IPv6 octets if `AF_INET6`, else `None` (0 allocs).
+        """
+        if not self.is_ipv6():
+            return None
+        comptime if CompilationTarget.is_macos():
+            ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                sockaddr_in6_macos
+            ]()[]
+            return Optional(sa.sin6_addr.s6_addr.copy())
+        else:
+            ref sa = Pointer(to=self.storage).unsafe_bitcast[
+                sockaddr_in6_linux
+            ]()[]
+            return Optional(sa.sin6_addr.s6_addr.copy())
+
+    @inline(.always)
+    def unmap_ipv4(self) -> Self:
+        """Canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into IPv4, leaving others unchanged.
+        """
+        if case .some(oct) = self.ipv6_octets():
+            var is_mapped = True
+            for i in range(10):
+                if oct[i] != 0:
+                    is_mapped = False
+                    break
+            if is_mapped and oct[10] == 0xFF and oct[11] == 0xFF:
+                return Self.from_ipv4_octets(
+                    oct[12], oct[13], oct[14], oct[15], self.port()
+                )
+        return self.copy()
+
+    @inline(.always)
+    def is_loopback(self) -> Bool:
+        """Returns `True` for `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`.
+        """
+        var canon = self.unmap_ipv4()
+        if case .some(v4) = canon.ipv4_bits():
+            return ((v4 >> 24) & 0xFF) == 127
+        if case .some(v6) = canon.ipv6_octets():
+            for i in range(15):
+                if v6[i] != 0:
+                    return False
+            return v6[15] == 1
+        return False
+
+    @inline(.always)
     def port(self) -> UInt16:
         var fam = self.family()
         if fam == UInt16(AF_INET):
@@ -1072,6 +1149,242 @@ struct SockAddr(Copyable, Defaultable, Equatable, Movable, Writable):
                 self.addr_len,
                 ")",
             )
+
+
+@inline(.always)
+def _octets_to_u64_be(octets: Array[UInt8, 16], off: Int) -> UInt64:
+    return (
+        (UInt64(octets[off]) << 56)
+        | (UInt64(octets[off + 1]) << 48)
+        | (UInt64(octets[off + 2]) << 40)
+        | (UInt64(octets[off + 3]) << 32)
+        | (UInt64(octets[off + 4]) << 24)
+        | (UInt64(octets[off + 5]) << 16)
+        | (UInt64(octets[off + 6]) << 8)
+        | UInt64(octets[off + 7])
+    )
+
+
+@inline(.always)
+def _u64_pair_to_octets(hi: UInt64, lo: UInt64) -> Array[UInt8, 16]:
+    var out = Array[UInt8, 16](fill=UInt8(0))
+    out[0] = UInt8((hi >> 56) & 0xFF)
+    out[1] = UInt8((hi >> 48) & 0xFF)
+    out[2] = UInt8((hi >> 40) & 0xFF)
+    out[3] = UInt8((hi >> 32) & 0xFF)
+    out[4] = UInt8((hi >> 24) & 0xFF)
+    out[5] = UInt8((hi >> 16) & 0xFF)
+    out[6] = UInt8((hi >> 8) & 0xFF)
+    out[7] = UInt8(hi & 0xFF)
+    out[8] = UInt8((lo >> 56) & 0xFF)
+    out[9] = UInt8((lo >> 48) & 0xFF)
+    out[10] = UInt8((lo >> 40) & 0xFF)
+    out[11] = UInt8((lo >> 32) & 0xFF)
+    out[12] = UInt8((lo >> 24) & 0xFF)
+    out[13] = UInt8((lo >> 16) & 0xFF)
+    out[14] = UInt8((lo >> 8) & 0xFF)
+    out[15] = UInt8(lo & 0xFF)
+    return out^
+
+
+struct CidrRange(
+    Copyable, Equatable, Movable, Send, Sync, TrivialRegisterPassable, Writable
+):
+    """Zero-allocation IPv4/IPv6 CIDR network range (`a.b.c.d/p` or `v6/p`).
+
+    Stores canonical masked network bits in two `UInt64` registers so
+    `10.1.2.3/8 == 10.0.0.0/8` and matching executes in O(1) register ops. By
+    default `contains(addr)` unmaps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
+    when matching IPv4 CIDRs to prevent dual-stack proxy/allowlist bypasses.
+    """
+
+    var _hi: UInt64
+    var _lo: UInt64
+    var _prefix_len: UInt8
+    var _is_v4: Bool
+
+    @inline(.always)
+    def __init__(
+        out self,
+        hi: UInt64,
+        lo: UInt64,
+        prefix_len: UInt8,
+        is_v4: Bool,
+    ):
+        self._hi = hi
+        self._lo = lo
+        self._prefix_len = prefix_len
+        self._is_v4 = is_v4
+
+    @staticmethod
+    def ipv4(bits: UInt32, prefix_len: UInt8) raises IoError -> Self:
+        """Constructs a canonical IPv4 CIDR range (`prefix_len` in `0..32`)."""
+        if prefix_len > 32:
+            raise IoError.INVAL
+        var masked: UInt32
+        if prefix_len == 0:
+            masked = UInt32(0)
+        else:
+            masked = bits & (~UInt32(0) << UInt32(32 - Int(prefix_len)))
+        return Self(UInt64(masked), UInt64(0), prefix_len, True)
+
+    @staticmethod
+    def ipv6(
+        octets: Array[UInt8, 16], prefix_len: UInt8
+    ) raises IoError -> Self:
+        """Constructs a canonical IPv6 CIDR range (`prefix_len` in `0..128`)."""
+        if prefix_len > 128:
+            raise IoError.INVAL
+        var raw_hi = _octets_to_u64_be(octets, 0)
+        var raw_lo = _octets_to_u64_be(octets, 8)
+        var p = Int(prefix_len)
+        var hi: UInt64
+        var lo: UInt64
+        if p == 0:
+            hi = UInt64(0)
+            lo = UInt64(0)
+        elif p <= 64:
+            hi = raw_hi & (~UInt64(0) << UInt64(64 - p))
+            lo = UInt64(0)
+        else:
+            hi = raw_hi
+            lo = raw_lo & (~UInt64(0) << UInt64(128 - p))
+        return Self(hi, lo, prefix_len, False)
+
+    @staticmethod
+    def parse(text: StringSpan) raises IoError -> Self:
+        """Zero-allocation strict CIDR parser (`10.0.0.0/8`, `2001:db8::/32`).
+
+        Rejects missing/duplicate `/`, invalid prefix lengths (`>32` v4, `>128`
+        v6, multi-digit leading zeros), non-canonical IPv4 octets (leading
+        zeros), brackets, scope IDs, whitespace, and trailing garbage.
+        """
+        var bytes = text.as_bytes()
+        var n = len(bytes)
+        if n < 3:
+            raise IoError.INVAL
+        var slash_idx = -1
+        var has_colon = False
+        for i in range(n):
+            var c = bytes[i]
+            if c == UInt8(ord("/")):
+                if slash_idx >= 0:
+                    raise IoError.INVAL
+                slash_idx = i
+            elif c == UInt8(ord(":")):
+                if slash_idx < 0:
+                    has_colon = True
+        if slash_idx <= 0 or slash_idx + 1 >= n:
+            raise IoError.INVAL
+        var plen_digits = n - (slash_idx + 1)
+        if plen_digits > 3:
+            raise IoError.INVAL
+        if plen_digits > 1 and bytes[slash_idx + 1] == UInt8(ord("0")):
+            raise IoError.INVAL
+        var plen_val = 0
+        for i in range(slash_idx + 1, n):
+            var c = bytes[i]
+            if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+                raise IoError.INVAL
+            plen_val = plen_val * 10 + Int(c - UInt8(ord("0")))
+        var ip_slice = bytes[0:slash_idx]
+        if has_colon:
+            if plen_val > 128:
+                raise IoError.INVAL
+            if not SockAddr.is_ipv6_literal(ip_slice):
+                raise IoError.INVAL
+            var v6 = _parse_ipv6_bytes(bytes, 0, slash_idx)
+            return Self.ipv6(v6, UInt8(plen_val))
+        if plen_val > 32:
+            raise IoError.INVAL
+        if not SockAddr.is_ipv4_literal(ip_slice):
+            raise IoError.INVAL
+        var v4 = _parse_ipv4_octets_bytes(bytes, 0, slash_idx)
+        return Self.ipv4(v4, UInt8(plen_val))
+
+    @inline(.always)
+    def is_ipv4(self) -> Bool:
+        return self._is_v4
+
+    @inline(.always)
+    def is_ipv6(self) -> Bool:
+        return not self._is_v4
+
+    @inline(.always)
+    def prefix_len(self) -> UInt8:
+        return self._prefix_len
+
+    @inline(.always)
+    def contains_ipv4(self, bits: UInt32) -> Bool:
+        """Returns `True` if this is an IPv4 CIDR containing host-order `bits`.
+        """
+        if not self._is_v4:
+            return False
+        if self._prefix_len == 0:
+            return True
+        var mask = ~UInt32(0) << UInt32(32 - Int(self._prefix_len))
+        return UInt64(bits & mask) == self._hi
+
+    @inline(.always)
+    def contains_ipv6(self, octets: Array[UInt8, 16]) -> Bool:
+        """Returns `True` if this is an IPv6 CIDR containing `octets`."""
+        if self._is_v4:
+            return False
+        var p = Int(self._prefix_len)
+        if p == 0:
+            return True
+        var raw_hi = _octets_to_u64_be(octets, 0)
+        if p <= 64:
+            var hi_mask = ~UInt64(0) << UInt64(64 - p)
+            return (raw_hi & hi_mask) == self._hi
+        var raw_lo = _octets_to_u64_be(octets, 8)
+        var lo_mask = ~UInt64(0) << UInt64(128 - p)
+        return raw_hi == self._hi and (raw_lo & lo_mask) == self._lo
+
+    @inline(.always)
+    def contains(self, addr: SockAddr, unmap_v4_mapped: Bool = True) -> Bool:
+        """Returns `True` if `addr`'s IP falls within this CIDR range (0 allocs).
+
+        When `unmap_v4_mapped=True` (default) and `self` is an IPv4 CIDR,
+        IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4
+        before matching. Explicit IPv6 CIDRs still match `addr.ipv6_octets()`.
+        """
+        if self._is_v4:
+            var target = addr.unmap_ipv4() if unmap_v4_mapped else addr.copy()
+            if case .some(v4) = target.ipv4_bits():
+                return self.contains_ipv4(v4)
+            return False
+        if case .some(v6) = addr.ipv6_octets():
+            return self.contains_ipv6(v6)
+        return False
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self._is_v4 == other._is_v4
+            and self._prefix_len == other._prefix_len
+            and self._hi == other._hi
+            and self._lo == other._lo
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        if self._is_v4:
+            var ip = UInt32(self._hi)
+            writer.write(
+                (ip >> 24) & 0xFF,
+                ".",
+                (ip >> 16) & 0xFF,
+                ".",
+                (ip >> 8) & 0xFF,
+                ".",
+                ip & 0xFF,
+                "/",
+                self._prefix_len,
+            )
+        else:
+            var oct = _u64_pair_to_octets(self._hi, self._lo)
+            _write_ipv6_addr(oct, writer)
+            writer.write("/", self._prefix_len)
 
 
 def _query_local_addr(fd: Int32) raises IoError -> SockAddr:

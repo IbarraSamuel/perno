@@ -132,6 +132,7 @@ from perno.io import (
     BufReader,
     BufWriter,
     Child,
+    CidrRange,
     CloseSender,
     ClosingFile,
     ClosingListener,
@@ -140,6 +141,7 @@ from perno.io import (
     ClosingStream,
     ClosingTcpListener,
     ClosingTcpStream,
+    ClosingTempFile,
     ClosingUdpSocket,
     ClosingUnixListener,
     ClosingUnixStream,
@@ -186,6 +188,7 @@ from perno.io import (
     TaskTracker,
     TcpListener,
     TcpStream,
+    TempFileHandle,
     UdpHandle,
     UdpSocket,
     UnixListener,
@@ -201,7 +204,9 @@ from perno.io import (
     read_dir,
     read_exact,
     remove_dir,
+    remove_dir_at,
     remove_file,
+    remove_file_at,
     rename,
     resolve_host,
     resolve_host_with,
@@ -292,6 +297,7 @@ from perno.service import (
     shared_make_service,
 )
 from perno.spi.any_io import AnyIo
+from perno.spi.sec import constant_time_eq, secure_zero
 from perno.sync import (
     AsyncMutex,
     AsyncRwLock,
@@ -318,7 +324,9 @@ from perno.sync import (
 from perno.sys.arch import cpu_relax
 from perno.sys.random import fill_random, random_u64
 from perno.sys.socket import (
+    AT_REMOVEDIR,
     O_DIRECTORY,
+    O_EXCL,
     O_NOFOLLOW,
     POLLIN,
     POLLOUT,

@@ -372,5 +372,23 @@ def test_fail_send_local_rc() raises:
     )
 
 
+def test_fail_drop_closing_temp_file() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_temp_file.mojo",
+        "/tmp/perno_cf_drop_closing_temp_file",
+        "abandoned without being explicitly destroyed",
+        "ClosingTempFile must be consumed",
+    )
+
+
+def test_fail_raise_over_closing_temp_file() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_raise_over_closing_temp_file.mojo",
+        "/tmp/perno_cf_raise_over_closing_temp_file",
+        "abandoned without being explicitly destroyed",
+        "value was not consumed when an error is thrown",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

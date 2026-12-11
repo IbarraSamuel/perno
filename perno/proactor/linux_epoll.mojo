@@ -1043,6 +1043,17 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         self._ensure_doorbell_bound()
         self.adapter.submit_unlinkat(op, path_cstr, is_dir, worker)
 
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self._ensure_doorbell_bound()
+        self.adapter.submit_unlinkat_dirfd(op, dirfd, path_cstr, is_dir, worker)
+
     def submit_renameat(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],

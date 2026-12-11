@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "fix/**", "ci/**"]
   pull_request:
   schedule:
     # Weekly Mojo nightly ABI/stdlib drift check (Monday 06:00 UTC)
@@ -216,7 +216,7 @@ jobs:
           status=0
           passed=""
           failed=""
-          for task in test-linux-policy test-conformance test-stress test-challenger test-resilience test-runtime-loop test-iogroup-zero-alloc test-dns-fs test-vectored-process test-udp-batch test-unix-scm test-wave1 test-quickstart test-examples test-mojoc-core test-mojoc-compute; do
+          for task in test-linux-policy test-conformance test-stress test-challenger test-resilience test-runtime-loop test-iogroup-zero-alloc test-dns-fs test-vectored-process test-udp-batch test-unix-scm test-wave1 test-v02 test-quickstart test-examples test-mojoc-core test-mojoc-compute; do
             echo "::group::pixi run $task"
             rc=0
             if bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/$task" timeout -k 10 420 pixi run "$task"; then
@@ -243,6 +243,7 @@ jobs:
                 test-udp-batch)         dbg_cmd=(-I . tests/test_udp_batch_ipv6.mojo) ;;
                 test-unix-scm)          dbg_cmd=(-I . tests/test_unix_scm_rights.mojo) ;;
                 test-wave1)             dbg_cmd=(-I . tests/test_wave1_io_spi_runtime.mojo) ;;
+                test-v02)               dbg_cmd=(-I . tests/test_v02_foundation.mojo) ;;
                 test-quickstart)        dbg_cmd=(-I . -I perno_compute tests/test_readme_quickstart.mojo) ;;
                 test-mojoc-core)        dbg_cmd=(-I package tests/test_mojoc_consumer.mojo) ;;
                 test-mojoc-compute)     dbg_cmd=(-I package tests/test_mojoc_compute_consumer.mojo) ;;

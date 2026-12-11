@@ -25,6 +25,8 @@ from perno.sys.posix import (
     sysctlbyname,
 )
 from perno.sys.socket import (
+    AT_REMOVEDIR,
+    O_EXCL,
     sockaddr_in,
     sockaddr_in6,
     sockaddr_storage,
@@ -108,11 +110,15 @@ def test_arch_constants_and_struct_layouts() raises:
         assert_equal(size_of[sigset_t](), 4)
         assert_equal(size_of[sigaction_t](), 16)
         assert_equal(size_of[msghdr](), 48)
+        assert_equal(Int(O_EXCL), 0x0800)
+        assert_equal(Int(AT_REMOVEDIR), 0x0080)
     elif CompilationTarget.is_linux():
         assert_equal(SIGSTKSZ_BYTES, 32768)
         assert_equal(size_of[sigset_t](), 128)
         assert_equal(size_of[sigaction_t](), 152)
         assert_equal(size_of[msghdr](), 56)
+        assert_equal(Int(O_EXCL), 0x0080)
+        assert_equal(Int(AT_REMOVEDIR), 0x0200)
 
     assert_equal(ctz64(UInt64(1)), 0)
     assert_equal(ctz64(UInt64(8)), 3)

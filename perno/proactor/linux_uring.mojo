@@ -303,6 +303,23 @@ def uring_prep_mkdirat(
 
 
 @inline(.always)
+def uring_prep_unlinkat_dirfd(
+    mut sqe: io_uring_sqe,
+    dirfd: Int32,
+    path_addr: UInt64,
+    is_dir: Bool,
+    user_data: UInt64,
+):
+    """Populates a Linux `io_uring_sqe` for `IORING_OP_UNLINKAT(dirfd, path, flags)`.
+    """
+    sqe.opcode = IORING_OP_UNLINKAT
+    sqe.fd = dirfd
+    sqe.addr = path_addr
+    sqe.op_flags = UInt32(AT_REMOVEDIR_LINUX) if is_dir else UInt32(0)
+    sqe.user_data = user_data
+
+
+@inline(.always)
 def uring_prep_unlinkat(
     mut sqe: io_uring_sqe,
     path_addr: UInt64,
@@ -310,11 +327,7 @@ def uring_prep_unlinkat(
     user_data: UInt64,
 ):
     """Populates a Linux `io_uring_sqe` for `IORING_OP_UNLINKAT`."""
-    sqe.opcode = IORING_OP_UNLINKAT
-    sqe.fd = AT_FDCWD_LINUX
-    sqe.addr = path_addr
-    sqe.op_flags = UInt32(AT_REMOVEDIR_LINUX) if is_dir else UInt32(0)
-    sqe.user_data = user_data
+    uring_prep_unlinkat_dirfd(sqe, AT_FDCWD_LINUX, path_addr, is_dir, user_data)
 
 
 @inline(.always)
@@ -3672,6 +3685,18 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
+        self.submit_unlinkat_dirfd(
+            op, AT_FDCWD_LINUX, path_cstr, is_dir, worker
+        )
+
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
         self.ensure_shard_initialized()
         op[].op_kind = OpKind.TASK
         op[].state = OpStateCode.SUBMITTED
@@ -3681,8 +3706,12 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 return
             if case .some(sqe) = self._acquire_sqe():
                 self._inflight_ops += 1
-                uring_prep_unlinkat(
-                    sqe[], UInt64(Int(path_cstr)), is_dir, UInt64(Int(op))
+                uring_prep_unlinkat_dirfd(
+                    sqe[],
+                    dirfd,
+                    UInt64(Int(path_cstr)),
+                    is_dir,
+                    UInt64(Int(op)),
                 )
             else:
                 self._fail_submit_sq_full(op, worker)

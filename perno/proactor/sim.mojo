@@ -82,6 +82,7 @@ from perno.sys.socket import (
     AF_INET6,
     O_CREAT,
     O_DIRECTORY,
+    O_EXCL,
     O_NOFOLLOW,
     O_TRUNC,
     POLLIN,
@@ -2454,7 +2455,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     ) raises IoError -> Int32:
         """Opens or creates a crash-consistent virtual file in `SimProactor`'s virtual FS.
         """
-        if (flags & (O_DIRECTORY | O_NOFOLLOW)) != c_int(0):
+        if (flags & (O_DIRECTORY | O_NOFOLLOW | O_EXCL)) != c_int(0):
             return self.virtual_file_open_at(Int32(AT_FDCWD), path, flags, mode)
         var norm = _sim_normalize_path(path)
         var vidx = self._find_vfile(norm)
@@ -4276,6 +4277,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         """
         var full_path: String
         var rb = rel_path.as_bytes()
+        if len(rb) == 0:
+            raise IoError.NOENT
         if (len(rb) > 0 and rb[0] == UInt8(ord("/"))) or c_int(
             dirfd
         ) == AT_FDCWD:
@@ -4298,8 +4301,13 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         var norm = _sim_normalize_path(full_path)
         var want_dir = (flags & O_DIRECTORY) != c_int(0)
         var no_follow = (flags & O_NOFOLLOW) != c_int(0)
+        var create_excl = ((flags & O_CREAT) != c_int(0)) and (
+            (flags & O_EXCL) != c_int(0)
+        )
 
         if norm == "/":
+            if create_excl:
+                raise IoError.EXIST
             if not want_dir and (flags & O_CREAT) != c_int(0):
                 raise IoError.ISDIR
             var fd = Int32(len(self._fds))
@@ -4315,6 +4323,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             return fd
 
         var vidx = self._find_vfile(norm)
+        if vidx >= 0 and create_excl:
+            raise IoError.EXIST
         if vidx >= 0 and (self._vfiles[vidx].mode & S_IFMT) == S_IFLNK:
             if no_follow:
                 raise IoError.LOOP
@@ -4430,9 +4440,63 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         )
         self._schedule_event(op, delay, 0, 0)
 
+    def virtual_unlink_at(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        """Unlinks a virtual file or empty directory relative to `dirfd`."""
+        var full_path: String
+        var rb = rel_path.as_bytes()
+        if len(rb) == 0:
+            raise IoError.NOENT
+        if (len(rb) > 0 and rb[0] == UInt8(ord("/"))) or c_int(
+            dirfd
+        ) == AT_FDCWD:
+            full_path = _sim_resolve_segments(rel_path)
+        else:
+            var didx = Int(dirfd)
+            if didx < 0 or didx >= len(self._fds) or self._fds[didx].closed:
+                raise IoError.BADF
+            if not self._fds[didx].is_dir_fd:
+                raise IoError.NOTDIR
+            var base = String("/")
+            var dv = self._fds[didx].vfile_idx
+            if dv >= 0 and dv < len(self._vfiles):
+                base = self._vfiles[dv].path
+            full_path = _sim_resolve_segments(_sim_join_paths(base, rel_path))
+        var norm = _sim_normalize_path(full_path)
+        var vidx = self._find_vfile(norm)
+        if vidx < 0:
+            raise IoError.NOENT
+        if is_dir:
+            if not self._vfiles[vidx].is_dir:
+                raise _SIM_ERR_NOTDIR
+            for i in range(len(self._vfiles)):
+                if (
+                    i != vidx
+                    and not self._vfiles[i].deleted
+                    and _sim_has_child_prefix(self._vfiles[i].path, norm)
+                ):
+                    raise _SIM_ERR_NOTEMPTY
+        else:
+            if self._vfiles[vidx].is_dir:
+                raise _SIM_ERR_ISDIR
+        self._vfiles[vidx].deleted = True
+
     def submit_unlinkat(
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self.submit_unlinkat_dirfd(
+            op, Int32(AT_FDCWD), path_cstr, is_dir, worker
+        )
+
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
         path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
@@ -4441,29 +4505,12 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         op[].state = OpStateCode.SUBMITTED
         self._sq_pending += 1
         var delay = self._sample_delay()
-        var norm = _sim_normalize_path(_sim_cstr_to_string(path_cstr))
-        var vidx = self._find_vfile(norm)
-        if vidx < 0:
-            self._schedule_event(op, delay, IoError.NOENT.code, 0)
-            return
-        if is_dir:
-            if not self._vfiles[vidx].is_dir:
-                self._schedule_event(op, delay, _SIM_ERR_NOTDIR.code, 0)
-                return
-            for i in range(len(self._vfiles)):
-                if (
-                    i != vidx
-                    and not self._vfiles[i].deleted
-                    and _sim_has_child_prefix(self._vfiles[i].path, norm)
-                ):
-                    self._schedule_event(op, delay, _SIM_ERR_NOTEMPTY.code, 0)
-                    return
-        else:
-            if self._vfiles[vidx].is_dir:
-                self._schedule_event(op, delay, _SIM_ERR_ISDIR.code, 0)
-                return
-        self._vfiles[vidx].deleted = True
-        self._schedule_event(op, delay, 0, 0)
+        var rel = _sim_cstr_to_string(path_cstr)
+        try:
+            self.virtual_unlink_at(dirfd, rel, is_dir)
+            self._schedule_event(op, delay, 0, 0)
+        except err:
+            self._schedule_event(op, delay, err.code, 0)
 
     def submit_renameat(
         mut self,

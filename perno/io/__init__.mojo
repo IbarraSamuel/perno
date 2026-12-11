@@ -14,6 +14,7 @@ from perno.io.dns import (
 )
 from perno.io.fs import (
     ClosingFile,
+    ClosingTempFile,
     File,
     FileHandle,
     FileMetadata,
@@ -21,12 +22,15 @@ from perno.io.fs import (
     FileSyncSender,
     FileWriteAtSender,
     OpenOptions,
+    TempFileHandle,
     canonicalize,
     create_dir,
     metadata,
     read_dir,
     remove_dir,
+    remove_dir_at,
     remove_file,
+    remove_file_at,
     rename,
     sendfile_to,
     symlink_metadata,
@@ -60,6 +64,7 @@ from perno.io.stream import (
 )
 from perno.io.tcp import (
     AcceptSender,
+    CidrRange,
     CloseSender,
     ClosingListener,
     ClosingReadHalf,

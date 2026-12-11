@@ -10,6 +10,7 @@ Zero hot-path overhead:
 from std.collections import Array, List
 from std.memory import Pointer
 
+from perno.core.markers import Send, Sync
 from perno.proactor.linux_epoll import EpollProactor
 from perno.proactor.linux_uring import IoUringProactor
 from perno.proactor.macos_kqueue import KqueueProactor
@@ -26,7 +27,9 @@ from perno.sys.arch import clz64
 # ===-----------------------------------------------------------------------===#
 
 
-struct ProactorStatsSnapshot(Copyable, Defaultable, Movable, Writable):
+struct ProactorStatsSnapshot(
+    Copyable, Defaultable, Movable, Send, Sync, Writable
+):
     """Zero-alloc snapshot of backend proactor telemetry counters (`7.1`)."""
 
     var backend: StaticString
@@ -66,7 +69,9 @@ struct ProactorStatsSnapshot(Copyable, Defaultable, Movable, Writable):
         )
 
 
-struct ShardMetricsSnapshot(Copyable, Defaultable, Movable, Writable):
+struct ShardMetricsSnapshot(
+    Copyable, Defaultable, Movable, Send, Sync, Writable
+):
     """Zero-alloc pull-only snapshot of a single `CoreShard` (`7.1`)."""
 
     var shard_id: UInt16
@@ -302,7 +307,9 @@ def _hdr_bucket_upper_ns(idx: Int) -> UInt64:
     return (UInt64(_HDR_SUB_BUCKETS + sub + 1) << shift) - UInt64(1)
 
 
-struct HdrLatencyHistogram(Copyable, Defaultable, Movable, Writable):
+struct HdrLatencyHistogram(
+    Copyable, Defaultable, Movable, Send, Sync, Writable
+):
     """Fixed-size, zero-allocation log-linear HDR latency histogram (`10.9`).
 
     Supports open-loop `record_open_loop(scheduled_ns, completed_ns)` so
@@ -363,6 +370,26 @@ struct HdrLatencyHistogram(Copyable, Defaultable, Movable, Writable):
     @inline(.always)
     def max_ns(self) -> UInt64:
         return self._max_ns
+
+    @inline(.always)
+    def sum_ns(self) -> UInt64:
+        """Returns the cumulative sum of recorded latency samples in nanoseconds.
+        """
+        return self._sum_ns
+
+    @inline(.always)
+    def count_le_ns(self, upper_ns: UInt64) -> UInt64:
+        """Returns cumulative count of recorded samples `<= upper_ns` (Prometheus `le` bucket).
+        """
+        if self._count == 0 or upper_ns < self._min_ns:
+            return UInt64(0)
+        if upper_ns >= self._max_ns:
+            return self._count
+        var end_idx = _hdr_bucket_index(upper_ns)
+        var acc = UInt64(0)
+        for i in range(end_idx + 1):
+            acc += self._bins[i]
+        return acc
 
     @inline(.always)
     def mean_ns(self) -> UInt64:

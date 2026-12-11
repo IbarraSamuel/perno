@@ -1,6 +1,6 @@
 [workspace]
 name = "perno_compute"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno."
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
@@ -8,7 +8,7 @@ preview = ["pixi-build"]
 
 [package]
 name = "perno-compute"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno."
 license = "Apache-2.0"
 homepage = "https://github.com/IbarraSamuel/perno"

@@ -3514,6 +3514,56 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         if res < 0:
             raise IoError(res)
 
+    def io_unlinkat(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        self._exec[]._ensure_pinned()
+        var p = rel_path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res: Int32
+        if case .some(f) = self._fiber:
+            var wn_ptr = Self._prep_fiber_wait_node(
+                f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
+            )
+            var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_unlinkat_dirfd(
+                hdr_ptr, dirfd, cstr, is_dir, self._exec[]._wh
+            )
+            if not wn_ptr[].is_done():
+                fiber_suspend(f, wn_ptr)
+            res = Int32(wn_ptr[].result)
+        else:
+            var fb = WaitNode()
+            fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
+            fb.header.state = OpStateCode.SUBMITTED
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            self._proactor[].submit_unlinkat_dirfd(
+                hdr_ptr, dirfd, cstr, is_dir, self._exec[]._wh
+            )
+            if not fb.is_done():
+                self._exec[].run_until_done(wn_ptr)
+            res = Int32(fb.result)
+            deinit(fb^)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        deinit(p^)
+        if res < 0:
+            raise IoError(res)
+
     def io_renameat(mut self, src: String, dst: String) raises IoError:
         self._exec[]._ensure_pinned()
         var s = src + "\0"
@@ -3944,6 +3994,10 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             _IoRecvFromSender[Self.P](self._proactor, fd, msg),
             stop_token,
         )
+
+    @inline(.always)
+    def io_shard_id(self) -> Int:
+        return Int(self._exec[]._wh.shard_id)
 
     @inline(.always)
     def io_now_ns(mut self) -> UInt64:

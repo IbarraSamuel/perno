@@ -756,6 +756,21 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
         _ = mode
         run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
 
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        """Submits an async `unlinkat(dirfd, path_cstr, flags)` (default: `NOT_SUPPORTED`).
+        """
+        _ = dirfd
+        _ = path_cstr
+        _ = is_dir
+        run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, 0)
+
 
 comptime BlockingWorkFn = def(
     MutOpaquePointer[MutUntrackedOrigin]

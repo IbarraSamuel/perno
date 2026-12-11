@@ -34,7 +34,7 @@ from perno.core.stop import (
     StopToken,
     TimeoutStopGuard,
 )
-from perno.core.traits import LinearCancelable, Sender, Sync
+from perno.core.traits import LinearCancelable, Send, Sender, Sync
 from perno.core.waker import ShardWaker, WaitNode
 from perno.io.traits import Io, io_select
 from perno.resilience.senders import (
@@ -970,7 +970,7 @@ def hedged_select[
 
 
 # ===-----------------------------------------------------------------------===#
-# Layer-1 `circuit_breaker_call` (Clock-Injected via `io.worker().now_ns()`)
+# Layer-1 `circuit_breaker_call` (Clock-Injected via `io.io_now_ns()`)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -985,7 +985,7 @@ def circuit_breaker_call[
     var op: F,
     stop_token: StopToken = StopToken(),
 ) raises IoError -> V:
-    """Invokes `op(io, stop_token)` guarded by `breaker` using `io.worker().now_ns()`.
+    """Invokes `op(io, stop_token)` guarded by `breaker` using `io.io_now_ns()`.
 
     Raises `CircuitBreaker.OPEN_ERROR` (`IoError.AGAIN`) immediately when the
     circuit is `OPEN` (or `HALF_OPEN` probe slots are full) without invoking
@@ -994,7 +994,7 @@ def circuit_breaker_call[
     """
     if stop_token.stop_requested():
         raise IoError.STOPPED
-    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    var ticket = breaker.try_acquire_ticket(io.io_now_ns())
     if not ticket.allowed:
         raise CircuitBreaker.OPEN_ERROR
     try:
@@ -1006,7 +1006,7 @@ def circuit_breaker_call[
             breaker.record_cancelled_ticket(ticket)
             raise IoError.STOPPED
         if is_failure(err):
-            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+            breaker.record_failure_ticket(ticket, io.io_now_ns())
         else:
             breaker.record_cancelled_ticket(ticket)
         raise err
@@ -1028,7 +1028,7 @@ def circuit_breaker_call[
     """
     if stop_token.stop_requested():
         raise IoError.STOPPED
-    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    var ticket = breaker.try_acquire_ticket(io.io_now_ns())
     if not ticket.allowed:
         raise CircuitBreaker.OPEN_ERROR
     try:
@@ -1040,7 +1040,7 @@ def circuit_breaker_call[
             breaker.record_cancelled_ticket(ticket)
             raise IoError.STOPPED
         if is_failure(err):
-            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+            breaker.record_failure_ticket(ticket, io.io_now_ns())
         else:
             breaker.record_cancelled_ticket(ticket)
         raise err
@@ -1057,10 +1057,10 @@ def circuit_breaker_call[
     var op: F,
     stop_token: StopToken = StopToken(),
 ) raises IoError -> V:
-    """Invokes `op(io)` guarded by `breaker` using `io.worker().now_ns()`."""
+    """Invokes `op(io)` guarded by `breaker` using `io.io_now_ns()`."""
     if stop_token.stop_requested():
         raise IoError.STOPPED
-    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    var ticket = breaker.try_acquire_ticket(io.io_now_ns())
     if not ticket.allowed:
         raise CircuitBreaker.OPEN_ERROR
     try:
@@ -1072,7 +1072,7 @@ def circuit_breaker_call[
             breaker.record_cancelled_ticket(ticket)
             raise IoError.STOPPED
         if is_failure(err):
-            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+            breaker.record_failure_ticket(ticket, io.io_now_ns())
         else:
             breaker.record_cancelled_ticket(ticket)
         raise err
@@ -1094,7 +1094,7 @@ def circuit_breaker_call[
     """
     if stop_token.stop_requested():
         raise IoError.STOPPED
-    var ticket = breaker.try_acquire_ticket(io.worker().now_ns())
+    var ticket = breaker.try_acquire_ticket(io.io_now_ns())
     if not ticket.allowed:
         raise CircuitBreaker.OPEN_ERROR
     try:
@@ -1106,7 +1106,7 @@ def circuit_breaker_call[
             breaker.record_cancelled_ticket(ticket)
             raise IoError.STOPPED
         if is_failure(err):
-            breaker.record_failure_ticket(ticket, io.worker().now_ns())
+            breaker.record_failure_ticket(ticket, io.io_now_ns())
         else:
             breaker.record_cancelled_ticket(ticket)
         raise err
@@ -1133,7 +1133,67 @@ def _sat_mul_u64(a: UInt64, b: UInt64) -> UInt64:
     return a * b
 
 
-struct TokenBucket(Copyable, Movable, Writable):
+@fieldwise_init
+struct RateLimitDecision(
+    Copyable, Equatable, Movable, Send, Sync, TrivialRegisterPassable, Writable
+):
+    """Zero-allocation rate-limit admission decision with quota/retry metadata.
+
+    Returned by `GcraRateLimiter.check` and `TokenBucket.check` so HTTP
+    middleware can populate `RateLimit-*` / `Retry-After` headers in a single
+    refill/check pass without double-refilling or inspecting private fields.
+    """
+
+    var allowed: Bool
+    var limit: Int
+    var remaining: Int
+    var retry_after_ns: UInt64
+    var reset_after_ns: UInt64
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.allowed == other.allowed
+            and self.limit == other.limit
+            and self.remaining == other.remaining
+            and self.retry_after_ns == other.retry_after_ns
+            and self.reset_after_ns == other.reset_after_ns
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "RateLimitDecision(allowed=",
+            self.allowed,
+            ", limit=",
+            self.limit,
+            ", remaining=",
+            self.remaining,
+            ", retry_after_ns=",
+            self.retry_after_ns,
+            ", reset_after_ns=",
+            self.reset_after_ns,
+            ")",
+        )
+
+
+@inline(.always)
+def _ceil_wait_ns(deficit: Float64, rate_per_sec: Float64) -> UInt64:
+    if deficit <= 0.0:
+        return UInt64(0)
+    if rate_per_sec != rate_per_sec or rate_per_sec <= 0.0:
+        return _MAX_BACKOFF_NS
+    var wait_ns_f = (deficit * 1_000_000_000.0) / rate_per_sec
+    if wait_ns_f != wait_ns_f or wait_ns_f >= Float64(_MAX_BACKOFF_NS):
+        return _MAX_BACKOFF_NS
+    if wait_ns_f <= 0.0:
+        return UInt64(0)
+    var whole = UInt64(wait_ns_f)
+    if Float64(whole) < wait_ns_f:
+        whole += 1
+    return whole if whole > 0 else UInt64(1)
+
+
+struct TokenBucket(Copyable, Movable, Send, Sync, Writable):
     """Zero-allocation, clock-injected continuous-refill token bucket limiter.
 
     Supports both pure non-blocking `try_acquire(now_ns)` (driven by any clock
@@ -1198,7 +1258,10 @@ struct TokenBucket(Copyable, Movable, Writable):
             return
         var elapsed_ns = now_ns - self._last_refill_ns
         self._last_refill_ns = now_ns
-        if self.refill_rate_per_sec <= 0.0:
+        if (
+            self.refill_rate_per_sec != self.refill_rate_per_sec
+            or self.refill_rate_per_sec <= 0.0
+        ):
             return
         var added = (
             Float64(elapsed_ns) * self.refill_rate_per_sec
@@ -1228,6 +1291,57 @@ struct TokenBucket(Copyable, Movable, Writable):
         return False
 
     @inline(.always)
+    def check(
+        mut self, now_ns: UInt64, cost: Float64 = 1.0
+    ) -> RateLimitDecision:
+        """Single-pass refill + admission check returning full quota/retry metadata.
+        """
+        self._refill(now_ns)
+        var lim: Int
+        if self.capacity != self.capacity or self.capacity <= 0.0:
+            lim = 0
+        elif self.capacity >= Float64(Int.max):
+            lim = Int.max
+        else:
+            lim = Int(self.capacity)
+        var allowed: Bool
+        var retry_ns: UInt64
+        if cost != cost or cost <= 0.0:
+            allowed = True
+            retry_ns = UInt64(0)
+        elif cost > self.capacity:
+            allowed = False
+            retry_ns = _MAX_BACKOFF_NS
+        elif self._tokens >= cost:
+            self._tokens -= cost
+            allowed = True
+            retry_ns = UInt64(0)
+        else:
+            allowed = False
+            retry_ns = _ceil_wait_ns(
+                cost - self._tokens, self.refill_rate_per_sec
+            )
+        var rem: Int
+        if self._tokens != self._tokens or self._tokens <= 0.0:
+            rem = 0
+        elif self._tokens >= Float64(Int.max):
+            rem = lim
+        else:
+            rem = Int(self._tokens)
+        if rem > lim:
+            rem = lim
+        var reset_ns = _ceil_wait_ns(
+            self.capacity - self._tokens, self.refill_rate_per_sec
+        )
+        return RateLimitDecision(
+            allowed=allowed,
+            limit=lim,
+            remaining=rem,
+            retry_after_ns=retry_ns,
+            reset_after_ns=reset_ns,
+        )
+
+    @inline(.always)
     def wait_time(mut self, now_ns: UInt64, cost: Float64 = 1.0) -> Duration:
         """Returns the delay required at `now_ns` until `cost` tokens are available.
         """
@@ -1238,16 +1352,9 @@ struct TokenBucket(Copyable, Movable, Writable):
             return Duration.zero()
         if self.refill_rate_per_sec <= 0.0 or cost > self.capacity:
             return Duration.ns(_MAX_BACKOFF_NS)
-        var deficit = cost - self._tokens
-        var wait_ns_f = (deficit * 1_000_000_000.0) / self.refill_rate_per_sec
-        if wait_ns_f != wait_ns_f or wait_ns_f >= Float64(_MAX_BACKOFF_NS):
-            return Duration.ns(_MAX_BACKOFF_NS)
-        if wait_ns_f <= 0.0:
-            return Duration.zero()
-        var whole = UInt64(wait_ns_f)
-        if Float64(whole) < wait_ns_f:
-            whole += 1
-        return Duration.ns(whole if whole > 0 else UInt64(1))
+        return Duration.ns(
+            _ceil_wait_ns(cost - self._tokens, self.refill_rate_per_sec)
+        )
 
     def acquire[
         I: Io
@@ -1271,7 +1378,7 @@ struct TokenBucket(Copyable, Movable, Writable):
         while True:
             if stop_token.stop_requested():
                 raise IoError.STOPPED
-            var now = io.worker().now_ns()
+            var now = io.io_now_ns()
             if self.try_acquire(now, cost):
                 return
             if self.refill_rate_per_sec <= 0.0:
@@ -1304,7 +1411,9 @@ struct TokenBucket(Copyable, Movable, Writable):
         )
 
 
-struct GcraRateLimiter(Copyable, Movable, TrivialRegisterPassable, Writable):
+struct GcraRateLimiter(
+    Copyable, Movable, Send, Sync, TrivialRegisterPassable, Writable
+):
     """Zero-allocation, exact-integer-ns GCRA (Generic Cell Rate Algorithm) limiter.
 
     Uses pure `UInt64` nanosecond Theoretical Arrival Time (TAT) arithmetic
@@ -1385,6 +1494,42 @@ struct GcraRateLimiter(Copyable, Movable, TrivialRegisterPassable, Writable):
         return ahead - max_ahead
 
     @inline(.always)
+    def remaining(self, now_ns: UInt64) -> Int:
+        """Pure query returning how many cells are immediately admissible at `now_ns`.
+        """
+        if self._tat_ns <= now_ns:
+            return self._burst
+        var ahead = self._tat_ns - now_ns
+        var q = ahead // self._emission_interval_ns
+        var r = ahead % self._emission_interval_ns
+        var used = q + (UInt64(1) if r != 0 else UInt64(0))
+        if used >= UInt64(self._burst):
+            return 0
+        return self._burst - Int(used)
+
+    @inline(.always)
+    def reset_after_ns(self, now_ns: UInt64) -> UInt64:
+        """Pure query returning ns until full burst capacity is restored at `now_ns`.
+        """
+        if self._tat_ns <= now_ns:
+            return UInt64(0)
+        return self._tat_ns - now_ns
+
+    @inline(.always)
+    def check(mut self, now_ns: UInt64, count: Int = 1) -> RateLimitDecision:
+        """Attempts to admit `count` cells at `now_ns` and returns quota/retry metadata.
+        """
+        var wait_ns = self.try_acquire_or_wait_ns(now_ns, count)
+        var allowed = wait_ns == 0
+        return RateLimitDecision(
+            allowed=allowed,
+            limit=self._burst,
+            remaining=self.remaining(now_ns),
+            retry_after_ns=UInt64(0) if allowed else wait_ns,
+            reset_after_ns=self.reset_after_ns(now_ns),
+        )
+
+    @inline(.always)
     def try_acquire(mut self, now_ns: UInt64) -> Bool:
         """Attempts to acquire 1 cell at `now_ns` without blocking."""
         return self.try_acquire_or_wait_ns(now_ns, 1) == 0
@@ -1432,9 +1577,7 @@ struct GcraRateLimiter(Copyable, Movable, TrivialRegisterPassable, Writable):
         while True:
             if stop_token.stop_requested():
                 raise IoError.STOPPED
-            var wait_ns = self.try_acquire_or_wait_ns(
-                io.worker().now_ns(), count
-            )
+            var wait_ns = self.try_acquire_or_wait_ns(io.io_now_ns(), count)
             if wait_ns == 0:
                 return
             sleep_stoppable(io, Duration.ns(wait_ns), stop_token)

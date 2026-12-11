@@ -28,6 +28,7 @@ Layer-1 monomorphized `Io` / `FiberIo` helpers (`perno.resilience.io`):
 from perno.resilience.io import (
     Bulkhead,
     GcraRateLimiter,
+    RateLimitDecision,
     TokenBucket,
     circuit_breaker_call,
     fallback,

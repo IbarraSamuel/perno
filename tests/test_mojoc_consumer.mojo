@@ -32,8 +32,12 @@ from perno import (
 from perno._compat import PERNO_VERSION, TESTED_MOJO_MIN_VERSION
 from perno.bytes import Bytes, BytesMut, find_crlf_crlf, validate_utf8
 from perno.experimental import UringTier as ExpUringTier
+from perno.introspect import HdrLatencyHistogram
 from perno.resilience import (
+    GcraRateLimiter,
+    RateLimitDecision,
     RetryPolicy,
+    TokenBucket,
     delay_by,
     fallback,
     fallback_to,
@@ -48,9 +52,12 @@ from perno.resilience import (
     timeout_after,
 )
 from perno.spi import (
+    AT_REMOVEDIR,
     AnyIo,
     BufLease,
     BufferRecycler,
+    CidrRange,
+    ClosingTempFile,
     ComputeCtx,
     CoreMpscChannel,
     CoreShard,
@@ -61,6 +68,7 @@ from perno.spi import (
     Just,
     JustError,
     NoopProactor as SpiNoopProactor,
+    O_EXCL,
     Proactor,
     SendInt,
     SimProactor,
@@ -71,11 +79,14 @@ from perno.spi import (
     Then,
     TickPollHook as SpiTickPollHook,
     WithStopToken,
+    constant_time_eq,
     fill_random,
     group,
     let_value,
     pipe,
+    remove_file_at,
     run_fiber,
+    secure_zero,
     then,
     with_default_runtime,
     with_stop_token,
@@ -753,7 +764,7 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
 def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
     """Verifies Gap 11.8/13.8 `perno.run`, `perno.sim_run`, `perno.spi`, `perno.experimental`, and `perno._compat` via `.mojoc`.
     """
-    assert_equal(String(PERNO_VERSION), "0.1.0")
+    assert_equal(String(PERNO_VERSION), "0.2.0")
     assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
     assert_equal(SpiIoBufferDomain.GPU_PINNED.raw_value(), UInt8(3))
     assert_equal(ExpUringTier.TIER3_5_15, ExpUringTier.TIER3_5_15)
@@ -807,6 +818,26 @@ def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
     var any_res = sim_run(_any_io_sim, seed=UInt64(999))
     assert_equal(any_res.value, 19)
     assert_true(any_res.zero_leaks)
+
+    # Verify v0.2.0 Tier-2/resilience/introspect exports via `perno.mojoc`.
+    var gcra = GcraRateLimiter.from_interval(Duration.ms(10), burst=2)
+    var dec = gcra.check(UInt64(1_000_000_000))
+    assert_true(dec.allowed)
+    assert_equal(dec.remaining, 1)
+    var tb = TokenBucket(10.0, 2.0)
+    assert_true(tb.check(UInt64(1_000_000_000)).allowed)
+    var cidr = CidrRange.parse("10.0.0.0/8")
+    assert_true(cidr.contains(SockAddr.parse("[::ffff:10.1.2.3]:443")))
+    var k1 = Array[UInt8, 8](fill=UInt8(7))
+    var k2 = Array[UInt8, 8](fill=UInt8(7))
+    assert_true(constant_time_eq(Span(k1), Span(k2)))
+    secure_zero(Span(k1))
+    assert_equal(Int(k1[0]), 0)
+    var hist = HdrLatencyHistogram()
+    hist.record_ns(UInt64(42))
+    assert_equal(hist.sum_ns(), UInt64(42))
+    assert_equal(hist.count_le_ns(UInt64(42)), UInt64(1))
+    assert_true(Int(O_EXCL) != 0 and Int(AT_REMOVEDIR) != 0)
 
 
 def main() raises:

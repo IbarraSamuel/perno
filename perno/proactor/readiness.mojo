@@ -69,6 +69,7 @@ from perno.sys.posix import (
     stat_t,
 )
 from perno.sys.socket import (
+    AT_REMOVEDIR,
     MSG_NOSIGNAL,
     POLLIN,
     POLLOUT,
@@ -96,6 +97,7 @@ from perno.sys.socket import (
     set_nonblocking,
     set_nosigpipe,
     set_tcp_nodelay,
+    unlinkat_cstr,
     writev,
 )
 from perno.sys.thread import (
@@ -719,6 +721,7 @@ struct _FileJobKind:
     comptime FTRUNCATE: UInt8 = 10
     comptime OPENAT_DIRFD: UInt8 = 11
     comptime FSTAT: UInt8 = 12
+    comptime UNLINKAT_DIRFD: UInt8 = 13
 
 
 comptime _POOL_NR_NEWFSTATAT: c_long = (
@@ -1157,6 +1160,21 @@ def _blocking_file_worker_entry(
                     break
             else:
                 res_code = IoError.INVAL.code
+        elif job.kind == _FileJobKind.UNLINKAT_DIRFD:
+            if case .some(path_cstr) = job.imm_buf:
+                var uflags = AT_REMOVEDIR if job.flags != 0 else c_int(0)
+                while True:
+                    var rc = unlinkat_cstr(c_int(job.fd), path_cstr, uflags)
+                    if rc == 0:
+                        res_code = 0
+                        break
+                    var err = IoError.from_errno(errno_val())
+                    if err == IoError.INTR:
+                        continue
+                    res_code = err.code
+                    break
+            else:
+                res_code = IoError.INVAL.code
         elif job.kind == _FileJobKind.RENAMEAT:
             if case .some(src_cstr) = job.imm_buf:
                 if case .some(dst_cstr) = job.imm_buf2:
@@ -1505,6 +1523,24 @@ struct BlockingFilePool(Deinitable, not Movable):
         var job = _FileJob()
         job.kind = _FileJobKind.UNLINKAT
         job.op = op
+        job.imm_buf = path_cstr
+        job.flags = Int32(1) if is_dir else Int32(0)
+        self._submit_job(job^, op, worker)
+
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        op[].op_kind = OpKind.TASK
+        op[].state = OpStateCode.SUBMITTED
+        var job = _FileJob()
+        job.kind = _FileJobKind.UNLINKAT_DIRFD
+        job.op = op
+        job.fd = dirfd
         job.imm_buf = path_cstr
         job.flags = Int32(1) if is_dir else Int32(0)
         self._submit_job(job^, op, worker)
@@ -2656,6 +2692,18 @@ struct ReadinessAdapter(Deinitable, not Movable):
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_unlinkat(op, path_cstr, is_dir, worker)
+
+    def submit_unlinkat_dirfd(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        dirfd: Int32,
+        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        is_dir: Bool,
+        mut worker: WorkerHandle,
+    ):
+        self.file_pool.submit_unlinkat_dirfd(
+            op, dirfd, path_cstr, is_dir, worker
+        )
 
     def submit_renameat(
         mut self,

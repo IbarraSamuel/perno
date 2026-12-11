@@ -95,6 +95,7 @@ comptime O_WRONLY: c_int = 1
 comptime O_RDWR: c_int = 2
 comptime O_NONBLOCK: c_int = 0x0004 if CompilationTarget.is_macos() else 0x0800
 comptime O_CREAT: c_int = 0x0200 if CompilationTarget.is_macos() else 0x0040
+comptime O_EXCL: c_int = 0x0800 if CompilationTarget.is_macos() else 0x0080
 comptime O_TRUNC: c_int = 0x0400 if CompilationTarget.is_macos() else 0x0200
 comptime O_APPEND: c_int = 0x0008 if CompilationTarget.is_macos() else 0x0400
 comptime O_CLOEXEC: c_int = 0x1000000 if CompilationTarget.is_macos() else 0x80000
@@ -107,6 +108,9 @@ comptime O_NOFOLLOW: c_int = c_int(
     0x0100 if CompilationTarget.is_macos() else (
         0x20000 if CompilationTarget.is_x86() else 0x8000
     )
+)
+comptime AT_REMOVEDIR: c_int = (
+    0x0080 if CompilationTarget.is_macos() else 0x0200
 )
 
 comptime POLLIN: Int16 = 0x0001
@@ -1163,6 +1167,33 @@ def openat_file(
         var p = path
         return external_call["openat", c_int, num_fixed_args=3](
             dirfd, p.as_c_string_span(), flags, mode
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def unlinkat_cstr(
+    dirfd: c_int, path_cstr: ImmPointer[UInt8, _], flags: c_int = 0
+) -> c_int:
+    """POSIX `unlinkat(dirfd, path, flags)`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["unlinkat", c_int](
+            dirfd,
+            CStringSpan(unsafe_from_ptr=path_cstr.unsafe_bitcast[c_char]()),
+            flags,
+        )
+    else:
+        return -1
+
+
+@inline(.always)
+def unlinkat_file(dirfd: c_int, path: String, flags: c_int = 0) -> c_int:
+    """POSIX `unlinkat(dirfd, path, flags)`."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        return external_call["unlinkat", c_int](
+            dirfd, p.as_c_string_span(), flags
         )
     else:
         return -1

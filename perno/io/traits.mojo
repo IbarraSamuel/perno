@@ -95,6 +95,7 @@ from perno.sys.socket import (
     AF_INET,
     AF_INET6,
     AF_UNIX,
+    AT_REMOVEDIR,
     MSG_DONTWAIT,
     MSG_NOSIGNAL,
     POLLIN,
@@ -144,6 +145,7 @@ from perno.sys.socket import (
     sockaddr_storage,
     sockaddr_storage_family,
     socket as sys_socket,
+    unlinkat_file,
     writev,
 )
 
@@ -479,6 +481,23 @@ def _posix_file_openat(
         if raw_fd < 0:
             raise IoError.from_errno(errno_val())
         return Int32(raw_fd)
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
+def _posix_unlinkat(
+    dirfd: Int32, rel_path: String, is_dir: Bool = False
+) raises IoError:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var uflags = AT_REMOVEDIR if is_dir else c_int(0)
+        while True:
+            var rc = unlinkat_file(c_int(dirfd), rel_path, uflags)
+            if rc == 0:
+                return
+            var err = IoError.from_errno(errno_val())
+            if err == IoError.INTR:
+                continue
+            raise err
     else:
         raise IoError.NOT_SUPPORTED
 
@@ -3392,6 +3411,12 @@ trait Io(BufferRecycler):
     ) raises IoError:
         raise IoError.NOT_SUPPORTED
 
+    def io_unlinkat(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        """Unlinks `rel_path` relative to directory descriptor `dirfd`."""
+        _posix_unlinkat(dirfd, rel_path, is_dir)
+
     def io_renameat(mut self, src: String, dst: String) raises IoError:
         raise IoError.NOT_SUPPORTED
 
@@ -3400,6 +3425,12 @@ trait Io(BufferRecycler):
 
     def io_read_dir(mut self, path: String) raises IoError -> List[String]:
         raise IoError.NOT_SUPPORTED
+
+    @inline(.always)
+    def io_shard_id(self) -> Int:
+        """Returns the 0-based shard index executing this `Io` capability (0 default).
+        """
+        return 0
 
     @inline(.always)
     def io_now_ns(mut self) -> UInt64:
@@ -4859,6 +4890,12 @@ struct EagerIo(Io, not Movable):
         else:
             raise IoError.NOT_SUPPORTED
 
+    def io_unlinkat(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        """Unlinks `rel_path` relative to directory descriptor `dirfd`."""
+        _posix_unlinkat(dirfd, rel_path, is_dir)
+
     def io_renameat(mut self, src: String, dst: String) raises IoError:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             while True:
@@ -5947,6 +5984,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             )
 
     @inline(.always)
+    def io_shard_id(self) -> Int:
+        return Int(self._wh.shard_id)
+
+    @inline(.always)
     def io_now_ns(mut self) -> UInt64:
         comptime if Self.P == SimProactor:
             return self._proactor.unsafe_bitcast[SimProactor]()[].virtual_now_ns
@@ -6415,6 +6456,43 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](cstr)
         self._proactor[].submit_unlinkat(hdr_ptr, cstr, is_dir, self._wh)
+        self._pump_until_done(wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        var res = wn.header.res
+        _ = wn
+        _ = p
+        if res < 0:
+            raise IoError(res)
+
+    def io_unlinkat(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        self._ensure_pinned()
+        var p = rel_path + "\0"
+        var cstr = (
+            p.as_bytes()
+            .unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin]()
+        )
+        var wn = WaitNode()
+        wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
+        wn.header.state = OpStateCode.SUBMITTED
+        var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](wn_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](cstr)
+        self._proactor[].submit_unlinkat_dirfd(
+            hdr_ptr, dirfd, cstr, is_dir, self._wh
+        )
         self._pump_until_done(wn_ptr)
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True

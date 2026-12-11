@@ -316,6 +316,9 @@ comptime _AnyMkdiratFn = def(
 comptime _AnyUnlinkatFn = def(
     MutOpaquePointer[MutUntrackedOrigin], String, Bool
 ) thin raises IoError -> None
+comptime _AnyUnlinkatDirfdFn = def(
+    MutOpaquePointer[MutUntrackedOrigin], Int32, String, Bool
+) thin raises IoError -> None
 comptime _AnyRenameatFn = def(
     MutOpaquePointer[MutUntrackedOrigin], String, String
 ) thin raises IoError -> None
@@ -404,6 +407,7 @@ struct _AnyIoOps(Copyable, Movable, TrivialRegisterPassable):
     var statx_fn: _AnyStatxFn
     var mkdirat_fn: _AnyMkdiratFn
     var unlinkat_fn: _AnyUnlinkatFn
+    var unlinkat_dirfd_fn: _AnyUnlinkatDirfdFn
     var renameat_fn: _AnyRenameatFn
     var ftruncate_fn: _AnyFtruncateFn
     var read_dir_fn: _AnyReadDirFn
@@ -1288,6 +1292,17 @@ def _any_unlinkat[
     p.unsafe_bitcast[I]()[].io_unlinkat(path, is_dir)
 
 
+def _any_unlinkat_dirfd[
+    I: Io
+](
+    p: MutOpaquePointer[MutUntrackedOrigin],
+    dirfd: Int32,
+    rel_path: String,
+    is_dir: Bool,
+) raises IoError:
+    p.unsafe_bitcast[I]()[].io_unlinkat(dirfd, rel_path, is_dir)
+
+
 def _any_renameat[
     I: Io
 ](
@@ -1404,6 +1419,7 @@ def _make_any_io_ops[I: Io]() -> _AnyIoOps:
         statx_fn=_any_statx[I],
         mkdirat_fn=_any_mkdirat[I],
         unlinkat_fn=_any_unlinkat[I],
+        unlinkat_dirfd_fn=_any_unlinkat_dirfd[I],
         renameat_fn=_any_renameat[I],
         ftruncate_fn=_any_ftruncate[I],
         read_dir_fn=_any_read_dir[I],
@@ -1466,6 +1482,10 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     @inline(.always)
     def io_is_simulated(self) -> Bool:
         return self._ops[].is_simulated_fn(self._io_ptr)
+
+    @inline(.always)
+    def io_shard_id(self) -> Int:
+        return Int(self._ops[].worker_fn(self._io_ptr)[].shard_id)
 
     @inline(.always)
     def io_now_ns(mut self) -> UInt64:
@@ -1991,6 +2011,11 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         mut self, path: String, is_dir: Bool = False
     ) raises IoError:
         self._ops[].unlinkat_fn(self._io_ptr, path, is_dir)
+
+    def io_unlinkat(
+        mut self, dirfd: Int32, rel_path: String, is_dir: Bool = False
+    ) raises IoError:
+        self._ops[].unlinkat_dirfd_fn(self._io_ptr, dirfd, rel_path, is_dir)
 
     def io_renameat(mut self, src: String, dst: String) raises IoError:
         self._ops[].renameat_fn(self._io_ptr, src, dst)
