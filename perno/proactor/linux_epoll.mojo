@@ -151,7 +151,7 @@ def _epoll_ev_data(ev: epoll_event) -> UInt64:
 # ===-----------------------------------------------------------------------===#
 
 
-__enum LinuxProactorKind(Equatable, TrivialRegisterPassable, Writable):
+enum LinuxProactorKind(Equatable, TrivialRegisterPassable, Writable):
     """Selected Linux proactor backend."""
 
     case IO_URING

@@ -1559,13 +1559,9 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             _raise_fiber_cap_nomem()
         self._ensure_pinned()
         var stack_ptr = self.pool.acquire(usable_stack_bytes)
-        var raw_top = stack_ptr[].stack_top()
-        comptime cb_align = align_of[Fiber]() if align_of[Fiber]() >= 16 else 16
-        comptime align_mask = ~UInt(cb_align - 1)
-        var cb_addr = (raw_top - UInt(size_of[Fiber]())) & align_mask
-        var fp = MutPointer[Fiber, MutUntrackedOrigin](
-            unsafe_from_address=Int(cb_addr)
-        )
+        var top_cb = stack_ptr[].top_aligned_ptr[Fiber]()
+        var fp = top_cb[0]
+        var cb_addr = top_cb[1]
         var pool_ptr = Pointer(to=self.pool).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()

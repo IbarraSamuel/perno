@@ -291,7 +291,7 @@ struct SendList[T: Send](
         writer.write("])")
 
 
-__union SendResult[V: Send, E: Send](
+union SendResult[V: Send, E: Send](
     Copyable where conforms_to(V, Copyable) and conforms_to(E, Copyable),
     Deinitable where conforms_to(V, Deinitable) and conforms_to(E, Deinitable),
     Equatable where conforms_to(V, Equatable) and conforms_to(E, Equatable),
@@ -641,7 +641,7 @@ trait IoBuffer(Movable):
         ...
 
 
-__enum IoBufferDomain(Equatable, TrivialRegisterPassable, Writable):
+enum IoBufferDomain(Equatable, TrivialRegisterPassable, Writable):
     """Domain kind constants returned by `IoBuffer.io_domain_kind()`."""
 
     case HOST

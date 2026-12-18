@@ -159,7 +159,7 @@ def _cached_guard_registry_slot() -> (
     async-signal-unsafe `KGEN_CompilerRT_GetGlobalOrNull`.
     """
     var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_guard_registry_ptr"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
@@ -1124,6 +1124,25 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
         if case .some(b) = self._base:
             return (UInt(Int(b)) + UInt(self._total_bytes)) & ~UInt(15)
         return 0
+
+    @inline(.always)
+    def top_aligned_ptr[
+        T: AnyType
+    ](self) -> Tuple[MutPointer[T, MutUntrackedOrigin], UInt]:
+        """Returns `(aligned_ptr, aligned_addr)` for `T` at stack top without `unsafe_from_address`.
+        """
+        comptime cb_align = align_of[T]() if align_of[T]() >= 16 else 16
+        comptime align_mask = ~UInt(cb_align - 1)
+        if case .some(b) = self._base:
+            var base_u8 = b.unsafe_bitcast[UInt8]()
+            var base_addr = UInt(Int(base_u8))
+            var raw_top = (base_addr + UInt(self._total_bytes)) & ~UInt(15)
+            var cb_addr = (raw_top - UInt(size_of[T]())) & align_mask
+            var ptr = base_u8.unsafe_offset(
+                Int(cb_addr - base_addr)
+            ).unsafe_bitcast[T]()
+            return (ptr, cb_addr)
+        return (MutPointer[T, MutUntrackedOrigin].unsafe_dangling(), UInt(0))
 
     @inline(.always)
     def usable_bytes(self) -> Int:

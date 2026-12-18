@@ -50,7 +50,7 @@ def _traits_splitmix64(mut state: UInt64) -> UInt64:
     return z ^ (z >> 31)
 
 
-__enum RingProfile(Equatable, TrivialRegisterPassable, Writable):
+enum RingProfile(Equatable, TrivialRegisterPassable, Writable):
     """Tuning profile guiding SQ/CQ sizing, polling, and batch thresholds."""
 
     case LOW_LATENCY

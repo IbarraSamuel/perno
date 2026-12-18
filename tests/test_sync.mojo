@@ -2,7 +2,7 @@ from std.atomic import Atomic, Ordering
 from std.builtin.rebind import rebind_var
 from std.collections import Array
 from std.ffi import OwnedDLHandle
-from std.memory import Layout, alloc, dealloc
+from std.memory import Layout, MutOpaquePointer, alloc, dealloc
 from std.os import abort, getenv
 from std.sys import inlined_assembly
 from std.sys.info import size_of, align_of

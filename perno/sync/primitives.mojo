@@ -5176,7 +5176,7 @@ struct LocalRwLock(Defaultable, Deinitable, not Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-__union BroadcastRecvResult[T: Copyable & Deinitable](
+union BroadcastRecvResult[T: Copyable & Deinitable](
     Copyable,
     Deinitable,
     Equatable where conforms_to(T, Equatable),

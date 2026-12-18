@@ -227,12 +227,12 @@ The recommended way for downstream projects to depend on Perno is directly from 
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno = { path = "/path/to/perno" }

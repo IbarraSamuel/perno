@@ -1,7 +1,7 @@
 # Perno — Living Design & Architecture Specification (`DESIGN.md`)
 
 > **Repository**: `/Users/samuel/coding/mojo/perno`  
-> **Mojo Baseline**: `Mojo 1.3.0.dev2026120805 (c785b827)` (pinned `==1.3.0.dev2026120805`)  
+> **Mojo Baseline**: `Mojo 1.3.0 (421b1046)` (pinned `==1.3.0`)  
 > **Priority Hierarchy**: **1. Speed → 2. Safety → 3. Robustness → 4. Ease of use**  
 > **Stability & Packaging Contract**: Three-tier API (`perno`, `perno.spi`, `perno.experimental`, internal `perno._compat`) — see [`COMPATIBILITY.md`](COMPATIBILITY.md)
 
@@ -356,7 +356,7 @@ Verified on host Apple M1 (`arm64-apple-darwin27.2.0`):
 > **Scope & Priority Note**: Core `perno/` is focused strictly on being a fast, safe, and robust async runtime foundation. `perno_gpu/` is kept as an optional, deferred last-layer extension (lower priority than core runtime work; remaining MAX/GPU items are tracked separately in `GPU_GAPS.md`).
 
 - **`perno_gpu/pixi.toml` & Package Isolation (`perno_gpu/perno_gpu/__init__.mojo`)**:
-  - Declares `max = "*"` (`conda-forge` + `https://conda.modular.com/max-nightly/`) strictly inside the standalone `perno_gpu/` workspace while keeping core `perno/` 100% free of `max` imports (verified by `test_core_perno_has_zero_max_imports_ld6`).
+  - Declares `max = "*"` (`conda-forge` + `https://conda.modular.com/max/`) strictly inside the standalone `perno_gpu/` workspace while keeping core `perno/` 100% free of `max` imports (verified by `test_core_perno_has_zero_max_imports_ld6`).
 - **Pinned Memory & Non-Blocking Completion Bridge (`perno_gpu/perno_gpu/domain.mojo`)**:
   - `trait PinnedMemProvider(Movable)` (`ptr`, `byte_len`) and `trait EventQueryProvider(Movable)` (`is_ready(self) -> Bool` — strictly non-blocking).
   - `PinnedIoBuffer[Prov: PinnedMemProvider](IoBuffer)` reports `io_domain_kind() == IoBufferDomain.GPU_PINNED` (`3`) so proactors can route host-pinned GPU staging buffers through zero-copy DMA / I/O paths.
@@ -537,7 +537,7 @@ Run via `pixi run test-fuzz` (or `mojo build -O2 -I . bench/bench_fuzz.mojo`; `X
 
 - **Licensing**: Root [`LICENSE`](LICENSE) provides standard **Apache License, Version 2.0** for core `perno`; optional last-layer `perno_gpu/` when combined with Modular's MAX SDK remains subject to the MAX License for MAX components.
 - **Primary Downstream Packaging (`pixi-build-mojo` via GitHub Repo Pin)**:
-  - Root [`pixi.toml`](pixi.toml) enables `[workspace] preview = ["pixi-build"]` with `[package]`, `[package.build] backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }` (from `conda-forge` across `osx-arm64`, `linux-64`, `linux-aarch64`), `[package.build.config.pkg]` (`name = "perno"`, `path = "perno"`, `extra-args = ["--Werror"]`), and `[package.host-dependencies] mojo-compiler = "==1.3.0.dev2026120805"`.
+  - Root [`pixi.toml`](pixi.toml) enables `[workspace] preview = ["pixi-build"]` with `[package]`, `[package.build] backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }` (from `conda-forge` across `osx-arm64`, `linux-64`, `linux-aarch64`), `[package.build.config.pkg]` (`name = "perno"`, `path = "perno"`, `extra-args = ["--Werror"]`), and `[package.host-dependencies] mojo-compiler = "==1.3.0"`.
   - Downstream Pixi projects consume Perno directly via `perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }` (or `{ path = "..." }`), building `lib/mojo/perno.mojoc` with exact `mojo-compiler` run pins and compiling/running with zero `-I` flags (see [`COMPATIBILITY.md`](COMPATIBILITY.md)).
   - `pixi run test-pixi-build` verifies this workflow end-to-end inside an isolated external consumer project under both `mojo run --Werror` and `mojo build --Werror -O3` with zero `-I` source flags.
 - **Direct `.mojoc` Precompilation & Local Conda Recipes**:

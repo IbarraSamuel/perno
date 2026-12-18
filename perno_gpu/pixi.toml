@@ -2,7 +2,7 @@
 name = "perno_gpu"
 version = "0.2.0"
 description = "Standalone MAX GPU host-pinned DMA and non-blocking CompletionFlag bridge for Perno"
-channels = ["conda-forge", "https://conda.modular.com/max-nightly/"]
+channels = ["conda-forge", "https://conda.modular.com/max/"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]

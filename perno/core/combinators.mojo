@@ -3,7 +3,13 @@
 from std.builtin.rebind import downcast, rebind_var
 from std.builtin.variadics import TypeList
 from std.collections import Array
-from std.memory import MaybeUninit, MutPointer, Pointer, forget_deinit
+from std.memory import (
+    MaybeUninit,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    forget_deinit,
+)
 from std.os import abort
 from std.sys import size_of
 from std.traits import is_trivially_deinitable
@@ -1034,7 +1040,7 @@ struct WhenAll[S1: Sender, S2: Sender](
 # ===-----------------------------------------------------------------------===#
 
 
-__union SelectValue[A: Movable, B: Movable](
+union SelectValue[A: Movable, B: Movable](
     Deinitable where (
         conforms_to(A, Deinitable) and conforms_to(B, Deinitable)
     ) else (

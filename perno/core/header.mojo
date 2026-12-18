@@ -15,7 +15,7 @@ from perno.sync.mpsc import VyukovMpscNode
 comptime CANCEL_TAG_BIT: UInt64 = 1
 
 
-__enum OpKind(Equatable, TrivialRegisterPassable, Writable):
+enum OpKind(Equatable, TrivialRegisterPassable, Writable):
     """Operation kind discriminant stored in `IntrusiveOpHeader.op_kind`."""
 
     case NOP
@@ -78,7 +78,7 @@ __enum OpKind(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("OpKind.POLL")
 
 
-__enum OpStateCode(Equatable, TrivialRegisterPassable, Writable):
+enum OpStateCode(Equatable, TrivialRegisterPassable, Writable):
     """State-machine discriminant stored in `IntrusiveOpHeader.state`."""
 
     case INIT

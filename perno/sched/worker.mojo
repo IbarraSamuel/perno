@@ -112,7 +112,7 @@ comptime ShardSpscRing = RigtorpSpsc[
 ]
 
 
-__enum ParkState(Equatable, TrivialRegisterPassable, Writable):
+enum ParkState(Equatable, TrivialRegisterPassable, Writable):
     """Exhaustive Dekker park state enum matching `PARK_*` atomic values."""
 
     case RUNNING
@@ -1910,7 +1910,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         forget_deinit(batch^)
         return dispatched
 
+    @inline(.always)
     def _drain_spsc_mesh(mut self, mut wh: WorkerHandle) -> Int:
+        if len(self._spsc_in) == 0 or not self._has_non_empty_senders():
+            return 0
         return self._drain_spsc_mesh_budgeted(wh, False, UInt64(0), UInt64(0))
 
     def _drain_mpsc_inbox_budgeted(
@@ -1942,7 +1945,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 break
         return dispatched
 
+    @inline(.always)
     def _drain_mpsc_inbox(mut self, mut wh: WorkerHandle) -> Int:
+        if not self.mpsc_inbox.has_pending_nonblocking():
+            return 0
         return self._drain_mpsc_inbox_budgeted(wh, False, UInt64(0), UInt64(0))
 
     def _sim_shuffle_ready_queues(mut self):

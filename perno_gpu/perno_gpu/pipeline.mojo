@@ -122,7 +122,7 @@ def max_device_backend_enabled() -> Bool:
 # ===-----------------------------------------------------------------------===#
 
 
-__enum GpuOpKind(Equatable, TrivialRegisterPassable, Writable):
+enum GpuOpKind(Equatable, TrivialRegisterPassable, Writable):
     """Compact 1-byte elementwise opcode stored inside `GpuOpEntry`."""
 
     case NOP
@@ -172,7 +172,7 @@ __enum GpuOpKind(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("SILU")
 
 
-__enum GpuBackendKind(Equatable, TrivialRegisterPassable, Writable):
+enum GpuBackendKind(Equatable, TrivialRegisterPassable, Writable):
     """Execution backend strategy for `GpuPipelineExecutor`."""
 
     case HOST_DMA_INLINE

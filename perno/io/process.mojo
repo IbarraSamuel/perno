@@ -175,7 +175,7 @@ def _close_if_open(mut fd: c_int):
 # ===-----------------------------------------------------------------------===#
 
 
-__enum Stdio(Equatable, TrivialRegisterPassable, Writable):
+enum Stdio(Equatable, TrivialRegisterPassable, Writable):
     """Child process standard I/O stream configuration."""
 
     case INHERIT

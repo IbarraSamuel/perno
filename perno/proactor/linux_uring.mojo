@@ -599,7 +599,7 @@ struct LinuxKernelVersion(Equatable, TrivialRegisterPassable, Writable):
         writer.write(self.major, ".", self.minor, ".", self.patch)
 
 
-__enum UringTier(Equatable, TrivialRegisterPassable, Writable):
+enum UringTier(Equatable, TrivialRegisterPassable, Writable):
     """4-tier `io_uring` capability ladder (5.15 floor -> 6.12+ optimal)."""
 
     case TIER0_6_12
@@ -636,7 +636,7 @@ __enum UringTier(Equatable, TrivialRegisterPassable, Writable):
                 writer.write("Unsupported")
 
 
-__enum UringRingProfile(Equatable, TrivialRegisterPassable, Writable):
+enum UringRingProfile(Equatable, TrivialRegisterPassable, Writable):
     """Opt-in `io_uring` ring setup modes (`SqPoll`, `Extended`, `Default`)."""
 
     case DEFAULT

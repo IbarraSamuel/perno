@@ -24,7 +24,7 @@ struct VyukovMpscNode(Defaultable):
         self.next.store[ordering=.relaxed](0)
 
 
-__union PopResult(Equatable, ImplicitlyCopyable, Movable):
+union PopResult(Equatable, ImplicitlyCopyable, Movable):
     """Non-blocking pop outcome from `VyukovMpscQueue.try_pop()`."""
 
     case empty()
@@ -132,11 +132,13 @@ struct VyukovMpscQueue(Defaultable):
             Pointer(to=self._tail.value).unsafe_bitcast[UInt](),
             node_addr,
         )
-        var target_addr = self._stub_addr() if prev_addr == 0 else prev_addr
-        var prev_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
-            unsafe_from_address=Int(target_addr)
-        )
-        prev_ptr[].next.store[ordering=.release](node_addr)
+        if prev_addr == 0:
+            self.stub.next.store[ordering=.release](node_addr)
+        else:
+            var prev_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
+                unsafe_from_address=Int(prev_addr)
+            )
+            prev_ptr[].next.store[ordering=.release](node_addr)
 
     @inline(.always)
     def try_pop(mut self) -> PopResult:
@@ -144,14 +146,10 @@ struct VyukovMpscQueue(Defaultable):
         """
         var stub_addr = self._stub_addr()
         var head_addr = self._head.value
-        if head_addr == 0:
-            head_addr = stub_addr
-        var head_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
-            unsafe_from_address=Int(head_addr)
-        )
-        var next_addr = head_ptr[].next.load[ordering=.acquire]()
-
-        if head_addr == stub_addr:
+        var head_ptr: MutPointer[VyukovMpscNode, MutUntrackedOrigin]
+        var next_addr: UInt
+        if head_addr == 0 or head_addr == stub_addr:
+            next_addr = self.stub.next.load[ordering=.acquire]()
             if next_addr == 0:
                 var tail_addr = self._tail.value.load[ordering=.acquire]()
                 if tail_addr == 0 or tail_addr == stub_addr:
@@ -159,6 +157,11 @@ struct VyukovMpscQueue(Defaultable):
                 return .retry_later()
             self._head.value = next_addr
             head_addr = next_addr
+            head_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
+                unsafe_from_address=Int(head_addr)
+            )
+            next_addr = head_ptr[].next.load[ordering=.acquire]()
+        else:
             head_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
                 unsafe_from_address=Int(head_addr)
             )
@@ -174,9 +177,7 @@ struct VyukovMpscQueue(Defaultable):
             return .retry_later()
 
         self.push(
-            MutPointer[VyukovMpscNode, MutUntrackedOrigin](
-                unsafe_from_address=Int(stub_addr)
-            )
+            Pointer(to=self.stub).unsafe_origin_cast[MutUntrackedOrigin]()
         )
         next_addr = head_ptr[].next.load[ordering=.acquire]()
         if next_addr != 0:
@@ -195,17 +196,12 @@ struct VyukovMpscQueue(Defaultable):
         """
         var stub_addr = self._stub_addr()
         var head_addr = self._head.value
-        var effective_head = stub_addr if head_addr == 0 else head_addr
-        if effective_head != stub_addr:
+        if head_addr != 0 and head_addr != stub_addr:
             return True
         var tail_addr = self._tail.value.load[ordering=.acquire]()
-        var effective_tail = stub_addr if tail_addr == 0 else tail_addr
-        if effective_head != effective_tail:
+        if tail_addr != 0 and tail_addr != stub_addr:
             return True
-        var head_ptr = MutPointer[VyukovMpscNode, MutUntrackedOrigin](
-            unsafe_from_address=Int(effective_head)
-        )
-        return head_ptr[].next.load[ordering=.acquire]() != 0
+        return self.stub.next.load[ordering=.acquire]() != 0
 
 
 def verify_mpsc_abi():

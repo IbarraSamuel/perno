@@ -127,7 +127,7 @@ from perno.sys.thread import (
 comptime MAX_RUNTIME_SHARDS: Int = 256
 
 
-__enum RuntimePhase(Equatable, TrivialRegisterPassable, Writable):
+enum RuntimePhase(Equatable, TrivialRegisterPassable, Writable):
     """Lifecycle state machine for `Runtime` probes and graceful drain (`12.9`).
     """
 
@@ -171,7 +171,7 @@ __enum RuntimePhase(Equatable, TrivialRegisterPassable, Writable):
         return Self.STARTING
 
 
-__enum TaskPriority(Equatable, TrivialRegisterPassable, Writable):
+enum TaskPriority(Equatable, TrivialRegisterPassable, Writable):
     """Task scheduling priority for `LD-4` P-core vs E-core topology routing (`10.7`).
 
     - `LATENCY`: routes to P-core reactor shards (`QOS_CLASS_USER_INITIATED` /
@@ -3312,9 +3312,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             e_count = 0
         self._num_e = e_count
 
+        self._clock = CalibratedClock()
+        self._wait_spin_raw = UInt64(0)
+        self._wait_wake_raw = UInt64(0)
         self._global_idle = OwnedPointer[Atomic[Int]](
             init_with=lambda () -> Atomic[Int]: Atomic[Int](0)
         )
+        var gi_ptr = Pointer(to=self._global_idle[]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
         self._stop_flag = OwnedPointer[Atomic[UInt8]](
             init_with=lambda () -> Atomic[UInt8]: Atomic[UInt8](0)
         )
@@ -3351,6 +3357,23 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._lazy_blocking_pool = OwnedPointer[LazyBlockingPool](
             init_with=lambda () -> LazyBlockingPool: LazyBlockingPool()
         )
+
+        # Initialize `self._hb_monitor` before any loops so every non-trivial
+        # `OwnedPointer` field of `self` is definitely initialized up front.
+        var hb_interval = self.config.heartbeat_interval_us
+        var num_p_total = self._num_p
+
+        def _mk_hb() {
+            imm gi_ptr, imm hb_interval, imm num_p_total
+        } -> HeartbeatMonitor:
+            return HeartbeatMonitor(
+                gi_ptr,
+                hb_interval,
+                total_workers=num_p_total,
+                park_when_idle=True,
+            )
+
+        self._hb_monitor = OwnedPointer[HeartbeatMonitor](init_with=_mk_hb)
 
         self._multi_stop = MultiShardStopSource()
         self._owned_stop_active = Atomic[UInt8](UInt8(0))
@@ -3397,9 +3420,6 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._p_threads_active = Atomic[UInt8](UInt8(0))
 
         # Allocate heap-pinned CoreShards via OwnedPointer (origin-tracked, leak-safe)
-        var gi_ptr = Pointer(to=self._global_idle[]).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
         var pcfg_ptr = Pointer(
             to=self.config.proactor_config
         ).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -3513,20 +3533,6 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             for i in range(self._num_p):
                 self._shards[i][].set_lazy_blocking_pool(lbp_ptr)
 
-        var hb_interval = self.config.heartbeat_interval_us
-        var num_p_total = self._num_p
-
-        def _mk_hb() {
-            imm gi_ptr, imm hb_interval, imm num_p_total
-        } -> HeartbeatMonitor:
-            return HeartbeatMonitor(
-                gi_ptr,
-                hb_interval,
-                total_workers=num_p_total,
-                park_when_idle=True,
-            )
-
-        self._hb_monitor = OwnedPointer[HeartbeatMonitor](init_with=_mk_hb)
         for i in range(self._num_p):
             self._hb_monitor[].register_shard(self._shards[i][].heartbeat_ptr())
 

@@ -26,7 +26,7 @@ pixi run test-mojoc-compute
 
 # Build standalone conda package via rattler-build
 pixi exec rattler-build build \
-  -c https://conda.modular.com/max-nightly -c conda-forge \
+  -c https://conda.modular.com/max -c conda-forge \
   --recipe perno_compute/conda.recipe/recipe.yaml
 ```
 

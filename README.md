@@ -465,12 +465,12 @@ The primary way for downstream Mojo projects to consume Perno is directly from G
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno = { path = "/path/to/perno" }
@@ -513,7 +513,7 @@ Because `.mojoc` preserves non-elaborated Mojo IR, downstream consumers get full
 
 ## Build & Verification
 
-Requires Mojo 1.3 nightly pinned to `mojo == 1.3.0.dev2026120805` managed via `pixi` (using Modular's `max-nightly` channel + `conda-forge`) or a `uv` nightly wheel environment (see [`COMPATIBILITY.md`](COMPATIBILITY.md) for full `pixi-build-mojo`, `uv`, and local `rattler-build` guides):
+Requires Mojo 1.3 pinned to `mojo == 1.3.0` managed via `pixi` (using Modular's `max` channel + `conda-forge`) or a `uv` PyPI wheel environment (see [`COMPATIBILITY.md`](COMPATIBILITY.md) for full `pixi-build-mojo`, `uv`, and local `rattler-build` guides):
 
 ```bash
 # Run full unit, integration, example, DST, compile-fail, cross-compile & `.mojoc` matrix

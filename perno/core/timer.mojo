@@ -37,7 +37,7 @@ from perno.core.stop import (
 from perno.core.traits import OperationState, Receiver
 
 
-__enum MissedTickBehavior(Equatable, TrivialRegisterPassable, Writable):
+enum MissedTickBehavior(Equatable, TrivialRegisterPassable, Writable):
     """Policy applied when a tick is observed a full period (or more) late.
 
     - `BURST` (`Burst`): fire all missed ticks back-to-back to catch up to the

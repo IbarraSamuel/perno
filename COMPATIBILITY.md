@@ -23,9 +23,9 @@ Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (
 | **Linux** | `x86_64` (`x86-64-v3`) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04`, live `io_uring` + Docker seccomp `epoll`) |
 | **Linux** | `aarch64` (Neoverse N1+) | `IoUringProactor` *(opt-in `EpollProactor` via `LD-3`)* | Linux 5.15+ / glibc 2.34+ (Ubuntu 24.04+) | Tier-1 Native CI (`ubuntu-24.04-arm`, live `io_uring`) |
 
-### Mojo Nightly ABI & `.mojoc` Exact-Pin Policy
+### Mojo ABI & `.mojoc` Exact-Pin Policy
 
-- **Pinned Mojo version**: `mojo == 1.3.0.dev2026120805` (`mojo-compiler == 1.3.0.dev2026120805`, tracked centrally in [`perno/_compat/__init__.mojo`](perno/_compat/__init__.mojo)).
+- **Pinned Mojo version**: `mojo == 1.3.0` (`mojo-compiler == 1.3.0`, tracked centrally in [`perno/_compat/__init__.mojo`](perno/_compat/__init__.mojo)).
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive format preserves
   non-elaborated Mojo IR and **requires an exact `mojo-compiler` version match** between
   package build and consumer execution.
@@ -88,12 +88,12 @@ projects can depend on Perno directly from GitHub (pinned by commit SHA) or a lo
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
 # Or for a local checkout:
 # perno = { path = "/path/to/perno" }
@@ -112,10 +112,10 @@ pixi run mojo build --Werror -O3 main.mojo -o my-app
 Verify the end-to-end external consumer workflow locally from the Perno repository via
 `pixi run test-pixi-build`.
 
-### B. Manual Precompiled `.mojoc` or `uv` Nightly Wheel Workflow
+### B. Manual Precompiled `.mojoc` or `uv` PyPI Wheel Workflow
 
 When consuming Perno without `pixi-build` (for example from a local `.mojoc` build or a `uv`
-virtual environment using Modular's nightly wheel index):
+virtual environment using PyPI):
 
 ```bash
 # Option 1: Precompile from a local checkout with Pixi
@@ -124,11 +124,9 @@ pixi run build-compute-package  # -> package/perno_compute.mojoc
 pixi run mojo run -I /path/to/perno/package app.mojo
 pixi run mojo build -O3 -I /path/to/perno/package app.mojo -o app
 
-# Option 2: Precompile against Modular's nightly Mojo wheel in `uv`
+# Option 2: Precompile against Mojo 1.3.0 from PyPI in `uv`
 uv venv --python 3.12
-uv pip install --prerelease=allow \
-  --extra-index-url https://whl.modular.com/nightly/simple/ \
-  "mojo==1.3.0.dev2026120805"
+uv pip install "mojo==1.3.0"
 
 uv run mojo precompile --Werror /path/to/perno/perno -o .mojoc/perno.mojoc
 uv run mojo precompile --Werror -I .mojoc /path/to/perno/perno_compute/perno_compute -o .mojoc/perno_compute.mojoc
@@ -143,11 +141,11 @@ For building local `.conda` archives of core `perno` (and optionally `perno-comp
 
 ```bash
 pixi exec rattler-build build \
-  -c https://conda.modular.com/max-nightly -c conda-forge \
+  -c https://conda.modular.com/max -c conda-forge \
   --recipe conda.recipe/recipe.yaml
 
 # Optional standalone `perno-compute` sibling package:
 pixi exec rattler-build build \
-  -c https://conda.modular.com/max-nightly -c conda-forge \
+  -c https://conda.modular.com/max -c conda-forge \
   --recipe perno_compute/conda.recipe/recipe.yaml
 ```

@@ -377,10 +377,9 @@ struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](
         seg: MutPointer[SegmentHeader, MutUntrackedOrigin],
         ptr: MutOpaquePointer[MutUntrackedOrigin],
     ):
-        var next_slot = MutPointer[
-            Optional[MutOpaquePointer[MutUntrackedOrigin]],
-            MutUntrackedOrigin,
-        ](unsafe_from_address=Int(ptr))
+        var next_slot = ptr.unsafe_bitcast[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]]
+        ]()
         next_slot[] = seg[].local_free
         seg[].local_free = ptr
         comptime if Self.STATS:
@@ -431,10 +430,9 @@ struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](
             var slot = self._hot_free.unsafe_ptr().unsafe_offset(cls)
             if case .some(blk) = slot[]:
                 var blk_ptr = blk
-                var next_slot = MutPointer[
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                    MutUntrackedOrigin,
-                ](unsafe_from_address=Int(blk_ptr))
+                var next_slot = blk_ptr.unsafe_bitcast[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]]
+                ]()
                 slot[] = next_slot[]
                 comptime if Self.STATS:
                     Self.segment_for_ptr(blk_ptr)[].free_count -= 1
@@ -575,10 +573,9 @@ struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](
         ):
             if cls >= 0 and cls < SLAB_NUM_CLASSES:
                 var slot = self._hot_free.unsafe_ptr().unsafe_offset(cls)
-                var next_slot = MutPointer[
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                    MutUntrackedOrigin,
-                ](unsafe_from_address=Int(ptr))
+                var next_slot = ptr.unsafe_bitcast[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]]
+                ]()
                 next_slot[] = slot[]
                 slot[] = ptr
                 comptime if Self.STATS:
@@ -614,23 +611,28 @@ struct SlabAllocator[STATS: Bool = DEFAULT_SLAB_STATS](
         else:
             self._free_remote(seg, ptr)
 
-    @inline(.never)
+    @inline(.always)
     def reclaim_remote_frees(mut self, budget: Int = 0) -> Int:
         """Drains this shard's single remote-free MPSC queue back into local freelists.
 
         Args:
             budget: Maximum items to drain (`<= 0` drains until empty).
         """
+        if not self.remote_free_queue.has_pending_nonblocking():
+            return 0
+        return self._reclaim_remote_frees_slow(budget)
+
+    @inline(.never)
+    def _reclaim_remote_frees_slow(mut self, budget: Int) -> Int:
         var count = 0
         while budget <= 0 or count < budget:
             match self.remote_free_queue.try_pop():
                 case .item(node_ptr):
                     var blk = node_ptr.unsafe_bitcast[NoneType]()
                     var seg = Self.segment_for_ptr(blk)
-                    var next_slot = MutPointer[
-                        Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                        MutUntrackedOrigin,
-                    ](unsafe_from_address=Int(blk))
+                    var next_slot = blk.unsafe_bitcast[
+                        Optional[MutOpaquePointer[MutUntrackedOrigin]]
+                    ]()
                     next_slot[] = seg[].local_free
                     seg[].local_free = blk
                     comptime if Self.STATS:

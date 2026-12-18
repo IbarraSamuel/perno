@@ -190,7 +190,7 @@ trait BackoffPolicy(Copyable, Deinitable):
         ...
 
 
-__enum JitterMode(Equatable, TrivialRegisterPassable, Writable):
+enum JitterMode(Equatable, TrivialRegisterPassable, Writable):
     """1-byte retry jitter strategy (AWS "Exponential Backoff and Jitter").
 
     - `NONE`: sleep exactly the base delay (default deterministic behavior).
@@ -3092,7 +3092,7 @@ def hedged_with[
 # ===-----------------------------------------------------------------------===#
 
 
-__enum CircuitState(Equatable, TrivialRegisterPassable, Writable):
+enum CircuitState(Equatable, TrivialRegisterPassable, Writable):
     """1-byte state of a `CircuitBreaker`."""
 
     case CLOSED
