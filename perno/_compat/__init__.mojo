@@ -1,7 +1,8 @@
-"""Internal Mojo Nightly Compatibility Shim (`perno._compat`, `Gap 13.8`).
+"""Internal Mojo 1.3.0 Compatibility Shim (`perno._compat`, `Gap 13.8`).
 
-Centralizes volatile Mojo nightly compiler/stdlib bindings and tested toolchain
-version metadata so nightly upgrades touch one isolated compatibility layer.
+Centralizes version-sensitive Mojo 1.3.0 compiler/stdlib bindings and tested
+toolchain version metadata so toolchain upgrades touch one isolated compatibility
+layer.
 """
 
 from std.builtin.rebind import downcast, rebind_var

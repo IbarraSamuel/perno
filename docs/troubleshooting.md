@@ -4,7 +4,7 @@ Perno turns whole classes of async runtime bugs—leaked file descriptors, use-a
 
 Every recipe below maps directly to Perno's negative compile-fail test suite (`tests/compile_fail/`, verified via `pixi run test-compile-fail`).
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Compatibility & Packaging](../COMPATIBILITY.md)
+> **Related Guides:** [Getting Started](getting-started.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Compatibility & Packaging](compatibility.md)
 
 ---
 

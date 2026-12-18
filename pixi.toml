@@ -8,11 +8,12 @@ preview = ["pixi-build"]
 [package]
 name = "perno"
 version = "0.2.0"
-description = "Thread-per-core, zero-allocation async I/O and compute runtime in pure Mojo."
+description = "Fast, zero-allocation, thread-per-core async I/O, stackful fibers, DST & parallel compute runtime in pure Mojo."
 license = "Apache-2.0"
 license-file = "LICENSE"
 homepage = "https://github.com/IbarraSamuel/perno"
 repository = "https://github.com/IbarraSamuel/perno"
+documentation = "https://github.com/IbarraSamuel/perno/tree/main/docs"
 readme = "README.md"
 
 [package.build]

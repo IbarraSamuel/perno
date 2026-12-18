@@ -41,9 +41,10 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno
   repository: https://github.com/IbarraSamuel/perno
+  documentation: https://github.com/IbarraSamuel/perno/tree/main/docs
   license: Apache-2.0
   license_file: LICENSE
-  summary: Thread-per-core, zero-allocation async I/O and compute runtime in pure Mojo.
+  summary: Fast, zero-allocation, thread-per-core async I/O, stackful fibers, DST & parallel compute runtime in pure Mojo.
 
 extra:
   maintainers:

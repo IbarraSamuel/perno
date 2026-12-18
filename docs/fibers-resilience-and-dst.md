@@ -2,7 +2,7 @@
 
 Perno's Layer-1 fiber runtime delivers sequential `try` / `with` / loop control flow at **`17.423 ns`** (`17.208 ns` cooled) per spawn-run-recycle lifecycle (`7.25–7.40 ns` context switch) and **`220,107 QPS`** on 64-byte TCP echo—with **zero steady-state heap allocations (`alloc_spy == 0`)**, **zero ambient TLS (`LD-5`)**, real `StopToken` cancellation across resilience policies, fiber-native async synchronization, and **sub-millisecond deterministic simulation testing (DST)** over the exact same protocol code.
 
-> **Related Guides:** [README](../README.md) · [COMPATIBILITY.md](../COMPATIBILITY.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [DESIGN.md](../DESIGN.md)
+> **Related Guides:** [README](../README.md) · [Compatibility & Packaging](compatibility.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Memory, Packaging & GPU](memory-packaging-and-gpu.md) · [Benchmarks](benchmarks.md) · [DESIGN.md](../DESIGN.md)
 
 ---
 

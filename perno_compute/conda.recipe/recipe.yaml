@@ -24,7 +24,7 @@ requirements:
     - perno ==${{ version }}
   run:
     # `.mojoc` packages require an exact Mojo compiler version match
-    # (see COMPATIBILITY.md and Mojo packaging docs).
+    # (see docs/compatibility.md and Mojo packaging docs).
     - ${{ pin_compatible('mojo-compiler', exact=true) }}
     - perno ==${{ version }}
 
@@ -43,6 +43,7 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno
   repository: https://github.com/IbarraSamuel/perno
+  documentation: https://github.com/IbarraSamuel/perno/tree/main/perno_compute
   license: Apache-2.0
   license_file: LICENSE
   summary: Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno.

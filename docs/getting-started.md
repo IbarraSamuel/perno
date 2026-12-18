@@ -2,7 +2,7 @@
 
 **Perno** is a thread-per-core, zero-allocation async I/O and compute runtime written in pure Mojo 1.3. This guide walks through Perno's **Layer-1 stackful fiber API** from the curated Tier-1 prelude (`from perno import ...`).
 
-> **Related Guides:** [README](../README.md) · [Troubleshooting & Compiler Errors](troubleshooting.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Compatibility & Packaging](../COMPATIBILITY.md)
+> **Related Guides:** [README](../README.md) · [Troubleshooting & Compiler Errors](troubleshooting.md) · [Fibers, Resilience & DST](fibers-resilience-and-dst.md) · [Layer-0 P2300 & Linear Safety](layer0-p2300-and-linear-safety.md) · [Compute Pipelines & SIMD](compute-pipelines-and-simd.md) · [Compatibility & Packaging](compatibility.md)
 
 ---
 
@@ -20,10 +20,10 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "<commit-sha>" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
 ```
 
-Perno organizes its exports across three stability tiers (see [COMPATIBILITY.md](../COMPATIBILITY.md)):
+Perno organizes its exports across three stability tiers (see [docs/compatibility.md](compatibility.md)):
 - **`perno` (Tier 1, 53/55 allowlisted symbols)**: Curated application prelude (`run`, `sim_run`, `Runtime`, `RuntimeConfig`, `FiberIo`, `IoGroup`, `ScopedIoGroup`, `TcpListener`, `TcpStream`, `UdpSocket`, `File`, `UnixListener`, `UnixStream`, `Command`, `Closing*` guards, `Duration`, `IoError`, `StopSource`, `StopToken`, `TimeoutStopGuard`, `LocalRc`, `AsyncMutex`, `AsyncRwLock`, `Broadcast`, `OneshotChannel`, etc.), plus core opt-in submodules (`perno.bytes`, `perno.service`, `perno.resilience`, `perno.introspect`).
 - **`perno.spi` (Tier 2)**: Systems Programming Interface (`AnyIo`, `ShardedTcpListener`, `SpinLock`, `Send`/`Sync`, `SendList`/`SendResult`, `fill_random`/`random_u64`/`constant_time_eq`/`secure_zero`, `CidrRange`, `ClosingTempFile`/`TempFileHandle`, `remove_file_at`/`remove_dir_at`, `O_EXCL`/`AT_REMOVEDIR`, `AsyncClose`, `SplittableStream`, `AsyncWriteVectored`, `MakeService`/`SharedMakeService`/`LayeredMakeService`, `canonicalize`, `sendfile_to`, `resolve_host_with`, `CoreShard`, `FiberExecutor`, `Proactor`, `SlabAllocator`, `TimingWheel`, `IntrusiveOpHeader`, `WorkerHandle`, `BufLease`, `InFlightOp`, `Just`, `Then`, `split_disjoint_mut`).
 - **`perno.experimental` (Tier 3)**: Diagnostic and kernel previews (`FiberSnapshot`, `UringTier`, `probe_linux_proactor_kind`).

@@ -2,7 +2,7 @@
 
 Perno's **Layer 0** (`perno.core`) is a zero-vtable, zero-heap-allocation implementation of the C++ P2300 `Sender` / `Receiver` / `OperationState` execution model built natively for Mojo 1.3. It pairs compile-time monomorphized state machines and a unified `|` / `&` / `group(...)` operator algebra with Mojo's linear `not Deinitable` types and origin tracking to prevent buffer use-after-free, forgotten I/O cancellations, and error-type mismatches at compile time.
 
-> **When to use Layer 0 vs. Layer 1:** Reach for **Layer 0** when building ultra-low-latency custom I/O pipelines (such as pipelined HTTP/RESP parsers or zero-copy `BufLease` loops) where even a stackful fiber is unnecessary (`0.415 ns/op` static fused, `2.446 ns/op` dynamic `OpState`, `alloc_spy == 0`). For general network servers, RPC clients, and sequential `try`/`with` control flow, prefer **Layer 1 stackful fibers** (see [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md)). For the three-tier API stability boundary (`perno` vs. `perno.spi` vs. `perno.experimental`), see [`COMPATIBILITY.md`](../COMPATIBILITY.md).
+> **When to use Layer 0 vs. Layer 1:** Reach for **Layer 0** when building ultra-low-latency custom I/O pipelines (such as pipelined HTTP/RESP parsers or zero-copy `BufLease` loops) where even a stackful fiber is unnecessary (`0.415 ns/op` static fused, `2.446 ns/op` dynamic `OpState`, `alloc_spy == 0`). For general network servers, RPC clients, and sequential `try`/`with` control flow, prefer **Layer 1 stackful fibers** (see [Fibers, Resilience & Deterministic Simulation Testing](fibers-resilience-and-dst.md)). For the three-tier API stability boundary (`perno` vs. `perno.spi` vs. `perno.experimental`), see [`docs/compatibility.md`](compatibility.md).
 
 ---
 
@@ -91,15 +91,15 @@ Perno's Layer-0 senders share a zero-overhead algebraic composition surface mode
 | Primitive | Module / Prelude | Result `Value` / Behavior | OpState Overhead |
 | :--- | :--- | :--- | :---: |
 | `ComposableSender(Sender)` | `perno.spi` / `perno.core.algebra` | Mixin trait adding `\|`, flattened `&`, and `.grouped()` to any `Sender`. Implemented by all core senders (`Just`, `JustError`, `SleepSender`, `Then`, `LetValue`, `WhenAll`, `WhenAllFlat`, `IoSelect`, `WithTimeout`, `WithStopToken`, `GroupSender`, `PipeSender`). | `0 B` |
-| `SenderAdaptor` | `perno` / `perno.core.algebra` | Extensible RHS pipe-stage protocol (`comptime OutSender[S: Sender]: Sender` + `apply(deinit self, var sender: S)`). | `0 B` |
-| `pipe(s)` / `PipeSender[S]` | `perno` / `perno.core.algebra` | Lifts any plain external `Sender` (not conforming to `ComposableSender`) onto the LHS of `\|` or `&`. | `0 B` |
-| `then(f)` / `ThenStage` | `perno` / `perno.core.algebra` | Maps `S.Value -> VOut` synchronously (supports thin functions, `{imm}` closures, void returns, and linear `BufLease`). | `0 B` over `Then` |
-| `let_value(f)` / `LetValueStage` | `perno` / `perno.core.algebra` | Monadic `S.Value -> SOut` chaining into a second pinned `OperationState` (supports `not Movable` child ops and linear `BufLease`). | `0 B` over `LetValue` |
-| `a & b` / `when_all(a, b, ...)` / `WhenAllFlat[*Ss]` | `perno` / `perno.core.algebra` | Variadic (`N >= 2`) associatively flattened fan-out producing flat `Tuple[S0.Value, S1.Value, ...]`. Enforces `_AllSameError`, forwards parent `StopToken`, and cancels siblings on first error/stop. | Inline `Tuple[*OpSlots]` |
+| `SenderAdaptor` | `perno.spi` / `perno.core.algebra` | Extensible RHS pipe-stage protocol (`comptime OutSender[S: Sender]: Sender` + `apply(deinit self, var sender: S)`). | `0 B` |
+| `pipe(s)` / `PipeSender[S]` | `perno.spi` / `perno.core.algebra` | Lifts any plain external `Sender` (not conforming to `ComposableSender`) onto the LHS of `\|` or `&`. | `0 B` |
+| `then(f)` / `ThenStage` | `perno.spi` / `perno.core.algebra` | Maps `S.Value -> VOut` synchronously (supports thin functions, `{imm}` closures, void returns, and linear `BufLease`). | `0 B` over `Then` |
+| `let_value(f)` / `LetValueStage` | `perno.spi` / `perno.core.algebra` | Monadic `S.Value -> SOut` chaining into a second pinned `OperationState` (supports `not Movable` child ops and linear `BufLease`). | `0 B` over `LetValue` |
+| `a & b` / `when_all(a, b, ...)` / `WhenAllFlat[*Ss]` | `perno.spi` / `perno.core.algebra` | Variadic (`N >= 2`) associatively flattened fan-out producing flat `Tuple[S0.Value, S1.Value, ...]`. Enforces `_AllSameError`, forwards parent `StopToken`, and cancels siblings on first error/stop. | Inline `Tuple[*OpSlots]` |
 | `group(s)` / `s.grouped()` / `GroupSender[S]` | `perno.spi` / `perno.core.algebra` | Stops `&` from flattening an inner `WhenAllFlat`, preserving nested `Tuple` structure (fluent `.grouped()` mirrors `ComposableStage.grouped()`). | `0 B` |
 | `PinnedSlot.connect_sender(s^, r^)` | `perno.spi` / `perno.core.traits` | Connects a `Sender` + `Receiver` directly into a stack-pinned `PinnedSlot[S.OpState[R]]` in-place with zero copies or moves. | `0 B` |
-| `with_timeout(dur)` / `WithTimeoutStage` | `perno` / `perno.core.algebra` | Wraps `S` (`S.Error == IoError`) in a `TimingWheel` deadline (`IoError.TIMED_OUT` on expiry; cancels inner op via `StopToken` and drains before completing). | `0 B` over `WithTimeout` |
-| `with_stop_token(tok)` / `WithStopTokenStage` | `perno` / `perno.core.algebra` | Injects a `StopToken` (`StopTokenProvider`) into any stop-aware sender or pipeline with zero heap allocations. | `0 B` over `WithStopToken` |
+| `with_timeout(dur)` / `WithTimeoutStage` | `perno.spi` / `perno.core.algebra` | Wraps `S` (`S.Error == IoError`) in a `TimingWheel` deadline (`IoError.TIMED_OUT` on expiry; cancels inner op via `StopToken` and drains before completing). | `0 B` over `WithTimeout` |
+| `with_stop_token(tok)` / `WithStopTokenStage` | `perno.spi` / `perno.core.algebra` | Injects a `StopToken` (`StopTokenProvider`) into any stop-aware sender or pipeline with zero heap allocations. | `0 B` over `WithStopToken` |
 
 ### Runnable Example: `|`, Associative Flat `&`, `group(...)`, `when_all`, `with_timeout` & `with_stop_token`
 

@@ -1,6 +1,6 @@
 """Perno — Thread-per-core, zero-allocation async I/O and compute runtime.
 
-### Three-Tier API Stability (`Gap 13.8`, see `COMPATIBILITY.md`)
+### Three-Tier API Stability (`Gap 13.8`, see `docs/compatibility.md`)
 - **Tier 1 (`perno`)**: Curated application prelude (`<= 55` symbols) — `run`,
   `sim_run`, `SimRunResult`, `Runtime`, `RuntimeConfig`, `RuntimeHandle`,
   `ComputePool`, `TaskPriority`, `FiberIo`, `IoGroup`, `ScopedIoGroup`,
@@ -17,7 +17,7 @@
   `Sender`/`Receiver`/`OperationState` plumbing.
 - **Tier 3 (`perno.experimental`)**: Evolving kernel/diagnostic previews
   (`FiberSnapshot`, `UringTier`, `probe_linux_proactor_kind`, sanitizer hooks).
-- **Internal (`perno._compat`)**: Isolated Mojo nightly compatibility shims.
+- **Internal (`perno._compat`)**: Isolated Mojo 1.3.0 compatibility shims.
 """
 
 # ---------------------------------------------------------------------------- #

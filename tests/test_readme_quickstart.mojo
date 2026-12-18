@@ -1,4 +1,8 @@
-"""CI-verified Quickstart & Feature Example tests matching `README.md` snippets verbatim (`BL-29` / `R3-UX-10`)."""
+"""CI-verified core + `perno_compute` quickstart workflows & public three-tier export tests (`BL-29` / `R3-UX-10`).
+
+Note: `README.md`, `perno_compute/README.md`, `docs/*.md`, and `examples/*.mojo`
+are also compiled directly by `tests/test_docs.mojo` (`pixi run test-docs`).
+"""
 
 from std.collections import MutSpan
 from std.math import abs
@@ -161,7 +165,7 @@ from perno.sync import (
 
 
 def _readme_quickstart_compute() raises -> Tuple[Int, Int]:
-    """Exact README Quickstart 1: Parallel Compute (`with Runtime`, `parallel_reduce`, `compute`).
+    """Feature workflow: Parallel Compute (`with Runtime`, `parallel_reduce`, `compute`).
     """
     var total: Int
     var checked: Int
@@ -193,7 +197,7 @@ def _readme_quickstart_compute() raises -> Tuple[Int, Int]:
 
 
 def _readme_quickstart_tcp_echo() raises -> Int:
-    """Exact README Quickstart 2: Async TCP Echo (`FiberExecutor.run_fiber` + `ClosingListener`/`ClosingStream`).
+    """Feature workflow: Async TCP Echo (`FiberExecutor.run_fiber` + `ClosingListener`/`ClosingStream`).
     """
     var shard = CoreShard()
     var exec = FiberExecutor(shard)
@@ -264,7 +268,7 @@ def _combine(var v: Tuple[Int, Int, Tuple[Int, Int]]) -> Int:
 def _readme_quickstart_pipeline_introspect_tracing() raises -> (
     Tuple[Int, Int, Int, Int, String, String]
 ):
-    """Exact README Example 3: Compute DAG Pipelines, `comptime_run`, Mermaid & Zero-Cost Tracing.
+    """Feature workflow: Compute DAG Pipelines, `comptime_run`, Mermaid & Zero-Cost Tracing (`perno_compute`).
     """
     comptime ct_dag = (
         F[_inc] | (F[_dbl] & F[_sq] & F[_add10]) | ComptSpread[_sum3]
@@ -306,7 +310,7 @@ def _readme_quickstart_pipeline_introspect_tracing() raises -> (
 
 
 def _readme_quickstart_simd() raises -> Tuple[Float64, Float64, Float64]:
-    """Exact README Example 4: Register-Fused SIMD Compute (`perno.simd` + `par_span`).
+    """Feature workflow: Register-Fused SIMD Compute (`perno_compute.simd` + `par_span`).
     """
     comptime N = 16_385
     var inp = List[Float32](capacity=N)
@@ -336,7 +340,7 @@ def _readme_quickstart_simd() raises -> Tuple[Float64, Float64, Float64]:
 
 
 def _readme_quickstart_resilience_dst() raises -> Tuple[Int, Int, Int, UInt64]:
-    """Exact README Example 5: Zero-TLS Resilience & Deterministic Simulation Testing (`SimProactor`).
+    """Feature workflow: Zero-TLS Resilience & Deterministic Simulation Testing (`SimProactor`).
     """
     var shard = CoreShard[SimProactor](config=ProactorConfig(seed=UInt64(42)))
     var exec = FiberExecutor(shard)
@@ -401,7 +405,7 @@ def _readme_quickstart_resilience_dst() raises -> Tuple[Int, Int, Int, UInt64]:
 def _readme_quickstart_layer0_algebra_and_slab() raises -> (
     Tuple[Int, Int, Int, Int]
 ):
-    """Exact README Example 6: Layer-0 Zero-Alloc P2300 Algebra & Hybrid `StatsSlabAllocator`.
+    """Feature workflow: Layer-0 Zero-Alloc P2300 Algebra & Hybrid `StatsSlabAllocator`.
     """
     var shard = CoreShard()
     var sender = (Just(10) | then(_add1)) & Just(20) & group(
