@@ -6,7 +6,7 @@ This guide covers Perno's three composable compute layers:
 
 | Layer / Module | Role | Feature Gating | Key Overhead / Scaling |
 | :--- | :--- | :--- | :--- |
-| **`perno.sched.heartbeat` + `Runtime` / `ComputePool`** *(Level 5, re-exported in `perno`)* | Zero-TLS Heartbeat fork-join with lock-free Chase-Lev deque (`ComputeCtx`, `join_pure`, `join_recurse`, `DisjointSpan[T]`, `Runtime.compute`/`parallel_for`/`parallel_reduce`, zero-FD `ComputePool = Runtime[NoopProactor]`, `SpawnBlocking*`/`AsyncCompute*`) | Core runtime | `0.92–0.93 ns` unpromoted `join_pure`, `0.45–0.51 µs` `Runtime.compute()` RTT, `4.13×–4.41×` 4-core tree-sum (`1.806 ms` cooled / `542 QPS` macro), `246 QPS` quicksort (`3.23×`) |
+| **`perno.sched.heartbeat` + `Runtime` / `ComputePool`** *(Level 5, re-exported in `perno`)* | Zero-TLS Heartbeat fork-join with lock-free Chase-Lev deque (`ComputeCtx`, `join_pure`, `join_recurse`, `DisjointSpan[T]`, `Runtime.compute`/`parallel_for`/`parallel_reduce`, zero-FD `ComputePool = Runtime[NoopProactor]`, `SpawnBlocking*`/`AsyncCompute*`) | Core runtime | `0.90–0.91 ns` unpromoted `join_pure`, `0.48–0.52 µs` `Runtime.compute()` RTT, `4.12×–4.26×` 4-core tree-sum (`1.806 ms` med / `539 QPS` macro), `240 QPS` quicksort (`3.28×–3.34×`) |
 | **`perno_compute.pipeline` + `perno_compute.introspect`** *(Option A sibling package; live fiber/metrics in `perno.introspect`)* | Single-entry Heartbeat compute DAGs (`\|`, flat `&`, `group`), fallible/cancellable `TryStage` & I/O-compute bridge (`on_compute`/`pipeline_sender`), `comptime_run`, Mermaid/DOT diagrams, zero-cost `Tracing` (+ pull-only `RuntimeMetricsSnapshot` & `HdrLatencyHistogram` in core `perno.introspect`) | Standalone **Option A** (`perno_compute.mojoc`) | `0` tracing/clock/cancel insns when off (`5` insns inline/comptime; `<= 1` shard-0 wake per DAG) |
 | **`perno_compute.simd`** *(Option A sibling package; byte scanners in `perno.bytes`)* | Register-fused unary & binary `SimdKernel` (`\|`, hardware FMA `ScaleSimd \| BiasSimd -> LinearSimd`), 4×-unrolled cache-tiled `ParSpanStage` / `ZipSpanStage`, fused reductions (`simd_sum`/`simd_dot`), stream compaction (`filter_span`), and parallel prefix scan (byte scanners live in core `perno.bytes`) | Standalone **Option A** (`perno_compute.mojoc`) | Single `11`-insn ARM64 NEON loop for 5-stage chain, `0` intermediate buffers, `alloc_spy == 0` |
 
@@ -24,13 +24,13 @@ Every `CoreShard` embeds an `@align(128)` `ComputeWorkerSlot` containing a **128
 - **Lock-free, CAS-free owner push**: Owner `push_tail` uses zero locks and zero CAS; owner `try_pop_tail` uses a CAS only when popping the single last item (`t == b`).
 - **NUMA-aware oldest-first stealing**: Idle peer shards steal oldest-first (FIFO) at `top`, checking same-NUMA siblings (`CpuTopology` / `CoreShard.numa_node`) before remote NUMA nodes so each steal claims the largest top-of-tree subtree locally.
 - **Bounded-depth + demand-driven promotion**: `ComputeCtx._should_publish()` returns `True` only when `depth < COMPUTE_PUBLISH_DEPTH` (`8`), `global_idle_workers > 0`, or the shard's `heartbeat` flag is raised by `HeartbeatMonitor` (`QOS_CLASS_USER_INITIATED`, `150 µs` target interval, OS-parked when all shards are idle so idle CPU stays ~0% and saturated workloads incur zero promotion overhead; lock-free Chase-Lev reduced 4T Tree-Sum promotions `5,582 -> 628`).
-- **0-byte frameless fast path**: Deep unpromoted leaves never instantiate a `ForkFrame` or touch atomics—executing `join_pure` in **`0.915 ns/op`** (`-O3`, Apple M1).
+- **0-byte frameless fast path**: Deep unpromoted leaves never instantiate a `ForkFrame` or touch atomics—executing `join_pure` in **`0.911 ns/op`** (`0.897 ns` best, `-O3`, Apple M1, Mojo `1.3.0 (421b1046)`).
 - **Pure-compute `ComputePool` (`Runtime[NoopProactor]`) & async offload bridges**: For CPU-only workloads that need zero OS I/O file descriptors and zero buffer pools, use `ComputePool(compute_pool_config(...))` (backed by `NoopProactor` with Dekker-synchronized POSIX condvar parking). Mixed I/O+compute servers bridge cleanly via `SpawnBlockingSender`/`SpawnBlockingPureSender`/`SpawnBlockingStoppableSender` (blocking pool) and `AsyncComputeSender`/`AsyncComputePureSender` (Heartbeat pool resuming on the caller's home shard via `ShardWaker`).
 - **Work-conserving wait & unwind safety**: While waiting for a stolen right branch (`frame.done.load[acquire]() == 0`), the owner calls `try_steal_any(adjust_idle=False)` instead of spinning idly. In raising `join` / `join_recurse_raises`, if the left branch raises while the right branch was stolen, the owner drains `frame.done == 1` before unwinding so stack-pinned `ForkFrame` and result boxes remain valid.
 
 ### 1.2 The Single Front-Door `rt[].compute(...)` Rule
 
-Submitting work from an external thread into a running `Runtime` crosses an MPSC inbox + adaptive clock-paced spin wait (`_wait_compute_done`: `50 µs` `CalibratedClock.now_raw()` spin with sibling doorbell wakes deferred to `~4 µs`). On Apple M1 (`-O3`), that external round-trip is **`0.447 µs`**—fast for a full job, but **`~488×` more expensive than an unpromoted `0.915 ns` Heartbeat split**.
+Submitting work from an external thread into a running `Runtime` crosses an MPSC inbox + adaptive clock-paced spin wait (`_wait_compute_done`: `50 µs` `CalibratedClock.now_raw()` spin with sibling doorbell wakes deferred to `~4 µs`). On Apple M1 (`-O3`, Mojo `1.3.0 (421b1046)`), that external round-trip is **`0.490 µs`** (`0.482 µs` best)—fast for a full job, but **`~538×` more expensive than an unpromoted `0.911 ns` Heartbeat split**.
 
 Therefore, both hand-written compute kernels and `perno_compute.pipeline` obey the **Single Front-Door Rule**:
 
@@ -40,16 +40,16 @@ Therefore, both hand-written compute kernels and `perno_compute.pipeline` obey t
 flowchart LR
   subgraph anti["Anti-Pattern: Per-Stage Front-Door Entry"]
     direction LR
-    C1["Caller"] -->|"0.445 us RTT"| S1["Stage 1"]
-    S1 -->|"0.445 us RTT"| S2["Stage 2"]
-    S2 -->|"0.445 us RTT"| S3["Stage 3"]
+    C1["Caller"] -->|"0.490 us RTT"| S1["Stage 1"]
+    S1 -->|"0.490 us RTT"| S2["Stage 2"]
+    S2 -->|"0.490 us RTT"| S3["Stage 3"]
   end
   subgraph good["Perno Single Front-Door Rule: rt[].compute(...) Once"]
     direction LR
-    C2["Caller"] -->|"1x 0.445 us RTT (<= 1 wake)"| CTX["ComputeCtx (Register-Passed)"]
-    CTX -->|"0.921 ns split"| B1["Branch A"]
-    CTX -->|"0.921 ns split"| B2["Branch B"]
-    CTX -->|"0.921 ns split"| B3["Branch C"]
+    C2["Caller"] -->|"1x 0.490 us RTT (<= 1 wake)"| CTX["ComputeCtx (Register-Passed)"]
+    CTX -->|"0.911 ns split"| B1["Branch A"]
+    CTX -->|"0.911 ns split"| B2["Branch B"]
+    CTX -->|"0.911 ns split"| B3["Branch C"]
     B1 --> J["Join & Merge"]
     B2 --> J
     B3 --> J
@@ -62,7 +62,7 @@ In `tests/test_pipeline.mojo`, an 11-stage nested DAG (`phase1 | phase2` contain
 
 | Primitive | Signature / Purpose | When to Use |
 | :--- | :--- | :--- |
-| `ctx.join_pure(left, right)` / `join_pure` | Non-raising fork-join returning `Tuple[L, R]` (`0.921 ns` unpromoted) | Heterogeneous 2-way non-raising splits |
+| `ctx.join_pure(left, right)` / `join_pure` | Non-raising fork-join returning `Tuple[L, R]` (`0.911 ns` unpromoted) | Heterogeneous 2-way non-raising splits |
 | `ctx.join(left, right)` / `join` | Raising fork-join with stolen-branch unwind drain | Heterogeneous 2-way raising splits |
 | `ctx.join_recurse(fn, arg_l, arg_r)` / `join_recurse` | Runtime-recursive non-raising fork-join taking `def(mut ComputeCtx, Arg) thin -> R` | Recursive divide-and-conquer (quicksort, tree reductions)—breaks Mojo's parametric closure elaboration cycle while LLVM `-O2` constant-propagates `fn` to a direct `bl` (0 `blr`) |
 | `ctx.join_recurse_raises(fn, arg_l, arg_r)` / `join_recurse_raises` | Raising variant of `join_recurse` | Recursive divide-and-conquer that may `raise` |
@@ -148,15 +148,15 @@ def main() raises:
     assert_true(total > 0)
 ```
 
-### 1.5 Verified Heartbeat Compute Performance (Apple M1, `-O3`, `alloc_spy == 0`)
+### 1.5 Verified Heartbeat Compute Performance (Apple M1, `-O3`, Mojo `1.3.0 (421b1046)`, `alloc_spy == 0`)
 
 | Benchmark | Perno (`-O3`, Med) | Reference (`clang++ -O3` / `rustc -O` / `pthread`) | Scaling / Notes |
 | :--- | :---: | :---: | :--- |
-| **`Heartbeat` `join_pure` (unpromoted)** | **`0.933 ns/op`** (`0.915 ns` cooled) | — | Opaque leaves, 0B frameless fast path |
-| **`Runtime.compute()` Short-Task RTT** | **`0.467–0.512 µs/call`** (`0.447 µs` cooled) | — | Clock-paced adaptive spin, `0` allocs |
-| **4-Core Tree-Sum (`16.7M` nodes, `bench-micro`)** | **`1.806 ms`** cooled (`2.134 ms` warm med) | — | **`4.26×–4.41×`** cooled vs sequential (`4` P-cores, Chase-Lev deque) |
-| **4-Core Tree-Sum (`16.7M` nodes, `bench-macro`)** | **`542 QPS`** (`14.76 ms` / 8 runs) | `131 QPS` (Seq), `429 QPS` (`pthread`) | **`4.13×`** vs Seq (`+17.8%` vs baseline); beats C++20 & Rust |
-| **4-Core Parallel Quicksort (`262K` keys, `bench-macro`)** | **`246 QPS`** (`32.39 ms` / 8 runs) | `76 QPS` (Seq), `175 QPS` (`pthread`) | **`3.23×`** vs Seq (`+18.3%` vs baseline); beats C++20 & Rust |
+| **`Heartbeat` `join_pure` (unpromoted)** | **`0.911 ns/op`** (`0.897 ns` best) | — | Opaque leaves, 0B frameless fast path |
+| **`Runtime.compute()` Short-Task RTT** | **`0.490 µs/call`** (`0.482 µs` best) | — | Clock-paced adaptive spin (`0.482–0.516 µs`), `0` allocs |
+| **4-Core Tree-Sum (`16.7M` nodes, `bench-micro`)** | **`1.806 ms`** med (`1.786 ms` best) | — | **`4.12×–4.18×`** vs sequential (`4` P-cores, Chase-Lev deque) |
+| **4-Core Tree-Sum (`16.7M` nodes, `bench-macro`)** | **`539 QPS`** (`555` peak, `p50=1.84 ms`) | `127 QPS` (Seq), `399 QPS` (`pthread`) | **`4.24×`** med (`4.26×` peak) vs Seq; beats C++20 & Rust |
+| **4-Core Parallel Quicksort (`262K` keys, `bench-macro`)** | **`240 QPS`** (`241` peak, `p50=4.06 ms`) | `73 QPS` (Seq), `146 QPS` (`pthread`) | **`3.28×`** med (`3.34×` peak) vs Seq; beats C++20 & Rust |
 
 ---
 

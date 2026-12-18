@@ -4,6 +4,46 @@ All notable changes to Perno are documented in this file.
 Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`perno`,
 `perno_compute`, `perno_gpu`, `perno-tls`, `perno-http`, `perno-web`).
 
+## [Unreleased]
+
+### Changed
+
+- **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
+  - Switched Conda channels to `https://conda.modular.com/max/` and pinned
+    `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across `pixi.toml` (including
+    `test-pixi-build`), `perno_compute/pixi.toml`, `perno_gpu/pixi.toml`,
+    `pixi.lock`, all `conda.recipe/recipe.yaml` files,
+    `.github/workflows/ci.yml`, `perno/_compat/__init__.mojo`, and
+    documentation.
+  - Migrated to stabilized `enum` and `union` keywords across `perno/` and
+    `perno_gpu/`, added explicit `MutOpaquePointer` imports from `std.memory`,
+    and updated `pop.global_alloc` `Pointer` construction to `kgen_pointer=`.
+- **Documentation & Benchmarks**:
+  - Refreshed `README.md`, `DESIGN.md`, `COMPATIBILITY.md`, and `docs/*.md` for
+    stable Mojo `1.3.0` (`421b1046`), removing stale prerelease references and
+    updating all quiet-host `-O3` (`alloc_spy == 0`) benchmark tables and
+    footprint metrics (`bench-footprint`, `bench-micro`, `bench-l0`,
+    `bench-macro`).
+
+### Fixed
+
+- **`Runtime.__init__` CheckLifetimes Field Initialization (`perno/sched/runtime.mojo`)**:
+  - Initialized all `Runtime.__init__` fields before shard-setup loops to prevent
+    a Mojo `1.3.0` `CheckLifetimes` spurious
+    `OwnedPointer[HeartbeatMonitor].__deinit__` emission at loop exit.
+- **Hot-Path `unsafe_from_address` Elimination (`perno/sync/mpsc.mojo`, `perno/mem/slab.mojo`, `perno/sched/worker.mojo`, `perno/fiber/{stack_pool,executor}.mojo`)**:
+  - Eliminated hot-path `Pointer(unsafe_from_address=...)` null-check aborts in
+    `VyukovMpscQueue`, `SlabAllocator`, `CoreShard` inbox drains, and
+    `VirtualStack`/`FiberExecutor.spawn_fiber`, preserving leaf inlining and
+    zero-allocation `-O3` performance on Mojo `1.3.0`.
+- **`ReadinessAdapter` `connect_pending` / `EVFILT_READ` Race (`perno/proactor/readiness.mojo`)**:
+  - Guarded inline read submissions while `connect_pending` is set and resolved
+    `connect_pending` via `getsockopt(SO_ERROR)` at the start of
+    `ReadinessAdapter.on_fd_event` before dispatching queued read waiters, so
+    early `EVFILT_READ` (`EV_EOF`) delivery on a failed non-blocking connect no
+    longer clears `SO_ERROR` and misreports `IoError.OK` instead of
+    `ECONNREFUSED`.
+
 ## [0.2.0] - 2026-12-11
 
 100% source-additive foundation release (`0` breaking changes to Tier-1 `perno` or

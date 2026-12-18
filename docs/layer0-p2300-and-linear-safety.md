@@ -34,7 +34,7 @@ flowchart LR
 | `PinnedSlot[T: AnyType]` | `not Movable`, `Deinitable where is_trivially_deinitable[T]`, `unsafe_write(init_with=...)`, `unsafe_deinit()` / `unsafe_forget()` | Inline `!pop.array<1, T>` storage enabling in-place construction of `not Movable` child `OperationState`s while preventing silent leaks of non-trivial `T` at compile time. |
 | `BufferRecycler` / `AsyncCancelSink` / `ProactorDrainer` / `IoBufferDomain` | `recycle_buf(...)`, `submit_cancel(...)`, `harvest_completions(...)`, `poll_and_wait(...)`, `IoBufferDomain.{HEAP, REGISTERED, SLAB, GPU_PINNED}` | Leaf traits and buffer-domain constants in Level 2 (`perno.core`, canonically exported via `perno.spi`) refined by Level 4 `Proactor`, Level 7 `Io`, and Level 8 `perno_gpu`, keeping the import DAG strictly acyclic. |
 | `Send` / `Sync` + Whitelisted `Send*` (`perno/core/markers.mojo`) | `Send`, `Sync`, `SendInt`, `SendScalar[dt]`, `SendString`, `SendBytes`, `SendList[T: Send]`, `SendOptional[T: Send]`, `SendResult[V: Send, E: Send]`; `Duration`, `IoError`, `StopToken: Send & Sync`; `!Send !Sync` `LocalRc[T]` | Explicit cross-shard transfer markers (`SendInt` is `2 vs 2` insns vs `Int`, with no blanket `TrivialRegisterPassable` pointer-smuggling loophole; `fail_send_local_rc.mojo` enforces `!Send` on `LocalRc[T]`). |
-| `Duration` / `Interval` / `IoError` / `IoErrorContext` | `Duration` (`8 B` `TrivialRegisterPassable`); `Interval` + native `__enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`); `IoError` (`4 B` hot-path errno + `NOTDIR`/`ISDIR`/`LOOP`, `is_transient`/`is_retryable`/`is_transient_accept_error`); cold `IoErrorContext` (`err.with_context(...)`); stack-pinned `TimeoutStopGuard` | Zero-cost time (`4 vs 4` insns vs `UInt64`), drift-free periodic timers (`Interval.tick()` `IntervalTickSender`), stack-pinned `TimingWheel` + outer `StopToken` chaining, and zero-bloat error context across macOS and Linux. |
+| `Duration` / `Interval` / `IoError` / `IoErrorContext` | `Duration` (`8 B` `TrivialRegisterPassable`); `Interval` + native `enum MissedTickBehavior` (`BURST`/`DELAY`/`SKIP`); `IoError` (`4 B` hot-path errno + `NOTDIR`/`ISDIR`/`LOOP`, `is_transient`/`is_retryable`/`is_transient_accept_error`); cold `IoErrorContext` (`err.with_context(...)`); stack-pinned `TimeoutStopGuard` | Zero-cost time (`4 vs 4` insns vs `UInt64`), drift-free periodic timers (`Interval.tick()` `IntervalTickSender`), stack-pinned `TimingWheel` + outer `StopToken` chaining, and zero-bloat error context across macOS and Linux. |
 | `LinearCancelable` / Conditional `Deinitable` | `Just[T]`, `Then`, `SelectValue`, `FallbackStage` propagate `not Deinitable` whenever holding linear `BufLease` | Prevents silent dropping of unconsumed linear `BufLease`s wrapped inside senders or combinator values at compile time (verified by **37/37** compile-fail fixtures including `Closing*`, `ClosingTempFile`, `!Send` `LocalRc`, and `BL-07` escape guards). |
 
 ---
@@ -51,8 +51,8 @@ Every asynchronous I/O request, timer callback, cross-shard wake, and fiber resu
 | `8` | `8` | `complete_fn` | `CompleteFn` (`def(MutPointer[IntrusiveOpHeader, ...], mut WorkerHandle, Int32, UInt32) thin -> None`) | Non-nullable thin function pointer defaulting to `_noop_complete_fn` (avoids 16 B `Optional[fn]` bloat). |
 | `16` | `4` | `res` | `Int32` | Completion result (bytes transferred `>= 0` or negative `IoError.code`). |
 | `20` | `4` | `flags` | `UInt32` | CQE / completion flags (e.g., `IORING_CQE_F_MORE`, `IORING_CQE_F_NOTIF`, buffer IDs). |
-| `24` | `1` | `op_kind` | `OpKind` (`__enum`, 1 B) | 1-byte native `__enum` discriminant (`NOP`, `ACCEPT`, `RECV`, `RECV_BUFFERED`, `SEND`, `SEND_ZC`, `CONNECT`, `READ_AT`, `WRITE_AT`, `FSYNC`, `TIMEOUT`, `CANCEL`, `TASK`, `CLOSE`, `RECV_FROM`, `SEND_TO`, `POLL`, plus FS/vectored variants). |
-| `25` | `1` | `state` | `OpStateCode` (`__enum`, 1 B) | 1-byte native `__enum` discriminant (`INIT`, `SUBMITTED`, `CANCEL_PENDING`, `DONE`, `WAIT_NOTIF`, `DRAINING`). |
+| `24` | `1` | `op_kind` | `OpKind` (`enum`, 1 B) | 1-byte native `enum` discriminant (`NOP`, `ACCEPT`, `RECV`, `RECV_BUFFERED`, `SEND`, `SEND_ZC`, `CONNECT`, `READ_AT`, `WRITE_AT`, `FSYNC`, `TIMEOUT`, `CANCEL`, `TASK`, `CLOSE`, `RECV_FROM`, `SEND_TO`, `POLL`, plus FS/vectored variants). |
+| `25` | `1` | `state` | `OpStateCode` (`enum`, 1 B) | 1-byte native `enum` discriminant (`INIT`, `SUBMITTED`, `CANCEL_PENDING`, `DONE`, `WAIT_NOTIF`, `DRAINING`). |
 | `26` | `2` | `_pad` | `UInt16` | Explicit alignment padding. |
 | `28` | `4` | `user_tag` | `UInt32` | Caller / backend metadata tag (e.g., proactor slot index or custom tag). |
 
@@ -472,7 +472,7 @@ Cooperative cancellation uses zero heap allocations by embedding intrusive nodes
 | `IntrusiveOpHeader` | `32` | `8` | Offset 0 = `VyukovMpscNode.next`; non-nullable `CompleteFn` |
 | `TimerNode` | `40` | `8` | Intrusive doubly-linked `TimingWheel` node |
 | `WorkerHandle` | `64` | `8` | `TrivialRegisterPassable`, zero ambient TLS (`LD-5`) |
-| `Duration` / `IoError` / `MissedTickBehavior` | `8` / `4` / `1` | `8` / `4` / `1` | Identical ABI to `UInt64` / `Int32` / 1 B native `__enum` (`IoErrorContext` is cold-path only) |
+| `Duration` / `IoError` / `MissedTickBehavior` | `8` / `4` / `1` | `8` / `4` / `1` | Identical ABI to `UInt64` / `Int32` / 1 B native `enum` (`IoErrorContext` is cold-path only) |
 | `StopSource` / `StopToken` / `StopCallbackNode` | `16` / `8` / `40` | `8` | Zero-heap intrusive cancellation primitives |
 | `OptionalStopSlot[False]` / `OptionalStopSlot[True]` | **`0`** / `48` | `1` / `8` | Completely erased for non-`StopTokenProvider` receivers |
 | `Just[Int]` / `JustOp[Int, _EmptyRecv]` | **`8`** / **`16`** | `8` | Minimal immediate value sender (`-8 B` in Wave 1; linear when `T` is linear) & state |
@@ -482,29 +482,29 @@ Cooperative cancellation uses zero heap allocations by embedding intrusive nodes
 | `SleepOp[_EmptyRecv]` *(non-stop)* | **`88`** | `8` | `OptionalStopSlot[False]` = `0 B` (`<= 96 B` budget) |
 | `SleepOp[_StopRecv]` *(stop-aware)* / `WithStopTokenOp[SleepSender, _EmptyRecv]` | `144` | `8` | Adds `48 B` `OptionalStopSlot[True]` + `8 B` `StopToken` receiver |
 | `WithTimeoutOp[SleepSender, _EmptyRecv]` | `272` | `8` | Embeds inner `SleepOp`, `TimerNode`, `_TimeoutTimerBox`, `StopSource` |
-| `SelectValue[Int, Int]` | **`16`** | `8` | Mojo 1.3 `__union` (`24 B -> 16 B` for `Int`, `136 B -> 72 B` for 64 B payloads, `-47%`) |
+| `SelectValue[Int, Int]` | **`16`** | `8` | Mojo 1.3 `union` (`24 B -> 16 B` for `Int`, `136 B -> 72 B` for 64 B payloads, `-47%`) |
 | `BufLease` / `BufLeaseScope[P]` | `32` / `40` | `8` | Linear `not Deinitable` buffer lease & owning `with` guard |
 | `InFlightOp[P]` / `ScopedInFlightOp[P]` / `OwnedInFlightOp[P]` | `64` / `80` / `32` | `8` | Linear `not Deinitable` stack-pinned & slab-backed I/O tokens |
 
-### Verified `-O3` ARM64 ASM Parity & Benchmark Results (Apple M1)
+### Verified `-O3` ARM64 ASM Parity & Benchmark Results (Apple M1, Mojo `1.3.0 (421b1046)`)
 
-All measurements below are raw wall-clock 3-run medians (`0` loop-overhead subtraction) verified sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`) at `-O3` with `PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` confirming **`alloc_spy == 0`**:
+All measurements below are raw wall-clock 3-run medians (`0` loop-overhead subtraction) verified sequentially on an idle Apple Silicon M1 (`arm64-apple-darwin27.2.0`, 2026-12-18) with **Mojo `1.3.0 (421b1046)`** at `-O3` and `PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib` confirming **`alloc_spy == 0`**:
 
 - **`|` / `&` Zero-Overhead ASM Parity**:
   - `Just(x) | then(_add1) | let_value(...)` compiles to **byte-identical ARM64 `-O3` ASM (3 instructions)** compared to nested `LetValue(Then(...), ...)`.
   - `Just(a) & Just(b) & Just(c) | then(_sum3)` constant-folds to **3 instructions** (`add`, `add`, `ret`).
   - `GroupSender` and `PipeSender` satisfy `comptime assert size_of[OpState]() == size_of[Inner.OpState]()` (`0 B` overhead).
 - **Microbenchmarks (`pixi run bench-micro`)**:
-  - Static fused L0 `OpState` (`Just | Then`): **`0.415 ns/op`** (`0.415–0.430 ns`, `alloc_spy == 0`).
-  - Dynamic L0 `OpState` (`LetValue + Pin + 2×HdrCB`, `128 B` state): **`2.446 ns/op`** (`2.415 ns` cooled; beating the `< 3.0 ns` L0 budget, `alloc_spy == 0`).
-  - `CoreShard` local LIFO push+pop+run: **`2.156 ns/op`** (`2.118 ns` cooled; `alloc_spy == 0`).
+  - Static fused L0 `OpState` (`Just | Then`): **`0.414 ns/op`** (`0.400 ns` best, `alloc_spy == 0`).
+  - Dynamic L0 `OpState` (`LetValue + Pin + 2×HdrCB`, `128 B` state): **`2.359 ns/op`** (`2.348 ns` best; beating the `< 3.0 ns` L0 budget, `alloc_spy == 0`).
+  - `CoreShard` local LIFO push+pop+run: **`2.088 ns/op`** (`2.076 ns` best; `alloc_spy == 0`).
 - **Pure Layer-0 Pipelined Loopback (`pixi run bench-l0`, zero fibers, `write_arms == 0`, `alloc_spy == 0`)**:
-  - TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c): **`896,955 req/s`** median / **`937,753 req/s`** cooled peak (`16.46 µs` batch p50, `1.03 µs` amort).
-  - TCP 2T `127.0.0.1` RESP (`P=16`, 1c): **`882,481 req/s`** median / **`1,092,234 req/s`** cooled peak (`13.5–18.4 µs` batch p50).
-  - `AF_UNIX` 1T HTTP/1.1 / RESP (`P=1`): **`430,335 req/s`** (`459.7k` peak, `p50 = 2.17–2.29 µs`) / **`453,595 req/s`** (`481.4k` peak, `p50 = 2.08–2.21 µs`).
+  - TCP 2T `127.0.0.1` HTTP/1.1 (`P=16`, 1c): **`783,721 req/s`** median / **`914,186 req/s`** peak (`20.46 µs` med / `16.62 µs` best batch p50, `1.04 µs` best amort).
+  - TCP 2T `127.0.0.1` RESP (`P=16`, 1c): **`870,908 req/s`** median / **`1,074,926 req/s`** peak (`18.29 µs` med / `13.62 µs` best batch p50, `0.85 µs` best amort).
+  - `AF_UNIX` 1T HTTP/1.1 / RESP (`P=1`): **`451,673 req/s`** (`458.2k` peak, `p50 = 2.17–2.21 µs`) / **`471,896 req/s`** (`481.6k` peak, `p50 = 2.08–2.12 µs`).
 - **Multi-Connection Macrobenchmarks (`pixi run bench-macro`, `alloc_spy == 0`)**:
-  - TCP 2T HTTP/1.1 `P=16` (32c): **`3,241,860 QPS`** (`3.281M` peak, `-29%` fewer syscalls vs baseline), **`168 B/conn`** idle connection footprint (`128 B` `FdSlot`).
-  - TCP Echo 64 B / 1024 B (64c) Layer-0 `Kqueue`: **`186,507 QPS`** / **`221,698 QPS`** peak (`alloc_spy == 0`).
+  - TCP 2T HTTP/1.1 `P=16` (32c): **`1,950,819 QPS`** med / **`3,231,388 QPS`** peak (`write_arms == 0`), **`168 B/conn`** idle connection footprint (`128 B` `FdSlot`).
+  - TCP Echo 64 B / 1024 B (64c) Layer-0 `Kqueue`: **`221,106 QPS`** (`242.2k` peak) / **`276,642 QPS`** (`297.7k` peak, `alloc_spy == 0`).
 
 ---
 
