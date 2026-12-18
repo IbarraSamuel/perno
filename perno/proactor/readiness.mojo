@@ -1958,7 +1958,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(listen_fd, is_listener=True)
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             while True:
                 var cfd: c_int
                 comptime if CompilationTarget.is_linux():
@@ -2014,7 +2018,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(fd, is_listener=False)
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             while True:
                 var n = recv(fd, buf.unsafe_bitcast[NoneType](), length, 0)
                 if n > 0:
@@ -2082,7 +2090,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(fd, is_listener=False)
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             var bid_opt = self._alloc_bid()
             if case .some(bid) = bid_opt:
                 var dst = self.buf_ptr(bid)
@@ -2222,7 +2234,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(fd, is_listener=False)
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             while True:
                 var n = recvmsg(fd, msg, 0)
                 if n >= 0:
@@ -2322,7 +2338,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
         var slot = self.fd_table.ensure_slot(fd, is_listener=False)
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             while True:
                 var n = _posix_pipe_read(
                     fd, buf.unsafe_bitcast[NoneType](), length
@@ -2450,7 +2470,11 @@ struct ReadinessAdapter(Deinitable, not Movable):
         if iovcnt == 0 or total_bytes == 0:
             run_or_defer(worker, op, 0, 0)
             return ReadinessArmMask.NONE.bits
-        if slot[].read_ready and not slot[].has_read_waiter():
+        if (
+            slot[].read_ready
+            and not slot[].has_read_waiter()
+            and not slot[].connect_pending
+        ):
             while True:
                 var n = readv(fd, iov, c_int(iovcnt))
                 if n > 0:
@@ -2880,11 +2904,82 @@ struct ReadinessAdapter(Deinitable, not Movable):
         """Processes a readiness notification for `fd`, draining parked waiters.
         """
         var slot_opt = self.fd_table.get_slot(fd)
-        guard case .some(init_slot) = slot_opt else:
+        guard case .some(var init_slot) = slot_opt else:
             return 0
 
         var init_gen = init_slot[].gen
         var dispatched = 0
+
+        # Resolve pending non-blocking connect BEFORE dispatching any queued
+        # read waiters: calling `recv()` on a failed-connect socket consumes
+        # and clears kernel `SO_ERROR`, which would cause `getsockopt(SO_ERROR)`
+        # to misreport `IoError.OK` instead of `ECONNREFUSED` when `EVFILT_READ`
+        # (with `EV_EOF`) or `EPOLLERR|EPOLLIN` arrives before `EVFILT_WRITE`.
+        if init_slot[].connect_pending:
+            if not (can_write or has_error or has_eof):
+                return 0
+            if (
+                init_slot[].has_write_waiter()
+                and init_slot[].write_waiter.op_kind
+                == OpKind.CONNECT.raw_value()
+            ):
+                var item = init_slot[].pop_write_waiter()
+                init_slot[].connect_pending = False
+                var so_err: c_int = 0
+                var so_len = c_uint(size_of[c_int]())
+                var rc = getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    Pointer(to=so_err).unsafe_bitcast[NoneType](),
+                    Pointer(to=so_len),
+                )
+                var connect_ok = rc == 0 and so_err == 0
+                var ecode = Int32(0)
+                if not connect_ok:
+                    ecode = (
+                        IoError.from_errno(Int32(so_err)).code if rc
+                        == 0 else IoError.from_errno(errno_val()).code
+                    )
+                    init_slot[].read_ready = False
+                    init_slot[].write_ready = False
+                else:
+                    init_slot[].write_ready = True
+                if case .some(op) = item.op:
+                    run_or_defer(worker, op, ecode, 0)
+                    dispatched += 1
+                if not connect_ok:
+                    # Drain any write/read waiters queued behind the failed
+                    # non-blocking connect so they fail with `ecode` instead
+                    # of hanging forever on an edge-triggered socket.
+                    while True:
+                        var fslot_opt = self.fd_table.get_slot(fd)
+                        guard case .some(fslot) = fslot_opt else:
+                            break
+                        if fslot[].gen != init_gen:
+                            break
+                        if fslot[].has_write_waiter():
+                            var witem = fslot[].pop_write_waiter()
+                            if case .some(wop) = witem.op:
+                                run_or_defer(worker, wop, ecode, 0)
+                                dispatched += 1
+                            continue
+                        if fslot[].has_read_waiter():
+                            var ritem = fslot[].pop_read_waiter()
+                            if case .some(rop) = ritem.op:
+                                run_or_defer(worker, rop, ecode, 0)
+                                dispatched += 1
+                            continue
+                        break
+                    return dispatched
+                var post_conn_opt = self.fd_table.get_slot(fd)
+                guard case .some(post_slot) = post_conn_opt else:
+                    return dispatched
+                if post_slot[].gen != init_gen:
+                    return dispatched
+                init_slot = post_slot
+            else:
+                init_slot[].connect_pending = False
 
         if can_read or has_error:
             init_slot[].read_ready = True
@@ -3227,63 +3322,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
             if case .some(slot) = self.fd_table.get_slot(fd):
                 if slot[].gen != init_gen:
                     return dispatched
-                if (
-                    slot[].connect_pending
-                    and slot[].has_write_waiter()
-                    and slot[].write_waiter.op_kind
-                    == OpKind.CONNECT.raw_value()
-                ):
-                    var item = slot[].pop_write_waiter()
-                    slot[].connect_pending = False
-                    var so_err: c_int = 0
-                    var so_len = c_uint(size_of[c_int]())
-                    var rc = getsockopt(
-                        fd,
-                        SOL_SOCKET,
-                        SO_ERROR,
-                        Pointer(to=so_err).unsafe_bitcast[NoneType](),
-                        Pointer(to=so_len),
-                    )
-                    var connect_ok = rc == 0 and so_err == 0
-                    var ecode = Int32(0)
-                    if not connect_ok:
-                        ecode = (
-                            IoError.from_errno(Int32(so_err)).code if rc
-                            == 0 else IoError.from_errno(errno_val()).code
-                        )
-                        slot[].read_ready = False
-                        slot[].write_ready = False
-                    else:
-                        slot[].write_ready = True
-                    if case .some(op) = item.op:
-                        run_or_defer(worker, op, ecode, 0)
-                        dispatched += 1
-                    if not connect_ok:
-                        # Drain any write/read waiters queued behind the failed
-                        # non-blocking connect so they fail with `ecode` instead
-                        # of hanging forever on an edge-triggered socket.
-                        while True:
-                            var fslot_opt = self.fd_table.get_slot(fd)
-                            guard case .some(fslot) = fslot_opt else:
-                                break
-                            if fslot[].gen != init_gen:
-                                break
-                            if fslot[].has_write_waiter():
-                                var witem = fslot[].pop_write_waiter()
-                                if case .some(wop) = witem.op:
-                                    run_or_defer(worker, wop, ecode, 0)
-                                    dispatched += 1
-                                continue
-                            if fslot[].has_read_waiter():
-                                var ritem = fslot[].pop_read_waiter()
-                                if case .some(rop) = ritem.op:
-                                    run_or_defer(worker, rop, ecode, 0)
-                                    dispatched += 1
-                                continue
-                            break
-                else:
-                    slot[].connect_pending = False
-                    slot[].write_ready = True
+                slot[].write_ready = True
 
             while True:
                 var cur_opt = self.fd_table.get_slot(fd)
