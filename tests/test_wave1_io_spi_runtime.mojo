@@ -1140,6 +1140,142 @@ def test_sharded_tcp_listener_and_serve_service_all_shards() raises:
     )
 
 
+def test_runtime_handle_serve_service_all_shards() raises:
+    """Verifies `[]`-free `RuntimeHandle.serve_service_all_shards` & 5-arg `serve_all_shards`.
+    """
+    var init_mask = Atomic[Int](0)
+    var shutdown_mask = Atomic[Int](0)
+    var served_conns = Atomic[Int](0)
+    var valid_peers = Atomic[Int](0)
+    var bound_addr = SockAddr()
+    var ready_flag = Atomic[UInt8](UInt8(0))
+
+    var make_svc = _Wave1MakeService(
+        Pointer(to=init_mask).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=shutdown_mask).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var served_ptr = Pointer(to=served_conns).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var peers_ptr = Pointer(to=valid_peers).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var bound_ptr = Pointer(to=bound_addr).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var ready_ptr = Pointer(to=ready_flag).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt:
+        var rt_ptr = Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin]()
+        var cli_ctx = _ClientThreadCtx[DefaultProactor](
+            rt_ptr, bound_ptr, ready_ptr
+        )
+        var cli_thr = Thread.spawn_opt(
+            _client_thread_entry[DefaultProactor],
+            Pointer(to=cli_ctx)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        def _conn_handler(
+            mut cio: FiberIo[DefaultProactor],
+            var conn: TcpStream,
+            peer_addr: SockAddr,
+            var svc: _Wave1EchoService,
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {var served_ptr, var peers_ptr}:
+            assert_equal(svc.shard_id, shard_idx)
+            if peer_addr.is_ipv4() and peer_addr.port() != UInt16(0):
+                _ = peers_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+            with conn^.closing(cio) as s:
+                var buf = Array[UInt8, 4](fill=UInt8(0))
+                s.recv_exact(cio, Span(buf))
+                var v = svc.call(cio, 10, tok)
+                assert_equal(v, 10 + shard_idx)
+                _ = s.send_all(cio, "pong")
+                _ = served_ptr[].fetch_add[ordering=Ordering.relaxed](1)
+
+        # Zero `[]` deref via `RuntimeHandle.serve_service_all_shards`:
+        rt.serve_service_all_shards(
+            SockAddr.localhost(0),
+            make_svc,
+            _conn_handler,
+            on_bound=Optional(bound_ptr),
+            ready_flag=Optional(ready_ptr),
+        )
+
+        _ = cli_thr.join()
+        assert_equal(cli_ctx.ok_count, 8)
+
+    assert_equal(ready_flag.load[ordering=Ordering.acquire](), UInt8(1))
+    assert_true(bound_addr.port() != UInt16(0))
+    assert_equal(served_conns.load[ordering=Ordering.acquire](), 8)
+    assert_equal(valid_peers.load[ordering=Ordering.acquire](), 8)
+    assert_equal(init_mask.load[ordering=Ordering.acquire](), 0b11)
+    assert_equal(shutdown_mask.load[ordering=Ordering.acquire](), 0b11)
+
+    # Also verify `[]`-free 5-arg `RuntimeHandle.serve_all_shards` (yielding peer SockAddr):
+    var peer_served = Atomic[Int](0)
+    var peer_bound = SockAddr()
+    var peer_ready = Atomic[UInt8](UInt8(0))
+    var peer_served_ptr = Pointer(to=peer_served).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var peer_bound_ptr = Pointer(to=peer_bound).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var peer_ready_ptr = Pointer(to=peer_ready).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    with Runtime(RuntimeConfig(num_p_shards=2, num_e_workers=0)) as rt2:
+        var rt2_ptr = Pointer(to=rt2[]).unsafe_origin_cast[MutUntrackedOrigin]()
+        var cli_ctx2 = _ClientThreadCtx[DefaultProactor](
+            rt2_ptr, peer_bound_ptr, peer_ready_ptr
+        )
+        var cli_thr2 = Thread.spawn_opt(
+            _client_thread_entry[DefaultProactor],
+            Pointer(to=cli_ctx2)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        def _peer_handler(
+            mut cio: FiberIo[DefaultProactor],
+            var conn: TcpStream,
+            peer_addr: SockAddr,
+            shard_idx: Int,
+            tok: StopToken,
+        ) raises {var peer_served_ptr}:
+            _ = shard_idx
+            _ = tok
+            if peer_addr.is_ipv4() and peer_addr.port() != UInt16(0):
+                with conn^.closing(cio) as s:
+                    var buf = Array[UInt8, 4](fill=UInt8(0))
+                    s.recv_exact(cio, Span(buf))
+                    _ = s.send_all(cio, "pong")
+                    _ = peer_served_ptr[].fetch_add[ordering=Ordering.relaxed](
+                        1
+                    )
+
+        rt2.serve_all_shards(
+            SockAddr.localhost(0),
+            _peer_handler,
+            on_bound=Optional(peer_bound_ptr),
+            ready_flag=Optional(peer_ready_ptr),
+        )
+
+        _ = cli_thr2.join()
+        assert_equal(cli_ctx2.ok_count, 8)
+
+    assert_equal(peer_ready.load[ordering=Ordering.acquire](), UInt8(1))
+    assert_true(peer_bound.port() != UInt16(0))
+    assert_equal(peer_served.load[ordering=Ordering.acquire](), 8)
+
+
 def test_any_io_eager_fiber_and_std_os_mkdir_coexistence() raises:
     """Regression: `AnyIo(EagerIo)` + `AnyIo(FiberIo[DefaultProactor])` + `std.os.mkdir`
     must share identical LLVM IR FFI signatures for `mkdir` and `openat` in the same TU.

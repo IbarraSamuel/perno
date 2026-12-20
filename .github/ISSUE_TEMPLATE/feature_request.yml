@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new runtime capability, API improvement, or optimization
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target area / tier
+      options:
+        - Tier 1 prelude (perno)
+        - Tier 1 opt-in submodule (perno.bytes / service / resilience / introspect)
+        - Tier 2 SPI (perno.spi)
+        - Tier 3 experimental (perno.experimental)
+        - perno-compute (pipeline / simd / introspect)
+        - perno-gpu (experimental)
+        - Documentation / examples / packaging
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement / use case
+      description: What problem are you trying to solve (e.g., for perno-tls, perno-http, perno-web, or an application)?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API / design
+      description: Sketch the desired API, invariants (zero-alloc, zero-TLS, linear safety), and affected platforms.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.

@@ -6861,6 +6861,72 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         )
 
     @inline(.always)
+    def serve_all_shards[
+        H: def(
+            mut FiberIo[Self.P], var TcpStream, SockAddr, Int, StopToken
+        ) raises -> None,
+    ](
+        self,
+        addr: SockAddr,
+        handler: H,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+        max_connections_per_shard: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        self._ptr[].serve_all_shards(
+            addr,
+            handler,
+            reuse_port=reuse_port,
+            backlog=backlog,
+            max_connections_per_shard=max_connections_per_shard,
+            usable_stack_bytes=usable_stack_bytes,
+            on_bound=on_bound,
+            ready_flag=ready_flag,
+        )
+
+    @inline(.always)
+    def serve_service_all_shards[
+        M: MakeService & Sync,
+        H: def(
+            mut FiberIo[Self.P],
+            var TcpStream,
+            SockAddr,
+            var M.Svc,
+            Int,
+            StopToken,
+        ) raises -> None,
+    ](
+        self,
+        addr: SockAddr,
+        mut make_service: M,
+        conn_handler: H,
+        reuse_port: Bool = True,
+        backlog: Int32 = 128,
+        max_connections_per_shard: Int = 0,
+        usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
+        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        ] = None,
+    ) raises:
+        self._ptr[].serve_service_all_shards(
+            addr,
+            make_service,
+            conn_handler,
+            reuse_port=reuse_port,
+            backlog=backlog,
+            max_connections_per_shard=max_connections_per_shard,
+            usable_stack_bytes=usable_stack_bytes,
+            on_bound=on_bound,
+            ready_flag=ready_flag,
+        )
+
+    @inline(.always)
     def drain(
         self,
         readiness_delay: Duration = Duration.zero(),

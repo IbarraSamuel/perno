@@ -22,3 +22,8 @@ __pycache__/
 .DS_Store
 *.swp
 *~
+
+# MkDocs documentation portal build artifacts
+build/
+site/
+_repos/

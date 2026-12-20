@@ -1,0 +1,84 @@
+name: Docs Portal
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Unified MkDocs Portal
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout perno
+        uses: actions/checkout@v7
+
+      - name: Link perno into staging repos dir
+        run: |
+          mkdir -p _repos
+          ln -s "$PWD" _repos/perno
+
+      - name: Checkout perno-tls
+        uses: actions/checkout@v7
+        with:
+          repository: IbarraSamuel/perno-tls
+          path: _repos/perno-tls
+
+      - name: Checkout perno-http
+        uses: actions/checkout@v7
+        with:
+          repository: IbarraSamuel/perno-http
+          path: _repos/perno-http
+
+      - name: Checkout perno-web
+        uses: actions/checkout@v7
+        with:
+          repository: IbarraSamuel/perno-web
+          path: _repos/perno-web
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MkDocs Material
+        run: |
+          python -m pip install --upgrade pip
+          pip install "mkdocs-material>=9.5,<10"
+
+      - name: Stage unified docs tree
+        run: python3 scripts/build_docs_site.py --repos-dir _repos --output build/docs-site
+
+      - name: Build MkDocs site (strict)
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: mkdocs build --strict
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

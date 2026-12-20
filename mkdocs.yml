@@ -1,0 +1,122 @@
+site_name: Perno Documentation
+site_description: Unified documentation for the Perno pure-Mojo zero-allocation async runtime, TLS, HTTP/1.1 & HTTP/2, and web framework ecosystem.
+site_url: https://ibarrasamuel.github.io/perno/
+repo_name: IbarraSamuel/perno
+repo_url: https://github.com/IbarraSamuel/perno
+docs_dir: build/docs-site
+site_dir: site
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep orange
+      accent: orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep orange
+      accent: orange
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - perno:
+      - perno/index.md
+      - Getting Started: perno/getting-started.md
+      - Fibers, Resilience & DST: perno/fibers-resilience-and-dst.md
+      - Layer-0 P2300 & Linear Safety: perno/layer0-p2300-and-linear-safety.md
+      - Compute Pipelines & SIMD: perno/compute-pipelines-and-simd.md
+      - Memory, Packaging & GPU: perno/memory-packaging-and-gpu.md
+      - Troubleshooting: perno/troubleshooting.md
+      - Benchmarks: perno/benchmarks.md
+      - Compatibility & Packaging: perno/compatibility.md
+      - Sibling Packages:
+          - perno-compute: perno/perno-compute.md
+          - perno-gpu (Experimental): perno/perno-gpu.md
+      - Project:
+          - Changelog: perno/changelog.md
+          - Contributing: perno/contributing.md
+          - Security Policy: perno/security-policy.md
+  - perno-tls:
+      - perno-tls/index.md
+      - Getting Started: perno-tls/getting-started.md
+      - Architecture & I/O: perno-tls/architecture-and-io.md
+      - Server Features & Reload: perno-tls/server-features-and-reload.md
+      - Security & Trust: perno-tls/security-and-trust.md
+      - Testing, DST & Sanitizers: perno-tls/testing-dst-and-sanitizers.md
+      - Troubleshooting: perno-tls/troubleshooting.md
+      - Benchmarks: perno-tls/benchmarks.md
+      - Compatibility & Packaging: perno-tls/compatibility.md
+      - Project:
+          - Changelog: perno-tls/changelog.md
+          - Contributing: perno-tls/contributing.md
+          - Security Policy: perno-tls/security-policy.md
+  - perno-http:
+      - perno-http/index.md
+      - Getting Started: perno-http/getting-started.md
+      - Architecture: perno-http/architecture.md
+      - Server: perno-http/server.md
+      - Client: perno-http/client.md
+      - Security & Smuggling: perno-http/security-and-smuggling.md
+      - Testing, DST & Sanitizers: perno-http/testing-dst-and-sanitizers.md
+      - Benchmarks: perno-http/benchmarks.md
+      - Compatibility & Packaging: perno-http/compatibility.md
+      - Sibling Packages:
+          - perno-compress: perno-http/perno-compress.md
+          - perno-ws: perno-http/perno-ws.md
+      - Project:
+          - Changelog: perno-http/changelog.md
+          - Contributing: perno-http/contributing.md
+          - Security Policy: perno-http/security-policy.md
+  - perno-web:
+      - perno-web/index.md
+      - Getting Started: perno-web/getting-started.md
+      - Architecture: perno-web/architecture.md
+      - Security: perno-web/security.md
+      - Benchmarks: perno-web/benchmarks.md
+      - Compatibility & Packaging: perno-web/compatibility.md
+      - Sibling Packages:
+          - perno-web-mojn: perno-web/perno-web-mojn.md
+      - Project:
+          - Changelog: perno-web/changelog.md
+          - Contributing: perno-web/contributing.md
+          - Security Policy: perno-web/security-policy.md

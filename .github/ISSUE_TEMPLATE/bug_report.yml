@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug, crash, memory/FD leak, or compiler error in Perno
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please follow our [Security Policy](https://github.com/IbarraSamuel/perno/blob/main/SECURITY.md) instead of opening a public issue.
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected package
+      options:
+        - perno (core runtime)
+        - perno-compute (perno_compute/)
+        - perno-gpu (perno_gpu/)
+        - Packaging / CI / Documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & proactor backend
+      options:
+        - macOS Apple Silicon (osx-arm64, KqueueProactor)
+        - Linux x86_64 (linux-64, IoUringProactor)
+        - Linux ARM64 (linux-aarch64, IoUringProactor)
+        - Linux restricted/Docker seccomp (EpollProactor)
+        - Deterministic simulation (SimProactor)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Perno & Mojo versions
+      description: Output of `pixi run mojo --version`, OS/kernel (`uname -a`), and Perno tag or commit SHA.
+      placeholder: "perno v1.3.0 (0.2.0), mojo 1.3.0, macOS 15 / Linux 6.8"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal Mojo snippet or `pixi run` command (include SimProactor seed if DST-reproducible).
+      render: mojo
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Compiler diagnostics, crash trace, or sanitizer output
+      description: Relevant `--Werror`, ASan/TSan, `alloc_spy`, or `Runtime.dump_diagnostics()` output.
+      render: text
