@@ -61,13 +61,24 @@ from perno.io import (
 )
 from perno.io.fs import ClosingFile
 from perno.io.tcp import (
+    AcceptSender,
     ClosingListener,
     ClosingStream,
+    ConnectSender,
+    RecvBufferedSender,
     RecvBufferedTimeoutSender,
     RecvSender,
     RecvTimeoutSender,
     ScopedIoLease,
     SendSender,
+)
+from perno.sys.signal import (
+    SIGUSR1,
+    SIGUSR2,
+    SignalSet,
+    SignalWatcher,
+    _SigWatcherRegistry,
+    kill,
 )
 from perno.io.udp import ClosingUdpSocket
 from perno.mem.clock import CalibratedClock
@@ -4179,6 +4190,228 @@ def test_p0_5b_recv_buffered_timeout_delivers_concurrent_data() raises:
     sim[].assert_invariants(strict_fds=True)
     _ = exec^
     _ = shard^
+
+
+def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
+    """P1-6a: `AcceptOp`, `ConnectOp`, `RecvOp`, `SendOp`, and `RecvBufferedOp`
+    must deliver `set_stopped` (`IoError.STOPPED`) when canceled via an in-flight
+    `StopToken`, and `RecvBufferedOp` must not drop valid `res > 0` data."""
+    var cfg = ProactorConfig(
+        seed=UInt64(0x6A01),
+        sim_faults=SimFaultConfig(
+            min_delay_ns=UInt64(5_000_000),
+            max_delay_ns=UInt64(5_000_000),
+        ),
+    )
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+    var sim = shard.proactor_ptr()
+
+    def _stop_after_1ms(
+        mut cio: FiberIo[SimProactor],
+        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+    ) raises:
+        cio.sleep(Duration.ms(1))
+        _ = sp[].request_stop(cio.worker())
+
+    def _body(mut io: FiberIo[SimProactor]) raises {imm sim} -> Int:
+        var checked = 0
+
+        # 1. AcceptSender canceled in-flight -> IoError.STOPPED
+        var lfd = sim[].virtual_tcp_bind(UInt16(0))
+        var ss1 = StopSource()
+        var tok1 = ss1.token()
+        var ss1_p = Pointer(to=ss1).unsafe_origin_cast[MutUntrackedOrigin]()
+        var g1 = IoGroup.for_io(io)
+        g1.spawn(io, ss1_p, _stop_after_1ms)
+        var got_stop1 = False
+        try:
+            _ = io.async_op(
+                WithStopToken(
+                    AcceptSender[SimProactor](io.proactor_ptr(), lfd),
+                    tok1,
+                )
+            )
+        except err:
+            got_stop1 = err == IoError.STOPPED
+        g1^.wait_all_raising(io)
+        sim[].close_fd(lfd)
+        _ = ss1
+        assert_true(got_stop1, "AcceptOp did not deliver set_stopped")
+        checked += 1
+
+        # 2. ConnectSender canceled in-flight -> IoError.STOPPED
+        var pair_c = sim[].create_socket_pair()
+        var c_addr = SockAddr.loopback(UInt16(9999))
+        var ss2 = StopSource()
+        var tok2 = ss2.token()
+        var ss2_p = Pointer(to=ss2).unsafe_origin_cast[MutUntrackedOrigin]()
+        var g2 = IoGroup.for_io(io)
+        g2.spawn(io, ss2_p, _stop_after_1ms)
+        var got_stop2 = False
+        try:
+            _ = io.async_op(
+                WithStopToken(
+                    ConnectSender[SimProactor](
+                        io.proactor_ptr(), pair_c[0], c_addr
+                    ),
+                    tok2,
+                )
+            )
+        except err:
+            got_stop2 = err == IoError.STOPPED
+        g2^.wait_all_raising(io)
+        sim[].close_fd(pair_c[0])
+        sim[].close_fd(pair_c[1])
+        _ = ss2
+        assert_true(got_stop2, "ConnectOp did not deliver set_stopped")
+        checked += 1
+
+        # 3. RecvSender canceled in-flight -> IoError.STOPPED
+        var pair = sim[].create_socket_pair()
+        var fd_a = pair[0]
+        var fd_b = pair[1]
+        var rx_buf = Array[UInt8, 16](fill=UInt8(0))
+        var ss3 = StopSource()
+        var tok3 = ss3.token()
+        var ss3_p = Pointer(to=ss3).unsafe_origin_cast[MutUntrackedOrigin]()
+        var g3 = IoGroup.for_io(io)
+        g3.spawn(io, ss3_p, _stop_after_1ms)
+        var got_stop3 = False
+        try:
+            _ = io.async_op(
+                WithStopToken(
+                    RecvSender[SimProactor](
+                        io.proactor_ptr()[], fd_b, Span(rx_buf)
+                    ),
+                    tok3,
+                )
+            )
+        except err:
+            got_stop3 = err == IoError.STOPPED
+        g3^.wait_all_raising(io)
+        _ = ss3
+        _ = rx_buf
+        assert_true(got_stop3, "RecvOp did not deliver set_stopped")
+        checked += 1
+
+        # 4. RecvBufferedSender canceled in-flight -> IoError.STOPPED
+        var ss4 = StopSource()
+        var tok4 = ss4.token()
+        var ss4_p = Pointer(to=ss4).unsafe_origin_cast[MutUntrackedOrigin]()
+        var g4 = IoGroup.for_io(io)
+        g4.spawn(io, ss4_p, _stop_after_1ms)
+        var got_stop4 = False
+        try:
+            var lease = io.async_op(
+                WithStopToken(
+                    RecvBufferedSender[SimProactor](
+                        io.proactor_ptr(), fd_b, UInt16(0)
+                    ),
+                    tok4,
+                )
+            )
+            lease^.release(io)
+        except err:
+            got_stop4 = err == IoError.STOPPED
+        g4^.wait_all_raising(io)
+        _ = ss4
+        assert_true(got_stop4, "RecvBufferedOp did not deliver set_stopped")
+        checked += 1
+
+        # 5. SendSender backpressured and canceled in-flight -> IoError.STOPPED
+        sim[].set_rx_buf_cap(fd_b, 4)
+        var tx_buf = Array[UInt8, 4](fill=UInt8(0x55))
+        _ = io.async_op(
+            SendSender[SimProactor](io.proactor_ptr()[], fd_a, Span(tx_buf))
+        )
+        var ss5 = StopSource()
+        var tok5 = ss5.token()
+        var ss5_p = Pointer(to=ss5).unsafe_origin_cast[MutUntrackedOrigin]()
+        var g5 = IoGroup.for_io(io)
+        g5.spawn(io, ss5_p, _stop_after_1ms)
+        var got_stop5 = False
+        try:
+            _ = io.async_op(
+                WithStopToken(
+                    SendSender[SimProactor](
+                        io.proactor_ptr()[], fd_a, Span(tx_buf)
+                    ),
+                    tok5,
+                )
+            )
+        except err:
+            got_stop5 = err == IoError.STOPPED
+        g5^.wait_all_raising(io)
+        _ = ss5
+        _ = tx_buf
+        sim[].close_fd(fd_a)
+        sim[].close_fd(fd_b)
+        assert_true(got_stop5, "SendOp did not deliver set_stopped")
+        checked += 1
+
+        return checked
+
+    assert_equal(exec.run_fiber(_body), 5)
+    assert_true(sim[].verify_zero_leaks())
+    sim[].assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
+def test_p1_6d_signal_watcher_out_of_order_drop_preserves_active_watcher() raises:
+    """P1-6d: Out-of-order drop of overlapping `SignalWatcher`s must keep active
+    watchers armed and preserve independent pipe slots in `_SigWatcherRegistry`.
+    """
+    # 1. Unit-test multi-slot pipe registry out-of-order claim/release (Linux fallback path).
+    var reg = _SigWatcherRegistry()
+    var bit_u1 = UInt64(1) << UInt64(Int(SIGUSR1) - 1)
+    var bit_u2 = UInt64(1) << UInt64(Int(SIGUSR2) - 1)
+    var slot_a = reg.claim_pipe_slot(c_int(10), bit_u1)
+    var slot_b = reg.claim_pipe_slot(c_int(12), bit_u1 | bit_u2)
+    assert_true(slot_a >= 0 and slot_b >= 0 and slot_a != slot_b)
+
+    # Drop A first (out of order): slot B must remain untouched and active!
+    reg.release_pipe_slot(slot_a)
+    assert_equal(reg._wfd_atomic(slot_a)[].load(), UInt64(0))
+    assert_equal(reg._mask_atomic(slot_a)[].load(), UInt64(0))
+    assert_equal(reg._wfd_atomic(slot_b)[].load(), UInt64(13))
+    assert_equal(reg._mask_atomic(slot_b)[].load(), bit_u1 | bit_u2)
+
+    # Drop B second: both slots cleanly zeroed (no stale restore of closed fd 10!)
+    reg.release_pipe_slot(slot_b)
+    assert_equal(reg._wfd_atomic(slot_b)[].load(), UInt64(0))
+    assert_equal(reg._mask_atomic(slot_b)[].load(), UInt64(0))
+    _ = reg
+
+    # 2. Live overlapping SignalWatchers dropped out of order on host OS.
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var set_a = SignalSet()
+    set_a.add(SIGUSR1)
+    var set_b = SignalSet()
+    set_b.add(SIGUSR1)
+    set_b.add(SIGUSR2)
+
+    var wa = SignalWatcher(set_a)
+    var wb = SignalWatcher(set_b)
+
+    # Close/drop watcher A FIRST (out of order) while watcher B is still active!
+    wa._cleanup()
+
+    # Watcher B must STILL safely catch SIGUSR1 without SIG_DFL killing the process!
+    assert_equal(kill(getpid(), SIGUSR1), c_int(0))
+    var got1 = wb.wait(200)
+    assert_equal(got1, SIGUSR1)
+
+    assert_equal(kill(getpid(), SIGUSR2), c_int(0))
+    var got2 = wb.wait(200)
+    assert_equal(got2, SIGUSR2)
+    _ = wb
+    _ = wa
 
 
 def main() raises:

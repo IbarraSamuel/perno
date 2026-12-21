@@ -5,12 +5,15 @@ from std.ffi import OwnedDLHandle, c_int, external_call
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.os import getenv
 from std.sys import CompilationTarget, size_of
+from std.time import sleep as std_sleep
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.core.duration import Duration
 from perno.core.error import IoError
 from perno.core.header import IntrusiveOpHeader, OpStateCode, WorkerHandle
+from perno.core.stop import StopSource, StopToken
 from perno.fiber.executor import FiberExecutor, FiberIo
+from perno.mem.clock import CalibratedClock
 from perno.io import (
     AsyncDnsResolver,
     DNS_TYPE_A,
@@ -45,7 +48,10 @@ from perno.io.dns import (
     DNS_RCODE_NXDOMAIN,
     DNS_RCODE_REFUSED,
     DNS_RCODE_SERVFAIL,
+    _resolve_host_with_impl,
+    resolve_host_with,
 )
+from perno.sys.thread import Thread
 from perno.proactor import DefaultProactor
 from perno.proactor.linux_uring import (
     IoUringProactor,
@@ -58,6 +64,7 @@ from perno.proactor.linux_uring import (
     uring_prep_unlinkat,
 )
 from perno.proactor.sim import SimProactor
+from perno.proactor.traits import BlockingWorkFn
 from perno.proactor.traits import Proactor, ProactorStatBuf
 from perno.sched.runtime import Runtime, RuntimeConfig
 from perno.sched.worker import CoreShard
@@ -1245,6 +1252,185 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
     sim_exec.run_fiber(_sim_neg_body)
     _ = sim_exec^
     _ = sim_shard^
+
+
+def _slow_dns_test_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+    _ = ctx
+    std_sleep(0.35)
+    return IoError.NOENT.code
+
+
+def _fast_dns_test_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+    _ = ctx
+    return IoError.NOENT.code
+
+
+def test_p1_6b_resolve_host_with_cancelable_and_async_dns_timeout_preserved() raises:
+    """P1-6b:
+    1) `AsyncDnsResolver.resolve_with` must NOT mutate `self.timeout` across
+       successful, timed-out, or stopped calls.
+    2) `resolve_host_with` must resume the calling fiber immediately when
+       `timeout` or `stop_token` fires instead of stalling until a slow
+       blocking DNS lookup finishes, without stack UAF."""
+    # 1. AsyncDnsResolver.resolve_with preserves self.timeout (never mutates it)
+    var sim_shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var sim_exec = FiberExecutor(sim_shard)
+
+    def _sim_timeout_body(mut io: FiberIo[SimProactor]) raises:
+        var orig_tmo = Duration.secs(5)
+        var resolver = AsyncDnsResolver(
+            nameserver=SockAddr.loopback(UInt16(5353)), timeout=orig_tmo
+        )
+        # Literal fast path with shorter per-call timeout
+        var addrs = resolver.resolve_with(
+            io, "127.0.0.1", UInt16(8080), timeout=Optional(Duration.ms(25))
+        )
+        assert_equal(len(addrs), 1)
+        assert_equal(resolver.timeout.as_ns(), orig_tmo.as_ns())
+
+        # Unanswered UDP query timing out at 20ms must still keep self.timeout == 5s
+        var timed_out = False
+        try:
+            _ = resolver.resolve_with(
+                io,
+                "silent.sim",
+                UInt16(8080),
+                family=Int32(AF_INET),
+                timeout=Optional(Duration.ms(20)),
+            )
+        except err:
+            timed_out = err == IoError.TIMED_OUT
+        assert_true(timed_out)
+        assert_equal(resolver.timeout.as_ns(), orig_tmo.as_ns())
+
+        # Pre-stopped call must still keep self.timeout == 5s
+        var ss = StopSource()
+        _ = ss.request_stop(io.worker())
+        var stopped = False
+        try:
+            _ = resolver.resolve_with(
+                io,
+                "silent.sim",
+                UInt16(8080),
+                timeout=Optional(Duration.ms(10)),
+                stop_token=ss.token(),
+            )
+        except err:
+            stopped = err == IoError.STOPPED
+        assert_true(stopped)
+        assert_equal(resolver.timeout.as_ns(), orig_tmo.as_ns())
+        _ = ss
+
+    sim_exec.run_fiber(_sim_timeout_body)
+    _ = sim_exec^
+    _ = sim_shard^
+
+    # 2. Detached cancelable resolve_host_with wakes immediately on timeout & stop_token
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var live_shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var live_exec = FiberExecutor(live_shard)
+    var clock = CalibratedClock()
+
+    def _live_body(mut io: FiberIo[DefaultProactor]) raises {imm clock}:
+        # 2a. Slow 350ms blocking DNS worker with 20ms timeout must wake in < 180ms
+        var t0 = clock.now_ns()
+        var saw_tmo = False
+        try:
+            _ = _resolve_host_with_impl(
+                io,
+                String("slow.invalid"),
+                UInt16(80),
+                Int32(AF_INET),
+                Optional(Duration.ms(20)),
+                StopToken(),
+                Optional[BlockingWorkFn](_slow_dns_test_worker),
+            )
+        except err:
+            saw_tmo = err == IoError.TIMED_OUT
+        var dt_tmo_ms = Float64(clock.now_ns() - t0) / 1_000_000.0
+        assert_true(saw_tmo, "expected IoError.TIMED_OUT from slow DNS worker")
+        assert_true(
+            dt_tmo_ms < 200.0,
+            String(
+                t"resolve_host_with stalled past 20ms timeout ({dt_tmo_ms} ms)"
+            ),
+        )
+
+        # 2b. Slow 350ms blocking DNS worker with 15ms StopToken cancel must wake in < 180ms
+        var ss = StopSource()
+        var tok = ss.token()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var grp = IoGroup.for_io(io)
+
+        def _stop_after_15ms(
+            mut cio: FiberIo[DefaultProactor],
+            var sp: MutPointer[StopSource, MutUntrackedOrigin],
+        ) raises:
+            cio.sleep(Duration.ms(15))
+            _ = sp[].request_stop(cio.worker())
+
+        grp.spawn(io, ss_ptr, _stop_after_15ms)
+        var t1 = clock.now_ns()
+        var saw_stop = False
+        try:
+            _ = _resolve_host_with_impl(
+                io,
+                String("slow.invalid"),
+                UInt16(80),
+                Int32(AF_INET),
+                Optional(Duration.secs(5)),
+                tok,
+                Optional[BlockingWorkFn](_slow_dns_test_worker),
+            )
+        except err:
+            saw_stop = err == IoError.STOPPED
+        var dt_stop_ms = Float64(clock.now_ns() - t1) / 1_000_000.0
+        grp^.wait_all_raising(io)
+        _ = ss
+        assert_true(saw_stop, "expected IoError.STOPPED from slow DNS worker")
+        assert_true(
+            dt_stop_ms < 200.0,
+            String(
+                t"resolve_host_with stalled past 15ms stop ({dt_stop_ms} ms)"
+            ),
+        )
+
+        # 2c. Real resolve_host_with("localhost") with generous timeout succeeds
+        var lo = resolve_host_with(
+            io,
+            String("localhost"),
+            UInt16(8080),
+            Int32(AF_INET),
+            Optional(Duration.secs(5)),
+        )
+        assert_true(len(lo) >= 1)
+        assert_equal(lo[0].port(), UInt16(8080))
+
+        # 2d. Fast worker error propagates cleanly without leaking state
+        var saw_noent = False
+        try:
+            _ = _resolve_host_with_impl(
+                io,
+                String("fast.invalid"),
+                UInt16(80),
+                Int32(AF_INET),
+                Optional(Duration.secs(5)),
+                StopToken(),
+                Optional[BlockingWorkFn](_fast_dns_test_worker),
+            )
+        except err:
+            saw_noent = err == IoError.NOENT
+        assert_true(saw_noent)
+
+    live_exec.run_fiber(_live_body)
+    # Give detached 350ms test workers time to finish cleanly before process exit
+    std_sleep(0.4)
+    _ = live_exec^
+    _ = live_shard^
 
 
 def main() raises:

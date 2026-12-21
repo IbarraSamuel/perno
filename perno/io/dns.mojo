@@ -20,18 +20,37 @@
 - Zero TLS (`LD-5`).
 """
 
+from std.atomic import Atomic, Ordering
 from std.collections import Array, List
-from std.ffi import c_int
-from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.ffi import c_int, external_call
+from std.memory import (
+    Allocation,
+    Layout,
+    MutOpaquePointer,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.sys import CompilationTarget, inlined_assembly, size_of
 
 from perno.core.duration import Duration
 from perno.core.error import IoError
-from perno.core.stop import StopToken, TimeoutStopGuard
+from perno.core.header import (
+    IntrusiveOpHeader,
+    OpKind,
+    OpStateCode,
+    TimerNode,
+    WorkerHandle,
+)
+from perno.core.stop import StopCallbackNode, StopToken, TimeoutStopGuard
 from perno.io.tcp import SockAddr, TcpStream
-from perno.io.traits import Io
+from perno.io.traits import Io, WaitNode
 from perno.io.udp import UdpSocket
+from perno.proactor.traits import BlockingWorkFn
+from perno.sync.primitives import SpinLock
 from perno.sys.posix import errno_val
+from perno.sys.thread import pthread_create_opt, pthread_self
 from perno.sys.socket import (
     AF_INET,
     AF_INET6,
@@ -294,7 +313,239 @@ def resolve_host[
     return results^
 
 
-def resolve_host_with[
+comptime _DNS_WIN_NONE: UInt8 = 0
+comptime _DNS_WIN_DONE: UInt8 = 1
+comptime _DNS_WIN_TIMEOUT: UInt8 = 2
+comptime _DNS_WIN_STOPPED: UInt8 = 3
+
+
+struct _DetachedDnsState(not Movable):
+    """Refcounted heap state for cancelable/timed-out `resolve_host_with` offload.
+
+    Allows the caller fiber to wake immediately on timeout or `StopToken` and
+    return safely while an uninterruptible libc `getaddrinfo` call finishes on a
+    detached OS thread without touching any caller stack memory or starving
+    `BlockingFilePool` file-I/O workers.
+    """
+
+    var marshal_hdr: IntrusiveOpHeader
+    var stop_marshal_hdr: IntrusiveOpHeader
+    var host: String
+    var family: c_int
+    var port: UInt16
+    var results: List[SockAddr]
+    var res_code: Int32
+    var refcount: Atomic[Int32]
+    var lock: SpinLock
+    var wait_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var owner_tid: UInt
+    var worker_handle: WorkerHandle
+    var winner: UInt8
+    var stop_marshaled: Bool
+    var custom_work: Optional[BlockingWorkFn]
+
+    def __init__(
+        out self,
+        var host: String,
+        family: c_int,
+        port: UInt16,
+        owner_tid: UInt,
+        worker_handle: WorkerHandle,
+        custom_work: Optional[BlockingWorkFn] = None,
+    ):
+        self.marshal_hdr = IntrusiveOpHeader(
+            OpKind.TASK, _on_detached_dns_worker_marshaled
+        )
+        self.stop_marshal_hdr = IntrusiveOpHeader(
+            OpKind.TASK, _on_detached_dns_stop_marshaled
+        )
+        self.host = host^
+        self.family = family
+        self.port = port
+        self.results = List[SockAddr]()
+        self.res_code = Int32(0)
+        self.refcount = Atomic[Int32](Int32(2))
+        self.lock = SpinLock()
+        self.wait_node = None
+        self.owner_tid = owner_tid
+        self.worker_handle = worker_handle
+        self.winner = _DNS_WIN_NONE
+        self.stop_marshaled = False
+        self.custom_work = custom_work
+
+
+@inline(.always)
+def _detached_dns_release(
+    st: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+):
+    if (
+        st[].refcount.fetch_sub[ordering=Ordering.acquire_release](Int32(1))
+        == 1
+    ):
+        st.unsafe_deinit_pointee()
+        dealloc(
+            Allocation(
+                unsafe_owned_ptr=st,
+                layout=Layout[_DetachedDnsState](length=1),
+            )
+        )
+
+
+def _on_detached_dns_worker_marshaled(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    _ = res
+    _ = flags
+    var st = op.unsafe_bitcast[_DetachedDnsState]()
+    st[].lock.lock()
+    var wn_opt = st[].wait_node
+    var code = Int32(0)
+    if st[].winner == _DNS_WIN_DONE:
+        code = st[].res_code
+        st[].wait_node = None
+    else:
+        wn_opt = None
+    st[].lock.unlock()
+    if case .some(wn) = wn_opt:
+        wn[].notify_done(worker, Int64(0), code)
+    _detached_dns_release(st)
+
+
+def _on_detached_dns_stop_marshaled(
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    _ = res
+    _ = flags
+    # `stop_marshal_hdr` is immediately after `marshal_hdr` (offset `size_of[IntrusiveOpHeader]()`).
+    var st_addr = Int(UInt(Int(op)) - UInt(size_of[IntrusiveOpHeader]()))
+    var st = MutPointer[_DetachedDnsState, MutUntrackedOrigin](
+        unsafe_from_address=st_addr
+    )
+    st[].lock.lock()
+    var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+    if st[].winner == _DNS_WIN_NONE:
+        st[].winner = _DNS_WIN_STOPPED
+        wn_opt = st[].wait_node
+        st[].wait_node = None
+    st[].lock.unlock()
+    if case .some(wn) = wn_opt:
+        wn[].notify_done(worker, Int64(0), IoError.STOPPED.code)
+    _detached_dns_release(st)
+
+
+struct _DetachedDnsTimerBox(not Movable):
+    var hdr: IntrusiveOpHeader
+    var state: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+
+    def __init__(
+        out self, state: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+    ):
+        self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
+        self.state = state
+
+    @staticmethod
+    def _on_timer(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        _ = res
+        _ = flags
+        var box_ptr = op.unsafe_bitcast[Self]()
+        var st = box_ptr[].state
+        st[].lock.lock()
+        var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+        if st[].winner == _DNS_WIN_NONE:
+            st[].winner = _DNS_WIN_TIMEOUT
+            wn_opt = st[].wait_node
+            st[].wait_node = None
+        st[].lock.unlock()
+        if case .some(wn) = wn_opt:
+            wn[].notify_done(worker, Int64(0), IoError.TIMED_OUT.code)
+
+
+def _on_detached_dns_stop(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    var st = ctx.unsafe_bitcast[_DetachedDnsState]()
+    if pthread_self() == st[].owner_tid:
+        st[].lock.lock()
+        var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+        if st[].winner == _DNS_WIN_NONE:
+            st[].winner = _DNS_WIN_STOPPED
+            wn_opt = st[].wait_node
+            st[].wait_node = None
+        st[].lock.unlock()
+        if case .some(wn) = wn_opt:
+            wn[].notify_done(worker, Int64(0), IoError.STOPPED.code)
+        return
+
+    st[].lock.lock()
+    var should_marshal = (
+        st[].winner == _DNS_WIN_NONE
+        and Bool(st[].wait_node)
+        and not st[].stop_marshaled
+    )
+    var wh = st[].worker_handle
+    if should_marshal:
+        st[].stop_marshaled = True
+        _ = st[].refcount.fetch_add[ordering=Ordering.relaxed](Int32(1))
+    st[].lock.unlock()
+    if should_marshal:
+        var stop_hdr = Pointer(to=st[].stop_marshal_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _ = wh.wake_remote(stop_hdr)
+
+
+def _detached_dns_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    var st = arg.unsafe_bitcast[_DetachedDnsState]()
+    var req = _DnsResolveReq(
+        st[].host.copy(),
+        st[].family,
+        st[].port,
+        Pointer(to=st[].results).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var req_ctx = (
+        Pointer(to=req)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var rc: Int32
+    if case .some(work_fn) = st[].custom_work:
+        rc = work_fn(req_ctx)
+    else:
+        rc = _dns_resolve_worker(req_ctx)
+    _ = req
+    st[].lock.lock()
+    st[].res_code = rc
+    var should_wake = st[].winner == _DNS_WIN_NONE and Bool(st[].wait_node)
+    var wh = st[].worker_handle
+    if should_wake:
+        st[].winner = _DNS_WIN_DONE
+        _ = st[].refcount.fetch_add[ordering=Ordering.relaxed](Int32(1))
+    st[].lock.unlock()
+
+    if should_wake:
+        var hdr = Pointer(to=st[].marshal_hdr).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        _ = wh.wake_remote(hdr)
+
+    _detached_dns_release(st)
+    return None
+
+
+def _resolve_host_with_impl[
     I: Io
 ](
     mut io: I,
@@ -303,38 +554,200 @@ def resolve_host_with[
     family: Int32 = Int32(AF_UNSPEC),
     timeout: Optional[Duration] = None,
     stop_token: StopToken = StopToken(),
+    custom_work: Optional[BlockingWorkFn] = None,
 ) raises IoError -> List[SockAddr]:
-    """Resolves `host:port` asynchronously with optional `timeout` and `stop_token`.
-
-    - Literal IPv4/IPv6 addresses return immediately with zero syscalls.
-    - Checks `stop_token` before starting and after lookup, and enforces
-      `timeout` via `TimeoutStopGuard` / `io.io_now_ns()`.
-    """
     if stop_token.stop_requested():
         raise IoError.STOPPED
     if host.byte_length() == 0:
         raise IoError.INVAL
 
     # Literal IPv4 / IPv6 fast path (zero syscalls, no worker offload).
-    try:
-        var lit = SockAddr.parse_ip(host, port)
-        if family != Int32(AF_UNSPEC):
-            if family == Int32(AF_INET) and not lit.is_ipv4():
-                raise IoError.NOENT
-            if family == Int32(AF_INET6) and not lit.is_ipv6():
-                raise IoError.NOENT
-            if family != Int32(AF_INET) and family != Int32(AF_INET6):
-                raise IoError.NOT_SUPPORTED
-        var out = List[SockAddr](capacity=1)
-        out.append(lit^)
-        return out^
-    except err:
-        if err != IoError.INVAL:
-            raise err
+    if not custom_work:
+        try:
+            var lit = SockAddr.parse_ip(host, port)
+            if family != Int32(AF_UNSPEC):
+                if family == Int32(AF_INET) and not lit.is_ipv4():
+                    raise IoError.NOENT
+                if family == Int32(AF_INET6) and not lit.is_ipv6():
+                    raise IoError.NOENT
+                if family != Int32(AF_INET) and family != Int32(AF_INET6):
+                    raise IoError.NOT_SUPPORTED
+            var out = List[SockAddr](capacity=1)
+            out.append(lit^)
+            return out^
+        except err:
+            if err != IoError.INVAL:
+                raise err
 
     var deadline_ns: Optional[UInt64] = None
     if case .some(dur) = timeout:
         deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+
+    # Cancelable detached offload when running on a shard-backed async Io with
+    # a timeout or stop_token: caller wakes immediately on deadline/stop without
+    # waiting for a stuck libc `getaddrinfo` or starving `BlockingFilePool`.
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var want_cancelable = (
+            not io.io_is_simulated()
+            and io.supports_concurrency()
+            and io.worker().can_wake_remote()
+            and (
+                Bool(timeout) or stop_token.stop_possible() or Bool(custom_work)
+            )
+        )
+        if want_cancelable:
+            var st_alloc = alloc(Layout[_DetachedDnsState](length=1))
+            var st_ptr = (
+                st_alloc^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var my_tid = pthread_self()
+            var wh_copy = io.worker()
+
+            def _mk_state() {
+                imm host,
+                imm family,
+                imm port,
+                imm my_tid,
+                imm wh_copy,
+                imm custom_work,
+            } -> _DetachedDnsState:
+                return _DetachedDnsState(
+                    host.copy(),
+                    c_int(family),
+                    port,
+                    my_tid,
+                    wh_copy,
+                    custom_work,
+                )
+
+            st_ptr.unsafe_write(init_with=_mk_state)
+
+            var wn = WaitNode()
+            wn.header.state = OpStateCode.SUBMITTED
+            var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+            st_ptr[].wait_node = Optional(wn_ptr)
+
+            var tbox = _DetachedDnsTimerBox(st_ptr)
+            var tnode = TimerNode()
+            var timer_armed = False
+            if case .some(dur) = timeout:
+                var thdr = Pointer(to=tbox.hdr).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var tnode_ptr = Pointer(to=tnode).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                tnode_ptr[].header = Optional(thdr)
+                io.worker().schedule_timer(tnode_ptr, dur.as_ns())
+                timer_armed = True
+
+            var stop_node = StopCallbackNode()
+            var stop_armed = False
+            if stop_token.stop_possible():
+                stop_node.callback = _on_detached_dns_stop
+                stop_node.ctx = st_ptr.unsafe_bitcast[NoneType]()
+                var snode_ptr = Pointer(to=stop_node).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                if not stop_token.register_callback(snode_ptr, io.worker()):
+                    # Already stopped before thread spawn.
+                    if timer_armed:
+                        io.worker().cancel_timer(
+                            Pointer(to=tnode).unsafe_origin_cast[
+                                MutUntrackedOrigin
+                            ]()
+                        )
+                    st_ptr[].wait_node = None
+                    _detached_dns_release(st_ptr)  # worker ref
+                    _detached_dns_release(st_ptr)  # caller ref
+                    _ = tbox
+                    _ = tnode
+                    _ = stop_node
+                    _ = wn
+                    raise IoError.STOPPED
+                stop_armed = True
+
+            var tid: UInt = 0
+            var spawn_rc = pthread_create_opt(
+                Pointer(to=tid),
+                _detached_dns_thread_entry,
+                st_ptr.unsafe_bitcast[NoneType](),
+            )
+            if spawn_rc != 0:
+                if stop_armed:
+                    stop_token.unregister_callback(
+                        Pointer(to=stop_node).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                    )
+                if timer_armed:
+                    io.worker().cancel_timer(
+                        Pointer(to=tnode).unsafe_origin_cast[
+                            MutUntrackedOrigin
+                        ]()
+                    )
+                st_ptr[].lock.lock()
+                st_ptr[].wait_node = None
+                st_ptr[].lock.unlock()
+                _detached_dns_release(st_ptr)  # worker ref
+                _detached_dns_release(st_ptr)  # caller ref
+                _ = tbox
+                _ = tnode
+                _ = stop_node
+                _ = wn
+                raise IoError.from_errno(spawn_rc)
+            _ = external_call["pthread_detach", c_int](tid)
+
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](wn_ptr)
+            var await_err = IoError.OK
+            try:
+                io.io_await_wait_node(wn_ptr)
+            except err:
+                await_err = err
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](wn_ptr)
+
+            # Disarm timer and stop callback BEFORE touching/destroying stack locals.
+            if timer_armed:
+                io.worker().cancel_timer(
+                    Pointer(to=tnode).unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+            if stop_armed:
+                stop_token.unregister_callback(
+                    Pointer(to=stop_node).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
+
+            st_ptr[].lock.lock()
+            st_ptr[].wait_node = None
+            var winner = st_ptr[].winner
+            var rc = Int32(0)
+            var addrs = List[SockAddr]()
+            if winner == _DNS_WIN_DONE:
+                rc = st_ptr[].res_code
+                if rc >= 0:
+                    addrs = st_ptr[].results.copy()
+            st_ptr[].lock.unlock()
+
+            _detached_dns_release(st_ptr)
+            _ = tbox
+            _ = tnode
+            _ = stop_node
+            _ = wn
+
+            if winner == _DNS_WIN_STOPPED or stop_token.stop_requested():
+                raise IoError.STOPPED
+            if winner == _DNS_WIN_TIMEOUT:
+                raise IoError.TIMED_OUT
+            if await_err != IoError.OK:
+                raise await_err
+            if rc < 0:
+                raise IoError(rc)
+            return addrs^
 
     var tmo_guard = TimeoutStopGuard()
     if not tmo_guard.arm_optional(io.worker(), timeout, stop_token):
@@ -358,6 +771,28 @@ def resolve_host_with[
         if tmo_guard.was_timed_out():
             raise IoError.TIMED_OUT
         raise err
+
+
+def resolve_host_with[
+    I: Io
+](
+    mut io: I,
+    host: String,
+    port: UInt16,
+    family: Int32 = Int32(AF_UNSPEC),
+    timeout: Optional[Duration] = None,
+    stop_token: StopToken = StopToken(),
+) raises IoError -> List[SockAddr]:
+    """Resolves `host:port` asynchronously with optional `timeout` and `stop_token`.
+
+    - Literal IPv4/IPv6 addresses return immediately with zero syscalls.
+    - On shard-backed async `Io`, runs `getaddrinfo` on a detached refcounted
+      worker so the calling fiber resumes immediately when `timeout` or
+      `stop_token` fires without stalling `BlockingFilePool` or risking stack UAF.
+    """
+    return _resolve_host_with_impl(
+        io, host, port, family, timeout, stop_token, None
+    )
 
 
 def connect_host[
@@ -915,9 +1350,13 @@ struct AsyncDnsResolver(Copyable, Movable):
         qtype: UInt16,
         port: UInt16,
         mut out_addrs: List[SockAddr],
+        eff_timeout: Duration,
+        stop_token: StopToken = StopToken(),
     ) raises IoError -> UInt32:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
         var conn = TcpStream.connect(io, self.nameserver)
-        var tmo_ns = self.timeout.as_ns()
+        var tmo_ns = eff_timeout.as_ns()
         var use_tmo = io.supports_concurrency() and tmo_ns > 0
         with conn^.closing(io) as c:
             var frame = Array[UInt8, 514](fill=UInt8(0))
@@ -930,12 +1369,14 @@ struct AsyncDnsResolver(Copyable, Movable):
             var hdr2 = Array[UInt8, 2](fill=UInt8(0))
             var got_hdr = 0
             while got_hdr < 2:
+                if stop_token.stop_requested():
+                    raise IoError.STOPPED
                 var n = (
                     c[]
                     .recv_timeout(
                         io,
                         Span(hdr2)[got_hdr:2],
-                        self.timeout,
+                        eff_timeout,
                     ) if use_tmo else c[]
                     .recv(io, Span(hdr2)[got_hdr:2])
                 )
@@ -950,12 +1391,14 @@ struct AsyncDnsResolver(Copyable, Movable):
             rx_vec.resize(msg_len, UInt8(0))
             var got = 0
             while got < msg_len:
+                if stop_token.stop_requested():
+                    raise IoError.STOPPED
                 var n = (
                     c[]
                     .recv_timeout(
                         io,
                         Span(rx_vec)[got:msg_len],
-                        self.timeout,
+                        eff_timeout,
                     ) if use_tmo else c[]
                     .recv(io, Span(rx_vec)[got:msg_len])
                 )
@@ -978,7 +1421,11 @@ struct AsyncDnsResolver(Copyable, Movable):
         qtype: UInt16,
         port: UInt16,
         mut out_addrs: List[SockAddr],
+        eff_timeout: Duration,
+        stop_token: StopToken = StopToken(),
     ) raises IoError -> UInt32:
+        if stop_token.stop_requested():
+            raise IoError.STOPPED
         var qbuf = Array[UInt8, 512](fill=UInt8(0))
         var qptr = qbuf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         var tx_id = self._next_tx_id()
@@ -998,10 +1445,12 @@ struct AsyncDnsResolver(Copyable, Movable):
             var rxbuf = Array[UInt8, 2048](fill=UInt8(0))
             var attempts = 0
             while attempts < 4:
+                if stop_token.stop_requested():
+                    raise IoError.STOPPED
                 attempts += 1
                 var recv_res = s.recv_from_timeout(
-                    io, Span(rxbuf), self.timeout
-                ) if io.supports_concurrency() and self.timeout.as_ns() > 0 else s.recv_from(
+                    io, Span(rxbuf), eff_timeout
+                ) if io.supports_concurrency() and eff_timeout.as_ns() > 0 else s.recv_from(
                     io, Span(rxbuf)
                 )
                 var rlen = recv_res[0]
@@ -1022,7 +1471,15 @@ struct AsyncDnsResolver(Copyable, Movable):
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](qptr)
             min_ttl = self._query_tcp(
-                io, qptr, qlen, tx_id, qtype, port, out_addrs
+                io,
+                qptr,
+                qlen,
+                tx_id,
+                qtype,
+                port,
+                out_addrs,
+                eff_timeout,
+                stop_token,
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1030,7 +1487,7 @@ struct AsyncDnsResolver(Copyable, Movable):
         _ = qbuf
         return min_ttl
 
-    def resolve_into[
+    def _resolve_into_impl[
         I: Io
     ](
         mut self,
@@ -1038,7 +1495,9 @@ struct AsyncDnsResolver(Copyable, Movable):
         host: String,
         port: UInt16,
         mut out_addrs: List[SockAddr],
-        family: Int32 = Int32(AF_UNSPEC),
+        family: Int32,
+        eff_timeout: Duration,
+        stop_token: StopToken = StopToken(),
     ) raises IoError -> Int:
         """Resolves `host:port` into caller-supplied `out_addrs` (`alloc_spy == 0` on cache hits).
         """
@@ -1116,7 +1575,13 @@ struct AsyncDnsResolver(Copyable, Movable):
             var base_idx = len(out_addrs)
             try:
                 var ttl4 = self._query_wire(
-                    io, host, DNS_TYPE_A, port, out_addrs
+                    io,
+                    host,
+                    DNS_TYPE_A,
+                    port,
+                    out_addrs,
+                    eff_timeout,
+                    stop_token,
                 )
                 if len(out_addrs) > base_idx:
                     got_any = True
@@ -1156,7 +1621,13 @@ struct AsyncDnsResolver(Copyable, Movable):
             var base_idx = len(out_addrs)
             try:
                 var ttl6 = self._query_wire(
-                    io, host, DNS_TYPE_AAAA, port, out_addrs
+                    io,
+                    host,
+                    DNS_TYPE_AAAA,
+                    port,
+                    out_addrs,
+                    eff_timeout,
+                    stop_token,
                 )
                 if len(out_addrs) > base_idx:
                     got_any = True
@@ -1199,6 +1670,22 @@ struct AsyncDnsResolver(Copyable, Movable):
         if had_nxdomain:
             raise IoError.NOENT
         raise last_err
+
+    def resolve_into[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        host: String,
+        port: UInt16,
+        mut out_addrs: List[SockAddr],
+        family: Int32 = Int32(AF_UNSPEC),
+    ) raises IoError -> Int:
+        """Resolves `host:port` into caller-supplied `out_addrs` (`alloc_spy == 0` on cache hits).
+        """
+        return self._resolve_into_impl(
+            io, host, port, out_addrs, family, self.timeout
+        )
 
     def resolve_one[
         I: Io
@@ -1274,25 +1761,28 @@ struct AsyncDnsResolver(Copyable, Movable):
         stop_token: StopToken = StopToken(),
     ) raises IoError -> List[SockAddr]:
         """Resolves `host:port` via async UDP/TCP + TTL cache with `timeout` and `stop_token`.
+
+        Passes the effective per-call timeout explicitly without mutating `self.timeout`.
         """
         if stop_token.stop_requested():
             raise IoError.STOPPED
-        var saved_tmo = self.timeout
+        var eff_tmo = self.timeout
         if case .some(dur) = timeout:
-            if dur.as_ns() < self.timeout.as_ns():
-                self.timeout = dur
+            if eff_tmo.as_ns() == 0 or dur.as_ns() < eff_tmo.as_ns():
+                eff_tmo = dur
         var tmo_guard = TimeoutStopGuard()
         if not tmo_guard.arm_optional(io.worker(), timeout, stop_token):
             tmo_guard.disarm(io.worker())
-            self.timeout = saved_tmo
             raise IoError.STOPPED
         var deadline_ns: Optional[UInt64] = None
         if case .some(dur) = timeout:
             deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
+        var out = List[SockAddr](capacity=4)
         try:
-            var out = self.resolve(io, host, port, family)
+            _ = self._resolve_into_impl(
+                io, host, port, out, family, eff_tmo, stop_token
+            )
             tmo_guard.disarm(io.worker())
-            self.timeout = saved_tmo
             if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
                 raise IoError.STOPPED
             if tmo_guard.was_timed_out():
@@ -1303,7 +1793,6 @@ struct AsyncDnsResolver(Copyable, Movable):
             return out^
         except err:
             tmo_guard.disarm(io.worker())
-            self.timeout = saved_tmo
             if tmo_guard.was_outer_stopped() or stop_token.stop_requested():
                 raise IoError.STOPPED
             if tmo_guard.was_timed_out():

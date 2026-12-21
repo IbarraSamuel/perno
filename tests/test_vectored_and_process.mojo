@@ -742,5 +742,93 @@ def test_async_stdio_preserves_fd_flags_and_fds() raises:
     _ = shard^
 
 
+def test_p1_6c_process_dual_pipe_event_driven_and_command_env_cwd() raises:
+    """P1-6c:
+    1) `Child.wait_with_output` drains large (>128 KiB) simultaneous stdout +
+       stderr without deadlocking or 100us sleep-polling on both `ProactorIo`
+       and `FiberIo`.
+    2) `Command.env`, `Command.env_clear`, and `Command.current_dir` configure
+       child environment and working directory without mutating parent cwd."""
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    # 1. Dual-pipe large simultaneous stdout + stderr on ProactorIo (IoSelect)
+    var shard_p = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard_p)
+    var sh_script = String(
+        "i=0; while [ $i -lt 2048 ]; do printf"
+        " 'OUT-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n';"
+        " printf"
+        " 'ERR-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\\n'"
+        " >&2; i=$((i + 1)); done"
+    )
+    var out_p = (
+        Command("/bin/sh").with_arg("-c").with_arg(sh_script).output(pio)
+    )
+    assert_true(out_p.status.success())
+    assert_equal(len(out_p.stdout), 2048 * 69)
+    assert_equal(len(out_p.stderr), 2048 * 69)
+
+    # 2. Command.env / env_clear / current_dir on ProactorIo
+    var env_out = (
+        Command("/bin/sh")
+        .with_arg("-c")
+        .with_arg('printf \'%s|%s\' "$PERNO_P1_ENV_A" "$PERNO_P1_ENV_B"')
+        .with_env("PERNO_P1_ENV_A", "alpha")
+        .with_env("PERNO_P1_ENV_B", "beta")
+        .with_env("PERNO_P1_ENV_A", "alpha-override")
+        .output(pio)
+    )
+    assert_true(env_out.status.success())
+    assert_equal(env_out.stdout_string(), String("alpha-override|beta"))
+
+    var cleared_out = (
+        Command("/usr/bin/env")
+        .with_env_clear()
+        .with_env("ONLY_THIS", "yes42")
+        .output(pio)
+    )
+    assert_true(cleared_out.status.success())
+    var cleared_str = cleared_out.stdout_string()
+    assert_true("ONLY_THIS=yes42" in cleared_str)
+    assert_true("HOME=" not in cleared_str)
+
+    var cwd_out = (
+        Command("/bin/pwd").with_arg("-P").with_current_dir("/tmp").output(pio)
+    )
+    assert_true(cwd_out.status.success())
+    var cwd_str = String(cwd_out.stdout_string().strip())
+    assert_true(cwd_str == "/tmp" or cwd_str == "/private/tmp")
+
+    # 3. Dual-pipe large simultaneous stdout + stderr + env + current_dir on FiberIo
+    var shard_f = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var exec_f = FiberExecutor(shard_f)
+
+    def _fiber_proc_body(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm sh_script} -> Int:
+        var out_f = (
+            Command("/bin/sh")
+            .with_arg("-c")
+            .with_arg(sh_script)
+            .with_env("PERNO_FIBER_ENV", "ok")
+            .with_current_dir("/tmp")
+            .output(io)
+        )
+        assert_true(out_f.status.success())
+        assert_equal(len(out_f.stdout), 2048 * 69)
+        assert_equal(len(out_f.stderr), 2048 * 69)
+        return len(out_f.stdout) + len(out_f.stderr)
+
+    assert_equal(exec_f.run_fiber(_fiber_proc_body), 2 * 2048 * 69)
+
+    _ = exec_f^
+    _ = shard_f^
+    _ = pio
+    _ = shard_p^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

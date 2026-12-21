@@ -25,15 +25,20 @@ from std.collections import Array
 from std.collections.string.string_span import _get_kgen_string
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
+    Allocation,
     ImmOpaquePointer,
     ImmPointer,
+    Layout,
     MutOpaquePointer,
     MutPointer,
     Pointer,
+    alloc,
+    dealloc,
 )
 from std.sys import CompilationTarget, align_of, inlined_assembly, size_of
 
 from perno.core.error import IoError
+from perno.sys.arch import cpu_relax
 from perno.sys.linux_epoll import EFD_CLOEXEC, EFD_NONBLOCK, eventfd
 from perno.sys.macos_kqueue import (
     EV_ADD,
@@ -96,6 +101,8 @@ comptime _F_SETFD: c_int = 2
 comptime _FD_CLOEXEC: c_int = 1
 comptime _WAKE_USER_IDENT: UInt64 = 0x5045524E_57414B45
 comptime _ZERO_U64: UInt64 = 0
+comptime _SIG_WATCHER_MAX_SLOTS: Int = 16
+comptime _SIG_TABLE_MAX_SIGS: Int = 64
 
 
 # ===-----------------------------------------------------------------------===#
@@ -140,21 +147,97 @@ struct _PollFd(Defaultable, TrivialRegisterPassable):
 
 
 # ===-----------------------------------------------------------------------===#
-# Zero-initialized static slot for Linux async-signal-safe fallback pipe
+# Process-wide Multi-Watcher Registry (Async-Signal-Safe Pipe Slots + Sigaction Refcounts)
 # ===-----------------------------------------------------------------------===#
 
 
-@inline(.never)
-def _sig_pipe_wfd_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
-    """Process-wide zero-initialized static atomic holding `(pipe_wfd + 1)`.
+struct _SigWatcherRegistry(not Movable):
+    """Process-wide signal watcher table supporting out-of-order open/drop.
 
-    `0` means no active Linux `SignalWatcher` self-pipe. Marked `@inline(.never)`
-    so all callers share one BSS slot; signal handlers read ONLY this atomic
-    without calling CompilerRT globals, mutexes, or allocators.
+    - `pipe_wfds` / `pipe_masks`: lock-free 16-slot dispatch table read by
+      `_linux_signal_handler` (zero locks, zero allocations in signal context).
+    - `reg_lock`: serializes `SignalWatcher.open()` / `_cleanup()` only (never
+      acquired from signal handlers).
+    - `sig_refcounts` / `sig_orig_actions`: per-signal active watcher refcounts
+      so dropping watcher A out of order while watcher B still watches the same
+      signal preserves the armed disposition until the last watcher closes.
     """
+
+    var reg_lock: Atomic[UInt8]
+    var pipe_wfds: Array[UInt64, _SIG_WATCHER_MAX_SLOTS]
+    var pipe_masks: Array[UInt64, _SIG_WATCHER_MAX_SLOTS]
+    var sig_refcounts: Array[UInt32, _SIG_TABLE_MAX_SIGS]
+    var sig_orig_actions: Array[sigaction_t, _SIG_TABLE_MAX_SIGS]
+
+    def __init__(out self):
+        self.reg_lock = Atomic[UInt8](UInt8(0))
+        self.pipe_wfds = Array[UInt64, _SIG_WATCHER_MAX_SLOTS](fill=UInt64(0))
+        self.pipe_masks = Array[UInt64, _SIG_WATCHER_MAX_SLOTS](fill=UInt64(0))
+        self.sig_refcounts = Array[UInt32, _SIG_TABLE_MAX_SIGS](fill=UInt32(0))
+        self.sig_orig_actions = Array[sigaction_t, _SIG_TABLE_MAX_SIGS](
+            fill=sigaction_t()
+        )
+
+    @inline(.always)
+    def _wfd_atomic(
+        mut self, idx: Int
+    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+        return (
+            Pointer(to=self.pipe_wfds[idx])
+            .unsafe_bitcast[Atomic[UInt64]]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def _mask_atomic(
+        mut self, idx: Int
+    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+        return (
+            Pointer(to=self.pipe_masks[idx])
+            .unsafe_bitcast[Atomic[UInt64]]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def lock(mut self):
+        while True:
+            var expected = UInt8(0)
+            if self.reg_lock.compare_exchange[
+                success_ordering=.acquire, failure_ordering=.relaxed
+            ](expected, UInt8(1)):
+                return
+            while self.reg_lock.load[ordering=.relaxed]() != 0:
+                cpu_relax()
+
+    def unlock(mut self):
+        self.reg_lock.store[ordering=.release](UInt8(0))
+
+    def claim_pipe_slot(mut self, wfd: c_int, sig_mask: UInt64) -> Int:
+        """Claims a free async-signal-safe pipe slot for `(wfd, sig_mask)`."""
+        var encoded = UInt64(wfd) + 1
+        for i in range(_SIG_WATCHER_MAX_SLOTS):
+            var expected = UInt64(0)
+            if self._wfd_atomic(i)[].compare_exchange[
+                success_ordering=.acquire_release, failure_ordering=.relaxed
+            ](expected, encoded):
+                self._mask_atomic(i)[].store[ordering=.release](sig_mask)
+                return i
+        return -1
+
+    def release_pipe_slot(mut self, slot_idx: Int):
+        """Releases `slot_idx` without disturbing any other active watcher slot.
+        """
+        if slot_idx < 0 or slot_idx >= _SIG_WATCHER_MAX_SLOTS:
+            return
+        self._mask_atomic(slot_idx)[].store[ordering=.release](UInt64(0))
+        self._wfd_atomic(slot_idx)[].store[ordering=.release](UInt64(0))
+
+
+@inline(.never)
+def _sig_registry_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    """Process-wide zero-initialized BSS slot holding `_SigWatcherRegistry*`."""
     var raw = Pointer[UInt64, MutUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
-            name=_get_kgen_string["_perno_sig_watcher_pipe_wfd"](),
+            name=_get_kgen_string["_perno_sig_watcher_registry"](),
             count=Int(1).__mlir_index__(),
             _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
@@ -164,27 +247,72 @@ def _sig_pipe_wfd_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
     return raw.unsafe_bitcast[Atomic[UInt64]]()
 
 
+def _get_or_init_sig_registry() -> (
+    MutPointer[_SigWatcherRegistry, MutUntrackedOrigin]
+):
+    var slot = _sig_registry_ptr_slot()
+    var existing = slot[].load[ordering=.acquire]()
+    if existing != 0:
+        return MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+            unsafe_from_address=Int(existing)
+        )
+    var mem = alloc(Layout[_SigWatcherRegistry](length=1))
+    var ptr = mem^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def _mk_reg() -> _SigWatcherRegistry:
+        return _SigWatcherRegistry()
+
+    ptr.unsafe_write(init_with=_mk_reg)
+    var expected = UInt64(0)
+    var cand = UInt64(Int(ptr))
+    if slot[].compare_exchange[
+        success_ordering=.acquire_release, failure_ordering=.acquire
+    ](expected, cand):
+        return ptr
+    ptr.unsafe_deinit_pointee()
+    dealloc(
+        Allocation(
+            unsafe_owned_ptr=ptr,
+            layout=Layout[_SigWatcherRegistry](length=1),
+        )
+    )
+    return MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+        unsafe_from_address=Int(expected)
+    )
+
+
 def _linux_signal_handler(sig: c_int):
     """Async-signal-safe Linux fallback handler for unblocked threads.
 
-    Writes the 1-byte signal number to the active watcher's non-blocking
-    self-pipe and preserves thread-local `errno`.
+    Dispatches the 1-byte signal number to every active watcher slot whose
+    `pipe_masks[i]` includes `sig`, preserving thread-local `errno`.
     """
     comptime if CompilationTarget.is_linux():
-        var encoded = _sig_pipe_wfd_slot()[].load[ordering=.acquire]()
-        if encoded != 0 and sig > 0 and sig <= 255:
+        var reg_addr = _sig_registry_ptr_slot()[].load[ordering=.acquire]()
+        if reg_addr != 0 and sig > 0 and Int(sig) <= _SIG_TABLE_MAX_SIGS:
             var saved_err = errno_val()
-            var wfd = c_int(encoded - 1)
+            var reg = MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+                unsafe_from_address=Int(reg_addr)
+            )
+            var bit = UInt64(1) << UInt64(sig - 1)
             var sig_byte = UInt8(sig)
             var b_ptr = Pointer(to=sig_byte).unsafe_origin_cast[
                 MutUntrackedOrigin
             ]()
             _pin_ptr(b_ptr)
-            _ = external_call["write", c_ssize_t](
-                wfd,
-                b_ptr.unsafe_bitcast[NoneType](),
-                c_size_t(1),
-            )
+            for i in range(_SIG_WATCHER_MAX_SLOTS):
+                var mask = reg[]._mask_atomic(i)[].load[ordering=.acquire]()
+                if (mask & bit) != 0:
+                    var encoded = (
+                        reg[]._wfd_atomic(i)[].load[ordering=.acquire]()
+                    )
+                    if encoded != 0:
+                        var wfd = c_int(encoded - 1)
+                        _ = external_call["write", c_ssize_t](
+                            wfd,
+                            b_ptr.unsafe_bitcast[NoneType](),
+                            c_size_t(1),
+                        )
             _pin_ptr(b_ptr)
             _ = sig_byte
             set_errno_val(saved_err)
@@ -404,10 +532,8 @@ struct SignalWatcher(not Movable):
     var _wake_efd: c_int
     var _sig_pipe_rfd: c_int
     var _sig_pipe_wfd: c_int
-    var _prev_pipe_slot: UInt64
-    var _owns_pipe_slot: Bool
-    var _saved_sigs: List[c_int]
-    var _saved_actions: List[sigaction_t]
+    var _pipe_slot_idx: Int
+    var _registered_sigs: List[c_int]
     var _received: Atomic[UInt64]
 
     def __init__(out self):
@@ -419,10 +545,8 @@ struct SignalWatcher(not Movable):
         self._wake_efd = -1
         self._sig_pipe_rfd = -1
         self._sig_pipe_wfd = -1
-        self._prev_pipe_slot = UInt64(0)
-        self._owns_pipe_slot = False
-        self._saved_sigs = List[c_int]()
-        self._saved_actions = List[sigaction_t]()
+        self._pipe_slot_idx = -1
+        self._registered_sigs = List[c_int]()
         self._received = Atomic[UInt64](UInt64(0))
 
     def __init__(out self, set: SignalSet) raises IoError:
@@ -432,10 +556,8 @@ struct SignalWatcher(not Movable):
         self._wake_efd = -1
         self._sig_pipe_rfd = -1
         self._sig_pipe_wfd = -1
-        self._prev_pipe_slot = UInt64(0)
-        self._owns_pipe_slot = False
-        self._saved_sigs = List[c_int]()
-        self._saved_actions = List[sigaction_t]()
+        self._pipe_slot_idx = -1
+        self._registered_sigs = List[c_int]()
         self._received = Atomic[UInt64](UInt64(0))
         self.open(set)
 
@@ -505,41 +627,58 @@ struct SignalWatcher(not Movable):
                 self._cleanup()
                 raise err
 
-            # Install SIG_IGN first (so default action cannot terminate the process)
+            # Install SIG_IGN first (refcounted per signal so out-of-order watcher
+            # drops keep SIG_IGN armed while any watcher still watches the signal)
             # and attach EVFILT_SIGNAL per requested signal.
+            var reg = _get_or_init_sig_registry()
             for sig_i in range(1, 32):
                 var sig = c_int(sig_i)
                 if not set.contains(sig):
                     continue
 
-                var sa_m = sigaction_macos_t()
-                sa_m.handler = SIG_IGN
-                sa_m.sa_mask = sigset_macos_t()
-                sa_m.sa_flags = c_int(0)
-                var act_ptr = (
-                    Pointer(to=sa_m)
-                    .unsafe_bitcast[sigaction_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-                var old_act = sigaction_t()
-                var old_ptr = (
-                    Pointer(to=old_act)
-                    .unsafe_bitcast[sigaction_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-                _pin_ptr(act_ptr)
-                _pin_ptr(old_ptr)
-                var sa_rc = sigaction(sig, Optional(act_ptr), Optional(old_ptr))
-                _pin_ptr(act_ptr)
-                _pin_ptr(old_ptr)
-                _ = sa_m
-                if sa_rc != 0:
-                    var err = IoError.from_errno(errno_val())
-                    self._cleanup()
-                    raise err
+                var sig_slot = sig_i - 1
+                var sa_err = IoError.OK
+                reg[].lock()
+                if reg[].sig_refcounts[sig_slot] == UInt32(0):
+                    var sa_m = sigaction_macos_t()
+                    sa_m.handler = SIG_IGN
+                    sa_m.sa_mask = sigset_macos_t()
+                    sa_m.sa_flags = c_int(0)
+                    var act_ptr = (
+                        Pointer(to=sa_m)
+                        .unsafe_bitcast[sigaction_t]()
+                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+                    var old_act = sigaction_t()
+                    var old_ptr = (
+                        Pointer(to=old_act)
+                        .unsafe_bitcast[sigaction_t]()
+                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+                    _pin_ptr(act_ptr)
+                    _pin_ptr(old_ptr)
+                    var sa_rc = sigaction(
+                        sig, Optional(act_ptr), Optional(old_ptr)
+                    )
+                    _pin_ptr(act_ptr)
+                    _pin_ptr(old_ptr)
+                    _ = sa_m
+                    if sa_rc != 0:
+                        sa_err = IoError.from_errno(errno_val())
+                    else:
+                        reg[].sig_orig_actions[sig_slot] = rebind[sigaction_t](
+                            old_act
+                        )
+                        reg[].sig_refcounts[sig_slot] = UInt32(1)
+                else:
+                    reg[].sig_refcounts[sig_slot] += UInt32(1)
+                reg[].unlock()
 
-                self._saved_sigs.append(sig)
-                self._saved_actions.append(rebind[sigaction_t](old_act))
+                if sa_err != IoError.OK:
+                    self._cleanup()
+                    raise sa_err
+
+                self._registered_sigs.append(sig)
 
                 var sig_ev = kevent64_s(
                     ident=UInt64(sig_i),
@@ -612,20 +751,14 @@ struct SignalWatcher(not Movable):
             self._sig_pipe_wfd = pipe_fds[1]
             _ = pipe_fds
 
-            # Publish self-pipe write FD into the zero-initialized global atomic
-            # BEFORE installing the async-signal-safe fallback sigaction handler.
-            var my_encoded = UInt64(self._sig_pipe_wfd) + 1
-            var slot = _sig_pipe_wfd_slot()
-            while True:
-                var prev = slot[].load[ordering=.acquire]()
-                var expected = prev
-                if slot[].compare_exchange[
-                    success_ordering=.acquire_release,
-                    failure_ordering=.acquire,
-                ](expected, my_encoded):
-                    self._prev_pipe_slot = prev
-                    self._owns_pipe_slot = True
-                    break
+            # Claim an independent async-signal-safe pipe slot in the global
+            # multi-watcher registry BEFORE installing the fallback sigaction handler.
+            var reg = _get_or_init_sig_registry()
+            var slot_idx = reg[].claim_pipe_slot(self._sig_pipe_wfd, set._bits)
+            if slot_idx < 0:
+                self._cleanup()
+                raise IoError.NO_BUFS
+            self._pipe_slot_idx = slot_idx
 
             var handler_fn = _linux_signal_handler
             var handler_addr = Pointer(to=handler_fn).unsafe_bitcast[UInt]()[]
@@ -636,46 +769,56 @@ struct SignalWatcher(not Movable):
                 if not set.contains(sig):
                     continue
 
-                var sa_l = sigaction_linux_t()
-                sa_l.handler = handler_addr
-                sa_l.sa_mask = sigset_linux_t()
-                sa_l.sa_flags = SA_RESTART
-                sa_l._pad = c_int(0)
-                sa_l.sa_restorer = UInt(0)
-                var act_ptr = (
-                    Pointer(to=sa_l)
-                    .unsafe_bitcast[sigaction_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-                var old_act = sigaction_t()
-                var old_ptr = (
-                    Pointer(to=old_act)
-                    .unsafe_bitcast[sigaction_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-                _pin_ptr(act_ptr)
-                _pin_ptr(old_ptr)
-                var sa_rc = sigaction(sig, Optional(act_ptr), Optional(old_ptr))
-                _pin_ptr(act_ptr)
-                _pin_ptr(old_ptr)
-                _ = sa_l
-                if sa_rc != 0:
-                    var err = IoError.from_errno(errno_val())
-                    self._cleanup()
-                    raise err
+                var sig_slot = sig_i - 1
+                var sa_err = IoError.OK
+                reg[].lock()
+                if reg[].sig_refcounts[sig_slot] == UInt32(0):
+                    var sa_l = sigaction_linux_t()
+                    sa_l.handler = handler_addr
+                    sa_l.sa_mask = sigset_linux_t()
+                    sa_l.sa_flags = SA_RESTART
+                    sa_l._pad = c_int(0)
+                    sa_l.sa_restorer = UInt(0)
+                    var act_ptr = (
+                        Pointer(to=sa_l)
+                        .unsafe_bitcast[sigaction_t]()
+                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+                    var old_act = sigaction_t()
+                    var old_ptr = (
+                        Pointer(to=old_act)
+                        .unsafe_bitcast[sigaction_t]()
+                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+                    _pin_ptr(act_ptr)
+                    _pin_ptr(old_ptr)
+                    var sa_rc = sigaction(
+                        sig, Optional(act_ptr), Optional(old_ptr)
+                    )
+                    _pin_ptr(act_ptr)
+                    _pin_ptr(old_ptr)
+                    _ = sa_l
+                    if sa_rc != 0:
+                        sa_err = IoError.from_errno(errno_val())
+                    else:
+                        reg[].sig_orig_actions[sig_slot] = old_act^
+                        reg[].sig_refcounts[sig_slot] = UInt32(1)
+                else:
+                    reg[].sig_refcounts[sig_slot] += UInt32(1)
+                reg[].unlock()
 
-                self._saved_sigs.append(sig)
-                self._saved_actions.append(old_act^)
+                if sa_err != IoError.OK:
+                    self._cleanup()
+                    raise sa_err
+
+                self._registered_sigs.append(sig)
 
     def _cleanup(mut self):
         comptime if CompilationTarget.is_linux():
-            if self._owns_pipe_slot:
-                var expected = UInt64(self._sig_pipe_wfd) + 1
-                _ = _sig_pipe_wfd_slot()[].compare_exchange[
-                    success_ordering=.acquire_release,
-                    failure_ordering=.relaxed,
-                ](expected, self._prev_pipe_slot)
-                self._owns_pipe_slot = False
+            if self._pipe_slot_idx >= 0:
+                var reg = _get_or_init_sig_registry()
+                reg[].release_pipe_slot(self._pipe_slot_idx)
+                self._pipe_slot_idx = -1
 
             # Drain any pending blocked signals from signalfd before restoring
             # prior dispositions so later unblocks do not trigger stale signals.
@@ -696,23 +839,35 @@ struct SignalWatcher(not Movable):
                         break
                 _ = info
 
-        # Restore saved sigactions in reverse installation order.
-        var n_saved = len(self._saved_sigs)
-        for rev in range(n_saved):
-            var idx = n_saved - 1 - rev
-            var sig = self._saved_sigs[idx]
-            var old_act = self._saved_actions[idx].copy()
-            var act_ptr = (
-                Pointer(to=old_act)
-                .unsafe_bitcast[sigaction_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-            )
-            _pin_ptr(act_ptr)
-            _ = sigaction(sig, Optional(act_ptr), None)
-            _pin_ptr(act_ptr)
-            _ = old_act
-        self._saved_sigs.clear()
-        self._saved_actions.clear()
+        # Decrement per-signal active watcher refcounts and restore the original
+        # sigaction ONLY when the last watcher for that signal closes.
+        var n_reg = len(self._registered_sigs)
+        if n_reg > 0:
+            var reg = _get_or_init_sig_registry()
+            reg[].lock()
+            for rev in range(n_reg):
+                var idx = n_reg - 1 - rev
+                var sig = self._registered_sigs[idx]
+                var sig_slot = Int(sig) - 1
+                if (
+                    sig_slot >= 0
+                    and sig_slot < _SIG_TABLE_MAX_SIGS
+                    and reg[].sig_refcounts[sig_slot] > UInt32(0)
+                ):
+                    reg[].sig_refcounts[sig_slot] -= UInt32(1)
+                    if reg[].sig_refcounts[sig_slot] == UInt32(0):
+                        var old_act = reg[].sig_orig_actions[sig_slot].copy()
+                        var act_ptr = (
+                            Pointer(to=old_act)
+                            .unsafe_bitcast[sigaction_t]()
+                            .unsafe_origin_cast[MutUntrackedOrigin]()
+                        )
+                        _pin_ptr(act_ptr)
+                        _ = sigaction(sig, Optional(act_ptr), None)
+                        _pin_ptr(act_ptr)
+                        _ = old_act
+            reg[].unlock()
+            self._registered_sigs.clear()
 
         if self._kq >= 0:
             _ = close(self._kq)

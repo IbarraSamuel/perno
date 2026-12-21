@@ -3526,6 +3526,45 @@ trait Io(BufferRecycler):
         else:
             raise IoError.NOT_SUPPORTED
 
+    def io_wait_readable_either(
+        mut self, fd0: Int32, fd1: Int32
+    ) raises IoError:
+        """Waits until either `fd0` or `fd1` becomes readable (event-driven)."""
+        if not self.supports_concurrency():
+            _wait_two_fds_poll(c_int(fd0), c_int(fd1), _POLLIN)
+            return
+        var ss = StopSource()
+        var tok0 = ss.token()
+        var tok1 = ss.token()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var grp = IoGroup[Self]()
+
+        def _watch_second(
+            mut cio: Self,
+            var args: Tuple[Int32, StopToken],
+        ) raises IoError {var ss_ptr}:
+            try:
+                cio.io_poll_readable(args[0], stop_token=args[1])
+            except err:
+                if err != IoError.STOPPED and err != IoError.CANCELED:
+                    _ = ss_ptr[].request_stop(cio.worker())
+                    raise err
+            _ = ss_ptr[].request_stop(cio.worker())
+
+        grp.spawn(self, (fd1, tok1^), _watch_second)
+        var first_err = IoError.OK
+        try:
+            self.io_poll_readable(fd0, stop_token=tok0)
+        except err:
+            if err != IoError.STOPPED and err != IoError.CANCELED:
+                first_err = err
+        _ = ss_ptr[].request_stop(self.worker())
+        grp.join_all(self)
+        _ = grp^
+        _ = ss
+        if first_err != IoError.OK:
+            raise first_err
+
     def io_recv_with(
         mut self,
         fd: Int32,
@@ -4169,6 +4208,32 @@ def _wait_fd_poll(fd: c_int, events: Int16) raises IoError:
         raise IoError.NOT_SUPPORTED
 
 
+def _wait_two_fds_poll(fd0: c_int, fd1: c_int, events: Int16) raises IoError:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var pfds: Array[_PollFd, 2] = [
+            _PollFd(fd0, events, Int16(0)),
+            _PollFd(fd1, events, Int16(0)),
+        ]
+        while True:
+            var ptr = pfds.unsafe_ptr().unsafe_bitcast[NoneType]()
+            var rc: c_int
+            comptime if CompilationTarget.is_macos():
+                rc = external_call["poll", c_int](ptr, c_uint(2), c_int(-1))
+            else:
+                rc = external_call["poll", c_int](ptr, c_size_t(2), c_int(-1))
+            _ = pfds
+            if rc > 0:
+                return
+            if rc == 0:
+                continue
+            var err = IoError.from_errno(errno_val())
+            if err == IoError.INTR:
+                continue
+            raise err
+    else:
+        raise IoError.NOT_SUPPORTED
+
+
 def _wait_fd_poll_timeout(
     fd: c_int, events: Int16, timeout_ms: c_int
 ) raises IoError -> Bool:
@@ -4693,6 +4758,45 @@ struct EagerIo(Io, not Movable):
                 _wait_fd_poll(c_int(fd), _POLLOUT)
         else:
             raise IoError.NOT_SUPPORTED
+
+    def io_wait_readable_either(
+        mut self, fd0: Int32, fd1: Int32
+    ) raises IoError:
+        """Waits until either `fd0` or `fd1` becomes readable (event-driven)."""
+        if not self.supports_concurrency():
+            _wait_two_fds_poll(c_int(fd0), c_int(fd1), _POLLIN)
+            return
+        var ss = StopSource()
+        var tok0 = ss.token()
+        var tok1 = ss.token()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var grp = IoGroup[Self]()
+
+        def _watch_second(
+            mut cio: Self,
+            var args: Tuple[Int32, StopToken],
+        ) raises IoError {var ss_ptr}:
+            try:
+                cio.io_poll_readable(args[0], stop_token=args[1])
+            except err:
+                if err != IoError.STOPPED and err != IoError.CANCELED:
+                    _ = ss_ptr[].request_stop(cio.worker())
+                    raise err
+            _ = ss_ptr[].request_stop(cio.worker())
+
+        grp.spawn(self, (fd1, tok1^), _watch_second)
+        var first_err = IoError.OK
+        try:
+            self.io_poll_readable(fd0, stop_token=tok0)
+        except err:
+            if err != IoError.STOPPED and err != IoError.CANCELED:
+                first_err = err
+        _ = ss_ptr[].request_stop(self.worker())
+        grp.join_all(self)
+        _ = grp^
+        _ = ss
+        if first_err != IoError.OK:
+            raise first_err
 
     def io_recv_with(
         mut self,
@@ -5713,30 +5817,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             else:
                 raise IoError.NOT_SUPPORTED
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var vfd = sim[].virtual_tcp_bind(req_port)
-            var bound_port = sim[].virtual_tcp_local_port(vfd)
-            var out_storage = sockaddr_storage()
-            if fam == AF_INET6:
-                var lo6 = Array[UInt8, 16](fill=UInt8(0))
-                lo6[15] = UInt8(1)
-                var bound_sa6 = make_sockaddr_in6(lo6, bound_port)
-                Pointer(to=out_storage).unsafe_bitcast[
-                    sockaddr_in6
-                ]().unsafe_write(bound_sa6^)
-                return (
-                    vfd,
-                    out_storage^,
-                    UInt32(size_of[sockaddr_in6]()),
-                )
-            var bound_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), bound_port)
-            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
-                bound_sa^
-            )
-            return (
-                vfd,
-                out_storage^,
-                UInt32(size_of[sockaddr_in]()),
-            )
+            var vfd = sim[].virtual_tcp_bind(req_port, Int32(fam))
+            var bound = sim[].virtual_local_addr(vfd)
+            return (vfd, bound[0].copy(), bound[1])
         else:
             return _posix_tcp_bind(addr_storage, addr_len, reuse_port, backlog)
 
@@ -6062,6 +6145,19 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             _ = self.async_op(WithStopToken(s^, stop_token))
         else:
             _ = self.async_op(s^)
+
+    def io_wait_readable_either(
+        mut self, fd0: Int32, fd1: Int32
+    ) raises IoError:
+        """Races two proactor `POLLIN` waits via zero-alloc `IoSelect`."""
+        self._ensure_pinned()
+        var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+        _ = self.async_op(
+            IoSelect(
+                _IoPollFdSender[Self.P](p, fd0, POLLIN),
+                _IoPollFdSender[Self.P](p, fd1, POLLIN),
+            )
+        )
 
     def io_recv_with(
         mut self,
@@ -6656,13 +6752,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var port = sim[].virtual_tcp_local_port(fd)
-            var out_storage = sockaddr_storage()
-            var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
-            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
-                sa^
-            )
-            return (out_storage^, UInt32(size_of[sockaddr_in]()))
+            return sim[].virtual_local_addr(fd)
         else:
             return _posix_local_addr(fd)
 
@@ -6672,13 +6762,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var port = sim[].virtual_tcp_peer_port(fd)
-            var out_storage = sockaddr_storage()
-            var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
-            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
-                sa^
-            )
-            return (out_storage^, UInt32(size_of[sockaddr_in]()))
+            return sim[].virtual_peer_addr(fd)
         else:
             return _posix_peer_addr(fd)
 
@@ -6698,22 +6782,27 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         reuse_port: Bool = False,
     ) raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]:
         comptime if Self.P == SimProactor:
-            if sockaddr_storage_family(addr_storage) != AF_INET:
+            var fam = sockaddr_storage_family(addr_storage)
+            var req_port: UInt16
+            if fam == AF_INET:
+                var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in
+                ]()
+                req_port = sockaddr_in_port(sa_ptr[])
+            elif fam == AF_INET6:
+                var sa6_ptr = Pointer(to=addr_storage).unsafe_bitcast[
+                    sockaddr_in6
+                ]()
+                req_port = sockaddr_in6_port(sa6_ptr[])
+            else:
                 raise IoError.NOT_SUPPORTED
-            var sa_ptr = Pointer(to=addr_storage).unsafe_bitcast[sockaddr_in]()
-            var req_port = sockaddr_in_port(sa_ptr[])
             var sim = self._proactor.unsafe_bitcast[SimProactor]()
-            var vfd = sim[].virtual_udp_bind(req_port, reuse_port)
-            var bound_port = sim[].virtual_udp_local_port(vfd)
-            var out_storage = sockaddr_storage()
-            var bound_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), bound_port)
-            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(
-                bound_sa^
-            )
+            var vfd = sim[].virtual_udp_bind(req_port, reuse_port, Int32(fam))
+            var bound = sim[].virtual_local_addr(vfd)
             return (
                 vfd,
-                out_storage^,
-                UInt32(size_of[sockaddr_in]()),
+                bound[0].copy(),
+                bound[1],
             )
         else:
             return _posix_udp_bind(addr_storage, addr_len, reuse_port)

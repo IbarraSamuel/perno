@@ -1470,6 +1470,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var listen_fd: Int32
     var has_recv: Bool
+    var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
@@ -1483,6 +1484,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.proactor = proactor
         self.listen_fd = listen_fd
         self.has_recv = True
+        self.stopped = False
         self._stop_slot = OptionalStopSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
@@ -1494,6 +1496,7 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
@@ -1544,7 +1547,9 @@ struct AcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
         if self_ptr[].has_recv:
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
-            if res < 0:
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
                 r^.set_error(worker, IoError(res))
             else:
                 r^.set_value(worker, res)
@@ -1585,6 +1590,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var proactor: MutPointer[Self.P, MutUntrackedOrigin]
     var fd: Int32
     var has_recv: Bool
+    var stopped: Bool
     var addr: SockAddr
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
@@ -1600,6 +1606,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.proactor = proactor
         self.fd = fd
         self.has_recv = True
+        self.stopped = False
         self.addr = addr.copy()
         self._stop_slot = OptionalStopSlot[
             conforms_to(Self.R, StopTokenProvider)
@@ -1612,6 +1619,7 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
@@ -1670,7 +1678,9 @@ struct ConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
         if self_ptr[].has_recv:
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
-            if res < 0:
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
                 r^.set_error(worker, IoError(res))
             else:
                 r^.set_value(worker, NoneType())
@@ -1716,6 +1726,7 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var length: Int
     var fd: Int32
     var has_recv: Bool
+    var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
@@ -1733,6 +1744,7 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.length = length
         self.fd = fd
         self.has_recv = True
+        self.stopped = False
         self._stop_slot = OptionalStopSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
@@ -1744,6 +1756,7 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
@@ -1796,7 +1809,9 @@ struct RecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
         if self_ptr[].has_recv:
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
-            if res < 0:
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
                 r^.set_error(worker, IoError(res))
             else:
                 r^.set_value(worker, Int(res))
@@ -1860,6 +1875,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var fd: Int32
     var bgid: UInt16
     var has_recv: Bool
+    var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
@@ -1875,6 +1891,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.fd = fd
         self.bgid = bgid
         self.has_recv = True
+        self.stopped = False
         self._stop_slot = OptionalStopSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
@@ -1886,6 +1903,7 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         if hdr_ptr[].state != OpStateCode.DONE:
+            self_ptr[].stopped = True
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
@@ -1938,25 +1956,20 @@ struct RecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
         if self_ptr[].has_recv:
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
-            if res < 0:
+            if self_ptr[].stopped and res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif res < 0:
                 r^.set_error(worker, IoError(res))
-                return
-            try:
-                var lease = take_proactor_lease_or_raise(
-                    self_ptr[].proactor, self_ptr[].bgid, res, flags
-                )
-                comptime if conforms_to(Self.R, StopTokenProvider):
-                    if (
-                        Pointer(to=self_ptr[]._stop_slot._tok)
-                        .unsafe_bitcast[StopToken]()[]
-                        .stop_requested()
-                    ):
-                        lease^.release(self_ptr[].proactor[])
-                        r^.set_error(worker, IoError.CANCELED)
-                        return
-                r^.set_value(worker, lease^)
-            except err:
-                r^.set_error(worker, err)
+            elif res == 0:
+                r^.set_error(worker, IoError.EOF)
+            else:
+                try:
+                    var lease = take_proactor_lease_or_raise(
+                        self_ptr[].proactor, self_ptr[].bgid, res, flags
+                    )
+                    r^.set_value(worker, lease^)
+                except err:
+                    r^.set_error(worker, err)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1999,6 +2012,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var length: Int
     var fd: Int32
     var has_recv: Bool
+    var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
@@ -2016,6 +2030,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.length = length
         self.fd = fd
         self.has_recv = True
+        self.stopped = False
         self._stop_slot = OptionalStopSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
@@ -2030,6 +2045,7 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             hdr_ptr[].state != OpStateCode.DONE
             and hdr_ptr[].state != OpStateCode.WAIT_NOTIF
         ):
+            self_ptr[].stopped = True
             hdr_ptr[].state = OpStateCode.CANCEL_PENDING
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
@@ -2096,7 +2112,9 @@ struct SendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].has_recv = False
             var r = self_ptr[].recv.unsafe_ptr().unsafe_take_pointee()
             var final_res = self_ptr[].header.res
-            if final_res < 0:
+            if self_ptr[].stopped and final_res == IoError.CANCELED.code:
+                r^.set_stopped(worker)
+            elif final_res < 0:
                 r^.set_error(worker, IoError(final_res))
             else:
                 r^.set_value(worker, Int(final_res))

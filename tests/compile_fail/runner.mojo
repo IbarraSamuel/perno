@@ -17,10 +17,15 @@ def _run_compile_fail(
     out_bin: String,
     required_substr_a: String,
     required_substr_b: String,
+    extra_include: String = "",
 ) raises:
     var marker = "__PERNO_CF_EXIT__:"
+    var inc_flag = String(
+        t" -I {extra_include}"
+    ) if extra_include.byte_length() > 0 else String("")
     var cmd = String(
-        t"mojo build -I . {fixture_path} -o {out_bin} 2>&1; echo \"{marker}$?\""
+        t"mojo build -I .{inc_flag} {fixture_path} -o {out_bin} 2>&1;"
+        t' echo "{marker}$?"'
     )
     var output: String
     try:
@@ -387,6 +392,73 @@ def test_fail_raise_over_closing_temp_file() raises:
         "/tmp/perno_cf_raise_over_closing_temp_file",
         "abandoned without being explicitly destroyed",
         "value was not consumed when an error is thrown",
+    )
+
+
+def test_fail_drop_pinned_buf_lease() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_pinned_buf_lease.mojo",
+        "/tmp/perno_cf_drop_pinned_buf_lease",
+        "abandoned without being explicitly destroyed",
+        "Release PinnedBufLease via lease^.release()",
+        extra_include="perno_gpu",
+    )
+
+
+def test_fail_pinned_buf_lease_uaf() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_pinned_buf_lease_uaf.mojo",
+        "/tmp/perno_cf_pinned_buf_lease_uaf",
+        "uninitialized value",
+        "lease",
+        extra_include="perno_gpu",
+    )
+
+
+def test_fail_drop_closing_read_half() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_read_half.mojo",
+        "/tmp/perno_cf_drop_closing_read_half",
+        "abandoned without being explicitly destroyed",
+        "ClosingReadHalf must be consumed",
+    )
+
+
+def test_fail_drop_closing_write_half() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_drop_closing_write_half.mojo",
+        "/tmp/perno_cf_drop_closing_write_half",
+        "abandoned without being explicitly destroyed",
+        "ClosingWriteHalf must be consumed",
+    )
+
+
+def test_fail_raise_over_closing_read_half() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_raise_over_closing_read_half.mojo",
+        "/tmp/perno_cf_raise_over_closing_read_half",
+        "abandoned without being explicitly destroyed",
+        "value was not consumed when an error is thrown",
+    )
+
+
+def test_fail_fused_simd_dtype_mismatch() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_fused_simd_dtype_mismatch.mojo",
+        "/tmp/perno_cf_fused_simd_dtype_mismatch",
+        "constraint failed",
+        "dtype mismatch",
+        extra_include="perno_compute",
+    )
+
+
+def test_fail_fused_simd_run_inplace_dtype_change() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_fused_simd_run_inplace_dtype_change.mojo",
+        "/tmp/perno_cf_fused_simd_run_inplace_dtype_change",
+        "violated constraint",
+        "K.dtype == K.out_dtype",
+        extra_include="perno_compute",
     )
 
 

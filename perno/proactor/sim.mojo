@@ -80,6 +80,7 @@ from perno.sys.posix import AT_FDCWD, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG
 from perno.sys.socket import (
     AF_INET,
     AF_INET6,
+    AF_UNSPEC,
     O_CREAT,
     O_DIRECTORY,
     O_EXCL,
@@ -88,6 +89,7 @@ from perno.sys.socket import (
     POLLIN,
     POLLOUT,
     iovec,
+    make_sockaddr_in6,
     make_sockaddr_in_ipv4,
     msghdr,
     msghdr_linux,
@@ -95,6 +97,7 @@ from perno.sys.socket import (
     ntohl,
     ntohs,
     sockaddr_in,
+    sockaddr_in6,
     sockaddr_in6_linux,
     sockaddr_in6_macos,
     sockaddr_in_linux,
@@ -302,6 +305,17 @@ def _sim_msghdr_iov_buf_len(
 def _sim_sockaddr_ipv4_port(
     addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin], addr_len: UInt32
 ) -> Tuple[UInt32, UInt16]:
+    if Int(addr_len) >= size_of[sockaddr_in6]():
+        var sa_fam = sockaddr_storage_family(
+            addr_ptr.unsafe_bitcast[sockaddr_storage]()[]
+        )
+        if sa_fam == AF_INET6:
+            comptime if CompilationTarget.is_macos():
+                ref sin6 = addr_ptr.unsafe_bitcast[sockaddr_in6_macos]()[]
+                return (UInt32(0x7F000001), ntohs(sin6.sin6_port))
+            else:
+                ref sin6 = addr_ptr.unsafe_bitcast[sockaddr_in6_linux]()[]
+                return (UInt32(0x7F000001), ntohs(sin6.sin6_port))
     if Int(addr_len) < size_of[sockaddr_in]():
         return (UInt32(0x7F000001), UInt16(0))
     comptime if CompilationTarget.is_macos():
@@ -357,6 +371,33 @@ def _sim_msghdr_write_src_ipv4(
             if Int(m[].msg_namelen) >= size_of[sockaddr_in]():
                 np.unsafe_bitcast[sockaddr_in]().unsafe_write(sa^)
                 m[].msg_namelen = c_uint(size_of[sockaddr_in]())
+
+
+@inline(.always)
+def _sim_msghdr_write_src(
+    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    is_ipv6: Bool,
+    src_ip: UInt32,
+    src_port: UInt16,
+):
+    if not is_ipv6:
+        _sim_msghdr_write_src_ipv4(msg, src_ip, src_port)
+        return
+    var lo6 = Array[UInt8, 16](fill=UInt8(0))
+    lo6[15] = UInt8(1)
+    var sa6 = make_sockaddr_in6(lo6, src_port)
+    comptime if CompilationTarget.is_macos():
+        var m = msg.unsafe_bitcast[msghdr_macos]()
+        if case .some(np) = m[].msg_name:
+            if Int(m[].msg_namelen) >= size_of[sockaddr_in6]():
+                np.unsafe_bitcast[sockaddr_in6]().unsafe_write(sa6^)
+                m[].msg_namelen = c_uint(size_of[sockaddr_in6]())
+    else:
+        var m = msg.unsafe_bitcast[msghdr_linux]()
+        if case .some(np) = m[].msg_name:
+            if Int(m[].msg_namelen) >= size_of[sockaddr_in6]():
+                np.unsafe_bitcast[sockaddr_in6]().unsafe_write(sa6^)
+                m[].msg_namelen = c_uint(size_of[sockaddr_in6]())
 
 
 # ===-----------------------------------------------------------------------===#
@@ -883,6 +924,7 @@ struct _SimFdEntry(Copyable, Movable):
     var kind: UInt8
     var peer_fd: Int32
     var port: UInt16
+    var family: Int32
     var connected_udp_port: UInt16
     var connected_udp_ip: UInt32
     var vfile_idx: Int
@@ -922,10 +964,12 @@ struct _SimFdEntry(Copyable, Movable):
         vfile_idx: Int = -1,
         unix_path: String = String(""),
         is_dir_fd: Bool = False,
+        family: Int32 = Int32(AF_INET),
     ):
         self.kind = kind
         self.peer_fd = peer_fd
         self.port = port
+        self.family = family
         self.connected_udp_port = 0
         self.connected_udp_ip = UInt32(0x7F000001)
         self.vfile_idx = vfile_idx
@@ -2061,10 +2105,12 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 self._fds[idx].accept_queue.append(accepted_fd)
 
     def virtual_tcp_bind(
-        mut self, port_req: UInt16 = 0
+        mut self, port_req: UInt16 = 0, family: Int32 = Int32(AF_INET)
     ) raises IoError -> Int32:
-        """Binds a virtual TCP listener in `SimProactor`'s deterministic port table.
+        """Binds a virtual TCP listener (IPv4 or IPv6) in `SimProactor`'s deterministic port table.
         """
+        if family != Int32(AF_INET) and family != Int32(AF_INET6):
+            raise IoError.NOT_SUPPORTED
         var port = port_req
         if port == UInt16(0):
             port = self._alloc_ephemeral_port(_SIM_FD_TCP_LISTENER)
@@ -2076,11 +2122,17 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     self._fds[i].kind == _SIM_FD_TCP_LISTENER
                     and not self._fds[i].closed
                     and self._fds[i].port == port
+                    and self._fds[i].family == family
                 ):
                     raise IoError.ADDRINUSE
         var fd = Int32(len(self._fds))
         self._fds.append(
-            _SimFdEntry(kind=_SIM_FD_TCP_LISTENER, peer_fd=-1, port=port)
+            _SimFdEntry(
+                kind=_SIM_FD_TCP_LISTENER,
+                peer_fd=-1,
+                port=port,
+                family=family,
+            )
         )
         return fd
 
@@ -2159,8 +2211,59 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 raise IoError.NOTCONN
         raise IoError.BADF
 
+    def virtual_fd_family(self, fd: Int32) raises IoError -> Int32:
+        """Returns the stored address family (`AF_INET` / `AF_INET6`) for a virtual socket FD.
+        """
+        var idx = Int(fd)
+        if (
+            idx >= 0
+            and idx < len(self._fds)
+            and not self._fds[idx].closed
+            and (
+                self._fds[idx].kind == _SIM_FD_TCP_LISTENER
+                or self._fds[idx].kind == _SIM_FD_TCP
+                or self._fds[idx].kind == _SIM_FD_UDP
+            )
+        ):
+            return self._fds[idx].family
+        raise IoError.BADF
+
+    def _make_virtual_sockaddr(
+        self, family: Int32, port: UInt16
+    ) -> Tuple[sockaddr_storage, UInt32]:
+        var out_storage = sockaddr_storage()
+        if family == Int32(AF_INET6):
+            var lo6 = Array[UInt8, 16](fill=UInt8(0))
+            lo6[15] = UInt8(1)
+            var sa6 = make_sockaddr_in6(lo6, port)
+            Pointer(to=out_storage).unsafe_bitcast[sockaddr_in6]().unsafe_write(
+                sa6^
+            )
+            return (out_storage^, UInt32(size_of[sockaddr_in6]()))
+        var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), port)
+        Pointer(to=out_storage).unsafe_bitcast[sockaddr_in]().unsafe_write(sa^)
+        return (out_storage^, UInt32(size_of[sockaddr_in]()))
+
+    def virtual_local_addr(
+        self, fd: Int32
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        """Returns the virtual local `sockaddr_storage` (IPv4 `127.0.0.1` or IPv6 `::1`).
+        """
+        var port = self.virtual_tcp_local_port(fd)
+        var fam = self.virtual_fd_family(fd)
+        return self._make_virtual_sockaddr(fam, port)
+
+    def virtual_peer_addr(
+        self, fd: Int32
+    ) raises IoError -> Tuple[sockaddr_storage, UInt32]:
+        """Returns the virtual peer `sockaddr_storage` (IPv4 `127.0.0.1` or IPv6 `::1`).
+        """
+        var port = self.virtual_tcp_peer_port(fd)
+        var fam = self.virtual_fd_family(fd)
+        return self._make_virtual_sockaddr(fam, port)
+
     def virtual_tcp_connect(
-        mut self, target_port: UInt16
+        mut self, target_port: UInt16, family: Int32 = Int32(AF_UNSPEC)
     ) raises IoError -> Int32:
         """Connects a virtual client socket to a virtual listener bound on `target_port`.
         """
@@ -2170,17 +2273,23 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 self._fds[i].kind == _SIM_FD_TCP_LISTENER
                 and not self._fds[i].closed
                 and self._fds[i].port == target_port
+                and (
+                    family == Int32(AF_UNSPEC) or self._fds[i].family == family
+                )
             ):
                 lfd = Int32(i)
                 break
         if lfd < 0:
             raise IoError.CONNREFUSED
+        var l_fam = self._fds[Int(lfd)].family
         var pair = self.create_socket_pair()
         var cli_fd = pair[0]
         var srv_fd = pair[1]
         var cli_port = self._alloc_ephemeral_port(_SIM_FD_TCP)
         self._fds[Int(cli_fd)].port = cli_port
+        self._fds[Int(cli_fd)].family = l_fam
         self._fds[Int(srv_fd)].port = target_port
+        self._fds[Int(srv_fd)].family = l_fam
         self.enqueue_incoming_conn(lfd, srv_fd)
         return cli_fd
 
@@ -2234,7 +2343,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 self.virtual_now_ns, FLIGHT_FAULT, -1, IoError.CONNREFUSED.code
             )
             raise IoError.CONNREFUSED
-        return self.virtual_tcp_connect(target_port)
+        return self.virtual_tcp_connect(target_port, Int32(fam))
 
     def virtual_shutdown(mut self, fd: Int32, how: Int32) raises IoError:
         """Performs virtual TCP/Unix half-close (`SHUT_RD=0`, `SHUT_WR=1`, `SHUT_RDWR=2`).
@@ -2300,17 +2409,24 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 self._fds[peer].peer_closed = True
                 self._drain_recv_waiters(peer)
 
-    def virtual_udp_unbound(mut self) -> Int32:
+    def virtual_udp_unbound(mut self, family: Int32 = Int32(AF_INET)) -> Int32:
         """Creates an unbound virtual UDP socket (zero OS FDs opened)."""
         var fd = Int32(len(self._fds))
-        self._fds.append(_SimFdEntry(kind=_SIM_FD_UDP, peer_fd=-1, port=0))
+        self._fds.append(
+            _SimFdEntry(kind=_SIM_FD_UDP, peer_fd=-1, port=0, family=family)
+        )
         return fd
 
     def virtual_udp_bind(
-        mut self, port_req: UInt16 = 0, reuse_port: Bool = False
+        mut self,
+        port_req: UInt16 = 0,
+        reuse_port: Bool = False,
+        family: Int32 = Int32(AF_INET),
     ) raises IoError -> Int32:
-        """Binds a virtual UDP socket in `SimProactor`'s deterministic port table.
+        """Binds a virtual UDP socket (IPv4 or IPv6) in `SimProactor`'s deterministic port table.
         """
+        if family != Int32(AF_INET) and family != Int32(AF_INET6):
+            raise IoError.NOT_SUPPORTED
         var port = port_req
         if port == UInt16(0):
             port = self._alloc_ephemeral_port(_SIM_FD_UDP)
@@ -2322,10 +2438,13 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     self._fds[i].kind == _SIM_FD_UDP
                     and not self._fds[i].closed
                     and self._fds[i].port == port
+                    and self._fds[i].family == family
                 ):
                     raise IoError.ADDRINUSE
         var fd = Int32(len(self._fds))
-        self._fds.append(_SimFdEntry(kind=_SIM_FD_UDP, peer_fd=-1, port=port))
+        self._fds.append(
+            _SimFdEntry(kind=_SIM_FD_UDP, peer_fd=-1, port=port, family=family)
+        )
         return fd
 
     def virtual_udp_local_port(self, fd: Int32) raises IoError -> UInt16:
@@ -2441,7 +2560,12 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     var byte_ptr = dst_ptr.unsafe_bitcast[UInt8]()
                     for i in range(copied):
                         byte_ptr[unsafe_offset=i] = dgram.data[i]
-                _sim_msghdr_write_src_ipv4(w.msg, dgram.src_ip, dgram.src_port)
+                _sim_msghdr_write_src(
+                    w.msg,
+                    self._fds[idx].family == Int32(AF_INET6),
+                    dgram.src_ip,
+                    dgram.src_port,
+                )
                 var delay = self._sample_delay()
                 self._schedule_event(w.op, delay, Int32(copied), 0)
             elif len(self._fds[idx].recv_waiters) > 0:
@@ -3285,7 +3409,10 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         if (
             idx >= 0
             and idx < len(self._fds)
-            and _is_stream_kind(self._fds[idx].kind)
+            and (
+                _is_stream_kind(self._fds[idx].kind)
+                or self._fds[idx].kind == _SIM_FD_PIPE
+            )
         ):
             if self._fds[idx].closed:
                 var delay = self._sample_delay()
@@ -3574,7 +3701,12 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             var byte_ptr = dst_ptr.unsafe_bitcast[UInt8]()
             for i in range(copied):
                 byte_ptr[unsafe_offset=i] = dgram.data[i]
-        _sim_msghdr_write_src_ipv4(msg, dgram.src_ip, dgram.src_port)
+        _sim_msghdr_write_src(
+            msg,
+            self._fds[idx].family == Int32(AF_INET6),
+            dgram.src_ip,
+            dgram.src_port,
+        )
         var delay = self._sample_delay()
         self._schedule_event(op, delay, Int32(copied), 0)
 

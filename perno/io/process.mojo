@@ -878,7 +878,6 @@ struct Child(Movable):
             ]()
             var out_raw = c_int(out_pipe.fd)
             var err_raw = c_int(err_pipe.fd)
-            var spins = 0
             try:
                 while out_open and err_open:
                     var progressed = False
@@ -931,16 +930,7 @@ struct Child(Movable):
                             if e != IoError.INTR and not e.is_would_block():
                                 raise e
                     if not progressed and out_open and err_open:
-                        if io.supports_concurrency():
-                            if spins < 4:
-                                io.io_yield()
-                            else:
-                                io.io_sleep_ns(UInt64(100_000))
-                            spins += 1
-                        else:
-                            _poll_two_fds(out_raw, err_raw, c_int(50))
-                    else:
-                        spins = 0
+                        io.io_wait_readable_either(out_pipe.fd, err_pipe.fd)
                 if out_open:
                     _ = out_pipe.read_to_end(io, out_bytes)
                     out_pipe.close(io)
@@ -962,6 +952,24 @@ struct Child(Movable):
         return Output(st, out_bytes^, err_bytes^)
 
 
+def _cstr_to_string(ptr: ImmPointer[UInt8, ImmUntrackedOrigin]) -> String:
+    var n = 0
+    while ptr[unsafe_offset=n] != UInt8(0):
+        n += 1
+    var s = String(capacity_bytes=n)
+    for i in range(n):
+        s += chr(Int(ptr[unsafe_offset=i]))
+    return s^
+
+
+def _env_entry_key(entry: String) -> String:
+    var b = entry.as_bytes()
+    for i in range(len(b)):
+        if b[i] == UInt8(ord("=")):
+            return String(entry[byte=0:i])
+    return entry.copy()
+
+
 struct Command(Copyable, Movable):
     """Builder for spawning an async OS subprocess via `posix_spawnp`."""
 
@@ -970,6 +978,10 @@ struct Command(Copyable, Movable):
     var _stdin: Stdio
     var _stdout: Stdio
     var _stderr: Stdio
+    var _env_clear: Bool
+    var _env_keys: List[String]
+    var _env_vals: List[String]
+    var _cwd: Optional[String]
 
     def __init__(out self, program: StringSpan):
         self.program = String(program)
@@ -977,6 +989,10 @@ struct Command(Copyable, Movable):
         self._stdin = Stdio.INHERIT
         self._stdout = Stdio.INHERIT
         self._stderr = Stdio.INHERIT
+        self._env_clear = False
+        self._env_keys = List[String]()
+        self._env_vals = List[String]()
+        self._cwd = None
 
     def arg(mut self, a: StringSpan):
         """Appends a single command-line argument."""
@@ -986,6 +1002,29 @@ struct Command(Copyable, Movable):
         """Appends multiple command-line arguments."""
         for i in range(len(items)):
             self._args.append(items[i].copy())
+
+    def env(mut self, key: StringSpan, val: StringSpan):
+        """Sets or overrides environment variable `key=val` for the child process.
+        """
+        var k = String(key)
+        var v = String(val)
+        for i in range(len(self._env_keys)):
+            if self._env_keys[i] == k:
+                self._env_vals[i] = v^
+                return
+        self._env_keys.append(k^)
+        self._env_vals.append(v^)
+
+    def env_clear(mut self):
+        """Clears the inherited environment for the child process."""
+        self._env_clear = True
+        self._env_keys.clear()
+        self._env_vals.clear()
+
+    def current_dir(mut self, path: StringSpan):
+        """Sets the working directory for the child process (thread-safe via `posix_spawn_file_actions_addchdir_np`).
+        """
+        self._cwd = Optional(String(path))
 
     def stdin(mut self, cfg: Stdio):
         self._stdin = cfg
@@ -998,6 +1037,18 @@ struct Command(Copyable, Movable):
 
     def with_arg(var self, a: StringSpan) -> Self:
         self._args.append(String(a))
+        return self^
+
+    def with_env(var self, key: StringSpan, val: StringSpan) -> Self:
+        self.env(key, val)
+        return self^
+
+    def with_env_clear(var self) -> Self:
+        self.env_clear()
+        return self^
+
+    def with_current_dir(var self, path: StringSpan) -> Self:
+        self.current_dir(path)
         return self^
 
     def with_stdin(var self, cfg: Stdio) -> Self:
@@ -1179,6 +1230,19 @@ struct Command(Copyable, Movable):
                 if rc != 0:
                     setup_err = IoError.from_errno(Int32(rc))
 
+            var cwd_c = String("")
+            if setup_err == IoError.OK:
+                if case .some(ref cwd_path) = self._cwd:
+                    if cwd_path.byte_length() == 0:
+                        setup_err = IoError.INVAL
+                    else:
+                        cwd_c = String(cwd_path, "\0")
+                        var rc = external_call[
+                            "posix_spawn_file_actions_addchdir_np", c_int
+                        ](fa_ptr, cwd_c.unsafe_ptr())
+                        if rc != 0:
+                            setup_err = IoError.from_errno(Int32(rc))
+
             if setup_err != IoError.OK:
                 _ = external_call["posix_spawn_file_actions_destroy", c_int](
                     fa_ptr
@@ -1189,6 +1253,7 @@ struct Command(Copyable, Movable):
                 _close_if_open(stdout_child)
                 _close_if_open(stderr_parent)
                 _close_if_open(stderr_child)
+                _ = cwd_c
                 _ = dev_null
                 _ = fa_buf
                 raise setup_err
@@ -1211,10 +1276,57 @@ struct Command(Copyable, Movable):
                 )
             argv_ptrs.append(None)
 
+            # Build custom envp if env() / env_clear() was configured.
+            var owned_env = List[String]()
+            var envp_ptrs = List[
+                Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+            ]()
+            var envp = _get_host_environ()
+            if self._env_clear or len(self._env_keys) > 0:
+                if not self._env_clear:
+                    if case .some(host_env_raw) = envp:
+                        var env_arr = host_env_raw.unsafe_bitcast[
+                            Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+                        ]()
+                        var idx = 0
+                        while True:
+                            var entry_opt = env_arr[unsafe_offset=idx]
+                            guard case .some(entry_ptr) = entry_opt else:
+                                break
+                            idx += 1
+                            var entry_str = _cstr_to_string(entry_ptr)
+                            var k = _env_entry_key(entry_str)
+                            var overridden = False
+                            for j in range(len(self._env_keys)):
+                                if self._env_keys[j] == k:
+                                    overridden = True
+                                    break
+                            if not overridden:
+                                owned_env.append(String(entry_str, "\0"))
+                for j in range(len(self._env_keys)):
+                    owned_env.append(
+                        String(self._env_keys[j], "=", self._env_vals[j], "\0")
+                    )
+                envp_ptrs.reserve(len(owned_env) + 1)
+                for j in range(len(owned_env)):
+                    envp_ptrs.append(
+                        Optional(
+                            owned_env[j]
+                            .unsafe_ptr()
+                            .unsafe_origin_cast[ImmUntrackedOrigin]()
+                        )
+                    )
+                envp_ptrs.append(None)
+                envp = Optional(
+                    envp_ptrs.unsafe_ptr()
+                    .unsafe_bitcast[NoneType]()
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                )
+
             var prog_c = String(self.program, "\0")
             var child_pid = c_int(0)
             var null_attr = Optional[ImmOpaquePointer[ImmUntrackedOrigin]]()
-            var envp = _get_host_environ()
 
             var spawn_rc = external_call["posix_spawnp", c_int](
                 Pointer(to=child_pid).unsafe_origin_cast[MutUntrackedOrigin](),
@@ -1229,6 +1341,9 @@ struct Command(Copyable, Movable):
             _ = prog_c
             _ = owned_args
             _ = argv_ptrs
+            _ = owned_env
+            _ = envp_ptrs
+            _ = cwd_c
             _ = dev_null
             _ = fa_buf
 

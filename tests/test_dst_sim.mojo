@@ -1751,5 +1751,144 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     _ = s21
 
 
+def test_p1_9b_sim_proactor_ipv6_bind_peer_and_pipe_recv_buffered() raises:
+    """P1-9b:
+    1) `SimProactor` + `ProactorIo[SimProactor]` preserve `AF_INET6` across TCP
+       bind/connect/accept (`local_addr().is_ipv6()` & `peer_addr().is_ipv6()`)
+       and UDP IPv6 bind/send_to/recv_from.
+    2) `SimProactor.submit_recv_buffered` supports virtual pipes (`_SIM_FD_PIPE`)
+       for immediate data, parked wakeup, and EOF with zero buffer leaks."""
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var io = ProactorIo(shard)
+    var sim = shard.proactor_ptr()
+
+    # 1. Virtual TCP IPv6 bind -> connect -> accept -> local_addr & peer_addr are IPv6!
+    with TcpListener.bind(io, SockAddr.ipv6_loopback(0)).closing(io) as l6:
+        var laddr6 = l6[].local_addr()
+        assert_true(laddr6.is_ipv6())
+        assert_true(laddr6.port() != UInt16(0))
+        with TcpStream.connect(io, laddr6).closing(io) as cli6:
+            with l6[].accept(io).closing(io) as srv6:
+                var cli_local = cli6[].local_addr(io)
+                var cli_peer = cli6[].peer_addr(io)
+                var srv_local = srv6[].local_addr(io)
+                var srv_peer = srv6[].peer_addr(io)
+                assert_true(cli_local.is_ipv6())
+                assert_true(cli_peer.is_ipv6())
+                assert_true(srv_local.is_ipv6())
+                assert_true(srv_peer.is_ipv6())
+                assert_equal(cli_peer.port(), laddr6.port())
+                assert_equal(srv_local.port(), laddr6.port())
+                assert_equal(srv_peer.port(), cli_local.port())
+
+                _ = cli6[].send_all(io, StaticString("v6-hello"))
+                var rx6 = Array[UInt8, 8](fill=UInt8(0))
+                srv6[].recv_exact(io, Span(rx6))
+                assert_equal(rx6[0], UInt8(ord("v")))
+                assert_equal(rx6[1], UInt8(ord("6")))
+                _ = rx6
+
+    # 2. Virtual UDP IPv6 bind -> send_to -> recv_from returns IPv6 source SockAddr!
+    with UdpSocket.bind(io, SockAddr.ipv6_loopback(0)).closing(io) as u_srv:
+        var u_srv_addr = u_srv[].local_addr()
+        assert_true(u_srv_addr.is_ipv6())
+        assert_true(u_srv_addr.port() != UInt16(0))
+        with UdpSocket.bind(io, SockAddr.ipv6_loopback(0)).closing(io) as u_cli:
+            var u_cli_addr = u_cli[].local_addr()
+            assert_true(u_cli_addr.is_ipv6())
+            var sent = u_cli[].send_to(
+                io, StaticString("udp6-ping").as_bytes(), u_srv_addr
+            )
+            assert_equal(sent, 9)
+            var urx = Array[UInt8, 16](fill=UInt8(0))
+            var r_res = u_srv[].recv_from(io, Span(urx))
+            assert_equal(r_res[0], 9)
+            assert_true(r_res[1].is_ipv6())
+            assert_equal(r_res[1].port(), u_cli_addr.port())
+            assert_equal(urx[0], UInt8(ord("u")))
+            assert_equal(urx[3], UInt8(ord("6")))
+            _ = urx
+
+    # 3. SimProactor.submit_recv_buffered on virtual pipe (buffered, parked, and EOF)
+    var pipe_fds = sim[].virtual_pipe_pair()
+    var rfd = pipe_fds[0]
+    var wfd = pipe_fds[1]
+    var harness = _SimHarness(UInt64(0))
+    var worker = _make_sim_worker(harness)
+
+    # 3a. Data already written -> submit_recv_buffered returns valid BufLease
+    var msg1 = StaticString("pipe-buf-1")
+    var wh1 = IntrusiveOpHeader()
+    var whp1 = Pointer(to=wh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim[].submit_pipe_write(
+        whp1,
+        wfd,
+        msg1.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+        msg1.byte_length(),
+        worker,
+    )
+    while wh1.state != OpStateCode.DONE:
+        _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(wh1.res, Int32(10))
+
+    var rh1 = IntrusiveOpHeader()
+    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim[].submit_recv_buffered(rhp1, rfd, UInt16(0), worker)
+    while rh1.state != OpStateCode.DONE:
+        _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh1.res, Int32(10))
+    var lease1 = sim[].take_lease_or_raise(UInt16(0), rh1.res, rh1.flags)
+    with lease1^.scope(sim[]) as sp1:
+        assert_equal(len(sp1), 10)
+        assert_equal(sp1[0], UInt8(ord("p")))
+        assert_equal(sp1[9], UInt8(ord("1")))
+
+    # 3b. Parked submit_recv_buffered wakes when submit_pipe_write delivers data
+    var rh2 = IntrusiveOpHeader()
+    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim[].submit_recv_buffered(rhp2, rfd, UInt16(0), worker)
+    _ = sim[].poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(rh2.state != OpStateCode.DONE)
+
+    var msg2 = StaticString("parked!")
+    var wh2 = IntrusiveOpHeader()
+    var whp2 = Pointer(to=wh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim[].submit_pipe_write(
+        whp2,
+        wfd,
+        msg2.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+        msg2.byte_length(),
+        worker,
+    )
+    while rh2.state != OpStateCode.DONE or wh2.state != OpStateCode.DONE:
+        _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh2.res, Int32(7))
+    var lease2 = sim[].take_lease_or_raise(UInt16(0), rh2.res, rh2.flags)
+    with lease2^.scope(sim[]) as sp2:
+        assert_equal(len(sp2), 7)
+        assert_equal(sp2[0], UInt8(ord("p")))
+        assert_equal(sp2[6], UInt8(ord("!")))
+
+    # 3c. Writer closes -> submit_recv_buffered completes with EOF (res == 0, zero leaks)
+    sim[].close_fd(wfd)
+    var rh3 = IntrusiveOpHeader()
+    var rhp3 = Pointer(to=rh3).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim[].submit_recv_buffered(rhp3, rfd, UInt16(0), worker)
+    while rh3.state != OpStateCode.DONE:
+        _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh3.res, Int32(0))
+    sim[].close_fd(rfd)
+
+    _ = wh1
+    _ = wh2
+    _ = rh1
+    _ = rh2
+    _ = rh3
+    assert_true(sim[].verify_zero_leaks())
+    sim[].assert_invariants(strict_fds=True)
+    _ = io
+    _ = shard^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
