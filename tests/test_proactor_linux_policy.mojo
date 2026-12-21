@@ -1,4 +1,5 @@
 from std.atomic import Atomic, fence
+from std.collections import Array
 from std.ffi import c_int, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -64,6 +65,7 @@ from perno.proactor.linux_uring import (
     step_down_tier,
     uring_fsync_op_flags,
     uring_prep_recv_buffered,
+    uring_zero_sqe_slot,
     verify_linux_uring_proactor_abi,
 )
 from perno.sched.heartbeat import ComputeCtx
@@ -158,6 +160,7 @@ from perno.sys.linux_uring import (
     io_uring_params,
     io_uring_probe_64,
     io_uring_sqe,
+    io_uring_sqe128,
     verify_linux_uring_abi,
 )
 
@@ -2722,6 +2725,60 @@ def test_p2_m3_uring_recvsend_bundle_and_sock_nonempty() raises:
     _pin_stack(h_zc)
     _pin_stack(hits)
     _pin_stack(now_ns)
+
+
+def test_p0_4_acquire_sqe_zeroes_full_sqe128_stride() raises:
+    """P0-4: `uring_zero_sqe_slot` (called by `IoUringProactor._acquire_sqe`) must zero
+    bytes `[64..127]` when `sqe_stride == 128` (`IORING_SETUP_SQE128`), while not
+    overrunning past byte 63 when `sqe_stride == 64`."""
+    comptime assert size_of[io_uring_sqe]() == 64
+    comptime assert size_of[io_uring_sqe128]() == 128
+
+    # 2-slot simulated 128B SQE ring filled with non-zero sentinel bytes (0xA5)
+    var ring = Array[io_uring_sqe128, 2](fill=io_uring_sqe128())
+    var base_addr = Int(Pointer(to=ring[0]))
+    var raw = MutPointer[UInt8, MutUntrackedOrigin](
+        unsafe_from_address=base_addr
+    )
+    for i in range(256):
+        raw[unsafe_offset=i] = UInt8(0xA5)
+
+    # 1. SQE128 stride (128B) on slot 0: all 128 bytes (0..127) must be zeroed;
+    #    slot 1 (bytes 128..255) must remain completely untouched.
+    var sqe0 = uring_zero_sqe_slot(base_addr, UInt(size_of[io_uring_sqe128]()))
+    assert_equal(Int(sqe0), base_addr)
+    for i in range(128):
+        assert_equal(
+            raw[unsafe_offset=i],
+            UInt8(0),
+            String(t"SQE128 byte {i} was not zeroed"),
+        )
+    for i in range(128, 256):
+        assert_equal(
+            raw[unsafe_offset=i],
+            UInt8(0xA5),
+            String(t"adjacent SQE128 slot byte {i} was corrupted"),
+        )
+
+    # 2. Standard 64B stride on slot 1: only bytes 128..191 are zeroed;
+    #    bytes 192..255 must remain untouched (no overrun past 64B).
+    var slot1_addr = base_addr + size_of[io_uring_sqe128]()
+    var sqe1 = uring_zero_sqe_slot(slot1_addr, UInt(size_of[io_uring_sqe]()))
+    assert_equal(Int(sqe1), slot1_addr)
+    for i in range(128, 192):
+        assert_equal(
+            raw[unsafe_offset=i],
+            UInt8(0),
+            String(t"SQE64 byte {i - 128} was not zeroed"),
+        )
+    for i in range(192, 256):
+        assert_equal(
+            raw[unsafe_offset=i],
+            UInt8(0xA5),
+            String(t"SQE64 zeroing overran into byte {i - 128}"),
+        )
+
+    _pin_stack(ring)
 
 
 def main() raises:

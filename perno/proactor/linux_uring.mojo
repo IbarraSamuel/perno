@@ -391,6 +391,37 @@ def uring_prep_recv_buffered(
     sqe.user_data = user_data
 
 
+@inline(.always)
+def uring_zero_sqe_slot(
+    sqe_addr: Int, sqe_stride: UInt
+) -> MutPointer[io_uring_sqe, MutUntrackedOrigin]:
+    """Zeroes a full SQE ring slot (64B standard or 128B `IORING_SETUP_SQE128`).
+
+    Clears bytes `[0 .. size_of[io_uring_sqe]())` via `io_uring_sqe()` and
+    explicitly zeroes bytes `[size_of[io_uring_sqe]() .. sqe_stride)` whenever
+    `sqe_stride > UInt(size_of[io_uring_sqe]())` so reused 128B SQE slots never
+    retain stale ring contents in the extended command area (`bytes 64..127`).
+    """
+    var sqe_ptr = MutPointer[io_uring_sqe, MutUntrackedOrigin](
+        unsafe_from_address=sqe_addr
+    )
+    sqe_ptr[] = io_uring_sqe()
+    comptime base_sz = UInt(size_of[io_uring_sqe]())
+    if sqe_stride > base_sz:
+        var off = base_sz
+        while off + UInt(8) <= sqe_stride:
+            MutPointer[UInt64, MutUntrackedOrigin](
+                unsafe_from_address=Int(UInt(sqe_addr) + off)
+            )[] = UInt64(0)
+            off += UInt(8)
+        while off < sqe_stride:
+            MutPointer[UInt8, MutUntrackedOrigin](
+                unsafe_from_address=Int(UInt(sqe_addr) + off)
+            )[] = UInt8(0)
+            off += UInt(1)
+    return sqe_ptr
+
+
 def _ignore_sigpipe_uring_once():
     comptime if CompilationTarget.is_linux():
         _ = external_call["signal", UInt](_SIGPIPE_LINUX_URING, UInt(1))
@@ -2827,10 +2858,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var sqe_addr = Int(
                 UInt(Int(sqes_ptr)) + UInt(idx) * self._sqe_stride
             )
-            var sqe_ptr = MutPointer[io_uring_sqe, MutUntrackedOrigin](
-                unsafe_from_address=sqe_addr
-            )
-            sqe_ptr[] = io_uring_sqe()
+            var sqe_ptr = uring_zero_sqe_slot(sqe_addr, self._sqe_stride)
 
             if self._use_sq_array:
                 var arr_addr = Int(
