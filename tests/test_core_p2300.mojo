@@ -1415,7 +1415,12 @@ def _standalone_chain_cb(
         node[].max_depth = Int(worker.inline_depth)
     if node[].remaining > 1:
         node[].remaining -= 1
-        run_or_defer(worker, op, Int32(0), UInt32(0))
+        if node[].remaining == 500:
+            worker.push_fifo(op)
+        elif node[].remaining == 499:
+            worker.push_lifo(op)
+        else:
+            run_or_defer(worker, op, Int32(0), UInt32(0))
 
 
 def test_standalone_trampoline_depth_1000_bl22() raises:
@@ -1424,6 +1429,7 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
     var now_ns: UInt64 = 123_456
     # Unbound ImmPointer[UInt64, _] accepts Pointer(to=now_ns) directly (no unsafe_origin_cast!)
     var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var saved_shard_addr = Int(wh.shard_ptr)
     assert_equal(wh.now_ns(), UInt64(123_456))
     assert_true(wh.is_standalone())
 
@@ -1454,6 +1460,8 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
     assert_equal(op_ptr[].completed, 1000)
     assert_equal(op_ptr[].max_depth, Int(INLINE_DEPTH_LIMIT))
     assert_equal(Int(wh.inline_depth), 0)
+    assert_false(wh._has_standalone_queue)
+    assert_equal(Int(wh.shard_ptr), saved_shard_addr)
     _ = op
     _ = now_ns
 

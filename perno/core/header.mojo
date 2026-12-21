@@ -341,6 +341,7 @@ struct WorkerHandle(TrivialRegisterPassable):
     var in_block_on: Bool
     var _is_standalone: Bool
     var _has_wake_remote: Bool
+    var _has_standalone_queue: Bool
     var push_lifo_fn: def(
         MutOpaquePointer[MutUntrackedOrigin],
         MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -359,7 +360,6 @@ struct WorkerHandle(TrivialRegisterPassable):
         MutPointer[TimerNode, MutUntrackedOrigin],
     ) thin -> None
     var wake_remote_fn: WakeRemoteFn
-    var _standalone_queue_addr: UInt
 
     @inline(.always)
     def __init__(
@@ -387,7 +387,6 @@ struct WorkerHandle(TrivialRegisterPassable):
             MutPointer[TimerNode, MutUntrackedOrigin],
         ) thin -> None,
         _is_standalone: Bool = False,
-        _standalone_queue_addr: UInt = 0,
         wake_remote_fn: Optional[WakeRemoteFn] = None,
     ):
         self.shard_ptr = shard_ptr
@@ -396,6 +395,7 @@ struct WorkerHandle(TrivialRegisterPassable):
         self.inline_depth = inline_depth
         self.in_block_on = in_block_on
         self._is_standalone = _is_standalone
+        self._has_standalone_queue = False
         self.push_lifo_fn = push_lifo_fn
         self.push_fifo_fn = push_fifo_fn
         self.schedule_timer_fn = schedule_timer_fn
@@ -406,7 +406,6 @@ struct WorkerHandle(TrivialRegisterPassable):
         else:
             self.wake_remote_fn = _noop_wake_remote_fn
             self._has_wake_remote = False
-        self._standalone_queue_addr = _standalone_queue_addr
 
     @staticmethod
     def standalone(
@@ -430,7 +429,6 @@ struct WorkerHandle(TrivialRegisterPassable):
             schedule_timer_fn=_noop_schedule_timer_fn,
             cancel_timer_fn=_noop_cancel_timer_fn,
             _is_standalone=True,
-            _standalone_queue_addr=0,
         )
 
     @inline(.always)
@@ -443,22 +441,10 @@ struct WorkerHandle(TrivialRegisterPassable):
 
     @inline(.always)
     def push_lifo(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
-        if self._is_standalone and self._standalone_queue_addr != 0:
-            var q_ptr = MutPointer[IntrusiveOpQueue, MutUntrackedOrigin](
-                unsafe_from_address=Int(self._standalone_queue_addr)
-            )
-            q_ptr[].push_back(op)
-            return
         self.push_lifo_fn(self.shard_ptr, op)
 
     @inline(.always)
     def push_fifo(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
-        if self._is_standalone and self._standalone_queue_addr != 0:
-            var q_ptr = MutPointer[IntrusiveOpQueue, MutUntrackedOrigin](
-                unsafe_from_address=Int(self._standalone_queue_addr)
-            )
-            q_ptr[].push_back(op)
-            return
         self.push_fifo_fn(self.shard_ptr, op)
 
     @inline(.always)
@@ -501,6 +487,8 @@ def verify_header_abi():
     comptime assert size_of[OpStateCode]() == 1
     comptime assert size_of[IntrusiveOpHeader]() == 32
     comptime assert align_of[IntrusiveOpHeader]() == 8
+    comptime assert size_of[WorkerHandle]() == 64
+    comptime assert align_of[WorkerHandle]() == 8
     comptime assert size_of[VyukovMpscNode]() == 8
     comptime assert align_of[VyukovMpscNode]() == 8
     comptime assert (
