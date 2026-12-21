@@ -866,6 +866,8 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _compute_io_poll_enabled: Bool
     var _soft_tick_budget_raw: UInt64
     var tick_budget_yields: UInt64
+    var _abandoned_fibers: Atomic[UInt64]
+    var _abandoned_fibers_quarantined: Atomic[UInt64]
 
     def __init__(
         out self,
@@ -1056,6 +1058,8 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             TICK_SOFT_BUDGET_NS
         )
         self.tick_budget_yields = UInt64(0)
+        self._abandoned_fibers = Atomic[UInt64](UInt64(0))
+        self._abandoned_fibers_quarantined = Atomic[UInt64](UInt64(0))
 
     @inline(.always)
     def _ensure_pinned(mut self):
@@ -1513,6 +1517,51 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def quarantine_depth(self) -> Int:
         return self.quarantine.len()
+
+    @inline(.always)
+    def abandoned_fibers(self) -> UInt64:
+        """Count of suspended fibers abandoned without frame unwinding during `FiberExecutor.__deinit__`.
+        """
+        return self._abandoned_fibers.load[ordering=.acquire]()
+
+    @inline(.always)
+    def abandoned_fibers_quarantined(self) -> UInt64:
+        """Count of abandoned fibers whose stacks had to be quarantined awaiting late in-flight ops.
+        """
+        return self._abandoned_fibers_quarantined.load[ordering=.acquire]()
+
+    @inline(.always)
+    def record_abandoned_fibers(
+        mut self, abandoned: UInt64, quarantined: UInt64
+    ):
+        """Accumulates abandoned-fiber teardown counts reported by `FiberExecutor.__deinit__`.
+        """
+        if abandoned > 0:
+            _ = self._abandoned_fibers.fetch_add[ordering=.release](abandoned)
+        if quarantined > 0:
+            _ = self._abandoned_fibers_quarantined.fetch_add[ordering=.release](
+                quarantined
+            )
+
+    @inline(.always)
+    def clamp_poll_deadline(
+        self, next_deadline: Optional[UInt64]
+    ) -> Optional[UInt64]:
+        """Clamps `next_deadline` with `tick_poll_hook.pending_poll_deadline_ns()`
+        on live reactors (`Self.P != SimProactor`) so poll-only hooks (e.g. GPU
+        completion polling) never stall when no `TimingWheel` timer is armed.
+        """
+        var eff_deadline = next_deadline
+        comptime if Self.P != SimProactor:
+            if case .some(max_poll) = (
+                self.tick_poll_hook.pending_poll_deadline_ns()
+            ):
+                if case .some(cur_dl) = eff_deadline:
+                    if max_poll < cur_dl:
+                        eff_deadline = Optional(max_poll)
+                else:
+                    eff_deadline = Optional(max_poll)
+        return eff_deadline
 
     @inline(.always)
     def set_stall_watchdog_hook(mut self, hook: Optional[StallWatchdogHook]):
@@ -2273,16 +2322,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self._park_state.value.store[ordering=.relaxed](PARK_RUNNING)
             return 0
 
-        var eff_deadline = next_deadline
-        comptime if Self.P != SimProactor:
-            if case .some(max_poll) = (
-                self.tick_poll_hook.pending_poll_deadline_ns()
-            ):
-                if case .some(cur_dl) = eff_deadline:
-                    if max_poll < cur_dl:
-                        eff_deadline = Optional(max_poll)
-                else:
-                    eff_deadline = Optional(max_poll)
+        var eff_deadline = self.clamp_poll_deadline(next_deadline)
 
         var waited = self.proactor_ref().poll_and_wait(eff_deadline, wh)
         comptime if Self.P != SimProactor:
@@ -2383,7 +2423,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 self._unregister_idle(idle_registered)
                 continue
 
-            var next_deadline = self.wheel.next_deadline_ns(self.now_ns)
+            var next_deadline = self.clamp_poll_deadline(
+                self.wheel.next_deadline_ns(self.now_ns)
+            )
             comptime if Self.P == SimProactor:
                 var t_before = self.cal_clock.now_ns()
                 var waited = self.proactor_ref().poll_and_wait(
@@ -2484,7 +2526,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     )
                     continue
 
-                var next_deadline = self.wheel.next_deadline_ns(self.now_ns)
+                var next_deadline = self.clamp_poll_deadline(
+                    self.wheel.next_deadline_ns(self.now_ns)
+                )
                 self._refresh_wh()
                 _ = self.proactor_ref().poll_and_wait(next_deadline, wh_ptr[])
                 self._park_state.value.store[ordering=.relaxed](PARK_RUNNING)

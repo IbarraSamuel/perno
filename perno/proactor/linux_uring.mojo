@@ -391,6 +391,110 @@ def uring_prep_recv_buffered(
     sqe.user_data = user_data
 
 
+@fieldwise_init
+struct DirectFixedFd(
+    Copyable, Equatable, Movable, TrivialRegisterPassable, Writable
+):
+    """Type-safe wrapper for a ring-local `io_uring` direct fixed-file slot index.
+
+    Distinct from OS file descriptors (`Int32`): direct accepts using
+    `IORING_FILE_INDEX_ALLOC` yield ring-local fixed indices (`0..N-1`) that
+    must only be used with `IOSQE_FIXED_FILE` operations on the same ring and
+    never passed to OS syscalls or `TcpStream` OS-FD wrappers.
+    """
+
+    var slot: Int32
+
+    @inline(.always)
+    def is_valid(self) -> Bool:
+        return self.slot >= 0
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("DirectFixedFd(slot=", self.slot, ")")
+
+
+@inline(.always)
+def uring_prep_accept_multishot(
+    mut sqe: io_uring_sqe,
+    listen_fd: Int32,
+    fixed_slot: Int32 = -1,
+    use_multishot: Bool = True,
+    direct_fixed: Bool = False,
+    user_data: UInt64 = 0,
+):
+    """Populates a Linux `io_uring_sqe` for persistent multishot `IORING_OP_ACCEPT`.
+
+    When `direct_fixed == False`, leaves `sqe.splice_fd_in = 0` so completions
+    return normal non-blocking OS FDs. When `direct_fixed == True`, arms
+    `IORING_FILE_INDEX_ALLOC` so completions yield `DirectFixedFd` ring indices.
+    """
+    sqe.opcode = IORING_OP_ACCEPT
+    if fixed_slot >= 0:
+        sqe.fd = fixed_slot
+        sqe.flags |= IOSQE_FIXED_FILE
+    else:
+        sqe.fd = listen_fd
+    sqe.op_flags = IORING_SOCK_NONBLOCK | IORING_SOCK_CLOEXEC
+    if use_multishot:
+        sqe.ioprio = UInt16(IORING_ACCEPT_MULTISHOT)
+    if direct_fixed:
+        sqe.splice_fd_in = Int32(IORING_FILE_INDEX_ALLOC)
+    sqe.user_data = user_data
+
+
+@inline(.always)
+def uring_prep_writev(
+    mut sqe: io_uring_sqe,
+    fd: Int32,
+    iov: ImmPointer[iovec, ImmUntrackedOrigin],
+    iovcnt: Int,
+    fixed_slot: Int32 = -1,
+    user_data: UInt64 = 0,
+):
+    """Populates a Linux `io_uring_sqe` for `IORING_OP_WRITEV` at current offset (`off = -1`).
+
+    Uses `off = ~UInt64(0)` (`-1`) so seekable regular files and `O_APPEND`
+    descriptors advance/respect the current file position (matching POSIX
+    `writev` and `KqueueProactor`/`EpollProactor`).
+    """
+    sqe.opcode = IORING_OP_WRITEV
+    if fixed_slot >= 0:
+        sqe.fd = fixed_slot
+        sqe.flags |= IOSQE_FIXED_FILE
+    else:
+        sqe.fd = fd
+    sqe.addr = UInt64(Int(iov))
+    sqe.len = UInt32(iovcnt)
+    sqe.off = ~UInt64(0)
+    sqe.user_data = user_data
+
+
+@inline(.always)
+def uring_prep_readv(
+    mut sqe: io_uring_sqe,
+    fd: Int32,
+    iov: MutPointer[iovec, MutUntrackedOrigin],
+    iovcnt: Int,
+    fixed_slot: Int32 = -1,
+    user_data: UInt64 = 0,
+):
+    """Populates a Linux `io_uring_sqe` for `IORING_OP_READV` at current offset (`off = -1`).
+
+    Uses `off = ~UInt64(0)` (`-1`) so seekable regular files read from the
+    current file position (matching POSIX `readv` and `KqueueProactor`/`EpollProactor`).
+    """
+    sqe.opcode = IORING_OP_READV
+    if fixed_slot >= 0:
+        sqe.fd = fixed_slot
+        sqe.flags |= IOSQE_FIXED_FILE
+    else:
+        sqe.fd = fd
+    sqe.addr = UInt64(Int(iov))
+    sqe.len = UInt32(iovcnt)
+    sqe.off = ~UInt64(0)
+    sqe.user_data = user_data
+
+
 @inline(.always)
 def uring_zero_sqe_slot(
     sqe_addr: Int, sqe_stride: UInt
@@ -2945,10 +3049,18 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         mut worker: WorkerHandle,
         direct_fixed: Bool = False,
     ):
-        """Opt-in multishot `IORING_OP_ACCEPT` strictly for persistent (non-stack-shot) ops.
+        """Opt-in multishot `IORING_OP_ACCEPT` returning normal OS FDs for persistent ops.
+
+        Rejects `direct_fixed=True` with `IoError.NOT_SUPPORTED` so ring-local
+        fixed-file slot indices (`DirectFixedFd`) can never be confused with OS
+        FDs expected by `TcpStream` / `lookup_fixed_slot`. Callers explicitly
+        handling `DirectFixedFd` indices must use `submit_accept_multishot_direct`.
         """
         self.ensure_shard_initialized()
         op[].op_kind = OpKind.ACCEPT
+        if direct_fixed:
+            run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, UInt32(0))
+            return
         op[].state = OpStateCode.SUBMITTED
 
         comptime if CompilationTarget.is_linux():
@@ -2957,23 +3069,54 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 return
             if case .some(sqe) = self._acquire_sqe():
                 self._inflight_ops += 1
-                sqe[].opcode = IORING_OP_ACCEPT
-                var fixed_slot = self.lookup_fixed_slot(listen_fd)
-                if fixed_slot >= 0:
-                    sqe[].fd = fixed_slot
-                    sqe[].flags |= IOSQE_FIXED_FILE
-                else:
-                    sqe[].fd = listen_fd
-                sqe[].op_flags = IORING_SOCK_NONBLOCK | IORING_SOCK_CLOEXEC
-                if self.plan.use_multishot_accept:
-                    sqe[].ioprio = UInt16(IORING_ACCEPT_MULTISHOT)
-                if (
-                    direct_fixed
-                    and self.plan.use_fixed_files_sparse
-                    and self._fixed_files_registered
-                ):
-                    sqe[].splice_fd_in = Int32(IORING_FILE_INDEX_ALLOC)
-                sqe[].user_data = UInt64(Int(op))
+                uring_prep_accept_multishot(
+                    sqe[],
+                    listen_fd,
+                    fixed_slot=self.lookup_fixed_slot(listen_fd),
+                    use_multishot=self.plan.use_multishot_accept,
+                    direct_fixed=False,
+                    user_data=UInt64(Int(op)),
+                )
+            else:
+                self._fail_submit_sq_full(op, worker)
+        else:
+            self._inflight_ops += 1
+
+    def submit_accept_multishot_direct(
+        mut self,
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        listen_fd: Int32,
+        mut worker: WorkerHandle,
+    ):
+        """Opt-in direct multishot `IORING_OP_ACCEPT` yielding `DirectFixedFd` slot indices.
+
+        Fails with `IoError.NOT_SUPPORTED` unless sparse fixed files are
+        configured and registered on this ring (never silently falls back to OS
+        FDs where callers expect `DirectFixedFd(res)` indices).
+        """
+        self.ensure_shard_initialized()
+        op[].op_kind = OpKind.ACCEPT
+        if not (
+            self.plan.use_fixed_files_sparse and self._fixed_files_registered
+        ):
+            run_or_defer(worker, op, IoError.NOT_SUPPORTED.code, UInt32(0))
+            return
+        op[].state = OpStateCode.SUBMITTED
+
+        comptime if CompilationTarget.is_linux():
+            if self._synthetic_mode:
+                self._inflight_ops += 1
+                return
+            if case .some(sqe) = self._acquire_sqe():
+                self._inflight_ops += 1
+                uring_prep_accept_multishot(
+                    sqe[],
+                    listen_fd,
+                    fixed_slot=self.lookup_fixed_slot(listen_fd),
+                    use_multishot=self.plan.use_multishot_accept,
+                    direct_fixed=True,
+                    user_data=UInt64(Int(op)),
+                )
             else:
                 self._fail_submit_sq_full(op, worker)
         else:
@@ -3822,17 +3965,14 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             if case .some(sqe) = self._acquire_sqe():
                 self._send_copy_count += 1
                 self._inflight_ops += 1
-                sqe[].opcode = IORING_OP_WRITEV
-                var fixed_slot = self.lookup_fixed_slot(fd)
-                if fixed_slot >= 0:
-                    sqe[].fd = fixed_slot
-                    sqe[].flags |= IOSQE_FIXED_FILE
-                else:
-                    sqe[].fd = fd
-                sqe[].addr = UInt64(Int(iov))
-                sqe[].len = UInt32(iovcnt)
-                sqe[].off = UInt64(0)
-                sqe[].user_data = UInt64(Int(op))
+                uring_prep_writev(
+                    sqe[],
+                    fd,
+                    iov,
+                    iovcnt,
+                    fixed_slot=self.lookup_fixed_slot(fd),
+                    user_data=UInt64(Int(op)),
+                )
             else:
                 self._fail_submit_sq_full(op, worker)
         else:
@@ -3860,17 +4000,14 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 return
             if case .some(sqe) = self._acquire_sqe():
                 self._inflight_ops += 1
-                sqe[].opcode = IORING_OP_READV
-                var fixed_slot = self.lookup_fixed_slot(fd)
-                if fixed_slot >= 0:
-                    sqe[].fd = fixed_slot
-                    sqe[].flags |= IOSQE_FIXED_FILE
-                else:
-                    sqe[].fd = fd
-                sqe[].addr = UInt64(Int(iov))
-                sqe[].len = UInt32(iovcnt)
-                sqe[].off = UInt64(0)
-                sqe[].user_data = UInt64(Int(op))
+                uring_prep_readv(
+                    sqe[],
+                    fd,
+                    iov,
+                    iovcnt,
+                    fixed_slot=self.lookup_fixed_slot(fd),
+                    user_data=UInt64(Int(op)),
+                )
             else:
                 self._fail_submit_sq_full(op, worker)
         else:

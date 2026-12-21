@@ -6,6 +6,7 @@ from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     Allocation,
     Layout,
+    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     Pointer,
@@ -31,9 +32,9 @@ from perno.core.header import (
     OpStateCode,
     WorkerHandle,
 )
-from perno.core.stop import StopSource, StopToken
-from perno.core.traits import SendInt
-from perno.core.waker import WaitNode
+from perno.core.stop import StopAwareSender, StopSource, StopToken
+from perno.core.traits import OperationState, Receiver, SendInt, Sender
+from perno.core.waker import TickPendingFn, TickPollHook, WaitNode
 from perno.fiber.context import (
     PERNO_FIBER_DISABLE_NAKED_SWITCH,
     PERNO_FIBER_FRAME_POINTER,
@@ -3172,6 +3173,473 @@ def test_w2_12_8_link_caller_fp_enter_new_fiber_direct() raises:
     _ = stack
     _ = arg
     _ = main_ctx
+
+
+struct _P11PollState(Defaultable, not Movable):
+    var polls: Atomic[Int]
+    var target: Int
+    var pending: Atomic[UInt8]
+    var wait_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var stop_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
+
+    def __init__(out self):
+        self.polls = Atomic[Int](0)
+        self.target = 2
+        self.pending = Atomic[UInt8](UInt8(1))
+        self.wait_node = None
+        self.stop_flag = None
+
+
+def _p11_has_pending_cb(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+    return (
+        ctx.unsafe_bitcast[_P11PollState]()[].pending.load[
+            ordering=Ordering.acquire
+        ]()
+        != 0
+    )
+
+
+def _p11_poll_cb(
+    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+) -> Int:
+    var st = ctx.unsafe_bitcast[_P11PollState]()
+    if st[].pending.load[ordering=Ordering.acquire]() == 0:
+        return 0
+    var n = st[].polls.fetch_add[ordering=Ordering.acquire_release](1) + 1
+    if n >= st[].target:
+        st[].pending.store[ordering=Ordering.release](UInt8(0))
+        if case .some(wn) = st[].wait_node:
+            wn[].notify_done(worker, Int64(n), Int32(0))
+        if case .some(sf) = st[].stop_flag:
+            sf[].store[ordering=Ordering.release](UInt8(1))
+        return 1
+    return 0
+
+
+struct _P11PollSenderOp[R: Receiver](not Movable, OperationState):
+    var _st: MutPointer[_P11PollState, MutUntrackedOrigin]
+    var _wn: WaitNode
+    var _recv: MaybeUninit[Self.R]
+    var _has_recv: Bool
+
+    def __init__(
+        out self,
+        st: MutPointer[_P11PollState, MutUntrackedOrigin],
+        var recv: Self.R,
+    ):
+        self._st = st
+        self._wn = WaitNode()
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._has_recv = True
+
+    @staticmethod
+    def _on_resume(
+        wn: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = wn[].fiber_ctx.value().unsafe_bitcast[Self]()
+        if sp[]._has_recv:
+            sp[]._has_recv = False
+            var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
+            r^.set_value(worker, Int(wn[].result))
+
+    def start(mut self, mut worker: WorkerHandle):
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        sp[]._wn.reset(
+            Self._on_resume,
+            Optional(sp.unsafe_bitcast[NoneType]()),
+        )
+        sp[]._st[].wait_node = Optional(
+            Pointer(to=sp[]._wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def __deinit__(deinit self):
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+struct _P11PollSender(Deinitable, Sender):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _P11PollSenderOp[R]
+
+    var _st: MutPointer[_P11PollState, MutUntrackedOrigin]
+
+    def __init__(out self, st: MutPointer[_P11PollState, MutUntrackedOrigin]):
+        self._st = st
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](self._st, receiver^)
+
+
+struct _P11RunLoopArgs:
+    var shard: MutPointer[CoreShard[DefaultProactor], MutUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        shard: MutPointer[CoreShard[DefaultProactor], MutUntrackedOrigin],
+        stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.shard = shard
+        self.stop_flag = stop_flag
+
+
+def _p11_run_loop_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_P11RunLoopArgs]()
+    a[].shard[].run_loop(a[].stop_flag[])
+    return arg
+
+
+def test_p1_1_tick_poll_hook_deadline_clamping_all_park_paths() raises:
+    """P1-1: `CoreShard.clamp_poll_deadline` clamps park deadlines consistently
+    across `dekker_park_and_poll`, `block_on`, `run_loop`, and `FiberExecutor`
+    so poll-only hooks never hang when no `TimingWheel` timer is armed.
+    """
+    var shard = CoreShard[DefaultProactor]()
+    var st = _P11PollState()
+    var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(
+        TickPollHook(
+            _p11_poll_cb,
+            Optional(st_ptr.unsafe_bitcast[NoneType]()),
+            pending_poll_interval_ns=UInt64(1_000_000),
+            has_pending_fn=Optional[TickPendingFn](_p11_has_pending_cb),
+        )
+    )
+
+    # 1. Direct clamp_poll_deadline invariants on live shard vs SimProactor
+    assert_equal(shard.clamp_poll_deadline(None).or_else(0), UInt64(1_000_000))
+    assert_equal(
+        shard.clamp_poll_deadline(Optional(UInt64(5_000_000))).or_else(0),
+        UInt64(1_000_000),
+    )
+    assert_equal(
+        shard.clamp_poll_deadline(Optional(UInt64(250_000))).or_else(0),
+        UInt64(250_000),
+    )
+    st.pending.store[ordering=Ordering.release](UInt8(0))
+    assert_true(shard.clamp_poll_deadline(None) is None)
+
+    var sim_shard = CoreShard[SimProactor]()
+    st.pending.store[ordering=Ordering.release](UInt8(1))
+    sim_shard.set_tick_poll_hook(
+        TickPollHook(
+            _p11_poll_cb,
+            Optional(st_ptr.unsafe_bitcast[NoneType]()),
+            pending_poll_interval_ns=UInt64(1_000_000),
+            has_pending_fn=Optional[TickPendingFn](_p11_has_pending_cb),
+        )
+    )
+    assert_true(sim_shard.clamp_poll_deadline(None) is None)
+    _ = sim_shard^
+
+    # 2. CoreShard.block_on with NO TimingWheel timer completes via poll-only hook
+    st.polls.store[ordering=Ordering.release](0)
+    st.target = 3
+    st.pending.store[ordering=Ordering.release](UInt8(1))
+    assert_equal(shard.active_timers(), 0)
+    var got_block_on = shard.block_on(_P11PollSender(st_ptr))
+    assert_equal(got_block_on, 3)
+
+    # 3. FiberExecutor(shard) (`_exec_shard_park_and_poll`) with NO timer
+    var exec = FiberExecutor(shard)
+    st.polls.store[ordering=Ordering.release](0)
+    st.target = 3
+    st.wait_node = None
+    st.pending.store[ordering=Ordering.release](UInt8(1))
+
+    def _poll_fiber(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm st_ptr} -> Int:
+        return io.async_op(_P11PollSender(st_ptr))
+
+    var got_fiber = exec.run_fiber(_poll_fiber)
+    assert_equal(got_fiber, 3)
+    _ = exec^
+
+    # 4. CoreShard.run_loop with NO timer wakes via clamped poll-only hook
+    var loop_shard = CoreShard[DefaultProactor]()
+    var loop_st = _P11PollState()
+    var stop_flag = Atomic[UInt8](UInt8(0))
+    loop_st.target = 3
+    loop_st.stop_flag = Optional(
+        Pointer(to=stop_flag).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    var loop_st_ptr = Pointer(to=loop_st).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    loop_shard.set_tick_poll_hook(
+        TickPollHook(
+            _p11_poll_cb,
+            Optional(loop_st_ptr.unsafe_bitcast[NoneType]()),
+            pending_poll_interval_ns=UInt64(1_000_000),
+            has_pending_fn=Optional[TickPendingFn](_p11_has_pending_cb),
+        )
+    )
+    var rl_args = _P11RunLoopArgs(
+        Pointer(to=loop_shard).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=stop_flag).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th = Thread.spawn(
+        _p11_run_loop_thread,
+        Pointer(to=rl_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    _ = th.join()
+    assert_equal(stop_flag.load[ordering=Ordering.acquire](), UInt8(1))
+    assert_true(loop_st.polls.load[ordering=Ordering.acquire]() >= 3)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=rl_args).unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=loop_st).unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=stop_flag).unsafe_bitcast[NoneType]())
+    _ = loop_shard^
+    _ = st
+    _ = shard^
+
+
+def test_p1_2_fiber_io_now_ns_uses_calibrated_clock() raises:
+    """P1-2: `FiberIo.io_now_ns()` reads the shard's `CalibratedClock` on live
+    backends instead of OS `CLOCK_MONOTONIC`, matching `CoreShard.cal_clock`
+    epoch and advancing monotonically across sleeps.
+    """
+    var shard = CoreShard[DefaultProactor]()
+    var exec = FiberExecutor(shard)
+    var shard_clk = shard.cal_clock
+
+    def _clock_fiber(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm shard_clk} -> Tuple[UInt64, UInt64]:
+        var ref0 = shard_clk.now_ns()
+        var t0 = io.io_now_ns()
+        assert_true(t0 > 0)
+        var skew = (t0 - ref0) if t0 >= ref0 else (ref0 - t0)
+        # Same CalibratedClock epoch: skew must be sub-50ms (typically < 1 us).
+        assert_true(
+            skew < UInt64(50_000_000),
+            String(t"FiberIo.io_now_ns epoch skew too large: {skew} ns"),
+        )
+        var prev = t0
+        for _ in range(1000):
+            var cur = io.io_now_ns()
+            assert_true(cur >= prev)
+            prev = cur
+        io.io_sleep_ns(UInt64(2_000_000))
+        var t1 = io.io_now_ns()
+        return (t0, t1)
+
+    var times = exec.run_fiber(_clock_fiber)
+    assert_true(times[1] > times[0])
+    assert_true(times[1] - times[0] >= UInt64(1_000_000))
+    _ = exec^
+    _ = shard^
+
+
+struct _P13LateAsyncOp[R: Receiver](not Movable, OperationState):
+    var _recv: MaybeUninit[Self.R]
+    var _has_recv: Bool
+    var _out_ptr: MutPointer[
+        Optional[MutPointer[Self, MutUntrackedOrigin]], MutUntrackedOrigin
+    ]
+
+    def __init__(
+        out self,
+        out_ptr: MutPointer[
+            Optional[MutPointer[Self, MutUntrackedOrigin]], MutUntrackedOrigin
+        ],
+        var recv: Self.R,
+    ):
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._has_recv = True
+        self._out_ptr = out_ptr
+
+    def start(mut self, mut worker: WorkerHandle):
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        sp[]._out_ptr[] = Optional(sp)
+
+    def complete_late(mut self, mut worker: WorkerHandle):
+        if self._has_recv:
+            self._has_recv = False
+            var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+            r^.set_stopped(worker)
+
+    def __deinit__(deinit self):
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        self._recv^.unsafe_forget()
+
+
+struct _P13LateAsyncSender(Deinitable, Sender, StopAwareSender):
+    """Test `StopAwareSender` that intentionally ignores `StopToken` so a
+    suspended fiber reaches Phase 3 `active_async_wait` quarantine in `__deinit__`.
+    """
+
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _P13LateAsyncOp[R]
+
+    var _slot: MutPointer[
+        Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+    ]
+    var _complete_fn: MutPointer[
+        Optional[
+            def(
+                MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+            ) thin -> None
+        ],
+        MutUntrackedOrigin,
+    ]
+
+    def __init__(
+        out self,
+        slot: MutPointer[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+        ],
+        complete_fn: MutPointer[
+            Optional[
+                def(
+                    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+                ) thin -> None
+            ],
+            MutUntrackedOrigin,
+        ],
+    ):
+        self._slot = slot
+        self._complete_fn = complete_fn
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        comptime _FinishFn = def(
+            MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+        ) thin -> None
+
+        def _finish_erased(
+            raw: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ):
+            raw.unsafe_bitcast[_P13LateAsyncOp[R]]()[].complete_late(worker)
+
+        self._complete_fn[] = Optional[_FinishFn](_finish_erased)
+        op = Self.OpState[R](
+            self._slot.unsafe_bitcast[
+                Optional[MutPointer[_P13LateAsyncOp[R], MutUntrackedOrigin]]
+            ](),
+            receiver^,
+        )
+
+
+struct _P13EntryArg:
+    var op_slot_ptr: MutPointer[
+        Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+    ]
+    var finish_fn_ptr: MutPointer[
+        Optional[
+            def(
+                MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+            ) thin -> None
+        ],
+        MutUntrackedOrigin,
+    ]
+
+    def __init__(
+        out self,
+        op_slot_ptr: MutPointer[
+            Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+        ],
+        finish_fn_ptr: MutPointer[
+            Optional[
+                def(
+                    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+                ) thin -> None
+            ],
+            MutUntrackedOrigin,
+        ],
+    ):
+        self.op_slot_ptr = op_slot_ptr
+        self.finish_fn_ptr = finish_fn_ptr
+
+
+def _p13_abandoned_async_entry(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    var a = arg.unsafe_bitcast[_P13EntryArg]()
+    try:
+        # Complete an earlier direct io_wait first so `io_wait_init == True`
+        # with `io_wait.header.state == DONE`, verifying Phase 3 quarantines on
+        # `active_async_wait` instead of the stale already-DONE `io_wait`!
+        io[].io_sleep_ns(UInt64(1))
+        _ = io[].async_op(
+            _P13LateAsyncSender(a[].op_slot_ptr, a[].finish_fn_ptr)
+        )
+    except:
+        pass
+
+
+def test_p1_3_abandoned_fiber_active_async_wait_quarantine_and_counters() raises:
+    """P1-3: `FiberExecutor.__deinit__` quarantines suspended fibers whose
+    `active_async_wait` remains in flight (preventing premature stack release
+    or permanent mmap leak) and records `abandoned_fibers` /
+    `abandoned_fibers_quarantined` on the owning `CoreShard`.
+    """
+    var shard = CoreShard[SimProactor]()
+    var op_slot: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None
+    var finish_fn: Optional[
+        def(MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle) thin -> None
+    ] = None
+    var entry_arg = _P13EntryArg(
+        Pointer(to=op_slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=finish_fn).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var exec = FiberExecutor(shard)
+    _ = exec.spawn_fiber(
+        _p13_abandoned_async_entry,
+        Pointer(to=entry_arg)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    # Drive until fiber completes io_sleep_ns(1), enters `_P13LateAsyncSender`, and suspends.
+    for _ in range(16):
+        _ = exec.run_one_tick()
+        if Bool(op_slot):
+            break
+        shard.proactor_ref().virtual_now_ns += UInt64(1_000_000)
+        _ = shard.run_one_tick()
+    assert_true(
+        Bool(op_slot), "abandoned fiber must suspend in active_async_wait"
+    )
+
+    # Force teardown while `active_async_wait` is still pending!
+    _ = exec^
+
+    assert_equal(shard.abandoned_fibers(), UInt64(1))
+    assert_equal(shard.abandoned_fibers_quarantined(), UInt64(1))
+    assert_equal(shard.quarantine_depth(), 1)
+    # Reaping before completion must NOT prematurely free the quarantined stack.
+    assert_equal(shard.quarantine.reap(), 0)
+    assert_equal(shard.quarantine_depth(), 1)
+
+    # Complete the late op -> marks WaitNode.header DONE -> quarantine reaps cleanly!
+    var wh = shard.worker_handle()
+    if case .some(raw) = op_slot:
+        if case .some(fn_cb) = finish_fn:
+            fn_cb(raw, wh)
+    assert_equal(shard.quarantine.reap(), 1)
+    assert_equal(shard.quarantine_depth(), 0)
+    _ = entry_arg
+    _ = shard^
 
 
 def main() raises:

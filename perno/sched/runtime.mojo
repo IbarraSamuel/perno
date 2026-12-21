@@ -3154,6 +3154,10 @@ def _rt_write_shard_diag[
         shard.active_timers(),
         " quarantine=",
         shard.quarantine_depth(),
+        " abandoned_fibers=",
+        shard.abandoned_fibers(),
+        " abandoned_quarantined=",
+        shard.abandoned_fibers_quarantined(),
         " slab_bytes=",
         shard.slab_bytes(),
         " active_conns=",
@@ -3879,6 +3883,22 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         _release_u8_spinlock(lp)
         return out^
 
+    def abandoned_fibers(self) -> UInt64:
+        """Total suspended fibers torn down without frame unwinding across all shards.
+        """
+        var total: UInt64 = 0
+        for i in range(self._num_p):
+            total += self._shards[i][].abandoned_fibers()
+        return total
+
+    def abandoned_fibers_quarantined(self) -> UInt64:
+        """Total abandoned fibers quarantined awaiting late in-flight ops across all shards.
+        """
+        var total: UInt64 = 0
+        for i in range(self._num_p):
+            total += self._shards[i][].abandoned_fibers_quarantined()
+        return total
+
     def dump_diagnostics[W: Writer](mut self, mut writer: W):
         """Emits structured runtime, per-shard liveness, and live fiber diagnostics (`12.7`).
 
@@ -3936,6 +3956,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             pool_pending,
             " active_fibers=",
             self._active_spawned_fibers.load[ordering=Ordering.acquire](),
+            " abandoned_fibers=",
+            self.abandoned_fibers(),
+            " abandoned_quarantined=",
+            self.abandoned_fibers_quarantined(),
             " served_shards=",
             self._active_served_shards.load[ordering=Ordering.acquire](),
             " stop_requested=",
@@ -3984,6 +4008,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                         age_ms,
                         " send_q=",
                         sh_ptr[].send_queue_depth(),
+                        " abandoned_fibers=",
+                        sh_ptr[].abandoned_fibers(),
+                        " abandoned_quarantined=",
+                        sh_ptr[].abandoned_fibers_quarantined(),
                         " mpsc_pending=",
                         sh_ptr[].mpsc_inbox.has_pending_nonblocking(),
                         (
@@ -4052,6 +4080,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     age_ms,
                     " send_q=",
                     sh_ptr[].send_queue_depth(),
+                    " abandoned_fibers=",
+                    sh_ptr[].abandoned_fibers(),
+                    " abandoned_quarantined=",
+                    sh_ptr[].abandoned_fibers_quarantined(),
                     " mpsc_pending=",
                     sh_ptr[].mpsc_inbox.has_pending_nonblocking(),
                     "\n",
@@ -5960,6 +5992,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         - On `drain_timeout` expiry (`graceful == False`), dumps remaining
           wedged fibers and pending offloads via `dump_diagnostics()` (`12.7`)
           to stderr before force-teardown (`shutdown()`).
+
+        Cooperative shutdown note:
+            Stackful fibers cannot unwind suspended frames during forced
+            `shutdown()`; fibers must observe `StopToken` and exit cleanly
+            during `drain_timeout` so stack-local linear/RAII guards run their
+            destructors. Any fibers still suspended at forced teardown are
+            counted in `abandoned_fibers()` / `abandoned_fibers_quarantined()`
+            and reported by `dump_diagnostics()`.
         """
         var start_ns = self._clock.now_ns()
         var res = self._drain_quiesce(readiness_delay, drain_timeout)

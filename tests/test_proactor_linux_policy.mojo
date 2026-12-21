@@ -45,6 +45,8 @@ from perno.proactor.linux_epoll import (
     select_linux_proactor,
 )
 from perno.proactor.linux_uring import (
+    DirectFixedFd,
+    IORING_FILE_INDEX_ALLOC,
     IoUringProactor,
     LinuxKernelVersion,
     URING_DOORBELL_USER_DATA,
@@ -64,7 +66,10 @@ from perno.proactor.linux_uring import (
     should_allow_epoll_fallback,
     step_down_tier,
     uring_fsync_op_flags,
+    uring_prep_accept_multishot,
+    uring_prep_readv,
     uring_prep_recv_buffered,
+    uring_prep_writev,
     uring_zero_sqe_slot,
     verify_linux_uring_proactor_abi,
 )
@@ -113,6 +118,7 @@ from perno.sys.socket import (
     close,
     connect,
     getsockname,
+    iovec,
     listen,
     make_sockaddr_in_ipv4,
     send,
@@ -142,10 +148,12 @@ from perno.sys.linux_uring import (
     IORING_OP_MSG_RING,
     IORING_OP_PROVIDE_BUFFERS,
     IORING_OP_READ,
+    IORING_OP_READV,
     IORING_OP_RECV,
     IORING_OP_SEND,
     IORING_OP_SEND_ZC,
     IORING_OP_WRITE,
+    IORING_OP_WRITEV,
     IORING_RECVSEND_BUNDLE,
     IORING_SETUP_COOP_TASKRUN,
     IORING_SETUP_CQE32,
@@ -156,6 +164,7 @@ from perno.sys.linux_uring import (
     IORING_SETUP_SQPOLL,
     IORING_SETUP_TASKRUN_FLAG,
     IOSQE_BUFFER_SELECT,
+    IOSQE_FIXED_FILE,
     IO_URING_OP_SUPPORTED,
     io_uring_params,
     io_uring_probe_64,
@@ -2779,6 +2788,118 @@ def test_p0_4_acquire_sqe_zeroes_full_sqe128_stride() raises:
         )
 
     _pin_stack(ring)
+
+
+def test_p1_7_uring_writev_readv_current_offset_and_direct_fixed_accept_guard() raises:
+    """P1-7: verifies `uring_prep_writev`/`uring_prep_readv` set `sqe.off = ~UInt64(0)`
+    (current offset / `O_APPEND` compliant, not `0`) and `IoUringProactor` prevents
+    direct fixed-file index / OS-FD confusion on `submit_accept_multishot_persistent`.
+    """
+    var iovs = Array[iovec, 2](fill=iovec())
+    var iov_ptr = iovs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var iov_imm = (
+        iovs.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+
+    # 1. `uring_prep_writev` with OS FD and with fixed file slot
+    var sqe_wv = io_uring_sqe()
+    uring_prep_writev(
+        sqe_wv, Int32(7), iov_imm, 2, fixed_slot=-1, user_data=UInt64(0x1111)
+    )
+    assert_equal(sqe_wv.opcode, IORING_OP_WRITEV)
+    assert_equal(sqe_wv.fd, Int32(7))
+    assert_equal(sqe_wv.flags & IOSQE_FIXED_FILE, UInt8(0))
+    assert_equal(sqe_wv.len, UInt32(2))
+    assert_equal(sqe_wv.off, ~UInt64(0))
+    assert_equal(sqe_wv.user_data, UInt64(0x1111))
+
+    var sqe_wv_fix = io_uring_sqe()
+    uring_prep_writev(
+        sqe_wv_fix,
+        Int32(7),
+        iov_imm,
+        2,
+        fixed_slot=Int32(3),
+        user_data=UInt64(0x1112),
+    )
+    assert_equal(sqe_wv_fix.fd, Int32(3))
+    assert_equal(sqe_wv_fix.flags & IOSQE_FIXED_FILE, IOSQE_FIXED_FILE)
+    assert_equal(sqe_wv_fix.off, ~UInt64(0))
+
+    # 2. `uring_prep_readv` with OS FD and with fixed file slot
+    var sqe_rv = io_uring_sqe()
+    uring_prep_readv(
+        sqe_rv, Int32(9), iov_ptr, 2, fixed_slot=-1, user_data=UInt64(0x2222)
+    )
+    assert_equal(sqe_rv.opcode, IORING_OP_READV)
+    assert_equal(sqe_rv.fd, Int32(9))
+    assert_equal(sqe_rv.flags & IOSQE_FIXED_FILE, UInt8(0))
+    assert_equal(sqe_rv.len, UInt32(2))
+    assert_equal(sqe_rv.off, ~UInt64(0))
+    assert_equal(sqe_rv.user_data, UInt64(0x2222))
+
+    var sqe_rv_fix = io_uring_sqe()
+    uring_prep_readv(
+        sqe_rv_fix,
+        Int32(9),
+        iov_ptr,
+        2,
+        fixed_slot=Int32(4),
+        user_data=UInt64(0x2223),
+    )
+    assert_equal(sqe_rv_fix.fd, Int32(4))
+    assert_equal(sqe_rv_fix.flags & IOSQE_FIXED_FILE, IOSQE_FIXED_FILE)
+    assert_equal(sqe_rv_fix.off, ~UInt64(0))
+
+    # 3. `uring_prep_accept_multishot` separates OS-FD vs DirectFixedFd paths
+    var dfd = DirectFixedFd(Int32(5))
+    assert_true(dfd.is_valid())
+    assert_false(DirectFixedFd(Int32(-1)).is_valid())
+    assert_equal(String(dfd), "DirectFixedFd(slot=5)")
+
+    var sqe_acc_os = io_uring_sqe()
+    uring_prep_accept_multishot(
+        sqe_acc_os, Int32(11), direct_fixed=False, user_data=UInt64(0x3333)
+    )
+    assert_equal(sqe_acc_os.opcode, IORING_OP_ACCEPT)
+    assert_equal(sqe_acc_os.fd, Int32(11))
+    assert_equal(sqe_acc_os.splice_fd_in, Int32(0))
+
+    var sqe_acc_dir = io_uring_sqe()
+    uring_prep_accept_multishot(
+        sqe_acc_dir, Int32(11), direct_fixed=True, user_data=UInt64(0x3334)
+    )
+    assert_equal(sqe_acc_dir.splice_fd_in, Int32(IORING_FILE_INDEX_ALLOC))
+
+    # 4. Runtime guard: `submit_accept_multishot_persistent(..., direct_fixed=True)`
+    #    rejects with `IoError.NOT_SUPPORTED`, and `submit_accept_multishot_direct`
+    #    without registered sparse fixed files also fails with `IoError.NOT_SUPPORTED`.
+    var uring = IoUringProactor(ProactorConfig())
+    var now_ns: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=now_ns))
+
+    var h_bad = IntrusiveOpHeader(OpKind.ACCEPT)
+    var p_bad = Pointer(to=h_bad).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_accept_multishot_persistent(
+        p_bad, Int32(11), wh, direct_fixed=True
+    )
+    assert_equal(h_bad.state, OpStateCode.DONE)
+    assert_equal(h_bad.res, IoError.NOT_SUPPORTED.code)
+    assert_equal(uring._inflight_ops, 0)
+
+    var h_dir = IntrusiveOpHeader(OpKind.ACCEPT)
+    var p_dir = Pointer(to=h_dir).unsafe_origin_cast[MutUntrackedOrigin]()
+    uring.submit_accept_multishot_direct(p_dir, Int32(11), wh)
+    assert_equal(h_dir.state, OpStateCode.DONE)
+    assert_equal(h_dir.res, IoError.NOT_SUPPORTED.code)
+    assert_equal(uring._inflight_ops, 0)
+
+    _pin_stack(iovs)
+    _pin_stack(h_bad)
+    _pin_stack(h_dir)
+    _pin_stack(now_ns)
 
 
 def main() raises:

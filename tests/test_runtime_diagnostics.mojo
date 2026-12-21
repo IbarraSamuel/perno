@@ -4,7 +4,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from std.time import sleep
 
 from perno.core.duration import Duration
-from perno.fiber.executor import FiberIo
+from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.proactor import DefaultProactor
 from perno.proactor.sim import SimProactor
 from perno.sched import (
@@ -330,6 +330,52 @@ def test_runtime_sigusr1_unstarted_start_reconfigure_and_shutdown() raises:
 
     rt.disable_sigusr1_diagnostics()
     rt.shutdown()
+    _ = rt^
+
+
+def _p13_diag_abandoned_sleep(
+    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+):
+    _ = arg
+    var io = io_opaque.unsafe_bitcast[FiberIo[SimProactor]]()
+    try:
+        io[].sleep(Duration.secs(10))
+    except:
+        pass
+
+
+def test_p1_3_runtime_dump_diagnostics_abandoned_fiber_counters() raises:
+    """P1-3: `Runtime.dump_diagnostics()` surfaces `abandoned_fibers` and
+    `abandoned_quarantined` counters at runtime and per-shard granularity.
+    """
+    var rt = Runtime[SimProactor](
+        RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
+    )
+    assert_equal(rt.abandoned_fibers(), UInt64(0))
+    assert_equal(rt.abandoned_fibers_quarantined(), UInt64(0))
+
+    var before_diag = rt.dump_diagnostics_to_string()
+    assert_true("abandoned_fibers=0" in before_diag)
+    assert_true("abandoned_quarantined=0" in before_diag)
+
+    # Abandon a fiber on shard 0's FiberExecutor and tear down the executor.
+    var exec = FiberExecutor(rt.shard(0)[])
+    var dummy = 0
+    _ = exec.spawn_fiber(
+        _p13_diag_abandoned_sleep,
+        Pointer(to=dummy)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    _ = exec.run_one_tick()
+    _ = exec^
+    _ = dummy
+
+    assert_equal(rt.abandoned_fibers(), UInt64(1))
+    var after_diag = rt.dump_diagnostics_to_string()
+    assert_true("abandoned_fibers=1" in after_diag)
+    assert_true("abandoned_quarantined=0" in after_diag)
     _ = rt^
 
 
