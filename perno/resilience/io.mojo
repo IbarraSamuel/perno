@@ -7,6 +7,7 @@ Locked Decision 5 (LD-5):
   live `DefaultProactor`) without ever blocking OS threads.
 """
 
+from std.atomic import Atomic, Ordering
 from std.builtin.rebind import downcast, rebind_var
 from std.memory import (
     MaybeUninit,
@@ -54,6 +55,7 @@ from perno.sync.primitives import (
     SemaphorePermit,
     SemaphorePermitSender,
 )
+from perno.sys.thread import pthread_self
 
 
 # ===-----------------------------------------------------------------------===#
@@ -608,38 +610,90 @@ def timeout_sender_io[
 # ===-----------------------------------------------------------------------===#
 
 
+comptime _IO_RACE_MARSHAL_IDLE: UInt8 = 0
+comptime _IO_RACE_MARSHAL_IN_FLIGHT: UInt8 = 1
+comptime _IO_RACE_MARSHAL_DONE: UInt8 = 2
+
+
 struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
+    var stop_marshal_wait: WaitNode  # Offset 0 (`WaitNode.header` at offset 0!)
     var winner_val: MaybeUninit[Self.V]
     var has_winner: Bool
     var first_err: IoError
     var has_err: Bool
-    var outer_stopped: Bool
+    var outer_stopped: Atomic[UInt8]
     var primary_stopped: Bool
     var branch_stop: StopSource
     var hedge_stop: StopSource
     var outer_stop_node: StopCallbackNode
+    var owner_tid: UInt
+    var owner_worker: WorkerHandle
+    var stop_marshal_state: Atomic[UInt8]
     var done1: WaitNode
     var done2: WaitNode
 
     def __init__(out self):
+        var dummy_now: UInt64 = 0
+        self.stop_marshal_wait = WaitNode()
         self.winner_val = MaybeUninit[Self.V]()
         self.has_winner = False
         self.first_err = IoError.OK
         self.has_err = False
-        self.outer_stopped = False
+        self.outer_stopped = Atomic[UInt8](UInt8(0))
         self.primary_stopped = False
         self.branch_stop = StopSource()
         self.hedge_stop = StopSource()
         self.outer_stop_node = StopCallbackNode()
+        self.owner_tid = 0
+        self.owner_worker = WorkerHandle.standalone(Pointer(to=dummy_now))
+        self.stop_marshal_state = Atomic[UInt8](_IO_RACE_MARSHAL_DONE)
         self.done1 = WaitNode()
         self.done2 = WaitNode()
+
+    @inline(.always)
+    def is_outer_stopped(self) -> Bool:
+        return self.outer_stopped.load[ordering=Ordering.acquire]() != 0
+
+    @staticmethod
+    def _on_outer_stop_marshaled(
+        hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        _ = res
+        _ = flags
+        var sp = hdr.unsafe_bitcast[Self]()
+        _ = sp[].hedge_stop.request_stop(worker)
+        _ = sp[].branch_stop.request_stop(worker)
+        sp[].stop_marshal_state.store[ordering=Ordering.release](
+            _IO_RACE_MARSHAL_DONE
+        )
+        sp[].stop_marshal_wait.notify_done(worker)
 
     @staticmethod
     def _on_outer_stop(
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var sp = ctx.unsafe_bitcast[Self]()
-        sp[].outer_stopped = True
+        sp[].outer_stopped.store[ordering=Ordering.release](UInt8(1))
+        if pthread_self() == sp[].owner_tid:
+            _ = sp[].hedge_stop.request_stop(worker)
+            _ = sp[].branch_stop.request_stop(worker)
+            return
+        if sp[].owner_worker.can_wake_remote():
+            var expected = _IO_RACE_MARSHAL_IDLE
+            if sp[].stop_marshal_state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, _IO_RACE_MARSHAL_IN_FLIGHT):
+                var hdr_ptr = Pointer(
+                    to=sp[].stop_marshal_wait.header
+                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                hdr_ptr[].next = None
+                hdr_ptr[].state = OpStateCode.SUBMITTED
+                _ = sp[].owner_worker.wake_remote(hdr_ptr)
+            return
         _ = sp[].hedge_stop.request_stop(worker)
         _ = sp[].branch_stop.request_stop(worker)
 
@@ -696,7 +750,7 @@ def _io_race_branch_entry[
     var tok = sp[].branch_stop.token()
     try:
         var v = f(io_ptr[], tok)
-        if not sp[].has_winner and not sp[].outer_stopped:
+        if not sp[].has_winner and not sp[].is_outer_stopped():
             sp[].winner_val.unsafe_write(v^)
             sp[].has_winner = True
             _ = sp[].hedge_stop.request_stop(io_ptr[].worker())
@@ -711,7 +765,7 @@ def _io_race_branch_entry[
                 and not sp[].branch_stop.stop_requested()
             ):
                 sp[].primary_stopped = True
-        elif not sp[].outer_stopped:
+        elif not sp[].is_outer_stopped():
             if not sp[].has_err:
                 sp[].first_err = err
                 sp[].has_err = True
@@ -768,6 +822,15 @@ def hedged_race[
 
     var outer_reg = False
     if stop_token.stop_possible():
+        sp[].owner_tid = pthread_self()
+        sp[].owner_worker = io.worker()
+        sp[].stop_marshal_wait.reset()
+        sp[].stop_marshal_wait.header.reset(
+            OpKind.TASK, _IoRaceShared[V]._on_outer_stop_marshaled
+        )
+        sp[].stop_marshal_state.store[ordering=Ordering.release](
+            _IO_RACE_MARSHAL_IDLE
+        )
         var onode = Pointer(to=sp[].outer_stop_node).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -776,6 +839,9 @@ def hedged_race[
             sp.unsafe_bitcast[NoneType](),
         )
         if not stop_token.register_callback(onode, io.worker()):
+            sp[].stop_marshal_state.store[ordering=Ordering.release](
+                _IO_RACE_MARSHAL_DONE
+            )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](sp)
@@ -803,7 +869,7 @@ def hedged_race[
         if (
             not hedge_delay.is_zero()
             and not sp[].has_winner
-            and not sp[].outer_stopped
+            and not sp[].is_outer_stopped()
             and not dn1[].is_done()
         ):
             try:
@@ -814,7 +880,7 @@ def hedged_race[
 
         if (
             not sp[].has_winner
-            and not sp[].outer_stopped
+            and not sp[].is_outer_stopped()
             and not sp[].primary_stopped
             and not stop_token.stop_requested()
         ):
@@ -828,7 +894,7 @@ def hedged_race[
             except err:
                 spawn_err = err
                 _ = sp[].branch_stop.request_stop(io.worker())
-        elif sp[].outer_stopped or stop_token.stop_requested():
+        elif sp[].is_outer_stopped() or stop_token.stop_requested():
             _ = sp[].branch_stop.request_stop(io.worker())
 
     # Always join every spawned fiber before stack-pinned boxes go out of scope!
@@ -844,11 +910,28 @@ def hedged_race[
             pass
 
     if outer_reg:
+        var expected = _IO_RACE_MARSHAL_IDLE
+        _ = sp[].stop_marshal_state.compare_exchange[
+            success_ordering=Ordering.acquire_release,
+            failure_ordering=Ordering.acquire,
+        ](expected, _IO_RACE_MARSHAL_DONE)
         stop_token.unregister_callback(
             Pointer(to=sp[].outer_stop_node).unsafe_origin_cast[
                 MutUntrackedOrigin
             ]()
         )
+        if (
+            sp[].stop_marshal_state.load[ordering=Ordering.acquire]()
+            == _IO_RACE_MARSHAL_IN_FLIGHT
+        ):
+            try:
+                io.io_await_wait_node(
+                    Pointer(to=sp[].stop_marshal_wait).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
+            except _:
+                pass
 
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -868,7 +951,7 @@ def hedged_race[
         _ = shared
         return out^
 
-    var was_outer = sp[].outer_stopped or stop_token.stop_requested()
+    var was_outer = sp[].is_outer_stopped() or stop_token.stop_requested()
     var had_err = sp[].has_err
     var first_err = sp[].first_err
     _ = box2

@@ -15,6 +15,7 @@ from std.memory import (
 )
 from std.sys import inlined_assembly
 from std.sys.info import align_of, size_of
+from std.time import sleep
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from perno.bytes import BufChain, Bytes, BytesMut
@@ -57,6 +58,7 @@ from perno.core.stop import (
     StopSource,
     StopToken,
     StopTokenProvider,
+    TimeoutStopGuard,
 )
 from perno.core.timer import (
     Interval,
@@ -106,6 +108,7 @@ from perno.service import (
     stop_check,
     try_service_fn,
 )
+from perno.sched.worker import CoreShard
 from perno.sync.mpsc import VyukovMpscNode, VyukovMpscQueue
 from perno.sys.arch import cpu_relax
 from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
@@ -2943,6 +2946,270 @@ def test_perno_service_zero_vtable_composition_and_zero_alloc_13_4() raises:
     assert_true(acc > 0)
     _ = stop_src
     _ = env
+
+
+struct _P01DelayedStopArgs:
+    var src_ptr: MutPointer[StopSource, MutUntrackedOrigin]
+    var go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var delay_ms: Int
+    var foreign_timers_after: MutPointer[Atomic[Int], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        src_ptr: MutPointer[StopSource, MutUntrackedOrigin],
+        go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        delay_ms: Int,
+        foreign_timers_after: MutPointer[Atomic[Int], MutUntrackedOrigin],
+    ):
+        self.src_ptr = src_ptr
+        self.go_flag = go_flag
+        self.delay_ms = delay_ms
+        self.foreign_timers_after = foreign_timers_after
+
+
+def _p01_foreign_shard_stop_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_P01DelayedStopArgs]()
+    var foreign_shard = CoreShard(shard_id=UInt16(1))
+    var foreign_wh = foreign_shard.worker_handle()
+    while a[].go_flag[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    if a[].delay_ms > 0:
+        sleep(Float64(a[].delay_ms) / 1000.0)
+    _ = a[].src_ptr[].request_stop(foreign_wh)
+    a[].foreign_timers_after[].store[ordering=Ordering.release](
+        foreign_shard.active_timers()
+    )
+    _ = foreign_shard^
+    return arg
+
+
+def _p01_pin[T: AnyType](mut val: T):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
+def test_p0_1_cross_thread_stop_sleep_interval_with_timeout_and_guard() raises:
+    """P0-1 regression: cross-thread `StopSource.request_stop(foreign_shard_wh)`
+    marshals safely onto the owning `CoreShard` without racing on plain flags or
+    touching a foreign `TimingWheel` across `SleepSender`, `Interval.tick()`,
+    `WithTimeout`, and `TimeoutStopGuard`.
+    """
+    var shard = CoreShard(shard_id=UInt16(0))
+
+    # 1. SleepSender cancelled from a foreign CoreShard thread.
+    var src1 = StopSource()
+    var go1 = Atomic[UInt8](0)
+    var ft1 = Atomic[Int](-1)
+    var args1 = _P01DelayedStopArgs(
+        Pointer(to=src1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go1).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft1).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th1 = Thread.spawn(
+        _p01_foreign_shard_stop_thread,
+        Pointer(to=args1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go1.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped1 = False
+    try:
+        _ = shard.block_on(
+            SleepSender(Duration.secs(5)) | with_stop_token(src1.token())
+        )
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped1 = True
+    _ = th1.join()
+    assert_true(got_stopped1)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft1.load[ordering=Ordering.acquire](), 0)
+    _p01_pin(args1)
+    _p01_pin(go1)
+    _p01_pin(ft1)
+    _p01_pin(src1)
+
+    # 2. Interval.tick() cancelled from a foreign CoreShard thread.
+    var iv = Interval(Duration.secs(5))
+    _ = shard.block_on(iv.tick())  # consume immediate first tick
+    var src2 = StopSource()
+    var go2 = Atomic[UInt8](0)
+    var ft2 = Atomic[Int](-1)
+    var args2 = _P01DelayedStopArgs(
+        Pointer(to=src2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go2).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft2).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th2 = Thread.spawn(
+        _p01_foreign_shard_stop_thread,
+        Pointer(to=args2)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go2.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped2 = False
+    try:
+        _ = shard.block_on(iv.tick() | with_stop_token(src2.token()))
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped2 = True
+    _ = th2.join()
+    assert_true(got_stopped2)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft2.load[ordering=Ordering.acquire](), 0)
+    _p01_pin(args2)
+    _p01_pin(go2)
+    _p01_pin(ft2)
+    _p01_pin(src2)
+
+    # 3. WithTimeout cancelled from a foreign CoreShard thread (STOPPED, not TIMED_OUT).
+    var src3 = StopSource()
+    var go3 = Atomic[UInt8](0)
+    var ft3 = Atomic[Int](-1)
+    var args3 = _P01DelayedStopArgs(
+        Pointer(to=src3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go3).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft3).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th3 = Thread.spawn(
+        _p01_foreign_shard_stop_thread,
+        Pointer(to=args3)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go3.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped3 = False
+    try:
+        _ = shard.block_on(
+            WithTimeout(SleepSender(Duration.secs(5)), Duration.secs(4))
+            | with_stop_token(src3.token())
+        )
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped3 = True
+    _ = th3.join()
+    assert_true(got_stopped3)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft3.load[ordering=Ordering.acquire](), 0)
+    _p01_pin(args3)
+    _p01_pin(go3)
+    _p01_pin(ft3)
+    _p01_pin(src3)
+
+    # 4. TimeoutStopGuard armed on shard 0 cancelled from foreign shard 1 thread.
+    var src4 = StopSource()
+    var go4 = Atomic[UInt8](0)
+    var ft4 = Atomic[Int](-1)
+    var args4 = _P01DelayedStopArgs(
+        Pointer(to=src4).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go4).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft4).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var tg = TimeoutStopGuard()
+    var wh_a = shard.worker_handle()
+    assert_true(tg.arm(wh_a, Duration.secs(5), src4.token()))
+    assert_equal(shard.active_timers(), 1)
+    var th4 = Thread.spawn(
+        _p01_foreign_shard_stop_thread,
+        Pointer(to=args4)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go4.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped4 = False
+    try:
+        _ = shard.block_on(
+            SleepSender(Duration.secs(5)) | with_stop_token(tg.token())
+        )
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped4 = True
+    wh_a = shard.worker_handle()
+    tg.disarm(wh_a)
+    _ = th4.join()
+    assert_true(got_stopped4)
+    assert_true(tg.was_outer_stopped())
+    assert_false(tg.was_timed_out())
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft4.load[ordering=Ordering.acquire](), 0)
+    _p01_pin(tg)
+    _p01_pin(args4)
+    _p01_pin(go4)
+    _p01_pin(ft4)
+    _p01_pin(src4)
+
+    # 5. Concurrent timer-expiry vs foreign-stop race (24 rounds) + TimeoutStopGuard
+    #    disarm vs foreign-stop race (24 rounds) verifying zero UAF / zero races.
+    for _ in range(24):
+        var rsrc = StopSource()
+        var rgo = Atomic[UInt8](0)
+        var rft = Atomic[Int](-1)
+        var rargs = _P01DelayedStopArgs(
+            Pointer(to=rsrc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=rgo).unsafe_origin_cast[MutUntrackedOrigin](),
+            0,
+            Pointer(to=rft).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var rth = Thread.spawn(
+            _p01_foreign_shard_stop_thread,
+            Pointer(to=rargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        rgo.store[ordering=Ordering.release](UInt8(1))
+        try:
+            _ = shard.block_on(
+                SleepSender(Duration.us(300)) | with_stop_token(rsrc.token())
+            )
+        except _:
+            pass
+        _ = rth.join()
+        assert_equal(shard.active_timers(), 0)
+        _p01_pin(rargs)
+        _p01_pin(rgo)
+        _p01_pin(rft)
+        _p01_pin(rsrc)
+
+    for _ in range(24):
+        var gsrc = StopSource()
+        var ggo = Atomic[UInt8](0)
+        var gft = Atomic[Int](-1)
+        var gargs = _P01DelayedStopArgs(
+            Pointer(to=gsrc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ggo).unsafe_origin_cast[MutUntrackedOrigin](),
+            0,
+            Pointer(to=gft).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var rtg = TimeoutStopGuard()
+        var gwh = shard.worker_handle()
+        assert_true(rtg.arm(gwh, Duration.ms(50), gsrc.token()))
+        var gth = Thread.spawn(
+            _p01_foreign_shard_stop_thread,
+            Pointer(to=gargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        ggo.store[ordering=Ordering.release](UInt8(1))
+        for _ in range(64):
+            cpu_relax()
+        gwh = shard.worker_handle()
+        rtg.disarm(gwh)
+        _ = gth.join()
+        assert_equal(shard.active_timers(), 0)
+        _p01_pin(rtg)
+        _p01_pin(gargs)
+        _p01_pin(ggo)
+        _p01_pin(gft)
+        _p01_pin(gsrc)
+
+    _ = shard^
 
 
 def main() raises:

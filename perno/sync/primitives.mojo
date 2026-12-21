@@ -51,6 +51,7 @@ from perno.core.header import (
 from perno.core.stop import (
     OptionalStopSlot,
     StopAwareSender,
+    StopMarshalSlot,
     StopToken,
     StopTokenProvider,
 )
@@ -269,8 +270,41 @@ def _dispatch_waiter_wake(
         local_worker.push_fifo(hdr_ptr)
     elif case .some(wk) = waker_opt:
         wk.wake_header(hdr_ptr)
+    elif not on_owner and local_worker.can_wake_remote():
+        _ = local_worker.wake_remote(hdr_ptr)
     elif on_owner:
         run_or_defer(local_worker, hdr_ptr, res)
+
+
+@inline(.always)
+def _dispatch_waiter_stop(
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    owner_tid: UInt,
+    local_worker: WorkerHandle,
+    waker_opt: Optional[ShardWaker],
+) -> Bool:
+    """Routes waiter stop cancellation onto the owning thread/shard.
+
+    Returns `True` iff already running on `owner_tid` (caller completes inline
+    on `worker`). From a foreign thread, marshals `IoError.STOPPED` via
+    `waker_opt` or `local_worker.wake_remote` and returns `False`; aborts if
+    neither cross-shard channel is available (never completes on a foreign
+    `WorkerHandle`).
+    """
+    if owner_tid == pthread_self():
+        return True
+    hdr_ptr[].res = IoError.STOPPED.code
+    hdr_ptr[].state = OpStateCode.SUBMITTED
+    if case .some(wk) = waker_opt:
+        wk.wake_header(hdr_ptr)
+        return False
+    if local_worker.can_wake_remote():
+        _ = local_worker.wake_remote(hdr_ptr)
+        return False
+    abort(
+        "cross-thread StopSource.request_stop on sync waiter requires a"
+        " ShardWaker (.with_waker(...)) or CoreShard WorkerHandle"
+    )
 
 
 @inline(.always)
@@ -474,6 +508,7 @@ struct _AsyncSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
         # Removing a blocked head waiter may unblock a smaller waiter behind it.
         sem[]._drain_ready_waiters_locked(to_wake)
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -482,13 +517,7 @@ struct _AsyncSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
 
         _wake_all_detached(to_wake)
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -849,6 +878,7 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
     var _n: Int
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -864,6 +894,9 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
         self._n = n
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -897,15 +930,11 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
         r^.set_stopped(worker)
 
     @staticmethod
-    def _on_wake(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
-        flags: UInt32,
     ):
-        var sp = op.unsafe_bitcast[Self]()
-        comptime if conforms_to(Self.R, StopTokenProvider):
-            sp[]._stop_slot.unregister_if_registered()
         if res == Int32(0):
             sp[]._complete_value(worker)
         elif res == IoError.STOPPED.code:
@@ -914,10 +943,23 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
             sp[]._complete_error(worker, IoError(res))
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
+            sp[]._stop_slot.unregister_if_registered()
+        Self._finish_wake(sp, worker, res)
+
+    @staticmethod
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -930,6 +972,31 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
         sem[]._drain_ready_waiters(to_wake)
         _wake_all_local_detached(to_wake)
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -978,7 +1045,13 @@ struct _LocalSemaphoreAcquireOp[R: Receiver, RETURN_PERMIT: Bool](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1288,19 +1361,14 @@ struct _AsyncMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
         mtx[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         mtx[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -1554,6 +1622,7 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
     var _mtx: MutPointer[LocalMutex, MutUntrackedOrigin]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -1567,6 +1636,9 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
         self._mtx = mtx
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -1592,6 +1664,17 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
         r^.set_stopped(worker)
 
     @staticmethod
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+    ):
+        if res == Int32(0):
+            sp[]._complete_acquired(worker)
+        else:
+            sp[]._complete_stopped(worker)
+
+    @staticmethod
     def _on_wake(
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
         mut worker: WorkerHandle,
@@ -1600,17 +1683,15 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
     ):
         var sp = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
             sp[]._stop_slot.unregister_if_registered()
-        if res == Int32(0):
-            sp[]._complete_acquired(worker)
-        else:
-            sp[]._complete_stopped(worker)
+        Self._finish_wake(sp, worker, res)
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -1619,6 +1700,31 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
         sp[]._mtx[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1651,7 +1757,13 @@ struct _LocalMutexLockOp[R: Receiver, RETURN_GUARD: Bool](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1851,19 +1963,14 @@ struct NotifiedOp[R: Receiver](not Movable, OperationState):
         ntf[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         ntf[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -2034,6 +2141,7 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
     var _notify: MutPointer[LocalNotify, MutUntrackedOrigin]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -2047,6 +2155,9 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
         self._notify = notify
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -2069,6 +2180,17 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
         r^.set_stopped(worker)
 
     @staticmethod
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+    ):
+        if res == Int32(0):
+            sp[]._complete_ok(worker)
+        else:
+            sp[]._complete_stopped(worker)
+
+    @staticmethod
     def _on_wake(
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
         mut worker: WorkerHandle,
@@ -2077,17 +2199,15 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
     ):
         var sp = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
             sp[]._stop_slot.unregister_if_registered()
-        if res == Int32(0):
-            sp[]._complete_ok(worker)
-        else:
-            sp[]._complete_stopped(worker)
+        Self._finish_wake(sp, worker, res)
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -2096,6 +2216,31 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
         sp[]._notify[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -2128,7 +2273,13 @@ struct LocalNotifiedOp[R: Receiver](not Movable, OperationState):
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -2316,19 +2467,14 @@ struct WatchChangedOp[T: Copyable & Deinitable, R: Receiver](
         wch[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         wch[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -2647,6 +2793,7 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
     var _seen_version: UInt64
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -2662,6 +2809,9 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
         self._seen_version = seen_version
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -2692,15 +2842,11 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
         r^.set_stopped(worker)
 
     @staticmethod
-    def _on_wake(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
-        flags: UInt32,
     ):
-        var sp = op.unsafe_bitcast[Self]()
-        comptime if conforms_to(Self.R, StopTokenProvider):
-            sp[]._stop_slot.unregister_if_registered()
         if res == Int32(0):
             sp[]._complete_ver(worker, sp[]._waiter.version_out)
         elif res == IoError.STOPPED.code:
@@ -2709,10 +2855,23 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
             sp[]._complete_error(worker, IoError(res))
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
+            sp[]._stop_slot.unregister_if_registered()
+        Self._finish_wake(sp, worker, res)
+
+    @staticmethod
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -2721,6 +2880,31 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
         sp[]._watch[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -2755,7 +2939,13 @@ struct LocalWatchChangedOp[T: Movable & Deinitable, R: Receiver](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -3027,19 +3217,14 @@ struct ChannelSendOp[T: Movable & Deinitable, R: Receiver](
         ch[]._send_waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         ch[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -3271,19 +3456,14 @@ struct ChannelRecvOp[T: Movable & Deinitable, R: Receiver](
         ch[]._recv_waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         ch[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -3620,6 +3800,7 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
     var _item: MaybeUninit[Self.T]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_item: Bool
     var _has_recv: Bool
     var _enqueued: Bool
@@ -3636,6 +3817,9 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
         self._item = MaybeUninit[Self.T](item^)
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_item = True
@@ -3676,15 +3860,11 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
         r^.set_stopped(worker)
 
     @staticmethod
-    def _on_wake(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
-        flags: UInt32,
     ):
-        var sp = op.unsafe_bitcast[Self]()
-        comptime if conforms_to(Self.R, StopTokenProvider):
-            sp[]._stop_slot.unregister_if_registered()
         if res == Int32(0):
             sp[]._complete_ok(worker)
         elif res == IoError.STOPPED.code:
@@ -3693,10 +3873,23 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
             sp[]._complete_error(worker, IoError(res))
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
+            sp[]._stop_slot.unregister_if_registered()
+        Self._finish_wake(sp, worker, res)
+
+    @staticmethod
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -3705,6 +3898,31 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
         sp[]._ch[]._send_waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -3770,7 +3988,13 @@ struct LocalChannelSendOp[T: Movable & Deinitable, R: Receiver](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -3831,6 +4055,7 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
     var _slot: MaybeUninit[Self.T]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -3845,6 +4070,9 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
         self._slot = MaybeUninit[Self.T]()
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -3875,15 +4103,11 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
         r^.set_stopped(worker)
 
     @staticmethod
-    def _on_wake(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
-        flags: UInt32,
     ):
-        var sp = op.unsafe_bitcast[Self]()
-        comptime if conforms_to(Self.R, StopTokenProvider):
-            sp[]._stop_slot.unregister_if_registered()
         if res == Int32(0):
             var val = sp[]._slot.unsafe_ptr().unsafe_take_pointee()
             sp[]._complete_val(worker, val^)
@@ -3893,10 +4117,23 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
             sp[]._complete_error(worker, IoError(res))
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _on_wake(
+        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
+        var sp = op.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
+            sp[]._stop_slot.unregister_if_registered()
+        Self._finish_wake(sp, worker, res)
+
+    @staticmethod
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -3905,6 +4142,31 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
         sp[]._ch[]._recv_waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -3966,7 +4228,13 @@ struct LocalChannelRecvOp[T: Movable & Deinitable, R: Receiver](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -4327,6 +4595,7 @@ struct _AsyncRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
         # Removing a blocked writer may unblock readers queued behind it.
         rw[]._drain_waiters_locked(to_wake)
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -4335,13 +4604,7 @@ struct _AsyncRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
 
         _wake_all_detached(to_wake)
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -4813,6 +5076,7 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
     var _rw: MutPointer[LocalRwLock, MutUntrackedOrigin]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -4826,6 +5090,9 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
         self._rw = rw
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -4854,6 +5121,17 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
         r^.set_stopped(worker)
 
     @staticmethod
+    def _finish_wake(
+        sp: MutPointer[Self, MutUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+    ):
+        if res == Int32(0):
+            sp[]._complete_acquired(worker)
+        else:
+            sp[]._complete_stopped(worker)
+
+    @staticmethod
     def _on_wake(
         op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
         mut worker: WorkerHandle,
@@ -4862,17 +5140,15 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
     ):
         var sp = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
             sp[]._stop_slot.unregister_if_registered()
-        if res == Int32(0):
-            sp[]._complete_acquired(worker)
-        else:
-            sp[]._complete_stopped(worker)
+        Self._finish_wake(sp, worker, res)
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -4885,6 +5161,31 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
         rw[]._drain_waiters(to_wake)
         _wake_all_local_detached(to_wake)
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                Self._finish_wake(sp, worker, res)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -4929,7 +5230,13 @@ struct _LocalRwLockOp[R: Receiver, IS_WRITE: Bool, RETURN_GUARD: Bool](
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -5400,19 +5707,14 @@ struct BroadcastRecvOp[
         bcast[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         var owner_tid = w_ptr[].owner_tid
+        var lw = w_ptr[].local_worker
         var wk_opt = w_ptr[].waker.copy()
         var hdr_ptr = Pointer(to=w_ptr[].wake_hdr).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
         bcast[]._lock.unlock()
 
-        if owner_tid == pthread_self():
-            sp[]._complete_stopped(worker)
-        elif case .some(wk) = wk_opt:
-            hdr_ptr[].res = IoError.STOPPED.code
-            hdr_ptr[].state = OpStateCode.SUBMITTED
-            wk.wake_header(hdr_ptr)
-        else:
+        if _dispatch_waiter_stop(hdr_ptr, owner_tid, lw, wk_opt):
             sp[]._complete_stopped(worker)
 
     def start(mut self, mut worker: WorkerHandle):
@@ -5806,6 +6108,7 @@ struct LocalBroadcastRecvOp[
     ]
     var _recv: MaybeUninit[Self.R]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _enqueued: Bool
 
@@ -5823,6 +6126,9 @@ struct LocalBroadcastRecvOp[
         self._rx = rx
         self._recv = MaybeUninit[Self.R](recv^)
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -5855,6 +6161,8 @@ struct LocalBroadcastRecvOp[
     ):
         var sp = op.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if sp[]._stop_marshal.defer_wake_if_marshaling(res):
+                return
             sp[]._stop_slot.unregister_if_registered()
         if res == IoError.STOPPED.code:
             sp[]._complete_stopped(worker)
@@ -5887,13 +6195,18 @@ struct LocalBroadcastRecvOp[
         sp[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = sp[]._stop_slot.register(worker)
+            if sp[]._stop_slot.stop_possible():
+                sp[]._stop_marshal.arm(
+                    worker,
+                    sp.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = sp[]._stop_slot.register(worker)
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var w_ptr = Pointer(to=sp[]._waiter).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
@@ -5902,6 +6215,39 @@ struct LocalBroadcastRecvOp[
         sp[]._bcast[]._waiters.remove(w_ptr)
         w_ptr[].state = _WAITER_STOPPED
         sp[]._complete_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+            if sp[]._stop_marshal.has_deferred():
+                var res = sp[]._stop_marshal.take_deferred_res()
+                if res != IoError.STOPPED.code:
+                    var res_opt = (
+                        sp[]._bcast[]._try_recv_cursor(sp[]._rx[]._next_seq)
+                    )
+                    if res_opt:
+                        var res_val = res_opt.unsafe_take()
+                        sp[]._complete_res(worker, res_val^)
+                        return
+                sp[]._complete_stopped(worker)
+                return
+        Self._apply_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._apply_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -5936,7 +6282,13 @@ struct LocalBroadcastRecvOp[
         self_ptr[]._enqueued = True
 
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._stop_slot.register(worker)
+            if self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
+                _ = self_ptr[]._stop_slot.register(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):

@@ -32,6 +32,7 @@ from perno.core.header import (
 from perno.core.stop import (
     OptionalStopSlot,
     StopAwareSender,
+    StopMarshalSlot,
     StopTokenProvider,
 )
 from perno.core.traits import OperationState, Receiver
@@ -187,6 +188,7 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
     var _timer: TimerNode
     var _iv: Pointer[Interval, Self.origin]
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _done: Bool
 
@@ -201,6 +203,9 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
         self._timer = TimerNode()
         self._iv = iv
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -227,6 +232,10 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
         var sp = op.unsafe_bitcast[Self]()
         if sp[]._done:
             return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.claim_complete_on_owner():
+                sp[]._header.state = OpStateCode.DONE
+                return
         sp[]._done = True
         sp[]._header.state = OpStateCode.DONE
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -234,10 +243,9 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
         Self._complete(sp, worker)
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _complete_stopped_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         if sp[]._done:
             return
         sp[]._done = True
@@ -249,6 +257,27 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
             sp[]._has_recv = False
             var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
             r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        Self._complete_stopped_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._complete_stopped_on_owner(sp, worker)
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
@@ -292,7 +321,12 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
         t_ptr[].header = Optional(hdr_ptr)
         worker.schedule_timer(t_ptr, delay)
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if not self_ptr[]._done:
+            if not self_ptr[]._done and self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
                 _ = self_ptr[]._stop_slot.register(worker)
 
     @inline(.always)

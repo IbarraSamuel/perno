@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic, Ordering
 from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.os import abort
 from std.sys import inlined_assembly
 
 from perno.core.duration import Duration
@@ -437,9 +438,221 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
                 ]()[].unregister_callback(cb_ptr)
 
 
+comptime _MARSHAL_IDLE: UInt8 = 0
+comptime _MARSHAL_IN_FLIGHT: UInt8 = 1
+comptime _MARSHAL_DONE: UInt8 = 2
+
+comptime StopMarshalFn = def(
+    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+) thin -> None
+
+
+def _noop_stop_marshal_fn(
+    owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+):
+    pass
+
+
+def _stop_marshal_hdr_cb(
+    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+    res: Int32,
+    flags: UInt32,
+):
+    _ = res
+    _ = flags
+    var st = hdr.unsafe_bitcast[_StopMarshalState]()
+    st[]._state.store[ordering=Ordering.release](_MARSHAL_DONE)
+    st[]._on_owner(st[]._owner, worker)
+
+
+struct _StopMarshalState(Defaultable, not Movable):
+    """Offset-0 `IntrusiveOpHeader` overlay for cross-thread stop marshaling.
+
+    Prevents both foreign-shard data races and stack-op UAF via a 3-state atomic
+    handoff (`_MARSHAL_IDLE -> _MARSHAL_IN_FLIGHT -> _MARSHAL_DONE`):
+    - If a foreign thread claims `_MARSHAL_IDLE -> _MARSHAL_IN_FLIGHT`, it pushes
+      `_hdr` onto the owning `CoreShard`'s MPSC inbox + rings its doorbell.
+    - Any concurrent owner-thread completion sees `_MARSHAL_IN_FLIGHT` and defers
+      final completion/destruction until `_stop_marshal_hdr_cb` executes on the
+      owning shard.
+    - Conversely, if the owner claims `_MARSHAL_IDLE -> _MARSHAL_DONE` first, a
+      concurrent foreign stop observes `_MARSHAL_DONE` and returns without
+      enqueuing `_hdr`.
+    """
+
+    var _hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
+    var _owner: MutOpaquePointer[MutUntrackedOrigin]
+    var _on_owner: StopMarshalFn
+    var _owner_tid: UInt
+    var _owner_worker: WorkerHandle
+    var _state: Atomic[UInt8]
+    var _deferred_res: Int32
+    var _has_deferred: Bool
+
+    @inline(.always)
+    def __init__(out self):
+        var dummy_now: UInt64 = 0
+        self._hdr = IntrusiveOpHeader(OpKind.TASK, _stop_marshal_hdr_cb)
+        self._owner = MutOpaquePointer[MutUntrackedOrigin](
+            unsafe_from_address=8
+        )
+        self._on_owner = _noop_stop_marshal_fn
+        self._owner_tid = 0
+        self._owner_worker = WorkerHandle.standalone(Pointer(to=dummy_now))
+        self._state = Atomic[UInt8](_MARSHAL_DONE)
+        self._deferred_res = 0
+        self._has_deferred = False
+
+
+struct StopMarshalSlot[enabled: Bool](Defaultable, not Movable):
+    """Comptime-gated cross-thread stop marshaling slot (0 B when `enabled == False`).
+    """
+
+    comptime _StateType: Defaultable = (
+        _StopMarshalState if Self.enabled else _EmptyStopStorage
+    )
+
+    var _storage: Self._StateType
+
+    @inline(.always)
+    def __init__(out self):
+        self._storage = Self._StateType()
+
+    @inline(.always)
+    def arm(
+        mut self,
+        worker: WorkerHandle,
+        owner: MutOpaquePointer[MutUntrackedOrigin],
+        on_owner: StopMarshalFn,
+    ):
+        comptime if Self.enabled:
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            st[]._hdr.reset(OpKind.TASK, _stop_marshal_hdr_cb)
+            st[]._owner = owner
+            st[]._on_owner = on_owner
+            st[]._owner_tid = pthread_self()
+            st[]._owner_worker = worker
+            st[]._deferred_res = 0
+            st[]._has_deferred = False
+            st[]._state.store[ordering=Ordering.release](_MARSHAL_IDLE)
+
+    @inline(.always)
+    def is_on_owner_thread(self) -> Bool:
+        comptime if Self.enabled:
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            return pthread_self() == st[]._owner_tid
+        return True
+
+    @inline(.always)
+    def try_marshal_from_foreign(mut self) -> Bool:
+        """Marshals a foreign-thread stop callback onto the owning `CoreShard`.
+
+        Returns `True` if `_hdr` was enqueued onto the owning shard, or `False`
+        if the operation already completed on its owner thread. Aborts if the
+        operation is still pending on a non-`CoreShard` worker that lacks a
+        cross-thread MPSC inbox (preventing unlocked foreign state mutation).
+        """
+        comptime if Self.enabled:
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            if not st[]._owner_worker.can_wake_remote():
+                if (
+                    st[]._state.load[ordering=Ordering.acquire]()
+                    != _MARSHAL_IDLE
+                ):
+                    return False
+                abort(
+                    "cross-thread StopSource.request_stop on shard-local"
+                    " operation requires a CoreShard WorkerHandle or"
+                    " MultiShardStopSource"
+                )
+            var expected = _MARSHAL_IDLE
+            if not st[]._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, _MARSHAL_IN_FLIGHT):
+                return False
+            st[]._hdr.next = None
+            st[]._hdr.state = OpStateCode.SUBMITTED
+            _ = st[]._owner_worker.wake_remote(
+                Pointer(to=st[]._hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            return True
+        return False
+
+    @inline(.always)
+    def claim_complete_on_owner(mut self) -> Bool:
+        """Returns `True` if the owning thread may complete and destroy the op now.
+
+        Returns `False` if a foreign-thread stop has already enqueued `_hdr`
+        onto the owning shard's MPSC inbox (caller must defer completion until
+        `on_owner` executes).
+        """
+        comptime if Self.enabled:
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            var cur = st[]._state.load[ordering=Ordering.acquire]()
+            if cur == _MARSHAL_DONE:
+                return True
+            if cur == _MARSHAL_IN_FLIGHT:
+                return False
+            var expected = _MARSHAL_IDLE
+            return st[]._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, _MARSHAL_DONE)
+        return True
+
+    @inline(.always)
+    def defer_wake_if_marshaling(mut self, res: Int32) -> Bool:
+        """For `Local*` ops: returns `True` if wake must defer to the in-flight marshal.
+        """
+        comptime if Self.enabled:
+            if self.claim_complete_on_owner():
+                return False
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            st[]._deferred_res = res
+            st[]._has_deferred = True
+            return True
+        return False
+
+    @inline(.always)
+    def has_deferred(self) -> Bool:
+        comptime if Self.enabled:
+            return (
+                Pointer(to=self._storage)
+                .unsafe_bitcast[_StopMarshalState]()[]
+                ._has_deferred
+            )
+        return False
+
+    @inline(.always)
+    def take_deferred_res(mut self) -> Int32:
+        comptime if Self.enabled:
+            var st = Pointer(to=self._storage).unsafe_bitcast[
+                _StopMarshalState
+            ]()
+            st[]._has_deferred = False
+            return st[]._deferred_res
+        return Int32(0)
+
+
 # ===-----------------------------------------------------------------------===#
 # Stack-Pinned `TimeoutStopGuard` (TimingWheel + Outer StopToken Chaining)
 # ===-----------------------------------------------------------------------===#
+
+comptime _TSG_DONE: UInt8 = 1
+comptime _TSG_OUTER_STOPPED: UInt8 = 2
+comptime _TSG_TIMED_OUT: UInt8 = 4
 
 
 struct TimeoutStopGuard(Defaultable, not Movable):
@@ -449,6 +662,15 @@ struct TimeoutStopGuard(Defaultable, not Movable):
     Intended for scoped request/operation deadlines across `perno.resilience`,
     `perno-tls`, `perno-http`, and `perno-web` (retiring ad-hoc intrusive
     `TimerNode`/`StopCallbackNode` boilerplate).
+
+    Cross-thread safety:
+        `_state` is atomic (`_TSG_DONE`, `_TSG_OUTER_STOPPED`, `_TSG_TIMED_OUT`)
+        and `_timer_scheduled`/`_timer_node` are strictly owner-thread confined.
+        A foreign thread triggering `outer_stop_token` sets `_TSG_OUTER_STOPPED`
+        atomically and forwards cancellation to `_child_stop` without touching
+        the owning shard's `TimingWheel`; `disarm(worker)` unregisters the outer
+        callback first (synchronizing with any concurrent foreign callback) and
+        then unlinks `_timer_node` on the owning thread.
 
     Usage:
     ```mojo
@@ -470,9 +692,8 @@ struct TimeoutStopGuard(Defaultable, not Movable):
     var _child_stop: StopSource
     var _outer_stop_node: StopCallbackNode
     var _outer_tok: StopToken
-    var _timed_out: Bool
-    var _outer_stopped: Bool
-    var _done: Bool
+    var _owner_tid: UInt
+    var _state: Atomic[UInt8]
     var _timer_scheduled: Bool
 
     @inline(.always)
@@ -482,9 +703,8 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         self._child_stop = StopSource()
         self._outer_stop_node = StopCallbackNode()
         self._outer_tok = StopToken()
-        self._timed_out = False
-        self._outer_stopped = False
-        self._done = True
+        self._owner_tid = 0
+        self._state = Atomic[UInt8](_TSG_DONE)
         self._timer_scheduled = False
 
     @staticmethod
@@ -499,9 +719,16 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         var gp = hdr_ptr.unsafe_bitcast[Self]()
         gp[]._timer_hdr.state = OpStateCode.DONE
         gp[]._timer_scheduled = False
-        if gp[]._done or gp[]._outer_stopped:
-            return
-        gp[]._timed_out = True
+        while True:
+            var cur = gp[]._state.load[ordering=Ordering.acquire]()
+            if (cur & (_TSG_DONE | _TSG_OUTER_STOPPED)) != 0:
+                return
+            var expected = cur
+            if gp[]._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, cur | _TSG_TIMED_OUT):
+                break
         _ = gp[]._child_stop.request_stop(worker)
 
     @staticmethod
@@ -509,16 +736,24 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
     ):
         var gp = ctx.unsafe_bitcast[Self]()
-        if gp[]._done:
-            return
-        gp[]._outer_stopped = True
-        if gp[]._timer_scheduled:
-            gp[]._timer_scheduled = False
-            worker.cancel_timer(
-                Pointer(to=gp[]._timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ]()
-            )
+        while True:
+            var cur = gp[]._state.load[ordering=Ordering.acquire]()
+            if (cur & _TSG_DONE) != 0:
+                return
+            var expected = cur
+            if gp[]._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, cur | _TSG_OUTER_STOPPED):
+                break
+        if pthread_self() == gp[]._owner_tid:
+            if gp[]._timer_scheduled:
+                gp[]._timer_scheduled = False
+                worker.cancel_timer(
+                    Pointer(to=gp[]._timer_node).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
         _ = gp[]._child_stop.request_stop(worker)
 
     @inline(.always)
@@ -535,9 +770,8 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         `disarm(worker)` before `self` is destroyed.
         """
         self._outer_tok = outer_stop_token.copy()
-        self._timed_out = False
-        self._outer_stopped = False
-        self._done = False
+        self._owner_tid = pthread_self()
+        self._state.store[ordering=Ordering.release](UInt8(0))
         self._timer_scheduled = False
 
         var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -546,8 +780,9 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         ](gp)
 
         if outer_stop_token.stop_requested():
-            self._outer_stopped = True
-            self._done = True
+            self._state.store[ordering=Ordering.release](
+                _TSG_DONE | _TSG_OUTER_STOPPED
+            )
             return False
 
         if outer_stop_token.stop_possible():
@@ -559,8 +794,9 @@ struct TimeoutStopGuard(Defaultable, not Movable):
                 gp.unsafe_bitcast[NoneType](),
             )
             if not outer_stop_token.register_callback(node_ptr, worker):
-                self._outer_stopped = True
-                self._done = True
+                self._state.store[ordering=Ordering.release](
+                    _TSG_DONE | _TSG_OUTER_STOPPED
+                )
                 return False
 
         if not worker.is_standalone():
@@ -586,17 +822,17 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         if case .some(dur) = timeout:
             return self.arm(worker, dur, outer_stop_token)
         self._outer_tok = outer_stop_token.copy()
-        self._timed_out = False
-        self._outer_stopped = False
-        self._done = False
+        self._owner_tid = pthread_self()
+        self._state.store[ordering=Ordering.release](UInt8(0))
         self._timer_scheduled = False
         var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](gp)
         if outer_stop_token.stop_requested():
-            self._outer_stopped = True
-            self._done = True
+            self._state.store[ordering=Ordering.release](
+                _TSG_DONE | _TSG_OUTER_STOPPED
+            )
             return False
         if outer_stop_token.stop_possible():
             var node_ptr = Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
@@ -607,8 +843,9 @@ struct TimeoutStopGuard(Defaultable, not Movable):
                 gp.unsafe_bitcast[NoneType](),
             )
             if not outer_stop_token.register_callback(node_ptr, worker):
-                self._outer_stopped = True
-                self._done = True
+                self._state.store[ordering=Ordering.release](
+                    _TSG_DONE | _TSG_OUTER_STOPPED
+                )
                 return False
         return True
 
@@ -617,20 +854,34 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         """Cancels any pending timer and unregisters any outer stop callback.
 
         Idempotent and ASAP-pinned; must be called before `self` leaves scope.
+        Unregisters the outer stop callback *before* unlinking `_timer_node` so
+        any concurrently executing cross-thread `_on_outer_stop` finishes before
+        owner-thread teardown proceeds.
         """
         var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        if not gp[]._done:
-            gp[]._done = True
+        var prev: UInt8
+        while True:
+            var cur = gp[]._state.load[ordering=Ordering.acquire]()
+            prev = cur
+            if (cur & _TSG_DONE) != 0:
+                break
+            var expected = cur
+            if gp[]._state.compare_exchange[
+                success_ordering=Ordering.acquire_release,
+                failure_ordering=Ordering.acquire,
+            ](expected, cur | _TSG_DONE):
+                break
+        if (prev & _TSG_DONE) == 0:
+            if gp[]._outer_tok.stop_possible():
+                gp[]._outer_tok.unregister_callback(
+                    Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                )
             if gp[]._timer_scheduled:
                 gp[]._timer_scheduled = False
                 worker.cancel_timer(
                     Pointer(to=gp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
-                )
-            if gp[]._outer_tok.stop_possible():
-                gp[]._outer_tok.unregister_callback(
-                    Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
                         MutUntrackedOrigin
                     ]()
                 )
@@ -646,13 +897,17 @@ struct TimeoutStopGuard(Defaultable, not Movable):
     @inline(.always)
     def was_timed_out(self) -> Bool:
         """Returns `True` if the deadline timer fired before disarm."""
-        return self._timed_out
+        return (
+            self._state.load[ordering=Ordering.acquire]() & _TSG_TIMED_OUT
+        ) != 0
 
     @inline(.always)
     def was_outer_stopped(self) -> Bool:
         """Returns `True` if the outer `StopToken` fired before disarm."""
-        return self._outer_stopped or self._outer_tok.stop_requested()
+        return (
+            self._state.load[ordering=Ordering.acquire]() & _TSG_OUTER_STOPPED
+        ) != 0 or self._outer_tok.stop_requested()
 
     @inline(.always)
     def is_armed(self) -> Bool:
-        return not self._done
+        return (self._state.load[ordering=Ordering.acquire]() & _TSG_DONE) == 0

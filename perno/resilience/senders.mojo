@@ -42,6 +42,7 @@ from perno.core.header import (
 from perno.core.stop import (
     OptionalStopSlot,
     StopAwareSender,
+    StopMarshalSlot,
     StopSource,
     StopToken,
     StopTokenProvider,
@@ -1690,6 +1691,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
     var _timer_box: _ResilTimerBox
     var _stop_src: StopSource
     var _outer_stop: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _delay_ns: UInt64
     var _val: MaybeUninit[Self.S.Value]
     var _err: MaybeUninit[Self.S.Error]
@@ -1718,6 +1720,9 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         self._timer_box = _ResilTimerBox()
         self._stop_src = StopSource()
         self._outer_stop = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._delay_ns = delay_ns
@@ -1752,10 +1757,9 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         r^.unsafe_forget()
 
     @staticmethod
-    def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_outer_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
         if sp[]._outcome == 0:
@@ -1770,6 +1774,26 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
             _ = sp[]._stop_src.request_stop(worker)
         sp[]._in_cb = prev_in_cb
         Self._try_complete(sp, worker)
+
+    @staticmethod
+    def _on_outer_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._outer_stop.unregister_if_registered()
+        Self._apply_outer_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_outer_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+        Self._apply_outer_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1823,6 +1847,11 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                 and sp[]._has_recv
                 and sp[]._outer_stop.stop_possible()
             ):
+                sp[]._stop_marshal.arm(
+                    worker,
+                    sp.unsafe_bitcast[NoneType](),
+                    Self._on_outer_stop_marshaled,
+                )
                 _ = sp[]._outer_stop.register(worker)
         Self._try_complete(sp, worker)
 
@@ -1841,6 +1870,8 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         ):
             return
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.claim_complete_on_owner():
+                return
             sp[]._outer_stop.unregister_if_registered()
         sp[]._has_recv = False
         var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
@@ -2389,6 +2420,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
     var _branch_stop: StopSource
     var _hedge_stop: StopSource
     var _outer_stop: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _val: MaybeUninit[Self.S1.Value]
     var _err: MaybeUninit[Self.S1.Error]
     var _outcome: UInt8  # 0=none, 1=val, 2=err, 3=stopped
@@ -2438,6 +2470,9 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         self._branch_stop = StopSource()
         self._hedge_stop = StopSource()
         self._outer_stop = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._val = MaybeUninit[Self.S1.Value]()
@@ -2519,10 +2554,9 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         sp[]._hedge_op.unsafe_assume_init().start(worker)
 
     @staticmethod
-    def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _apply_outer_stop_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
         sp[]._outer_stopped = True
@@ -2534,6 +2568,26 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         _ = sp[]._branch_stop.request_stop(worker)
         sp[]._in_cb = prev_in_cb
         Self._try_complete(sp, worker)
+
+    @staticmethod
+    def _on_outer_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._outer_stop.unregister_if_registered()
+        Self._apply_outer_stop_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_outer_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+        Self._apply_outer_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
         var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -2596,6 +2650,11 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
                 and sp[]._has_recv
                 and sp[]._outer_stop.stop_possible()
             ):
+                sp[]._stop_marshal.arm(
+                    worker,
+                    sp.unsafe_bitcast[NoneType](),
+                    Self._on_outer_stop_marshaled,
+                )
                 _ = sp[]._outer_stop.register(worker)
         Self._try_complete(sp, worker)
 
@@ -2612,6 +2671,8 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         ):
             return
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.claim_complete_on_owner():
+                return
             sp[]._outer_stop.unregister_if_registered()
         sp[]._has_recv = False
         var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()

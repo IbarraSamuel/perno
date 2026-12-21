@@ -142,9 +142,22 @@ def _noop_schedule_timer_fn(
     pass
 
 
+comptime WakeRemoteFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+) thin -> None
+
+
 def _noop_cancel_timer_fn(
     shard: MutOpaquePointer[MutUntrackedOrigin],
     node: MutPointer[TimerNode, MutUntrackedOrigin],
+):
+    pass
+
+
+def _noop_wake_remote_fn(
+    shard: MutOpaquePointer[MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
 ):
     pass
 
@@ -327,6 +340,7 @@ struct WorkerHandle(TrivialRegisterPassable):
     var inline_depth: UInt8
     var in_block_on: Bool
     var _is_standalone: Bool
+    var _has_wake_remote: Bool
     var push_lifo_fn: def(
         MutOpaquePointer[MutUntrackedOrigin],
         MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
@@ -344,6 +358,7 @@ struct WorkerHandle(TrivialRegisterPassable):
         MutOpaquePointer[MutUntrackedOrigin],
         MutPointer[TimerNode, MutUntrackedOrigin],
     ) thin -> None
+    var wake_remote_fn: WakeRemoteFn
     var _standalone_queue_addr: UInt
 
     @inline(.always)
@@ -373,6 +388,7 @@ struct WorkerHandle(TrivialRegisterPassable):
         ) thin -> None,
         _is_standalone: Bool = False,
         _standalone_queue_addr: UInt = 0,
+        wake_remote_fn: Optional[WakeRemoteFn] = None,
     ):
         self.shard_ptr = shard_ptr
         self.now_ns_ptr = now_ns_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
@@ -384,6 +400,12 @@ struct WorkerHandle(TrivialRegisterPassable):
         self.push_fifo_fn = push_fifo_fn
         self.schedule_timer_fn = schedule_timer_fn
         self.cancel_timer_fn = cancel_timer_fn
+        if case .some(wfn) = wake_remote_fn:
+            self.wake_remote_fn = wfn
+            self._has_wake_remote = True
+        else:
+            self.wake_remote_fn = _noop_wake_remote_fn
+            self._has_wake_remote = False
         self._standalone_queue_addr = _standalone_queue_addr
 
     @staticmethod
@@ -450,6 +472,26 @@ struct WorkerHandle(TrivialRegisterPassable):
     @inline(.always)
     def cancel_timer(self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
         self.cancel_timer_fn(self.shard_ptr, node)
+
+    @inline(.always)
+    def can_wake_remote(self) -> Bool:
+        """Returns `True` if this handle supports thread-safe cross-shard MPSC marshaling.
+        """
+        return self._has_wake_remote
+
+    @inline(.always)
+    def wake_remote(
+        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    ) -> Bool:
+        """Enqueues `op` onto the owning shard's MPSC inbox + rings doorbell if parked.
+
+        Thread-safe (`Send`-callable from foreign threads); returns `False` on
+        standalone/test handles without an MPSC inbox.
+        """
+        if self._has_wake_remote:
+            self.wake_remote_fn(self.shard_ptr, op)
+            return True
+        return False
 
 
 def verify_header_abi():

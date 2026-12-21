@@ -1,3 +1,4 @@
+from std.atomic import Atomic, Ordering
 from std.ffi import OwnedDLHandle
 from std.memory import (
     MaybeUninit,
@@ -8,6 +9,7 @@ from std.memory import (
 )
 from std.os import getenv
 from std.sys import CompilationTarget, inlined_assembly, size_of
+from std.time import sleep
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -102,6 +104,8 @@ from perno.resilience import (
     with_circuit_breaker,
 )
 from perno.sched.worker import CoreShard
+from perno.sys.arch import cpu_relax
+from perno.sys.thread import Thread
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2879,6 +2883,293 @@ def test_bulkhead_concurrency_cap_and_cancellation() raises:
     assert_true(res[2] >= Duration.ms(30).as_ns())
     assert_true(res[2] < Duration.secs(1).as_ns())
     assert_true(shard.proactor_ref().verify_zero_leaks())
+    _ = exec^
+    _ = shard^
+
+
+struct _ResilForeignStopArgs:
+    var src_ptr: MutPointer[StopSource, MutUntrackedOrigin]
+    var go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var delay_ms: Int
+    var foreign_timers_after: MutPointer[Atomic[Int], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        src_ptr: MutPointer[StopSource, MutUntrackedOrigin],
+        go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        delay_ms: Int,
+        foreign_timers_after: MutPointer[Atomic[Int], MutUntrackedOrigin],
+    ):
+        self.src_ptr = src_ptr
+        self.go_flag = go_flag
+        self.delay_ms = delay_ms
+        self.foreign_timers_after = foreign_timers_after
+
+
+def _resil_foreign_shard_stop_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_ResilForeignStopArgs]()
+    var foreign_shard = CoreShard(shard_id=UInt16(1))
+    var foreign_wh = foreign_shard.worker_handle()
+    while a[].go_flag[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    if a[].delay_ms > 0:
+        sleep(Float64(a[].delay_ms) / 1000.0)
+    _ = a[].src_ptr[].request_stop(foreign_wh)
+    a[].foreign_timers_after[].store[ordering=Ordering.release](
+        foreign_shard.active_timers()
+    )
+    _ = foreign_shard^
+    return arg
+
+
+def _resil_pin[T: AnyType](mut val: T):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=val).unsafe_bitcast[NoneType]())
+
+
+def test_p0_1_cross_thread_stop_timeout_race_and_hedged_race() raises:
+    """P0-1 regression: cross-thread `StopSource.request_stop(foreign_shard_wh)`
+    safely cancels Layer-0 `Timeout`, Layer-0 hedged `Race`, Layer-1 `timeout`
+    (`TimeoutStopGuard`), and Layer-1 `hedged_race` (`_IoRaceShared`) without
+    data races or foreign `TimingWheel` corruption.
+    """
+    var shard = CoreShard(shard_id=UInt16(0))
+
+    # 1. Layer-0 Timeout cancelled from foreign shard 1 thread.
+    var src1 = StopSource()
+    var go1 = Atomic[UInt8](0)
+    var ft1 = Atomic[Int](-1)
+    var args1 = _ResilForeignStopArgs(
+        Pointer(to=src1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go1).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft1).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th1 = Thread.spawn(
+        _resil_foreign_shard_stop_thread,
+        Pointer(to=args1)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go1.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped1 = False
+    try:
+        _ = shard.block_on(
+            Timeout(SleepSender(Duration.secs(5)), Duration.secs(4))
+            | with_stop_token(src1.token())
+        )
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped1 = True
+    _ = th1.join()
+    assert_true(got_stopped1)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft1.load[ordering=Ordering.acquire](), 0)
+    _resil_pin(args1)
+    _resil_pin(go1)
+    _resil_pin(ft1)
+    _resil_pin(src1)
+
+    # 2. Layer-0 hedged Race cancelled from foreign shard 1 thread.
+    var src2 = StopSource()
+    var go2 = Atomic[UInt8](0)
+    var ft2 = Atomic[Int](-1)
+    var args2 = _ResilForeignStopArgs(
+        Pointer(to=src2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go2).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft2).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th2 = Thread.spawn(
+        _resil_foreign_shard_stop_thread,
+        Pointer(to=args2)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go2.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped2 = False
+    try:
+        _ = shard.block_on(
+            Race(
+                SleepSender(Duration.secs(5)),
+                SleepSender(Duration.secs(5)),
+                Duration.ms(500),
+            )
+            | with_stop_token(src2.token())
+        )
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped2 = True
+    _ = th2.join()
+    assert_true(got_stopped2)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft2.load[ordering=Ordering.acquire](), 0)
+    _resil_pin(args2)
+    _resil_pin(go2)
+    _resil_pin(ft2)
+    _resil_pin(src2)
+
+    # 3. Layer-1 `timeout` (TimeoutStopGuard) & `hedged_race` (_IoRaceShared)
+    #    inside FiberExecutor(shard) cancelled from foreign shard 1 thread.
+    var exec = FiberExecutor(shard)
+
+    var src3 = StopSource()
+    var go3 = Atomic[UInt8](0)
+    var ft3 = Atomic[Int](-1)
+    var args3 = _ResilForeignStopArgs(
+        Pointer(to=src3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go3).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft3).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var tok3 = src3.token()
+    var go3_ptr = Pointer(to=go3).unsafe_origin_cast[MutUntrackedOrigin]()
+    var th3 = Thread.spawn(
+        _resil_foreign_shard_stop_thread,
+        Pointer(to=args3)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    def _l1_timeout_fiber(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm tok3, imm go3_ptr} -> Int:
+        go3_ptr[].store[ordering=Ordering.release](UInt8(1))
+        try:
+
+            def _slow_op(
+                mut wio: FiberIo[DefaultProactor], wtok: StopToken
+            ) raises IoError -> Int:
+                sleep_stoppable(wio, Duration.secs(5), wtok)
+                return 1
+
+            return timeout(io, Duration.secs(4), _slow_op, tok3)
+        except err:
+            if err == IoError.STOPPED:
+                return 99
+            return -1
+
+    var res3 = exec.run_fiber(_l1_timeout_fiber)
+    _ = th3.join()
+    assert_equal(res3, 99)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft3.load[ordering=Ordering.acquire](), 0)
+    _resil_pin(args3)
+    _resil_pin(go3)
+    _resil_pin(ft3)
+    _resil_pin(src3)
+
+    var src4 = StopSource()
+    var go4 = Atomic[UInt8](0)
+    var ft4 = Atomic[Int](-1)
+    var args4 = _ResilForeignStopArgs(
+        Pointer(to=src4).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go4).unsafe_origin_cast[MutUntrackedOrigin](),
+        5,
+        Pointer(to=ft4).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var tok4 = src4.token()
+    var go4_ptr = Pointer(to=go4).unsafe_origin_cast[MutUntrackedOrigin]()
+    var th4 = Thread.spawn(
+        _resil_foreign_shard_stop_thread,
+        Pointer(to=args4)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    def _l1_hedged_race_fiber(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm tok4, imm go4_ptr} -> Int:
+        go4_ptr[].store[ordering=Ordering.release](UInt8(1))
+        try:
+
+            def _p1(
+                mut wio: FiberIo[DefaultProactor], wtok: StopToken
+            ) raises IoError -> Int:
+                sleep_stoppable(wio, Duration.secs(5), wtok)
+                return 1
+
+            def _p2(
+                mut wio: FiberIo[DefaultProactor], wtok: StopToken
+            ) raises IoError -> Int:
+                sleep_stoppable(wio, Duration.secs(5), wtok)
+                return 2
+
+            return hedged_race(io, _p1, _p2, Duration.ms(500), tok4)
+        except err:
+            if err == IoError.STOPPED:
+                return 88
+            return -1
+
+    var res4 = exec.run_fiber(_l1_hedged_race_fiber)
+    _ = th4.join()
+    assert_equal(res4, 88)
+    assert_equal(shard.active_timers(), 0)
+    assert_equal(ft4.load[ordering=Ordering.acquire](), 0)
+    _resil_pin(args4)
+    _resil_pin(go4)
+    _resil_pin(ft4)
+    _resil_pin(src4)
+
+    # 4. Stress race between fast primary win and concurrent foreign stop in hedged_race
+    #    (exercises stop_marshal_wait drain before stack teardown).
+    for _ in range(16):
+        var rsrc = StopSource()
+        var rgo = Atomic[UInt8](0)
+        var rft = Atomic[Int](-1)
+        var rargs = _ResilForeignStopArgs(
+            Pointer(to=rsrc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=rgo).unsafe_origin_cast[MutUntrackedOrigin](),
+            0,
+            Pointer(to=rft).unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+        var rtok = rsrc.token()
+        var rgo_ptr = Pointer(to=rgo).unsafe_origin_cast[MutUntrackedOrigin]()
+        var rth = Thread.spawn(
+            _resil_foreign_shard_stop_thread,
+            Pointer(to=rargs)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+        )
+
+        def _race_win_vs_stop(
+            mut io: FiberIo[DefaultProactor],
+        ) raises {imm rtok, imm rgo_ptr} -> Int:
+            rgo_ptr[].store[ordering=Ordering.release](UInt8(1))
+            try:
+
+                def _fast_p1(
+                    mut wio: FiberIo[DefaultProactor], wtok: StopToken
+                ) raises IoError -> Int:
+                    sleep_stoppable(wio, Duration.us(200), wtok)
+                    return 7
+
+                def _slow_p2(
+                    mut wio: FiberIo[DefaultProactor], wtok: StopToken
+                ) raises IoError -> Int:
+                    sleep_stoppable(wio, Duration.secs(2), wtok)
+                    return 8
+
+                return hedged_race(
+                    io, _fast_p1, _slow_p2, Duration.ms(50), rtok
+                )
+            except err:
+                if err == IoError.STOPPED:
+                    return 0
+                return -1
+
+        var rr = exec.run_fiber(_race_win_vs_stop)
+        _ = rth.join()
+        assert_true(rr == 7 or rr == 0)
+        assert_equal(shard.active_timers(), 0)
+        _resil_pin(rargs)
+        _resil_pin(rgo)
+        _resil_pin(rft)
+        _resil_pin(rsrc)
+
     _ = exec^
     _ = shard^
 

@@ -1,11 +1,12 @@
 from std.atomic import Atomic, Ordering
-from std.builtin.rebind import rebind_var
+from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array
 from std.ffi import OwnedDLHandle
 from std.memory import Layout, MutOpaquePointer, alloc, dealloc
 from std.os import abort, getenv
 from std.sys import inlined_assembly
 from std.sys.info import size_of, align_of
+from std.time import sleep
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from perno.core.combinators import (
@@ -39,6 +40,7 @@ from perno.core.waker import DoorbellHandle, PARK_PARKED, ShardWaker
 from perno.fiber.executor import FiberExecutor, FiberIo
 from perno.io.traits import IoGroup
 from perno.mem.slab import SlabAllocator
+from perno.proactor import DefaultProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import ProactorConfig
 from perno.sched.worker import CoreShard
@@ -3752,6 +3754,170 @@ def test_sync_prim_rwlock_broadcast_multithread_tsan() raises:
     _pin_stack(c2_args)
     _ = bcast
     _ = rw
+
+
+struct _P01SyncStopArgs:
+    var src_ptr: MutPointer[StopSource, MutUntrackedOrigin]
+    var go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        src_ptr: MutPointer[StopSource, MutUntrackedOrigin],
+        go_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+    ):
+        self.src_ptr = src_ptr
+        self.go_flag = go_flag
+
+
+def _p01_sync_foreign_stop_thread(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_P01SyncStopArgs]()
+    var foreign_shard = CoreShard(shard_id=UInt16(1))
+    var foreign_wh = foreign_shard.worker_handle()
+    while a[].go_flag[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    sleep(0.003)
+    _ = a[].src_ptr[].request_stop(foreign_wh)
+    _ = foreign_shard^
+    return arg
+
+
+def _run_foreign_stop_expect_stopped[
+    S: ComposableSender & Deinitable
+](
+    mut shard: CoreShard[DefaultProactor], var sender: S
+) raises where conforms_to(S.Value, Deinitable):
+    var src = StopSource()
+    var go = Atomic[UInt8](0)
+    var args = _P01SyncStopArgs(
+        Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=go).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th = Thread.spawn(
+        _p01_sync_foreign_stop_thread,
+        Pointer(to=args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    go.store[ordering=Ordering.release](UInt8(1))
+    var got_stopped = False
+    try:
+        var v = shard.block_on(sender^ | with_stop_token(src.token()))
+        _ = rebind_var[downcast[S.Value, Deinitable]](v^)
+    except err:
+        assert_true("STOPPED" in String(err))
+        got_stopped = True
+    _ = th.join()
+    assert_true(got_stopped)
+    _pin_stack(args)
+    _pin_stack(go)
+    _pin_stack(src)
+
+
+def test_p0_1_cross_thread_stop_all_sync_primitives_without_waker() raises:
+    """P0-1 regression: cross-thread `StopSource.request_stop(foreign_shard_wh)`
+    safely marshals back to the owning `CoreShard` across ALL 8 cross-shard
+    primitives (even WITHOUT `.with_waker(...)`) AND all 8 `Local*` primitives,
+    never completing on a foreign worker or racing on unlocked waiter lists.
+    """
+    var shard = CoreShard(shard_id=UInt16(0))
+
+    # 1. Cross-shard primitives WITHOUT explicit `.with_waker(...)`:
+    var sem = AsyncSemaphore(0)
+    _run_foreign_stop_expect_stopped(shard, sem.acquire(1))
+    assert_equal(sem.waiter_count(), 0)
+
+    var mtx = AsyncMutex()
+    assert_true(mtx.try_lock())
+    _run_foreign_stop_expect_stopped(shard, mtx.lock())
+    mtx.unlock()
+    assert_false(mtx.is_locked())
+    assert_true(mtx.try_lock())
+    mtx.unlock()
+
+    var ntf = Notify()
+    _run_foreign_stop_expect_stopped(shard, ntf.notified())
+    assert_equal(ntf.waiter_count(), 0)
+
+    var wch = Watch[SendInt](SendInt(10))
+    _run_foreign_stop_expect_stopped(shard, wch.changed(UInt64(0)))
+    assert_true(wch.send(SendInt(20)))
+    assert_equal(wch.version(), UInt64(1))
+
+    var ch = BoundedChannel[SendInt](1)
+    _run_foreign_stop_expect_stopped(shard, ch.recv())
+    assert_true(ch.try_send(SendInt(1)))
+    _run_foreign_stop_expect_stopped(shard, ch.send(SendInt(2)))
+    assert_equal(ch.try_recv().or_else(SendInt(-1)), SendInt(1))
+
+    var rw = AsyncRwLock()
+    assert_true(rw.try_write_raw())
+    _run_foreign_stop_expect_stopped(shard, rw.write())
+    _run_foreign_stop_expect_stopped(shard, rw.read())
+    assert_equal(rw.waiter_count(), 0)
+    rw.write_unlock()
+
+    var bcast = Broadcast[SendInt, 4]()
+    var brx = bcast.subscribe()
+    _run_foreign_stop_expect_stopped(shard, brx.recv())
+    assert_equal(bcast.waiter_count(), 0)
+
+    # 2. Shard-local `Local*` primitives cancelled by cross-thread StopSource:
+    var lsem = LocalSemaphore(0)
+    _run_foreign_stop_expect_stopped(shard, lsem.acquire(1))
+    assert_equal(lsem.waiter_count(), 0)
+
+    var lmtx = LocalMutex()
+    assert_true(lmtx.try_lock())
+    _run_foreign_stop_expect_stopped(shard, lmtx.lock())
+    lmtx.unlock()
+    assert_false(lmtx.is_locked())
+    assert_true(lmtx.try_lock())
+    lmtx.unlock()
+
+    var lntf = LocalNotify()
+    _run_foreign_stop_expect_stopped(shard, lntf.notified())
+    assert_equal(lntf.waiter_count(), 0)
+
+    var lwch = LocalWatch[Int](42)
+    _run_foreign_stop_expect_stopped(shard, lwch.changed(UInt64(0)))
+    assert_true(lwch.send(99))
+    assert_equal(lwch.version(), UInt64(1))
+
+    var lch = LocalBoundedChannel[Int](1)
+    _run_foreign_stop_expect_stopped(shard, lch.recv())
+    assert_true(lch.try_send(11))
+    _run_foreign_stop_expect_stopped(shard, lch.send(22))
+    assert_equal(lch.try_recv().or_else(-1), 11)
+
+    var lrw = LocalRwLock()
+    assert_true(lrw.try_write_raw())
+    _run_foreign_stop_expect_stopped(shard, lrw.write())
+    _run_foreign_stop_expect_stopped(shard, lrw.read())
+    assert_equal(lrw.waiter_count(), 0)
+    lrw.write_unlock()
+
+    var lbcast = LocalBroadcast[Int, 4]()
+    var lbrx = lbcast.subscribe()
+    _run_foreign_stop_expect_stopped(shard, lbrx.recv())
+    assert_equal(lbcast.waiter_count(), 0)
+
+    _ = lbcast
+    _ = lrw
+    _ = lch
+    _ = lwch
+    _ = lntf
+    _ = lmtx
+    _ = lsem
+    _ = bcast
+    _ = rw
+    _ = ch
+    _ = wch
+    _ = ntf
+    _ = mtx
+    _ = sem
+    _ = shard^
 
 
 def main() raises:

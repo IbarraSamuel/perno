@@ -27,6 +27,7 @@ from perno.core.stop import (
     OptionalStopSlot,
     StopAwareSender,
     StopCallbackNode,
+    StopMarshalSlot,
     StopSource,
     StopToken,
     StopTokenProvider,
@@ -1507,6 +1508,7 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
     var _timer: TimerNode
     var _delay_ns: UInt64
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _has_recv: Bool
     var _done: Bool
 
@@ -1517,6 +1519,9 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
         self._timer = TimerNode()
         self._delay_ns = delay_ns
         self._stop_slot = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._has_recv = True
@@ -1532,6 +1537,10 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
         var sp = op.unsafe_bitcast[Self]()
         if sp[]._done:
             return
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.claim_complete_on_owner():
+                sp[]._header.state = OpStateCode.DONE
+                return
         sp[]._done = True
         sp[]._header.state = OpStateCode.DONE
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1542,10 +1551,9 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
             r^.set_value(worker, NoneType())
 
     @staticmethod
-    def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    def _complete_stopped_on_owner(
+        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
     ):
-        var sp = ctx.unsafe_bitcast[Self]()
         if sp[]._done:
             return
         sp[]._done = True
@@ -1557,6 +1565,27 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
             sp[]._has_recv = False
             var r = sp[]._recv.unsafe_ptr().unsafe_take_pointee()
             r^.set_stopped(worker)
+
+    @staticmethod
+    def _on_stop_marshaled(
+        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = owner.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            sp[]._stop_slot.unregister_if_registered()
+        Self._complete_stopped_on_owner(sp, worker)
+
+    @staticmethod
+    def _on_stop(
+        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ):
+        var sp = ctx.unsafe_bitcast[Self]()
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not sp[]._stop_marshal.is_on_owner_thread():
+                _ = sp[]._stop_marshal.try_marshal_from_foreign()
+                return
+            _ = sp[]._stop_marshal.claim_complete_on_owner()
+        Self._complete_stopped_on_owner(sp, worker)
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
@@ -1595,7 +1624,12 @@ struct SleepOp[R: Receiver](not Movable, OperationState):
         t_ptr[].header = Optional(hdr_ptr)
         worker.schedule_timer(t_ptr, self_ptr[]._delay_ns)
         comptime if conforms_to(Self.R, StopTokenProvider):
-            if not self_ptr[]._done:
+            if not self_ptr[]._done and self_ptr[]._stop_slot.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    Self._on_stop_marshaled,
+                )
                 _ = self_ptr[]._stop_slot.register(worker)
 
     @inline(.always)
@@ -1712,6 +1746,13 @@ def _dispatch_timeout_parent_stop[
     st[].on_parent_stop(worker)
 
 
+def _dispatch_timeout_parent_stop_marshaled[
+    S: Sender, R: Receiver
+](owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+    var st = owner.unsafe_bitcast[WithTimeoutOp[S, R]]()
+    st[].on_parent_stop_marshaled(worker)
+
+
 struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
     """Non-blocking `WithTimeout` state machine (`Draining` on timeout or parent stop).
     """
@@ -1724,6 +1765,7 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
     var _timer_box: _TimeoutTimerBox
     var _stop_src: StopSource
     var _parent_stop: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
+    var _stop_marshal: StopMarshalSlot[conforms_to(Self.R, StopTokenProvider)]
     var _delay_ns: UInt64
     var _val: MaybeUninit[Self.S.Value]
     var _err: MaybeUninit[Self.S.Error]
@@ -1751,6 +1793,9 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         self._timer_box = _TimeoutTimerBox()
         self._stop_src = StopSource()
         self._parent_stop = OptionalStopSlot[
+            conforms_to(Self.R, StopTokenProvider)
+        ]()
+        self._stop_marshal = StopMarshalSlot[
             conforms_to(Self.R, StopTokenProvider)
         ]()
         self._delay_ns = delay_ns
@@ -1817,7 +1862,13 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         tn_ptr[].header = hdr_ptr
         worker.schedule_timer(tn_ptr, self_ptr[]._delay_ns)
         comptime if conforms_to(Self.R, StopTokenProvider):
-            _ = self_ptr[]._parent_stop.register(worker)
+            if self_ptr[]._parent_stop.stop_possible():
+                self_ptr[]._stop_marshal.arm(
+                    worker,
+                    self_ptr.unsafe_bitcast[NoneType](),
+                    _dispatch_timeout_parent_stop_marshaled[Self.S, Self.R],
+                )
+                _ = self_ptr[]._parent_stop.register(worker)
         if self_ptr[]._has_inner:
             self_ptr[]._inner_op.unsafe_assume_init().start(worker)
 
@@ -1828,6 +1879,8 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         if not self._inner_done or not self._timer_done or not self._has_recv:
             return
         comptime if conforms_to(Self.R, StopTokenProvider):
+            if not self._stop_marshal.claim_complete_on_owner():
+                return
             self._parent_stop.unregister_if_registered()
         self._has_recv = False
         var r = self._recv.unsafe_ptr().unsafe_take_pointee()
@@ -1899,7 +1952,7 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
             _ = self._stop_src.request_stop(worker)
         self._try_complete(worker)
 
-    def on_parent_stop(mut self, mut worker: WorkerHandle):
+    def _apply_parent_stop_on_owner(mut self, mut worker: WorkerHandle):
         if self._outcome == 0:
             self._outcome = 3
             if not self._timer_done:
@@ -1911,6 +1964,18 @@ struct WithTimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                 )
             _ = self._stop_src.request_stop(worker)
         self._try_complete(worker)
+
+    def on_parent_stop_marshaled(mut self, mut worker: WorkerHandle):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            self._parent_stop.unregister_if_registered()
+        self._apply_parent_stop_on_owner(worker)
+
+    def on_parent_stop(mut self, mut worker: WorkerHandle):
+        comptime if conforms_to(Self.R, StopTokenProvider):
+            if not self._stop_marshal.is_on_owner_thread():
+                _ = self._stop_marshal.try_marshal_from_foreign()
+                return
+        self._apply_parent_stop_on_owner(worker)
 
     def __deinit__(deinit self):
         comptime if conforms_to(Self.R, StopTokenProvider):

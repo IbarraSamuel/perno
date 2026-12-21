@@ -38,6 +38,7 @@ from perno.core.header import (
     IntrusiveOpQueue,
     OpStateCode,
     TimerNode,
+    WakeRemoteFn,
     WorkerHandle,
 )
 from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
@@ -663,6 +664,19 @@ def _shard_cancel_timer[
     shard.unsafe_bitcast[CoreShard[P]]()[].wheel.cancel(node)
 
 
+def _shard_wake_remote[
+    P: Proactor
+](
+    shard: MutOpaquePointer[MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+):
+    var s = shard.unsafe_bitcast[CoreShard[P]]()
+    s[].mpsc_inbox.push(op[].as_mpsc_node_ptr())
+    if s[].is_doorbell_bound():
+        if case .some(ref db) = s[]._doorbell:
+            db.ring_if_parked()
+
+
 def _shard_wake_compute_sibling[
     P: Proactor
 ](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]):
@@ -1033,6 +1047,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             push_fifo_fn=_shard_push_fifo[Self.P],
             schedule_timer_fn=_shard_schedule_timer[Self.P],
             cancel_timer_fn=_shard_cancel_timer[Self.P],
+            wake_remote_fn=Optional[WakeRemoteFn](_shard_wake_remote[Self.P]),
         )
         self._first_touch_state = Atomic[UInt8](UInt8(0))
         self._first_touch_tid = Atomic[UInt64](UInt64(0))
