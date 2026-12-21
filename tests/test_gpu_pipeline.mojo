@@ -7,9 +7,12 @@ from std.ffi import OwnedDLHandle
 from std.math import abs, exp
 from std.memory import (
     ImmPointer,
+    Layout,
     MutOpaquePointer,
     MutPointer,
     Pointer,
+    alloc,
+    dealloc,
 )
 from std.os import listdir
 from std.os.path import exists, isdir
@@ -22,6 +25,7 @@ from std.testing import (
     assert_raises,
     assert_true,
 )
+from std.time import sleep
 
 from perno.core.combinators import Then, WithStopToken, WithTimeout, then
 from perno.core.duration import Duration
@@ -35,10 +39,12 @@ from perno.core.header import (
 from perno.core.stop import StopSource, StopToken
 from perno.fiber import FiberExecutor, FiberIo
 from perno.io.tcp import RecvSender, SendSender
+from perno.proactor import DefaultProactor
 from perno.proactor.macos_kqueue import KqueueProactor
 from perno.proactor.sim import SimProactor
 from perno.sched.worker import CoreShard
 from perno.sys.arch import cpu_relax
+from perno.sys.thread import Thread
 
 from perno_gpu import (
     DEFAULT_GPU_BLOCK_DIM,
@@ -1403,6 +1409,566 @@ def test_wave3_dynamic_batcher_coalesce_budget_and_stop_eviction() raises:
     assert_equal(stats[2], 4)
     _ = fiber_exec^
     shard.proactor_ref().assert_invariants()
+
+
+# ===-----------------------------------------------------------------------===#
+# 10. P0-3 Regression Tests for `DynamicBatcher`
+# ===-----------------------------------------------------------------------===#
+
+
+struct _P03IdleStopThreadArgs:
+    var entered: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var stop_src: MutPointer[StopSource, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        entered: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        stop_src: MutPointer[StopSource, MutUntrackedOrigin],
+    ):
+        self.entered = entered
+        self.stop_src = stop_src
+
+
+def _p03_idle_stop_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_P03IdleStopThreadArgs]()
+    while a[].entered[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    sleep(0.005)
+    var dummy_now: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=dummy_now))
+    _ = a[].stop_src[].request_stop(wh)
+    return arg
+
+
+def test_p03_next_batch_idle_stop_token_unblocks_immediately() raises:
+    """P0-3b regression: `stop_token` firing while `next_batch` is idle unblocks immediately (same-shard & cross-thread).
+    """
+    # 1. Same-shard deterministic SimProactor test: driver parked idle, never closed
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var fiber_exec = FiberExecutor(shard)
+
+    def _idle_same_shard(mut io: FiberIo[SimProactor]) raises -> UInt64:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=4,
+            max_wait_ns=Duration.ms(500).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var stop_src = StopSource()
+        var sp = Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin]()
+        var driver_stopped = False
+        var wake_ns: UInt64 = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var tok: StopToken
+            ) raises {imm bp, mut driver_stopped, mut wake_ns}:
+                try:
+                    _ = bp[].next_batch(dio, tok)
+                except err:
+                    if err == IoError.STOPPED:
+                        driver_stopped = True
+                        wake_ns = dio.worker().now_ns()
+
+            def _stopper(
+                mut sio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm sp}:
+                sio.sleep(Duration.ms(2))
+                _ = sp[].request_stop(sio.worker())
+
+            grp[].spawn(io, stop_src.token(), _driver)
+            grp[].spawn(io, 0, _stopper)
+
+        _pin_stack(stop_src)
+        assert_true(driver_stopped, "idle next_batch must unblock on StopToken")
+        _ = batcher^
+        return wake_ns
+
+    var wake_ns = fiber_exec.run_fiber(_idle_same_shard)
+    assert_true(
+        wake_ns >= Duration.ms(2).as_ns() and wake_ns < Duration.ms(50).as_ns(),
+        "idle next_batch must unblock promptly when StopToken fires",
+    )
+    _ = fiber_exec^
+    shard.proactor_ref().assert_invariants()
+
+    # 2. Cross-thread OS Thread cancellation waking parked DefaultProactor shard via ShardWaker
+    var live_shard = CoreShard[DefaultProactor](
+        shard_id=UInt16(0), minimal_spin=True
+    )
+    var waker = live_shard.waker()
+    var live_exec = FiberExecutor(live_shard)
+    var entered = Atomic[UInt8](0)
+    var live_stop = StopSource()
+    var t_args = _P03IdleStopThreadArgs(
+        Pointer(to=entered).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=live_stop).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var th = Thread.spawn(
+        _p03_idle_stop_thread_entry,
+        Pointer(to=t_args)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    var entered_ptr = Pointer(to=entered).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var live_stop_tok = live_stop.token()
+
+    def _idle_cross_thread(
+        mut io: FiberIo[DefaultProactor],
+    ) raises {imm waker, imm entered_ptr, imm live_stop_tok} -> Bool:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=4,
+            max_wait_ns=Duration.ms(500).as_ns(),
+            waker=Optional(waker.copy()),
+        )
+        entered_ptr[].store[ordering=Ordering.release](UInt8(1))
+        var stopped = False
+        try:
+            _ = batcher.next_batch(io, live_stop_tok)
+        except err:
+            if err == IoError.STOPPED:
+                stopped = True
+        _ = batcher^
+        return stopped
+
+    var cross_stopped = live_exec.run_fiber(_idle_cross_thread)
+    _ = th.join()
+    _pin_stack(t_args)
+    _pin_stack(live_stop)
+    _pin_stack(entered)
+    assert_true(
+        cross_stopped,
+        (
+            "cross-thread StopToken must wake parked idle next_batch via"
+            " ShardWaker"
+        ),
+    )
+    _ = live_exec^
+    _ = live_shard
+
+
+def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
+    """P0-3c regression: full `max_batch`, `token_budget`, and `StopToken` wake `next_batch` immediately before `max_wait_ns`.
+    """
+    comptime HUGE_WAIT_MS: UInt64 = 500
+
+    # Case A: max_batch reaches capacity during coalescing window -> wakes at ~2ms, NOT 500ms!
+    var shard_a = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec_a = FiberExecutor(shard_a)
+
+    def _case_max_batch(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Int, UInt64]:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=4,
+            max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var stop_src = StopSource()
+        var batch_len = 0
+        var done_ns: UInt64 = 0
+        var sum_out = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var tok: StopToken
+            ) raises {imm bp, mut batch_len, mut done_ns}:
+                var ticket = bp[].next_batch(dio, tok)
+                done_ns = dio.worker().now_ns()
+                batch_len = len(ticket)
+                for i in range(batch_len):
+                    var req = ticket.requests[i]
+                    ticket.complete(i, req * 10, dio.worker())
+
+            grp[].spawn(io, stop_src.token(), _driver)
+
+            # Client 0 arrives immediately so next_batch enters _FlushWait (500ms timer)
+            def _client_first(
+                mut cio: FiberIo[SimProactor], var v: Int
+            ) raises {imm bp, mut sum_out}:
+                sum_out += bp[].submit(cio, v)
+
+            grp[].spawn(io, 1, _client_first)
+
+            # Clients 1..3 arrive at t=2ms, filling max_batch=4 -> immediate flush wakeup!
+            for cid in range(1, 4):
+
+                def _client_late(
+                    mut cio: FiberIo[SimProactor], var v: Int
+                ) raises {imm bp, mut sum_out}:
+                    cio.sleep(Duration.ms(2))
+                    sum_out += bp[].submit(cio, v)
+
+                grp[].spawn(io, cid + 1, _client_late)
+
+        assert_equal(sum_out, (1 + 2 + 3 + 4) * 10)
+        _pin_stack(stop_src)
+        batcher.close(io.worker())
+        return (batch_len, done_ns)
+
+    var res_a = exec_a.run_fiber(_case_max_batch)
+    assert_equal(res_a[0], 4)
+    assert_true(
+        res_a[1] < Duration.ms(50).as_ns(),
+        (
+            "filling max_batch must wake next_batch well before max_wait_ns"
+            " (500ms)"
+        ),
+    )
+    assert_true(
+        shard_a.proactor_ref().virtual_now_ns < Duration.ms(50).as_ns(),
+        "cancelled 500ms flush timer must not advance virtual clock to 500ms",
+    )
+    _ = exec_a^
+    shard_a.proactor_ref().assert_invariants()
+
+    # Case B: token_budget reaches capacity during coalescing window -> wakes at ~2ms, NOT 500ms!
+    var shard_b = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec_b = FiberExecutor(shard_b)
+
+    def _case_token_budget(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Int, Int, UInt64]:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=8,
+            token_budget=6,
+            max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bsz = 0
+        var btoks = 0
+        var done_ns: UInt64 = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp, mut bsz, mut btoks, mut done_ns}:
+                var ticket = bp[].next_batch(dio)
+                done_ns = dio.worker().now_ns()
+                bsz = len(ticket)
+                btoks = ticket.total_tokens()
+                for i in range(bsz):
+                    ticket.complete(i, ticket.requests[i] + 1, dio.worker())
+
+            def _c0(
+                mut cio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp}:
+                assert_equal(bp[].submit(cio, 10, tokens=2), 11)
+
+            def _c1(
+                mut cio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp}:
+                cio.sleep(Duration.ms(2))
+                assert_equal(bp[].submit(cio, 20, tokens=4), 21)
+
+            grp[].spawn(io, 0, _driver)
+            grp[].spawn(io, 0, _c0)
+            grp[].spawn(io, 0, _c1)
+
+        batcher.close(io.worker())
+        return (bsz, btoks, done_ns)
+
+    var res_b = exec_b.run_fiber(_case_token_budget)
+    assert_equal(res_b[0], 2)
+    assert_equal(res_b[1], 6)
+    assert_true(
+        res_b[2] < Duration.ms(50).as_ns(),
+        "reaching token_budget must wake next_batch well before max_wait_ns",
+    )
+    _ = exec_b^
+    shard_b.proactor_ref().assert_invariants()
+
+    # Case C: stop_token firing during coalescing window wakes immediately before max_wait_ns!
+    var shard_c = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec_c = FiberExecutor(shard_c)
+
+    def _case_flush_stop(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Bool, UInt64]:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=4,
+            max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var stop_src = StopSource()
+        var sp = Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin]()
+        var driver_stopped = False
+        var client_canceled = False
+        var stop_ns: UInt64 = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var tok: StopToken
+            ) raises {imm bp, mut driver_stopped, mut stop_ns}:
+                try:
+                    _ = bp[].next_batch(dio, tok)
+                except err:
+                    if err == IoError.STOPPED:
+                        driver_stopped = True
+                        stop_ns = dio.worker().now_ns()
+
+            def _c0(
+                mut cio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp, mut client_canceled}:
+                try:
+                    _ = bp[].submit(cio, 42)
+                except err:
+                    if err == IoError.CANCELED:
+                        client_canceled = True
+
+            def _stopper(
+                mut sio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm sp, imm bp}:
+                sio.sleep(Duration.ms(2))
+                _ = sp[].request_stop(sio.worker())
+                sio.sleep(Duration.ms(1))
+                bp[].close(sio.worker())
+
+            grp[].spawn(io, stop_src.token(), _driver)
+            grp[].spawn(io, 0, _c0)
+            grp[].spawn(io, 0, _stopper)
+
+        _pin_stack(stop_src)
+        assert_true(client_canceled)
+        _ = batcher^
+        return (driver_stopped, stop_ns)
+
+    var res_c = exec_c.run_fiber(_case_flush_stop)
+    assert_true(res_c[0], "StopToken must cancel coalescing _FlushWait")
+    assert_true(
+        res_c[1] < Duration.ms(50).as_ns(),
+        "StopToken during coalescing must wake well before max_wait_ns",
+    )
+    _ = exec_c^
+    shard_c.proactor_ref().assert_invariants()
+
+    # Case D: partial batch that does NOT fill flushes after max_wait_ns via TimerNode
+    var shard_d = CoreShard[SimProactor](shard_id=UInt16(0))
+    var exec_d = FiberExecutor(shard_d)
+
+    def _case_partial_timeout(
+        mut io: FiberIo[SimProactor],
+    ) raises -> Tuple[Int, UInt64]:
+        var batcher = DynamicBatcher[Int, Int](
+            max_batch=4,
+            max_wait_ns=Duration.ms(20).as_ns(),
+        )
+        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bsz = 0
+        var done_ns: UInt64 = 0
+
+        with io.scope() as grp:
+
+            def _driver(
+                mut dio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp, mut bsz, mut done_ns}:
+                var ticket = bp[].next_batch(dio)
+                done_ns = dio.worker().now_ns()
+                bsz = len(ticket)
+                for i in range(bsz):
+                    ticket.complete(i, ticket.requests[i] * 2, dio.worker())
+
+            def _c0(
+                mut cio: FiberIo[SimProactor], var _unused: Int
+            ) raises {imm bp}:
+                assert_equal(bp[].submit(cio, 7), 14)
+
+            grp[].spawn(io, 0, _driver)
+            grp[].spawn(io, 0, _c0)
+
+        batcher.close(io.worker())
+        return (bsz, done_ns)
+
+    var res_d = exec_d.run_fiber(_case_partial_timeout)
+    assert_equal(res_d[0], 1)
+    assert_true(
+        res_d[1] >= Duration.ms(20).as_ns(),
+        "partial batch must wait for max_wait_ns timer before flushing",
+    )
+    _ = exec_d^
+    shard_d.proactor_ref().assert_invariants()
+
+
+struct _P03CancelRaceArgs:
+    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var sources: MutPointer[StopSource, MutUntrackedOrigin]
+    var count: Int
+
+    def __init__(
+        out self,
+        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        sources: MutPointer[StopSource, MutUntrackedOrigin],
+        count: Int,
+    ):
+        self.go = go
+        self.sources = sources
+        self.count = count
+
+
+def _p03_cancel_race_thread_entry(
+    arg: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var a = arg.unsafe_bitcast[_P03CancelRaceArgs]()
+    while a[].go[].load[ordering=Ordering.acquire]() == 0:
+        cpu_relax()
+    var dummy_now: UInt64 = 0
+    var wh = WorkerHandle.standalone(Pointer(to=dummy_now))
+    for i in range(0, a[].count, 2):
+        # Small stagger so cancellations collide with submit(), queued wait,
+        # and take_ready_batch() across fibers.
+        for _ in range((i % 4) * 8):
+            cpu_relax()
+        _ = a[].sources.unsafe_offset(i)[].request_stop(wh)
+    return arg
+
+
+def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
+    """P0-3a regression: concurrent cross-thread StopToken cancellation during submit/next_batch/take_ready_batch.
+    """
+    comptime ROUNDS = 6
+    comptime N_CLIENTS = 16
+
+    var total_ok = 0
+    var total_stopped = 0
+
+    for _ in range(ROUNDS):
+        var shard = CoreShard[DefaultProactor](
+            shard_id=UInt16(0), minimal_spin=True
+        )
+        var waker = shard.waker()
+        var fiber_exec = FiberExecutor(shard)
+
+        var src_alloc = alloc(Layout[StopSource](length=N_CLIENTS))
+        var src_ptr = src_alloc.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _mk_stop() -> StopSource:
+            return StopSource()
+
+        for i in range(N_CLIENTS):
+            src_ptr.unsafe_offset(i).unsafe_write(init_with=_mk_stop)
+
+        var go_flag = Atomic[UInt8](0)
+        var go_ptr = Pointer(to=go_flag).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var race_args = _P03CancelRaceArgs(go_ptr, src_ptr, N_CLIENTS)
+        var round_res: Tuple[Int, Int]
+        try:
+            var cancel_th = Thread.spawn(
+                _p03_cancel_race_thread_entry,
+                Pointer(to=race_args)
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin](),
+            )
+
+            def _round_fiber(
+                mut io: FiberIo[DefaultProactor],
+            ) raises {imm waker, imm src_ptr, imm go_ptr} -> Tuple[Int, Int]:
+                var batcher = DynamicBatcher[Int, Int](
+                    max_batch=4,
+                    max_wait_ns=Duration.ms(1).as_ns(),
+                    waker=Optional(waker.copy()),
+                )
+                var bp = Pointer(to=batcher).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var driver_stop = StopSource()
+                var dsp = Pointer(to=driver_stop).unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                var ok_cnt = 0
+                var stop_cnt = 0
+
+                with io.scope() as outer_grp:
+
+                    def _driver(
+                        mut dio: FiberIo[DefaultProactor], var tok: StopToken
+                    ) raises {imm bp}:
+                        while not tok.stop_requested():
+                            try:
+                                var ticket = bp[].next_batch(dio, tok)
+                                for i in range(len(ticket)):
+                                    var req = ticket.requests[i]
+                                    ticket.complete(
+                                        i, req * 100 + 7, dio.worker()
+                                    )
+                            except err:
+                                if (
+                                    err == IoError.STOPPED
+                                    or err == IoError.CANCELED
+                                ):
+                                    break
+                                raise err
+
+                    outer_grp[].spawn(io, driver_stop.token(), _driver)
+
+                    with io.scope() as cli_grp:
+                        go_ptr[].store[ordering=Ordering.release](UInt8(1))
+                        for cid in range(N_CLIENTS):
+
+                            def _client(
+                                mut cio: FiberIo[DefaultProactor], var idx: Int
+                            ) raises {
+                                imm bp, imm src_ptr, mut ok_cnt, mut stop_cnt
+                            }:
+                                var tok = src_ptr.unsafe_offset(idx)[].token()
+                                var got_resp = False
+                                var resp = 0
+                                try:
+                                    resp = bp[].submit(
+                                        cio, idx, tokens=1, stop_token=tok
+                                    )
+                                    got_resp = True
+                                except err:
+                                    assert_equal(err, IoError.STOPPED)
+                                    stop_cnt += 1
+                                if got_resp:
+                                    assert_equal(resp, idx * 100 + 7)
+                                    ok_cnt += 1
+
+                            cli_grp[].spawn(io, cid, _client)
+
+                    _ = dsp[].request_stop(io.worker())
+
+                _pin_stack(driver_stop)
+                assert_equal(ok_cnt + stop_cnt, N_CLIENTS)
+                assert_equal(batcher.total_dispatched(), ok_cnt)
+                assert_equal(batcher.evicted_count(), stop_cnt)
+                assert_equal(batcher.pending_count(), 0)
+                assert_equal(batcher.pending_tokens(), 0)
+                batcher.close(io.worker())
+                return (ok_cnt, stop_cnt)
+
+            try:
+                round_res = fiber_exec.run_fiber(_round_fiber)
+            finally:
+                go_flag.store[ordering=Ordering.release](UInt8(1))
+                _ = cancel_th.join()
+                _pin_stack(race_args)
+                _pin_stack(go_flag)
+        finally:
+            for i in range(N_CLIENTS):
+                src_ptr.unsafe_offset(i).unsafe_deinit_pointee()
+            dealloc(src_alloc^)
+
+        total_ok += round_res[0]
+        total_stopped += round_res[1]
+        _ = fiber_exec^
+        _ = shard
+
+    assert_true(total_ok > 0, "expected non-zero dispatched clients")
+    assert_true(total_stopped > 0, "expected non-zero evicted clients")
+    assert_equal(total_ok + total_stopped, ROUNDS * N_CLIENTS)
 
 
 def main() raises:
