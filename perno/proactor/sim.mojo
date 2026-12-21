@@ -2281,6 +2281,22 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             self._fds[idx].wr_closed = True
             var peer = Int(self._fds[idx].peer_fd)
             if peer >= 0 and peer < len(self._fds):
+                var j = 0
+                while j < len(self._fds[peer].send_waiters):
+                    if self._fds[peer].send_waiters[j].src_fd == fd:
+                        var sw = self._fds[peer].send_waiters[j].copy()
+                        for k in range(
+                            j + 1, len(self._fds[peer].send_waiters)
+                        ):
+                            self._fds[peer].send_waiters[k - 1] = (
+                                self._fds[peer].send_waiters[k].copy()
+                            )
+                        _ = self._fds[peer].send_waiters.pop()
+                        self._schedule_event(
+                            sw.op, UInt64(0), IoError.PIPE.code, 0
+                        )
+                    else:
+                        j += 1
                 self._fds[peer].peer_closed = True
                 self._drain_recv_waiters(peer)
 
@@ -2580,6 +2596,35 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         ):
             var peer = Int(self._fds[idx].peer_fd)
             if peer >= 0 and peer < len(self._fds):
+                var j = 0
+                while j < len(self._fds[peer].send_waiters):
+                    if self._fds[peer].send_waiters[j].src_fd == fd:
+                        var sw = self._fds[peer].send_waiters[j].copy()
+                        for k in range(
+                            j + 1, len(self._fds[peer].send_waiters)
+                        ):
+                            self._fds[peer].send_waiters[k - 1] = (
+                                self._fds[peer].send_waiters[k].copy()
+                            )
+                        _ = self._fds[peer].send_waiters.pop()
+                        self._schedule_event(
+                            sw.op, UInt64(0), IoError.CANCELED.code, 0
+                        )
+                    else:
+                        j += 1
+                if self._fds[peer].peer_fd == fd:
+                    while len(self._fds[peer].poll_write_waiters) > 0:
+                        var pop = self._fds[peer].poll_write_waiters[0]
+                        for k in range(
+                            1, len(self._fds[peer].poll_write_waiters)
+                        ):
+                            self._fds[peer].poll_write_waiters[
+                                k - 1
+                            ] = self._fds[peer].poll_write_waiters[k]
+                        _ = self._fds[peer].poll_write_waiters.pop()
+                        self._schedule_event(
+                            pop, UInt64(0), IoError.CANCELED.code, 0
+                        )
                 self._fds[peer].peer_closed = True
                 self._fds[peer].peer_rd_closed = True
                 self._drain_recv_waiters(peer)
@@ -2825,6 +2870,16 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     self._fds[dst_idx].send_waiters[i].copy()
                 )
             _ = self._fds[dst_idx].send_waiters.pop()
+            var src_idx = Int(sw.src_fd)
+            if src_idx >= 0 and src_idx < len(self._fds):
+                if self._fds[src_idx].closed:
+                    self._schedule_event(
+                        sw.op, UInt64(0), IoError.CANCELED.code, 0
+                    )
+                    continue
+                if self._fds[src_idx].wr_closed:
+                    self._schedule_event(sw.op, UInt64(0), IoError.PIPE.code, 0)
+                    continue
             if self._fds[dst_idx].closed or self._fds[dst_idx].rd_closed:
                 self._schedule_event(sw.op, UInt64(0), IoError.PIPE.code, 0)
                 continue

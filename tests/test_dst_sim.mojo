@@ -45,7 +45,14 @@ from perno.proactor.traits import (
     FAULT_TAIL_SPIKE,
     ProactorConfig,
 )
-from perno.sys.socket import AF_INET, AF_INET6, AF_UNSPEC, O_CREAT, O_RDWR
+from perno.sys.socket import (
+    AF_INET,
+    AF_INET6,
+    AF_UNSPEC,
+    O_CREAT,
+    O_RDWR,
+    SHUT_WR,
+)
 from perno.sched.worker import CoreShard
 from perno.spi import (
     ComputeCtx,
@@ -1578,6 +1585,170 @@ def test_dst_sim_virtual_dns_records_ttl_nxdomain_delay_and_failover() raises:
     fo_sim[].assert_invariants(strict_fds=True)
     _ = fo_exec^
     _ = fo_shard^
+
+
+def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
+    """P0-5a: Closing a sender FD with backpressured sends parked in `peer.send_waiters`
+    must remove and fail those waiter ops so they never strand or fail `verify_zero_leaks()`
+    / `assert_invariants(strict_fds=True)`."""
+    var sim = SimProactor(
+        UInt64(0x5A01), SimFaultConfig(min_delay_ns=100, max_delay_ns=500)
+    )
+    var harness = _SimHarness(UInt64(0))
+    var worker = _make_sim_worker(harness)
+
+    # 1. Stream pair with bounded rx_buf_cap=4: fill b, park two sends from a (plain + SEND_ZC),
+    #    then close local sender fd `a` while `b` is still open and full.
+    var pair = sim.create_socket_pair()
+    var a = pair[0]
+    var b = pair[1]
+    sim.set_rx_buf_cap(b, 4)
+
+    var tx: Array[UInt8, 8] = [
+        UInt8(10),
+        UInt8(11),
+        UInt8(12),
+        UInt8(13),
+        UInt8(14),
+        UInt8(15),
+        UInt8(16),
+        UInt8(17),
+    ]
+    var tx_ptr = (
+        tx.unsafe_ptr()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+
+    # First send fills b's 4-byte window
+    var sh0 = IntrusiveOpHeader()
+    var shp0 = Pointer(to=sh0).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(shp0, a, tx_ptr, 4, worker)
+    while sh0.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(sh0.res, Int32(4))
+
+    # Park two backpressured sends from `a` in `b.send_waiters`
+    var sh1 = IntrusiveOpHeader()
+    var shp1 = Pointer(to=sh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(shp1, a, tx_ptr, 4, worker)
+
+    var sh2 = IntrusiveOpHeader()
+    sh2.op_kind = OpKind.SEND_ZC
+    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(shp2, a, tx_ptr, 4, worker)
+
+    _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(sh1.state != OpStateCode.DONE)
+    assert_true(sh2.state != OpStateCode.DONE)
+    assert_equal(sim.pending_count(), 2)
+
+    # Close the sender FD `a`: both parked sends must be removed from `b.send_waiters` and fail!
+    sim.close_fd(a)
+    while sh1.state != OpStateCode.DONE or sh2.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(sh1.res, IoError.CANCELED.code)
+    assert_equal(sh2.res, IoError.CANCELED.code)
+    assert_equal(sim.pending_count(), 0)
+
+    # Peer `b` still reads the 4 bytes that arrived before close, then observes EOF
+    var rx = Array[UInt8, 8](fill=UInt8(0))
+    var rh = IntrusiveOpHeader()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_recv(
+        rhp,
+        b,
+        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        8,
+        worker,
+    )
+    while rh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh.res, Int32(4))
+    assert_equal(rx[0], UInt8(10))
+    assert_equal(rx[3], UInt8(13))
+
+    rh = IntrusiveOpHeader()
+    sim.submit_recv(
+        rhp,
+        b,
+        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        8,
+        worker,
+    )
+    while rh.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(rh.res, Int32(0))
+
+    sim.close_fd(b)
+    assert_true(sim.verify_zero_leaks())
+    sim.assert_invariants(strict_fds=True)
+
+    # 2. Virtual pipe backpressured writer closed via close_fd(wfd)
+    var pipe_fds = sim.virtual_pipe_pair()
+    var rfd = pipe_fds[0]
+    var wfd = pipe_fds[1]
+    sim.set_rx_buf_cap(rfd, 4)
+
+    var ph0 = IntrusiveOpHeader()
+    var php0 = Pointer(to=ph0).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_pipe_write(php0, wfd, tx_ptr, 4, worker)
+    while ph0.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(ph0.res, Int32(4))
+
+    var ph1 = IntrusiveOpHeader()
+    var php1 = Pointer(to=ph1).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_pipe_write(php1, wfd, tx_ptr, 4, worker)
+    _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(ph1.state != OpStateCode.DONE)
+
+    sim.close_fd(wfd)
+    while ph1.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(ph1.res, IoError.CANCELED.code)
+    sim.close_fd(rfd)
+    assert_true(sim.verify_zero_leaks())
+    sim.assert_invariants(strict_fds=True)
+
+    # 3. shutdown_fd(a, SHUT_WR) also fails parked sends with EPIPE
+    var pair2 = sim.create_socket_pair()
+    var a2 = pair2[0]
+    var b2 = pair2[1]
+    sim.set_rx_buf_cap(b2, 4)
+
+    var s20 = IntrusiveOpHeader()
+    var s20p = Pointer(to=s20).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(s20p, a2, tx_ptr, 4, worker)
+    while s20.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(s20.res, Int32(4))
+
+    var s21 = IntrusiveOpHeader()
+    var s21p = Pointer(to=s21).unsafe_origin_cast[MutUntrackedOrigin]()
+    sim.submit_send(s21p, a2, tx_ptr, 4, worker)
+    _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
+    assert_true(s21.state != OpStateCode.DONE)
+
+    sim.virtual_shutdown(a2, Int32(SHUT_WR))
+    while s21.state != OpStateCode.DONE:
+        _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
+    assert_equal(s21.res, IoError.PIPE.code)
+    sim.close_fd(a2)
+    sim.close_fd(b2)
+    assert_true(sim.verify_zero_leaks())
+    sim.assert_invariants(strict_fds=True)
+
+    _ = tx
+    _ = rx
+    _ = sh0
+    _ = sh1
+    _ = sh2
+    _ = rh
+    _ = ph0
+    _ = ph1
+    _ = s20
+    _ = s21
 
 
 def main() raises:

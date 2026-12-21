@@ -4020,5 +4020,166 @@ def test_wave3_async_pipe_and_subprocess_command() raises:
     _ = shard^
 
 
+def test_p0_5b_recv_buffered_timeout_delivers_concurrent_data() raises:
+    """P0-5b: `RecvBufferedTimeoutOp._try_complete` must deliver valid `io_res > 0`
+    payloads (returning `BufLease` without leaking or dropping bytes) even when a
+    timeout or `StopToken` fires concurrently with data arrival, and report
+    `TIMED_OUT` / `STOPPED` only when the I/O was canceled (`IoError.CANCELED`).
+    """
+    var cfg = ProactorConfig(
+        seed=UInt64(0x5B01),
+        sim_faults=SimFaultConfig(
+            min_delay_ns=UInt64(10_000_000),
+            max_delay_ns=UInt64(10_000_000),
+            cancel_race_pct=100,
+        ),
+    )
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(shard)
+    var sim = shard.proactor_ptr()
+
+    def _body(mut io: FiberIo[SimProactor]) raises {imm sim} -> Int:
+        var pair = sim[].create_socket_pair()
+        var fd_a = pair[0]
+        var fd_b = pair[1]
+
+        # 1. Concurrent timeout (1ms) + data arrival (10ms delay, cancel_race_pct=100):
+        #    Timer fires at 1ms, sets timed_out=True, calls submit_cancel, and SimProactor
+        #    races the completion with the 10-byte payload. Must deliver BufLease, NOT TIMED_OUT!
+        var payload1 = StaticString("hello-race")
+        sim[].push_rx_bytes(fd_b, payload1.unsafe_ptr(), payload1.byte_length())
+        var lease1 = io.async_op(
+            RecvBufferedTimeoutSender(io.proactor_ptr()[], fd_b, Duration.ms(1))
+        )
+        var got1 = lease1.len
+        var ok1 = got1 == 10
+        if ok1:
+            var sp1 = lease1.as_span()
+            var p1 = payload1.as_bytes()
+            for i in range(10):
+                if sp1[i] != p1[i]:
+                    ok1 = False
+                    break
+        lease1^.release(io)
+        if not ok1:
+            sim[].close_fd(fd_a)
+            sim[].close_fd(fd_b)
+            raise Error(
+                t"concurrent timeout+data payload mismatch (got1={got1})"
+            )
+
+        # 2. Concurrent StopToken (1ms) + data arrival (10ms delay, cancel_race_pct=100):
+        #    Must deliver BufLease containing all 10 bytes, NOT drop bytes and report STOPPED!
+        var payload2 = StaticString("stop-race!")
+        sim[].push_rx_bytes(fd_b, payload2.unsafe_ptr(), payload2.byte_length())
+        var ss_race = StopSource()
+        var tok_race = ss_race.token()
+        var ss_race_ptr = Pointer(to=ss_race).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp_race = IoGroup.for_io(io)
+
+        def _stop_after_1ms(
+            mut cio: FiberIo[SimProactor],
+            var sp: MutPointer[StopSource, MutUntrackedOrigin],
+        ) raises:
+            cio.sleep(Duration.ms(1))
+            _ = sp[].request_stop(cio.worker())
+
+        grp_race.spawn(io, ss_race_ptr, _stop_after_1ms)
+        var lease2 = io.async_op(
+            WithStopToken(
+                RecvBufferedTimeoutSender(
+                    io.proactor_ptr()[], fd_b, Duration.ms(50)
+                ),
+                tok_race,
+            )
+        )
+        var got2 = lease2.len
+        var ok2 = got2 == 10
+        if ok2:
+            var sp2 = lease2.as_span()
+            var p2 = payload2.as_bytes()
+            for i in range(10):
+                if sp2[i] != p2[i]:
+                    ok2 = False
+                    break
+        lease2^.release(io)
+        grp_race^.wait_all_raising(io)
+        _ = ss_race
+        if not ok2:
+            sim[].close_fd(fd_a)
+            sim[].close_fd(fd_b)
+            raise Error(t"concurrent stop+data payload mismatch (got2={got2})")
+
+        # 3. True timeout (idle socket, no data arrives): must report IoError.TIMED_OUT
+        var saw_tmo = False
+        try:
+            var l_tmo = io.async_op(
+                RecvBufferedTimeoutSender(
+                    io.proactor_ptr()[], fd_b, Duration.ms(1)
+                )
+            )
+            l_tmo^.release(io)
+        except err:
+            saw_tmo = err == IoError.TIMED_OUT
+        if not saw_tmo:
+            sim[].close_fd(fd_a)
+            sim[].close_fd(fd_b)
+            raise Error("expected IoError.TIMED_OUT on idle buffered recv")
+
+        # 4. True StopToken cancel (idle socket, no data arrives): must report IoError.STOPPED
+        var ss_idle = StopSource()
+        var tok_idle = ss_idle.token()
+        var ss_idle_ptr = Pointer(to=ss_idle).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        var grp_idle = IoGroup.for_io(io)
+        grp_idle.spawn(io, ss_idle_ptr, _stop_after_1ms)
+        var saw_stop = False
+        try:
+            var l_stop = io.async_op(
+                WithStopToken(
+                    RecvBufferedTimeoutSender(
+                        io.proactor_ptr()[], fd_b, Duration.ms(50)
+                    ),
+                    tok_idle,
+                )
+            )
+            l_stop^.release(io)
+        except err:
+            saw_stop = err == IoError.STOPPED
+        grp_idle^.wait_all_raising(io)
+        _ = ss_idle
+        if not saw_stop:
+            sim[].close_fd(fd_a)
+            sim[].close_fd(fd_b)
+            raise Error("expected IoError.STOPPED on idle buffered recv stop")
+
+        # 5. Peer close -> EOF (even if timeout fires concurrently with 10ms EOF CQE)
+        sim[].close_fd(fd_a)
+        var saw_eof = False
+        try:
+            var l_eof = io.async_op(
+                RecvBufferedTimeoutSender(
+                    io.proactor_ptr()[], fd_b, Duration.ms(1)
+                )
+            )
+            l_eof^.release(io)
+        except err:
+            saw_eof = err == IoError.EOF
+        sim[].close_fd(fd_b)
+        if not saw_eof:
+            raise Error("expected IoError.EOF on peer close")
+
+        return got1 + got2
+
+    assert_equal(exec.run_fiber(_body), 20)
+    assert_true(sim[].verify_zero_leaks())
+    sim[].assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = shard^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

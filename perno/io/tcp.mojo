@@ -2906,38 +2906,22 @@ struct RecvBufferedTimeoutOp[P: Proactor, R: Receiver](
             self._stop_slot.unregister_if_registered()
         self.has_recv = False
         var r = self.recv.unsafe_ptr().unsafe_take_pointee()
-        if self.stopped:
-            if self.io_res > 0:
-                try:
-                    var late_lease = take_proactor_lease_or_raise(
-                        self.proactor, self.bgid, self.io_res, self.io_flags
-                    )
-                    late_lease^.release(self.proactor[])
-                except:
-                    pass
+        if self.stopped and self.io_res == IoError.CANCELED.code:
             r^.set_stopped(worker)
-            return
-        if self.timed_out:
-            if self.io_res > 0:
-                try:
-                    var late_lease = take_proactor_lease_or_raise(
-                        self.proactor, self.bgid, self.io_res, self.io_flags
-                    )
-                    late_lease^.release(self.proactor[])
-                except:
-                    pass
+        elif self.timed_out and self.io_res == IoError.CANCELED.code:
             r^.set_error(worker, IoError.TIMED_OUT)
-            return
-        if self.io_res < 0:
+        elif self.io_res < 0:
             r^.set_error(worker, IoError(self.io_res))
-            return
-        try:
-            var lease = take_proactor_lease_or_raise(
-                self.proactor, self.bgid, self.io_res, self.io_flags
-            )
-            r^.set_value(worker, lease^)
-        except err:
-            r^.set_error(worker, err)
+        elif self.io_res == 0:
+            r^.set_error(worker, IoError.EOF)
+        else:
+            try:
+                var lease = take_proactor_lease_or_raise(
+                    self.proactor, self.bgid, self.io_res, self.io_flags
+                )
+                r^.set_value(worker, lease^)
+            except err:
+                r^.set_error(worker, err)
 
     def start(mut self, mut worker: WorkerHandle):
         var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
