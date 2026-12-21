@@ -31,6 +31,7 @@ from std.atomic import Atomic, Ordering
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.builtin.rebind import downcast
 from std.collections import Array, List, Span
+from std.ffi import c_int, external_call
 from std.math import ceildiv, exp, max, min
 from std.memory import (
     ImmPointer,
@@ -48,7 +49,6 @@ from std.sys import (
     inlined_assembly,
 )
 from std.sys.info import simd_width_of
-from std.time import sleep
 
 from perno.core.combinators import ComposableSender
 from perno.core.error import IoError
@@ -1315,12 +1315,96 @@ struct _AsyncGpuJob[dtype: DType, MAX_OPS: Int](Copyable, Movable):
         self.doorbell = doorbell.copy()
 
 
-struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](Defaultable, not Movable):
-    """Heap-pinned shared queue and atomic metrics for `GpuPipelineExecutor`."""
+@inline(.always)
+def _gpu_pt_mutex_init(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        return external_call["pthread_mutex_init", c_int](m, null_attr)
+    else:
+        return -1
 
-    var _lock: Atomic[UInt8]
-    var _queue: List[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]]
+
+@inline(.always)
+def _gpu_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_destroy", c_int](m)
+    else:
+        return 0
+
+
+@inline(.always)
+def _gpu_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_lock", c_int](m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _gpu_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_mutex_unlock", c_int](m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _gpu_pt_cond_init(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        return external_call["pthread_cond_init", c_int](c, null_attr)
+    else:
+        return -1
+
+
+@inline(.always)
+def _gpu_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_destroy", c_int](c)
+    else:
+        return 0
+
+
+@inline(.always)
+def _gpu_pt_cond_wait(
+    c: MutOpaquePointer[MutUntrackedOrigin],
+    m: MutOpaquePointer[MutUntrackedOrigin],
+) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_wait", c_int](c, m)
+    else:
+        return -1
+
+
+@inline(.always)
+def _gpu_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_signal", c_int](c)
+    else:
+        return -1
+
+
+@inline(.always)
+def _gpu_pt_cond_broadcast(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        return external_call["pthread_cond_broadcast", c_int](c)
+    else:
+        return -1
+
+
+struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](
+    Defaultable, Deinitable, not Movable
+):
+    """Heap-pinned ring-buffered queue, condvar parking, and metrics for `GpuPipelineExecutor`.
+    """
+
+    var _mutex: Array[UInt64, 8]
+    var _cond: Array[UInt64, 8]
+    var _sync_init: Bool
+    var _slots: List[Optional[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]]]
     var _head: Int
+    var _count: Int
+    var _waiters: Int
     var _pending: Atomic[Int]
     var _stop: Atomic[UInt8]
     var _next_signal: Atomic[UInt64]
@@ -1332,9 +1416,15 @@ struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](Defaultable, not Movable):
     var _external_hook_dispatches: Atomic[Int]
 
     def __init__(out self):
-        self._lock = Atomic[UInt8](0)
-        self._queue = List[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]](capacity=16)
+        self._mutex = Array[UInt64, 8](fill=UInt64(0))
+        self._cond = Array[UInt64, 8](fill=UInt64(0))
+        self._sync_init = False
+        self._slots = List[Optional[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]]](
+            length=16, fill=None
+        )
         self._head = 0
+        self._count = 0
+        self._waiters = 0
         self._pending = Atomic[Int](0)
         self._stop = Atomic[UInt8](0)
         self._next_signal = Atomic[UInt64](UInt64(1))
@@ -1345,20 +1435,48 @@ struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](Defaultable, not Movable):
         self._async_submissions = Atomic[Int](0)
         self._external_hook_dispatches = Atomic[Int](0)
 
-    @inline(.always)
-    def _acquire_lock(mut self):
-        while True:
-            var expected: UInt8 = 0
-            if self._lock.compare_exchange[
-                success_ordering=Ordering.acquire,
-                failure_ordering=Ordering.relaxed,
-            ](expected, UInt8(1)):
-                return
-            cpu_relax()
+    def __deinit__(deinit self):
+        if self._sync_init:
+            var cp = (
+                self._cond.unsafe_ptr()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            var mp = (
+                self._mutex.unsafe_ptr()
+                .unsafe_bitcast[NoneType]()
+                .unsafe_origin_cast[MutUntrackedOrigin]()
+            )
+            _ = _gpu_pt_cond_destroy(cp)
+            _ = _gpu_pt_mutex_destroy(mp)
 
     @inline(.always)
-    def _release_lock(mut self):
-        self._lock.store[ordering=Ordering.release](UInt8(0))
+    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return (
+            self._mutex.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    @inline(.always)
+    def _cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+        return (
+            self._cond.unsafe_ptr()
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def ensure_sync_init(mut self) -> Bool:
+        """Initializes POSIX mutex and condvar once pinned in heap storage."""
+        if self._sync_init:
+            return True
+        if _gpu_pt_mutex_init(self._mutex_ptr()) != 0:
+            return False
+        if _gpu_pt_cond_init(self._cond_ptr()) != 0:
+            _ = _gpu_pt_mutex_destroy(self._mutex_ptr())
+            return False
+        self._sync_init = True
+        return True
 
     @inline(.always)
     def next_signal(mut self) -> UInt64:
@@ -1416,27 +1534,64 @@ struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](Defaultable, not Movable):
             blocking_sync_calls=0,
         )
 
-    def push_job(mut self, var job: _AsyncGpuJob[Self.dtype, Self.MAX_OPS]):
-        self._acquire_lock()
-        self._queue.append(job^)
-        _ = self._pending.fetch_add[ordering=Ordering.release](1)
-        self._release_lock()
+    def queue_capacity(mut self) -> Int:
+        if not self._sync_init:
+            return len(self._slots)
+        _ = _gpu_pt_mutex_lock(self._mutex_ptr())
+        var cap = len(self._slots)
+        _ = _gpu_pt_mutex_unlock(self._mutex_ptr())
+        return cap
 
-    def try_pop_job(
+    def push_job(mut self, var job: _AsyncGpuJob[Self.dtype, Self.MAX_OPS]):
+        _ = _gpu_pt_mutex_lock(self._mutex_ptr())
+        var cap = len(self._slots)
+        if self._count == cap:
+            var new_cap = cap * 2 if cap > 0 else 16
+            var new_slots = List[
+                Optional[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]]
+            ](length=new_cap, fill=None)
+            var mask = cap - 1
+            for i in range(self._count):
+                var src_idx = (self._head + i) & mask
+                new_slots[i] = self._slots[src_idx].copy()
+                self._slots[src_idx] = None
+            self._slots = new_slots^
+            self._head = 0
+            cap = new_cap
+        var tail = (self._head + self._count) & (cap - 1)
+        self._slots[tail] = Optional(job^)
+        self._count += 1
+        _ = self._pending.fetch_add[ordering=Ordering.release](1)
+        if self._waiters > 0:
+            _ = _gpu_pt_cond_signal(self._cond_ptr())
+        _ = _gpu_pt_mutex_unlock(self._mutex_ptr())
+
+    def wait_pop_job(
         mut self,
     ) -> Optional[_AsyncGpuJob[Self.dtype, Self.MAX_OPS]]:
-        self._acquire_lock()
-        var n = len(self._queue)
-        if self._head >= n:
-            self._release_lock()
-            return None
-        var job = self._queue[self._head].copy()
-        self._head += 1
-        if self._head >= n:
-            self._queue.clear()
-            self._head = 0
-        self._release_lock()
-        return Optional(job^)
+        _ = _gpu_pt_mutex_lock(self._mutex_ptr())
+        while self._count == 0:
+            if self._stop.load[ordering=Ordering.acquire]() != UInt8(0):
+                _ = _gpu_pt_mutex_unlock(self._mutex_ptr())
+                return None
+            self._waiters += 1
+            _ = _gpu_pt_cond_wait(self._cond_ptr(), self._mutex_ptr())
+            self._waiters -= 1
+        var job_opt = self._slots[self._head].copy()
+        self._slots[self._head] = None
+        self._head = (self._head + 1) & (len(self._slots) - 1)
+        self._count -= 1
+        _ = _gpu_pt_mutex_unlock(self._mutex_ptr())
+        return job_opt^
+
+    def request_stop(mut self):
+        if self._sync_init:
+            _ = _gpu_pt_mutex_lock(self._mutex_ptr())
+            self._stop.store[ordering=Ordering.release](UInt8(1))
+            _ = _gpu_pt_cond_broadcast(self._cond_ptr())
+            _ = _gpu_pt_mutex_unlock(self._mutex_ptr())
+        else:
+            self._stop.store[ordering=Ordering.release](UInt8(1))
 
 
 def _gpu_worker_entry[
@@ -1448,11 +1603,9 @@ def _gpu_worker_entry[
     """
     _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
     var shared = arg.unsafe_bitcast[_GpuWorkerShared[dtype, MAX_OPS]]()
-    var idle_spins = 0
     while True:
-        var job_opt = shared[].try_pop_job()
+        var job_opt = shared[].wait_pop_job()
         if case .some(job) = job_opt:
-            idle_spins = 0
             var n = len(job.src_buf)
             if n > 0 and n == len(job.dst_buf):
                 var src_p = (
@@ -1466,13 +1619,7 @@ def _gpu_worker_entry[
                 db.ring_if_parked()
             _ = shared[]._pending.fetch_sub[ordering=Ordering.release](1)
         else:
-            if shared[]._stop.load[ordering=Ordering.acquire]() != UInt8(0):
-                break
-            idle_spins += 1
-            if idle_spins < 256:
-                cpu_relax()
-            else:
-                sleep(0.0001)
+            break
     return arg
 
 
@@ -1587,6 +1734,11 @@ struct GpuPipelineExecutor[
         self._block_dim = hooks.block_dim
         self._backend = GpuBackendKind.MAX_DEVICE_HOOK
 
+    def worker_queue_capacity(self) -> Int:
+        """Returns the current ring-buffer slot capacity of the async worker queue.
+        """
+        return self._shared.ptr().unsafe_mut_cast[True]()[].queue_capacity()
+
     def _ensure_worker_started(mut self) -> Bool:
         if self._worker_started:
             return True
@@ -1601,6 +1753,8 @@ struct GpuPipelineExecutor[
                 .unsafe_mut_cast[True]()
                 .unsafe_origin_cast[MutUntrackedOrigin]()
             )
+            if not sh_ptr[].ensure_sync_init():
+                return False
             try:
                 self._worker_thread = Thread.spawn(
                     _gpu_worker_entry[Self.dtype, Self.MAX_OPS],
@@ -1900,7 +2054,7 @@ struct GpuPipelineExecutor[
         if self._worker_started:
             self.drain()
             var sh = self._shared.ptr().unsafe_mut_cast[True]()
-            sh[]._stop.store[ordering=Ordering.release](UInt8(1))
+            sh[].request_stop()
             _ = self._worker_thread.join()
             self._worker_started = False
 
@@ -1909,7 +2063,7 @@ struct GpuPipelineExecutor[
             while self._shared[]._pending.load[ordering=Ordering.acquire]() > 0:
                 cpu_relax()
             var sh = self._shared.ptr().unsafe_mut_cast[True]()
-            sh[]._stop.store[ordering=Ordering.release](UInt8(1))
+            sh[].request_stop()
             _ = self._worker_thread.join()
 
 

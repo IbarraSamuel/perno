@@ -14,8 +14,7 @@ build:
   number: 0
   script:
     - mkdir -p ${{ PREFIX }}/lib/mojo
-    - mojo precompile --Werror perno -o ${{ SRC_DIR }}/_perno_dep.mojoc
-    - mojo precompile --Werror -I ${{ SRC_DIR }} perno_gpu/perno_gpu -o ${{ PREFIX }}/lib/mojo/perno_gpu.mojoc
+    - mojo precompile --Werror -I ${{ PREFIX }}/lib/mojo perno_gpu/perno_gpu -o ${{ PREFIX }}/lib/mojo/perno_gpu.mojoc
 
 requirements:
   build:

@@ -60,7 +60,7 @@ from perno.io import (
 )
 from perno.io.fs import FileReadAtSender, FileWriteAtSender
 from perno.io.tcp import RecvSender, SendSender
-from perno.proactor.macos_kqueue import KqueueProactor
+from perno.proactor import DefaultProactor
 from perno.proactor.sim import SimProactor
 from perno.proactor.traits import Proactor, ProactorConfig
 from perno.sched.ops import block_on
@@ -413,7 +413,9 @@ def test_sim_proactor_nic_and_file_to_pinned_io_buffer() raises:
 
 
 def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
-    comptime if not CompilationTarget.is_macos():
+    comptime if (
+        not CompilationTarget.is_macos() and not CompilationTarget.is_linux()
+    ):
         return
 
     var tracker = _LeakTracker()
@@ -426,9 +428,9 @@ def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
     var file_path = String(t"/tmp/perno_gpu_dma_{pid}.bin")
     _unlink_file(file_path)
 
-    var shard = CoreShard[KqueueProactor](shard_id=UInt16(0))
+    var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
     var proactor_ptr = shard.proactor_ptr()
-    var io = ProactorIo[KqueueProactor](shard)
+    var io = ProactorIo[DefaultProactor](shard)
 
     try:
         comptime PAYLOAD_LEN = 256
@@ -446,18 +448,16 @@ def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
         for i in range(PAYLOAD_LEN):
             tx_ptr.unsafe_offset(i).unsafe_write(UInt8((i * 13 + 7) & 0xFF))
 
-        # 1. TCP loopback NIC -> PinnedIoBuffer via KqueueProactor
+        # 1. TCP loopback NIC -> PinnedIoBuffer via DefaultProactor
         var listener = TcpListener.bind(SockAddr.loopback(0))
         var addr = listener.local_addr()
         var client = TcpStream.connect(io, addr)
         var server = listener.accept(io)
-        proactor_ptr[].configure_stream_socket(client.fd)
-        proactor_ptr[].configure_stream_socket(server.fd)
 
         var total_sent = 0
         while total_sent < PAYLOAD_LEN:
             var n = shard.block_on(
-                SendSender[KqueueProactor](
+                SendSender[DefaultProactor](
                     proactor_ptr,
                     client.fd,
                     tx_pinned.io_ptr()
@@ -472,7 +472,7 @@ def test_kqueue_proactor_nic_and_file_to_pinned_io_buffer() raises:
         var total_recvd = 0
         while total_recvd < PAYLOAD_LEN:
             var n = shard.block_on(
-                RecvSender[KqueueProactor](
+                RecvSender[DefaultProactor](
                     proactor_ptr,
                     server.fd,
                     rx_pinned.io_ptr().unsafe_offset(total_recvd),
@@ -733,12 +733,12 @@ def test_gpu_completion_bridge_step_c_nonblocking_poll() raises:
 
 
 struct _ShardLoopArgs:
-    var shard: MutPointer[CoreShard[KqueueProactor], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[DefaultProactor], MutUntrackedOrigin]
     var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[KqueueProactor], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[DefaultProactor], MutUntrackedOrigin],
         stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
     ):
         self.shard = shard
@@ -754,7 +754,9 @@ def _shard_loop_entry(
 
 
 def test_gpu_completion_bridge_external_waker_on_parked_kqueue_shard() raises:
-    comptime if not CompilationTarget.is_macos():
+    comptime if (
+        not CompilationTarget.is_macos() and not CompilationTarget.is_linux()
+    ):
         return
 
     var tracker = _LeakTracker()
@@ -763,15 +765,15 @@ def test_gpu_completion_bridge_external_waker_on_parked_kqueue_shard() raises:
     ]()
     _pin_keep_alive(tracker_ptr.unsafe_bitcast[NoneType]())
 
-    var shard_alloc = alloc(Layout[CoreShard[KqueueProactor]](length=1))
+    var shard_alloc = alloc(Layout[CoreShard[DefaultProactor]](length=1))
     var shard_ptr = shard_alloc.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
 
-    def _mk_kq_shard() -> CoreShard[KqueueProactor]:
-        return CoreShard[KqueueProactor](shard_id=UInt16(0), minimal_spin=True)
+    def _mk_live_shard() -> CoreShard[DefaultProactor]:
+        return CoreShard[DefaultProactor](shard_id=UInt16(0), minimal_spin=True)
 
-    shard_ptr.unsafe_write(init_with=_mk_kq_shard)
+    shard_ptr.unsafe_write(init_with=_mk_live_shard)
 
     try:
         var bridge = GpuCompletionBridge[MockGpuCompletionFlag](
@@ -941,7 +943,9 @@ def _concurrent_notify_entry(
 
 
 def test_gpu_completion_bridge_concurrent_notify_external_vs_poll_pending() raises:
-    comptime if not CompilationTarget.is_macos():
+    comptime if (
+        not CompilationTarget.is_macos() and not CompilationTarget.is_linux()
+    ):
         return
 
     comptime NUM_POLL_OPS: Int = 16
@@ -954,15 +958,15 @@ def test_gpu_completion_bridge_concurrent_notify_external_vs_poll_pending() rais
     ]()
     _pin_keep_alive(tracker_ptr.unsafe_bitcast[NoneType]())
 
-    var shard_alloc = alloc(Layout[CoreShard[KqueueProactor]](length=1))
+    var shard_alloc = alloc(Layout[CoreShard[DefaultProactor]](length=1))
     var shard_ptr = shard_alloc.unsafe_ptr().unsafe_origin_cast[
         MutUntrackedOrigin
     ]()
 
-    def _mk_kq_shard() -> CoreShard[KqueueProactor]:
-        return CoreShard[KqueueProactor](shard_id=UInt16(0), minimal_spin=True)
+    def _mk_live_shard() -> CoreShard[DefaultProactor]:
+        return CoreShard[DefaultProactor](shard_id=UInt16(0), minimal_spin=True)
 
-    shard_ptr.unsafe_write(init_with=_mk_kq_shard)
+    shard_ptr.unsafe_write(init_with=_mk_live_shard)
 
     var bridge_alloc = alloc(
         Layout[GpuCompletionBridge[MockGpuCompletionFlag]](length=1)
@@ -1953,6 +1957,10 @@ def test_wave3_pinned_buf_pool_linear_zero_alloc() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1":
+        assert_true(
+            spy_active, "alloc_spy required for PinnedBufPool zero-alloc check"
+        )
 
     var pool = PinnedBufPool(slot_count=2, slot_bytes=4096, base_reg_index=10)
     assert_equal(pool.capacity(), 2)

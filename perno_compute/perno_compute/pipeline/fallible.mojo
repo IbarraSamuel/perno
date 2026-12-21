@@ -452,8 +452,7 @@ struct TryParallel[S1: TryStage, S2: TryStage](ComposableTryStage):
         else:
             var tok = StopToken()
             comptime if Exec.IS_CANCELLABLE:
-                # Extract token if CancellableExecutor; otherwise empty token.
-                pass
+                tok = exec.get_stop_token()
             var state = _TryParallelCtx[Self.S1, Self.S2, Exec](
                 Pointer(to=self.left).unsafe_origin_cast[ImmUntrackedOrigin](),
                 Pointer(to=self.right).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -631,6 +630,9 @@ struct TryMapStage[
         else:
             var out = List[Self.Out](unsafe_uninit_length=n)
             var flags = List[UInt8](length=n, fill=UInt8(0))
+            var tok = StopToken()
+            comptime if Exec.IS_CANCELLABLE:
+                tok = exec.get_stop_token()
             var state = _TryMapCtx[
                 Self.T, Self.Out, Self.Err, Self.F, Exec.IS_CANCELLABLE
             ](
@@ -638,7 +640,7 @@ struct TryMapStage[
                 arg.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
                 out.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
                 flags.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                StopToken(),
+                tok,
             )
             var sp = (
                 Pointer(to=state)
@@ -1025,6 +1027,7 @@ struct _TryMapReduceCtx[
     var min_chunk: Int
     var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
     var cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool
+    var stop_token: StopToken
     var result: MaybeUninit[Self.Out]
     var has_result: Bool
     var failed: Atomic[UInt8]
@@ -1042,6 +1045,7 @@ struct _TryMapReduceCtx[
         min_chunk: Int,
         cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
         cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool,
+        stop_token: StopToken,
     ):
         self.inner_ptr = inner_ptr
         self.base = base
@@ -1051,6 +1055,7 @@ struct _TryMapReduceCtx[
         self.min_chunk = min_chunk
         self.cancel_ptr = cancel_ptr
         self.cancel_fn = cancel_fn
+        self.stop_token = stop_token.copy()
         self.result = MaybeUninit[Self.Out]()
         self.has_result = False
         self.failed = Atomic[UInt8](0)
@@ -1077,6 +1082,23 @@ struct _TryMapReduceCtx[
         self.first_err^.unsafe_forget()
 
 
+@inline(.always)
+def _try_map_reduce_eval_inner[
+    S: TryStage, Out: Copyable & Deinitable, IsCancel: Bool
+](
+    inner: Pointer[S, ImmUntrackedOrigin],
+    mut ctx: ComputeCtx,
+    stop_token: StopToken,
+    arg: S.I,
+) raises S.E -> Out where (S.O == Out):
+    comptime if IsCancel:
+        var child_exec = cancellable(HeartbeatExecutor(ctx), stop_token)
+        return rebind_var[Out](inner[].try_run_with(child_exec, arg))
+    else:
+        var child_exec = HeartbeatExecutor(ctx)
+        return rebind_var[Out](inner[].try_run_with(child_exec, arg))
+
+
 def _try_map_reduce_step[
     S: TryStage,
     Out: Copyable & Deinitable,
@@ -1100,15 +1122,13 @@ def _try_map_reduce_step[
     if r.hi - r.lo <= r.min_chunk:
         if r.hi <= r.lo:
             return p[].id_ptr[].copy()
-        var child_exec = HeartbeatExecutor(ctx)
         var acc: Out
         try:
-            acc = rebind_var[Out](
-                p[]
-                .inner_ptr[]
-                .try_run_with(
-                    child_exec, rebind[S.I](p[].base[unsafe_offset=r.lo])
-                )
+            acc = _try_map_reduce_eval_inner[S, Out, IsCancel](
+                p[].inner_ptr,
+                ctx,
+                p[].stop_token,
+                rebind[S.I](p[].base[unsafe_offset=r.lo]),
             )
         except e:
             p[].record_error(e^)
@@ -1121,12 +1141,11 @@ def _try_map_reduce_step[
                     p[].record_error(rebind_var[S.E](IoError.STOPPED))
                     raise Error(String(), depth=-1)
             try:
-                var v = rebind_var[Out](
-                    p[]
-                    .inner_ptr[]
-                    .try_run_with(
-                        child_exec, rebind[S.I](p[].base[unsafe_offset=i])
-                    )
+                var v = _try_map_reduce_eval_inner[S, Out, IsCancel](
+                    p[].inner_ptr,
+                    ctx,
+                    p[].stop_token,
+                    rebind[S.I](p[].base[unsafe_offset=i]),
                 )
                 acc = p[].comb_ptr[](acc, v)
             except e:
@@ -1292,6 +1311,10 @@ struct TryMapReduce[
                 )
                 cancel_fn = _never_cancelled
 
+            var tok = StopToken()
+            comptime if Exec.IS_CANCELLABLE:
+                tok = exec.get_stop_token()
+
             var state = _TryMapReduceCtx[
                 Self.S, Self.Out, Self.CombineFn, Exec.IS_CANCELLABLE
             ](
@@ -1309,6 +1332,7 @@ struct TryMapReduce[
                 self.min_chunk,
                 cancel_ptr,
                 cancel_fn,
+                tok,
             )
             var sp = (
                 Pointer(to=state)

@@ -14,7 +14,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.os import listdir
+from std.os import getenv, listdir
 from std.os.path import exists, isdir
 from std.sys import CompilationTarget, inlined_assembly, size_of
 from std.testing import (
@@ -317,6 +317,11 @@ def test_single_dispatch_4096b_dma_buffers_odd_lengths_and_zero_alloc() raises:
         dl.check_symbol("perno_alloc_spy_count")
         and dl.check_symbol("perno_alloc_spy_reset")
     )
+    if getenv("PERNO_REQUIRE_ALLOC_SPY", "") == "1":
+        assert_true(
+            spy,
+            "PERNO_REQUIRE_ALLOC_SPY=1 set but alloc_spy library is not loaded",
+        )
 
     for li in range(len(lengths)):
         var n = lengths[li]
@@ -1969,6 +1974,128 @@ def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
     assert_true(total_ok > 0, "expected non-zero dispatched clients")
     assert_true(total_stopped > 0, "expected non-zero evicted clients")
     assert_equal(total_ok + total_stopped, ROUNDS * N_CLIENTS)
+
+
+# ===-----------------------------------------------------------------------===#
+# 11. P1-4 Regression Test: Bounded Ring Buffer & Condvar Wakeup in `_GpuWorkerShared`
+# ===-----------------------------------------------------------------------===#
+
+
+def test_p1_4_gpu_worker_ring_buffer_bounded_and_condvar_wakeup() raises:
+    """P1-4 regression: `_GpuWorkerShared` ring buffer stays bounded under sustained load
+    and blocks/wakes via POSIX mutex+condvar instead of 100 us sleep polling.
+    """
+    comptime N = 64
+    comptime TOTAL_JOBS = 128
+    comptime WINDOW = 6
+
+    var stage = (
+        gpu_scale[DType.float32](2.0)
+        | gpu_bias[DType.float32](3.0)
+        | gpu_relu[DType.float32]()
+    )
+    var shard = CoreShard[DefaultProactor](
+        shard_id=UInt16(0), minimal_spin=True
+    )
+    var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
+
+    var exec = GpuPipelineExecutor[DType.float32](
+        GpuBackendKind.HOST_DMA_ASYNC_WORKER
+    )
+
+    var srcs = List[MaxHostBuffer[DType.float32]](capacity=WINDOW)
+    var dsts = List[MaxHostBuffer[DType.float32]](capacity=WINDOW)
+    for w in range(WINDOW):
+        var s = MaxHostBuffer[DType.float32](N)
+        var d = MaxHostBuffer[DType.float32](N)
+        for i in range(N):
+            s[i] = Float32(w * 10 + i) - Float32(15.0)
+        srcs.append(s^)
+        dsts.append(d^)
+
+    # 1. Sustained overlapping queue traffic: keep WINDOW jobs in flight across TOTAL_JOBS
+    #    submissions so the queue is continuously non-empty while wrapping around the ring.
+    var log = _PipeDoneLog()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ops_alloc = alloc(Layout[_PipeTrackedOp](length=WINDOW))
+    var ops_ptr = ops_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    for w in range(WINDOW):
+        var tag_w = UInt32(w + 1)
+
+        def _mk_op() {imm log_ptr, imm tag_w} -> _PipeTrackedOp:
+            return _PipeTrackedOp(log_ptr, tag_w)
+
+        ops_ptr.unsafe_offset(w).unsafe_write(init_with=_mk_op)
+
+    try:
+        var submitted = 0
+        while submitted < TOTAL_JOBS:
+            var batch = WINDOW if (TOTAL_JOBS - submitted) >= WINDOW else (
+                TOTAL_JOBS - submitted
+            )
+            var before_done = log.done_count.load[ordering=Ordering.acquire]()
+            for w in range(batch):
+                var op_hdr = Pointer(
+                    to=ops_ptr.unsafe_offset(w)[].header
+                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                op_hdr[].reset(OpKind.POLL, _pipe_tracked_cb, UInt32(w + 1))
+                _ = exec.submit_async(
+                    stage, srcs[w], dsts[w], bridge, op_hdr, ring_doorbell=True
+                )
+            while (
+                log.done_count.load[ordering=Ordering.acquire]()
+                < before_done + batch
+            ):
+                _ = shard.run_one_tick()
+            for w in range(batch):
+                for i in range(N):
+                    assert_almost_equal(
+                        Float64(dsts[w][i]),
+                        Float64(stage.eval_scalar(srcs[w][i])),
+                        atol=1e-5,
+                    )
+            submitted += batch
+
+        # Ring buffer capacity must remain bounded (initial 16, never growing to 128+)
+        assert_true(
+            exec.worker_queue_capacity() <= 32,
+            "ring buffer capacity must stay bounded under sustained load",
+        )
+
+        # 2. Let the worker thread park idle on pthread_cond_wait, then burst again
+        sleep(0.005)
+        for k in range(8):
+            var receipt = shard.block_on(
+                exec.submit_sender(
+                    stage,
+                    srcs[k % WINDOW],
+                    dsts[k % WINDOW],
+                    bridge_ptr,
+                    ring_doorbell=True,
+                )
+            )
+            assert_equal(receipt.elem_count, N)
+            assert_equal(receipt.ops_fused, 3)
+
+        assert_true(exec.worker_queue_capacity() <= 32)
+        assert_equal(bridge.pending_count(), 0)
+        assert_equal(exec.stats().total_dispatches, TOTAL_JOBS + 8)
+    finally:
+        exec.shutdown()
+        for w in range(WINDOW):
+            ops_ptr.unsafe_offset(w).unsafe_deinit_pointee()
+        dealloc(ops_alloc^)
+
+    _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
+    _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
+    _ = srcs^
+    _ = dsts^
+    _ = bridge^
+    _ = shard
 
 
 def main() raises:

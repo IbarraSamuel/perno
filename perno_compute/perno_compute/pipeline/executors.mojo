@@ -138,6 +138,12 @@ trait PipelineExecutor:
         """
         return False
 
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        """Returns this executor's `StopToken` (empty when `not IS_CANCELLABLE`).
+        """
+        return StopToken()
+
     def as_untraced(mut self) -> Self.UntracedExec:
         """Returns an untraced executor sharing this executor's compute backend.
         """
@@ -681,6 +687,7 @@ struct TracingExecutor[
 
     comptime IS_PARALLEL: Bool = Self.Inner.IS_PARALLEL
     comptime IS_TRACING: Bool = True
+    comptime IS_CANCELLABLE: Bool = Self.Inner.IS_CANCELLABLE
     comptime UntracedExec = Self.Inner.UntracedExec
 
     var inner: Self.Inner
@@ -708,6 +715,14 @@ struct TracingExecutor[
         self.inner = rebind_var[Self.Inner](InlineExecutor())
         self._clock = CalibratedClock()
         self.spans = List[TraceSpan](capacity=capacity)
+
+    @inline(.always)
+    def is_cancelled(self) -> Bool:
+        return self.inner.is_cancelled()
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        return self.inner.get_stop_token()
 
     @inline(.always)
     def as_untraced(mut self) -> Self.Inner.UntracedExec:
@@ -909,6 +924,10 @@ struct CancellableExecutor[Inner: PipelineExecutor & Movable & Deinitable](
     @inline(.always)
     def is_cancelled(self) -> Bool:
         return self.stop_token.stop_requested()
+
+    @inline(.always)
+    def get_stop_token(self) -> StopToken:
+        return self.stop_token.copy()
 
     @inline(.always)
     def as_untraced(mut self) -> Self.UntracedExec:

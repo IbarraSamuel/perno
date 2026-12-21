@@ -34,10 +34,13 @@ from perno_compute.introspect import (
 from perno_compute.pipeline import (
     CancellableExecutor,
     ClosureStage,
+    ComposableTryStage,
     Fn,
     HeartbeatExecutor,
     InlineExecutor,
+    PipelineExecutor,
     TryMapReduce,
+    TryParallel,
     TryReduce,
     UnitFn,
     as_try,
@@ -1650,6 +1653,238 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
     _ = mr_calls
     _ = r_calls
     _ = mr_inf_calls
+    _ = shard
+    _ = slot
+    _ = idle
+
+
+struct _P15CancelCheckingTryStage(ComposableTryStage, Copyable):
+    """Test `TryStage` verifying that `Exec.IS_CANCELLABLE` and `exec.get_stop_token()`
+    are propagated into nested parallel branches / map-reduce leaves."""
+
+    comptime I = Int
+    comptime O = Int
+    comptime E = IoError
+
+    var saw_cancellable: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var saw_stop_possible: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var ran_after_stop: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var trigger_stop: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+    var trigger_wh: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
+    var trigger_at: Int
+
+    def __init__(
+        out self,
+        saw_cancellable: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        saw_stop_possible: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        ran_after_stop: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        trigger_stop: Optional[
+            MutPointer[StopSource, MutUntrackedOrigin]
+        ] = None,
+        trigger_wh: Optional[
+            MutPointer[WorkerHandle, MutUntrackedOrigin]
+        ] = None,
+        trigger_at: Int = -1,
+    ):
+        self.saw_cancellable = saw_cancellable
+        self.saw_stop_possible = saw_stop_possible
+        self.ran_after_stop = ran_after_stop
+        self.trigger_stop = trigger_stop
+        self.trigger_wh = trigger_wh
+        self.trigger_at = trigger_at
+
+    def __call__(self, arg: Int) raises IoError -> Int:
+        return arg + 1
+
+    def try_run_with[
+        Exec: PipelineExecutor
+    ](self, mut exec: Exec, arg: Int) raises IoError -> Int:
+        comptime if Exec.IS_CANCELLABLE:
+            _ = self.saw_cancellable[].fetch_add[ordering=Ordering.relaxed](1)
+            var tok = exec.get_stop_token()
+            if tok.stop_possible():
+                _ = self.saw_stop_possible[].fetch_add[
+                    ordering=Ordering.relaxed
+                ](1)
+            if exec.is_cancelled() or tok.stop_requested():
+                raise IoError.STOPPED
+            if self.trigger_at >= 0 and arg >= self.trigger_at:
+                if case .some(ss) = self.trigger_stop:
+                    if case .some(wp) = self.trigger_wh:
+                        _ = ss[].request_stop(wp[])
+                if exec.is_cancelled():
+                    raise IoError.STOPPED
+            _ = self.ran_after_stop[].fetch_add[ordering=Ordering.relaxed](1)
+        return arg + 1
+
+
+def test_p1_5_cancellable_executor_propagates_stop_token_through_fallible_stages() raises:
+    """P1-5 regression: `CancellableExecutor` propagates `StopToken` through
+    `TryParallel`, `TryMapStage`, `_try_map_reduce_step`, and `TracingExecutor`.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var wh = shard.worker_handle()
+    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var slot = ComputeWorkerSlot()
+    var idle = Atomic[UInt8](0)
+    var ctx = ComputeCtx(
+        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot.steal_slot).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+
+    # 1. TryParallel (`s1 & s2`) under CancellableExecutor: both branches receive live StopToken
+    #    and mid-flight stop fired in branch 0 propagates into branch 1 / nested stages.
+    var par_stop = StopSource()
+    var par_stop_ptr = Pointer(to=par_stop).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var saw_c1 = Atomic[Int](0)
+    var saw_t1 = Atomic[Int](0)
+    var ran1 = Atomic[Int](0)
+    var b_left = _P15CancelCheckingTryStage(
+        Pointer(to=saw_c1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_t1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ran1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Optional(par_stop_ptr),
+        Optional(wh_ptr),
+        trigger_at=0,
+    )
+    var b_right = _P15CancelCheckingTryStage(
+        Pointer(to=saw_c1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_t1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ran1).unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    var par_stage = TryParallel(b_left^, b_right^)
+    var par_exec = cancellable(HeartbeatExecutor(ctx), par_stop.token())
+    var par_stopped = False
+    try:
+        _ = par_stage.try_run_with(par_exec, 5)
+    except e:
+        par_stopped = e == IoError.STOPPED
+    assert_true(
+        par_stopped,
+        "TryParallel branch firing StopToken must raise IoError.STOPPED",
+    )
+    assert_true(
+        saw_c1.load[ordering=Ordering.acquire]() >= 1,
+        "TryParallel branches must run with IS_CANCELLABLE=True",
+    )
+    assert_true(
+        saw_t1.load[ordering=Ordering.acquire]() >= 1,
+        (
+            "TryParallel branches must receive non-empty StopToken (not"
+            " StopToken())"
+        ),
+    )
+
+    # 2. TryMapStage.try_run_with under CancellableExecutor: mid-chunk StopToken stops early
+    var map_stop = StopSource()
+    var map_stop_ptr = Pointer(to=map_stop).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var map_calls = Atomic[Int](0)
+    var map_calls_ptr = Pointer(to=map_calls).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+    def _map_cancel_after_4(
+        x: Int,
+    ) raises IoError {imm map_calls_ptr, imm map_stop_ptr, imm wh_ptr} -> Int:
+        var n = (
+            map_calls_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        )
+        if n >= 4:
+            _ = map_stop_ptr[].request_stop(wh_ptr[])
+        return x * 3
+
+    var big_items = List[Int](capacity=256)
+    for i in range(256):
+        big_items.append(i)
+
+    var tmap = try_map_stage(_map_cancel_after_4, min_chunk=8)
+    var map_exec = cancellable(HeartbeatExecutor(ctx), map_stop.token())
+    var map_stopped = False
+    try:
+        _ = tmap.try_run_with(map_exec, big_items)
+    except e:
+        map_stopped = e == IoError.STOPPED
+    assert_true(
+        map_stopped,
+        (
+            "TryMapStage.try_run_with(CancellableExecutor) must cancel"
+            " mid-execution"
+        ),
+    )
+    assert_true(
+        map_calls.load[ordering=Ordering.acquire]() < len(big_items),
+        "TryMapStage must short-circuit remaining items after StopToken fires",
+    )
+
+    # 3. TryMapReduce (`_try_map_reduce_step`) under CancellableExecutor: nested TryStage
+    #    must receive CancellableExecutor + live StopToken (not non-cancellable HeartbeatExecutor)
+    var mr_stop = StopSource()
+    var mr_stop_ptr = Pointer(to=mr_stop).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var saw_c3 = Atomic[Int](0)
+    var saw_t3 = Atomic[Int](0)
+    var ran3 = Atomic[Int](0)
+    var inner_stage = _P15CancelCheckingTryStage(
+        Pointer(to=saw_c3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_t3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=ran3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Optional(mr_stop_ptr),
+        Optional(wh_ptr),
+        trigger_at=10,
+    )
+
+    def _sum_combine(a: Int, b: Int) raises IoError -> Int:
+        return a + b
+
+    var tmred = try_map_reduce_stage(inner_stage^, 0, _sum_combine, min_chunk=8)
+    var mr_exec = cancellable(HeartbeatExecutor(ctx), mr_stop.token())
+    var mr_stopped = False
+    try:
+        _ = tmred.try_run_with(mr_exec, big_items)
+    except e:
+        mr_stopped = e == IoError.STOPPED
+    assert_true(
+        mr_stopped,
+        "_try_map_reduce_step must propagate StopToken into nested TryStage",
+    )
+    assert_true(
+        saw_c3.load[ordering=Ordering.acquire]() >= 1,
+        "nested TryStage inside TryMapReduce must run with IS_CANCELLABLE=True",
+    )
+    assert_true(
+        saw_t3.load[ordering=Ordering.acquire]() >= 1,
+        "nested TryStage inside TryMapReduce must receive live StopToken",
+    )
+    assert_true(
+        ran3.load[ordering=Ordering.acquire]() < len(big_items),
+        "nested TryStage must stop processing after StopToken fires",
+    )
+
+    # 4. TracingExecutor wrapping CancellableExecutor preserves IS_CANCELLABLE & get_stop_token()
+    var tr_stop = StopSource()
+    var tr_exec = tracing(cancellable(HeartbeatExecutor(ctx), tr_stop.token()))
+    comptime assert type_of(tr_exec).IS_CANCELLABLE
+    assert_true(tr_exec.get_stop_token().stop_possible())
+    assert_false(tr_exec.is_cancelled())
+    _ = tr_stop.request_stop(wh)
+    assert_true(tr_exec.is_cancelled())
+
+    _ = par_stop
+    _ = map_stop
+    _ = mr_stop
+    _ = tr_stop
+    _ = saw_c1
+    _ = saw_t1
+    _ = ran1
+    _ = map_calls
+    _ = saw_c3
+    _ = saw_t3
+    _ = ran3
     _ = shard
     _ = slot
     _ = idle
