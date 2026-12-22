@@ -28,6 +28,7 @@ installed) while exposing a `DevicePassable` `GpuOpTable`, GPU-callable
 
 from std.algorithm import vectorize
 from std.atomic import Atomic, Ordering
+from std.benchmark import keep
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.builtin.rebind import downcast
 from std.collections import Array, List, Span
@@ -2074,6 +2075,7 @@ struct GpuPipelineExecutor[
             var sh = self._shared.ptr().unsafe_mut_cast[True]()
             sh[].request_stop()
             _ = self._worker_thread.join()
+            keep(self._shared)
             self._worker_started = False
 
     def __deinit__(deinit self):
@@ -2083,6 +2085,10 @@ struct GpuPipelineExecutor[
             var sh = self._shared.ptr().unsafe_mut_cast[True]()
             sh[].request_stop()
             _ = self._worker_thread.join()
+        # Keep `self._shared` alive until after `_worker_thread.join()` returns
+        # so Mojo's ASAP field destruction cannot destroy/free `_GpuWorkerShared`
+        # while `_gpu_worker_entry` is still waking from `pthread_cond_wait`.
+        _ = self._shared^
 
 
 # ===-----------------------------------------------------------------------===#

@@ -13,6 +13,7 @@ Implements zero-TLS Heartbeat / Oldest-First Work-Stealing Scheduling:
 """
 
 from std.atomic import Atomic, Ordering, fence
+from std.benchmark import keep
 from std.collections import Array, List
 from std.ffi import c_int, external_call
 from std.memory import (
@@ -2528,3 +2529,9 @@ struct HeartbeatMonitor(Deinitable, not Movable):
                 self._sync.broadcast()
                 self._sync.unlock()
             _ = self._thread.join()
+        # Keep worker-observed fields alive until after `_thread.join()` returns
+        # so Mojo's ASAP field destruction cannot destroy `_sync` while the
+        # monitor thread is still exiting `pthread_cond_wait`.
+        keep(self._sync)
+        keep(self._stop_flag)
+        keep(self._parked)

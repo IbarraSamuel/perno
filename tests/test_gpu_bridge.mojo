@@ -1750,8 +1750,12 @@ def test_fused_gpu_pipeline_bridge_integration() raises:
         var diff = dst[i] - expected
         assert_true(diff >= Float32(-1e-5) and diff <= Float32(1e-5))
 
+    exec.shutdown()
+    _ = exec^
     _ = src^
     _ = dst^
+    _ = bridge^
+    _ = shard
 
 
 def test_wave3_tick_poll_hook_pending_deadline() raises:
