@@ -27,7 +27,7 @@ from perno.core.stop import (
     StopToken,
     StopTokenProvider,
 )
-from perno.core.traits import OperationState, Receiver, Sender
+from perno.core.traits import LinearCancelable, OperationState, Receiver, Sender
 from perno.core.trampoline import run_or_defer
 from perno.core.waker import DoorbellHandle, ShardWaker, WaitNode
 from perno.mem.clock import CalibratedClock
@@ -45,7 +45,7 @@ from perno.sys.arch import cpu_relax
 def _schedule_on_complete_cb[
     R: Receiver
 ](
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -60,9 +60,11 @@ struct ScheduleOnOp[R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var _waker: ShardWaker
-    var _target_spsc: Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]
+    var _target_spsc: Optional[
+        MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]
+    ]
     var _target_non_empty: Optional[
-        MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+        MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
     ]
     var _doorbell: Optional[DoorbellHandle]
     var _src_shard_id: UInt16
@@ -70,15 +72,17 @@ struct ScheduleOnOp[R: Receiver](not Movable, OperationState):
     var _force_remote: Bool
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         waker: ShardWaker,
         target_shard_id: UInt16,
-        target_spsc: Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]],
+        target_spsc: Optional[
+            MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]
+        ],
         target_non_empty: Optional[
-            MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
         ],
         doorbell: Optional[DoorbellHandle],
         src_shard_id: UInt16,
@@ -111,10 +115,10 @@ struct ScheduleOnOp[R: Receiver](not Movable, OperationState):
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
 
@@ -165,9 +169,11 @@ struct ScheduleOn(ComposableSender):
     comptime OpState[R: Receiver] = ScheduleOnOp[R]
 
     var _waker: ShardWaker
-    var _target_spsc: Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]
+    var _target_spsc: Optional[
+        MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]
+    ]
     var _target_non_empty: Optional[
-        MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+        MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
     ]
     var _doorbell: Optional[DoorbellHandle]
     var _src_shard_id: UInt16
@@ -190,8 +196,8 @@ struct ScheduleOn(ComposableSender):
 
     def __init__(
         out self,
-        target_spsc: MutPointer[ShardSpscRing, MutUntrackedOrigin],
-        target_non_empty: MutPointer[Atomic[UInt64], MutUntrackedOrigin],
+        target_spsc: MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin],
+        target_non_empty: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin],
         doorbell: DoorbellHandle,
         src_shard_id: UInt16,
         target_shard_id: UInt16,
@@ -264,11 +270,15 @@ struct _OpsBlockOnState[V: Movable, E: Movable & Deinitable](not Movable):
 
 
 struct _OpsBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
-    var state: MutPointer[_OpsBlockOnState[Self.V, Self.E], MutUntrackedOrigin]
+    var state: MutPointer[
+        _OpsBlockOnState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+    ]
 
     def __init__(
         out self,
-        state: MutPointer[_OpsBlockOnState[Self.V, Self.E], MutUntrackedOrigin],
+        state: MutPointer[
+            _OpsBlockOnState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+        ],
     ):
         self.state = state
 
@@ -309,14 +319,26 @@ def block_on[
     P: Proactor, S: Sender
 ](mut proactor: P, mut worker: WorkerHandle, var sender: S) raises -> S.Value:
     """Pumps `proactor` until `sender` completes; rejects reentrant calls."""
-    var was_reentrant = worker.in_block_on
-    var state = _OpsBlockOnState[S.Value, S.Error]()
-    var state_ptr = Pointer(to=state).unsafe_origin_cast[MutUntrackedOrigin]()
-    var op = sender^.connect(_OpsBlockOnReceiver[S.Value, S.Error](state_ptr))
-    if was_reentrant:
-        _ = op
-        _ = state
+    if worker.in_block_on:
+        comptime if conforms_to(S, Deinitable):
+            _ = (
+                Pointer(to=sender)
+                .unsafe_bitcast[downcast[S, Deinitable]]()
+                .unsafe_take_pointee()
+            )
+            forget_deinit(sender^)
+        elif conforms_to(S, LinearCancelable):
+            rebind_var[downcast[S, LinearCancelable]](
+                sender^
+            ).release_on_cancel()
+        else:
+            forget_deinit(sender^)
         raise Error("reentrant block_on on active WorkerHandle is forbidden")
+    var state = _OpsBlockOnState[S.Value, S.Error]()
+    var state_ptr = Pointer(to=state).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var op = sender^.connect(_OpsBlockOnReceiver[S.Value, S.Error](state_ptr))
     worker.in_block_on = True
 
     try:
@@ -384,7 +406,7 @@ def _spawn_blocking_resume_cb[
     F: def() raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -400,7 +422,7 @@ def _spawn_blocking_exec_cb[
     F: def() raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -418,9 +440,10 @@ def _spawn_blocking_exec_cb[
             var out_val = fn_val()
             op[]._result.unsafe_ptr().unsafe_write(out_val^)
             op[]._has_result = True
-        except _:
+        except err:
             op[]._has_err = True
             op[]._err = IoError.IO
+            op[]._err_msg = Optional(String(err))
 
     if not worker._is_standalone and worker.shard_id == op[]._home_shard_id:
         op[]._complete_on_home(worker)
@@ -444,7 +467,7 @@ struct SpawnBlockingOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
@@ -455,19 +478,26 @@ struct SpawnBlockingOp[
     var _has_result: Bool
     var _err: IoError
     var _has_err: Bool
+    var _err_msg: Optional[String]
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
     var _stopped: Bool
     var _recv: MaybeUninit[Self.Rcv]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var func: Self.F,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         pool: BlockingPoolHandle,
         var recv: Self.Rcv,
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK,
@@ -485,6 +515,8 @@ struct SpawnBlockingOp[
         self._has_result = False
         self._err = IoError(0)
         self._has_err = False
+        self._err_msg = None
+        self._err_out = err_out
         self._stopped = False
         self._recv = MaybeUninit[Self.Rcv](recv^)
         self._has_recv = True
@@ -500,6 +532,13 @@ struct SpawnBlockingOp[
             r^.set_stopped(worker)
         elif self._has_err:
             self._has_err = False
+            if case .some(var msg) = self._err_msg^:
+                self._err_msg = None
+                if case .some(out_p) = self._err_out:
+                    out_p[] = Optional(msg.copy())
+                self._home_shard[].record_offload_error(msg^)
+            else:
+                self._err_msg = None
             r^.set_error(worker, self._err)
         else:
             self._has_result = False
@@ -510,7 +549,7 @@ struct SpawnBlockingOp[
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         comptime if conforms_to(Self.Rcv, StopTokenProvider):
             if self._has_recv:
@@ -528,7 +567,7 @@ struct SpawnBlockingOp[
             return
 
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
         if not self._pool.is_available():
@@ -576,25 +615,39 @@ struct SpawnBlockingSender[
 
     var _func: MaybeUninit[Self.F]
     var _has_func: Bool
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
-
-    def __init__(out self, var func: Self.F, mut shard: CoreShard[Self.P]):
-        self._func = MaybeUninit[Self.F](func^)
-        self._has_func = True
-        self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        self._home_waker = shard.waker()
-        self._home_shard_id = shard.shard_id
-        self._pool = shard.blocking_pool()
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         var func: Self.F,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        mut shard: CoreShard[Self.P],
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
+    ):
+        self._func = MaybeUninit[Self.F](func^)
+        self._has_func = True
+        self._home_shard = Pointer(to=shard).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        self._home_waker = shard.waker()
+        self._home_shard_id = shard.shard_id
+        self._pool = shard.blocking_pool()
+        self._err_out = err_out
+
+    def __init__(
+        out self,
+        var func: Self.F,
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
@@ -602,6 +655,7 @@ struct SpawnBlockingSender[
         self._home_waker = shard_ptr[].waker()
         self._home_shard_id = shard_ptr[].shard_id
         self._pool = shard_ptr[].blocking_pool()
+        self._err_out = err_out
 
     def __init__(out self, *, deinit move: Self):
         if move._has_func:
@@ -617,6 +671,7 @@ struct SpawnBlockingSender[
         self._home_waker = move._home_waker^
         self._home_shard_id = move._home_shard_id
         self._pool = move._pool^
+        self._err_out = move._err_out
 
     def __deinit__(deinit self):
         if self._has_func:
@@ -635,6 +690,7 @@ struct SpawnBlockingSender[
             self._home_shard_id,
             self._pool,
             receiver^,
+            self._err_out,
         )
 
 
@@ -644,7 +700,7 @@ def _spawn_blocking_pure_resume_cb[
     F: def() -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -660,7 +716,7 @@ def _spawn_blocking_pure_exec_cb[
     F: def() -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -699,7 +755,7 @@ struct SpawnBlockingPureOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
@@ -713,12 +769,12 @@ struct SpawnBlockingPureOp[
     var _stopped: Bool
     var _recv: MaybeUninit[Self.Rcv]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var func: Self.F,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         pool: BlockingPoolHandle,
@@ -765,7 +821,7 @@ struct SpawnBlockingPureOp[
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         comptime if conforms_to(Self.Rcv, StopTokenProvider):
             if self._has_recv:
@@ -783,7 +839,7 @@ struct SpawnBlockingPureOp[
             return
 
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
         if not self._pool.is_available():
@@ -829,7 +885,7 @@ struct SpawnBlockingPureSender[
 
     var _func: MaybeUninit[Self.F]
     var _has_func: Bool
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
@@ -838,7 +894,7 @@ struct SpawnBlockingPureSender[
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
         self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._home_waker = shard.waker()
         self._home_shard_id = shard.shard_id
@@ -847,7 +903,7 @@ struct SpawnBlockingPureSender[
     def __init__(
         out self,
         var func: Self.F,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
@@ -897,7 +953,7 @@ def _spawn_blocking_stoppable_resume_cb[
     F: def(StopToken) raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -913,7 +969,7 @@ def _spawn_blocking_stoppable_exec_cb[
     F: def(StopToken) raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -932,12 +988,13 @@ def _spawn_blocking_stoppable_exec_cb[
             var out_val = fn_val(tok)
             op[]._result.unsafe_ptr().unsafe_write(out_val^)
             op[]._has_result = True
-        except _:
+        except err:
             if tok.stop_requested():
                 op[]._stopped = True
             else:
                 op[]._has_err = True
                 op[]._err = IoError.IO
+                op[]._err_msg = Optional(String(err))
 
     if not worker._is_standalone and worker.shard_id == op[]._home_shard_id:
         op[]._complete_on_home(worker)
@@ -960,7 +1017,7 @@ struct SpawnBlockingStoppableOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
@@ -971,20 +1028,27 @@ struct SpawnBlockingStoppableOp[
     var _has_result: Bool
     var _err: IoError
     var _has_err: Bool
+    var _err_msg: Optional[String]
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
     var _stopped: Bool
     var _recv: MaybeUninit[Self.Rcv]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var func: Self.F,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         pool: BlockingPoolHandle,
         stop_tok: StopToken,
         var recv: Self.Rcv,
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK,
@@ -1002,6 +1066,8 @@ struct SpawnBlockingStoppableOp[
         self._has_result = False
         self._err = IoError(0)
         self._has_err = False
+        self._err_msg = None
+        self._err_out = err_out
         self._stopped = False
         self._recv = MaybeUninit[Self.Rcv](recv^)
         self._has_recv = True
@@ -1017,6 +1083,13 @@ struct SpawnBlockingStoppableOp[
             r^.set_stopped(worker)
         elif self._has_err:
             self._has_err = False
+            if case .some(var msg) = self._err_msg^:
+                self._err_msg = None
+                if case .some(out_p) = self._err_out:
+                    out_p[] = Optional(msg.copy())
+                self._home_shard[].record_offload_error(msg^)
+            else:
+                self._err_msg = None
             r^.set_error(worker, self._err)
         else:
             self._has_result = False
@@ -1027,7 +1100,7 @@ struct SpawnBlockingStoppableOp[
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not self._stop_tok.stop_possible():
             comptime if conforms_to(Self.Rcv, StopTokenProvider):
@@ -1048,7 +1121,7 @@ struct SpawnBlockingStoppableOp[
             return
 
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
         if not self._pool.is_available():
@@ -1096,33 +1169,43 @@ struct SpawnBlockingStoppableSender[
 
     var _func: MaybeUninit[Self.F]
     var _has_func: Bool
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _pool: BlockingPoolHandle
     var _stop_tok: StopToken
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         var func: Self.F,
         mut shard: CoreShard[Self.P],
         stop_token: StopToken = StopToken(),
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
         self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._home_waker = shard.waker()
         self._home_shard_id = shard.shard_id
         self._pool = shard.blocking_pool()
         self._stop_tok = stop_token.copy()
+        self._err_out = err_out
 
     def __init__(
         out self,
         var func: Self.F,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         stop_token: StopToken = StopToken(),
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
@@ -1131,6 +1214,7 @@ struct SpawnBlockingStoppableSender[
         self._home_shard_id = shard_ptr[].shard_id
         self._pool = shard_ptr[].blocking_pool()
         self._stop_tok = stop_token.copy()
+        self._err_out = err_out
 
     def __init__(out self, *, deinit move: Self):
         if move._has_func:
@@ -1147,6 +1231,7 @@ struct SpawnBlockingStoppableSender[
         self._home_shard_id = move._home_shard_id
         self._pool = move._pool^
         self._stop_tok = move._stop_tok^
+        self._err_out = move._err_out
 
     def __deinit__(deinit self):
         if self._has_func:
@@ -1166,6 +1251,7 @@ struct SpawnBlockingStoppableSender[
             self._pool,
             self._stop_tok,
             receiver^,
+            self._err_out,
         )
 
 
@@ -1175,7 +1261,7 @@ def _async_compute_resume_cb[
     F: def(mut ComputeCtx) raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1191,7 +1277,7 @@ def _async_compute_exec_cb[
     F: def(mut ComputeCtx) raises -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1213,9 +1299,10 @@ def _async_compute_exec_cb[
             var out_val = fn_val(ctx)
             op[]._result.unsafe_ptr().unsafe_write(out_val^)
             op[]._has_result = True
-        except _:
+        except err:
             op[]._has_err = True
             op[]._err = IoError.IO
+            op[]._err_msg = Optional(String(err))
 
     if not worker._is_standalone and worker.shard_id == op[]._home_shard_id:
         op[]._complete_on_home(worker)
@@ -1239,7 +1326,7 @@ struct AsyncComputeOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _stop_tok: StopToken
@@ -1249,18 +1336,25 @@ struct AsyncComputeOp[
     var _has_result: Bool
     var _err: IoError
     var _has_err: Bool
+    var _err_msg: Optional[String]
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
     var _stopped: Bool
     var _recv: MaybeUninit[Self.Rcv]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var func: Self.F,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         var recv: Self.Rcv,
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self.header = IntrusiveOpHeader(
             OpKind.TASK,
@@ -1277,6 +1371,8 @@ struct AsyncComputeOp[
         self._has_result = False
         self._err = IoError(0)
         self._has_err = False
+        self._err_msg = None
+        self._err_out = err_out
         self._stopped = False
         self._recv = MaybeUninit[Self.Rcv](recv^)
         self._has_recv = True
@@ -1292,6 +1388,13 @@ struct AsyncComputeOp[
             r^.set_stopped(worker)
         elif self._has_err:
             self._has_err = False
+            if case .some(var msg) = self._err_msg^:
+                self._err_msg = None
+                if case .some(out_p) = self._err_out:
+                    out_p[] = Optional(msg.copy())
+                self._home_shard[].record_offload_error(msg^)
+            else:
+                self._err_msg = None
             r^.set_error(worker, self._err)
         else:
             self._has_result = False
@@ -1302,7 +1405,7 @@ struct AsyncComputeOp[
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         comptime if conforms_to(Self.Rcv, StopTokenProvider):
             if self._has_recv:
@@ -1320,7 +1423,7 @@ struct AsyncComputeOp[
             return
 
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
         self._home_shard[].push_send(hdr_ptr, wake_sibling=True)
@@ -1354,29 +1457,44 @@ struct AsyncComputeSender[
 
     var _func: MaybeUninit[Self.F]
     var _has_func: Bool
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
-
-    def __init__(out self, var func: Self.F, mut shard: CoreShard[Self.P]):
-        self._func = MaybeUninit[Self.F](func^)
-        self._has_func = True
-        self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        self._home_waker = shard.waker()
-        self._home_shard_id = shard.shard_id
+    var _err_out: Optional[
+        MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         var func: Self.F,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        mut shard: CoreShard[Self.P],
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
+    ):
+        self._func = MaybeUninit[Self.F](func^)
+        self._has_func = True
+        self._home_shard = Pointer(to=shard).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        self._home_waker = shard.waker()
+        self._home_shard_id = shard.shard_id
+        self._err_out = err_out
+
+    def __init__(
+        out self,
+        var func: Self.F,
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        err_out: Optional[
+            MutPointer[Optional[String], MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
         self._home_shard = shard_ptr
         self._home_waker = shard_ptr[].waker()
         self._home_shard_id = shard_ptr[].shard_id
+        self._err_out = err_out
 
     def __init__(out self, *, deinit move: Self):
         if move._has_func:
@@ -1391,6 +1509,7 @@ struct AsyncComputeSender[
         self._home_shard = move._home_shard
         self._home_waker = move._home_waker^
         self._home_shard_id = move._home_shard_id
+        self._err_out = move._err_out
 
     def __deinit__(deinit self):
         if self._has_func:
@@ -1408,6 +1527,7 @@ struct AsyncComputeSender[
             self._home_waker,
             self._home_shard_id,
             receiver^,
+            self._err_out,
         )
 
 
@@ -1417,7 +1537,7 @@ def _async_compute_pure_resume_cb[
     F: def(mut ComputeCtx) -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1433,7 +1553,7 @@ def _async_compute_pure_exec_cb[
     F: def(mut ComputeCtx) -> R,
     Rcv: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1475,7 +1595,7 @@ struct AsyncComputePureOp[
     """Stack-pinned zero-alloc `OperationState` for non-raising compute work."""
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _stop_tok: StopToken
@@ -1486,12 +1606,12 @@ struct AsyncComputePureOp[
     var _stopped: Bool
     var _recv: MaybeUninit[Self.Rcv]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var func: Self.F,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         var recv: Self.Rcv,
@@ -1531,7 +1651,7 @@ struct AsyncComputePureOp[
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         comptime if conforms_to(Self.Rcv, StopTokenProvider):
             if self._has_recv:
@@ -1549,7 +1669,7 @@ struct AsyncComputePureOp[
             return
 
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.header.state = OpStateCode.SUBMITTED
         self._home_shard[].push_send(hdr_ptr, wake_sibling=True)
@@ -1581,7 +1701,7 @@ struct AsyncComputePureSender[
 
     var _func: MaybeUninit[Self.F]
     var _has_func: Bool
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
 
@@ -1589,7 +1709,7 @@ struct AsyncComputePureSender[
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
         self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._home_waker = shard.waker()
         self._home_shard_id = shard.shard_id
@@ -1597,7 +1717,7 @@ struct AsyncComputePureSender[
     def __init__(
         out self,
         var func: Self.F,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
     ):
         self._func = MaybeUninit[Self.F](func^)
         self._has_func = True
@@ -1644,7 +1764,7 @@ struct AsyncComputePureSender[
 
 
 def _multi_shard_stop_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1732,7 +1852,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
         var slot_ptr = (
             Pointer(to=self._slots[idx][])
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return slot_ptr[].source.token()
 
@@ -1740,7 +1860,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
         var slot = (
             Pointer(to=self._slots[idx][])
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var expected = UInt8(0)
         if not slot[].queued.compare_exchange[
@@ -1754,7 +1874,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
             slot[].header.state = OpStateCode.SUBMITTED
             waker.wake_header(
                 Pointer(to=slot[].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
 
@@ -1765,7 +1885,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
         var stopped_ptr = (
             Pointer(to=self._stopped[])
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not stopped_ptr[].compare_exchange[
             success_ordering=Ordering.acquire_release,
@@ -1785,7 +1905,7 @@ struct MultiShardStopSource(Defaultable, not Movable):
         if shard_idx < 0 or shard_idx >= len(self._slots):
             return
         var slot = Pointer(to=self._slots[shard_idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var expected = UInt8(0)
         if slot[].queued.compare_exchange[

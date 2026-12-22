@@ -6,9 +6,57 @@ Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`per
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cross-Thread `StopToken` Marshaling & Reactor Safety**:
+  - Marshaled cross-thread `StopToken` callbacks onto the owning `CoreShard`
+    (`66d4a1d`), packed `WorkerHandle` back to 64 B (`13df540`), clamped
+    `TickPollHook.pending_poll_deadline_ns()` across all park paths, switched
+    `FiberIo.io_now_ns()` to `CalibratedClock`, hardened `FiberExecutor`
+    teardown (`bfb50a8`), zeroed full `sqe_stride` bytes for `SQE128`
+    (`8abe702`), fixed `SimProactor` peer `send_waiters` cleanup and
+    `RecvBufferedTimeoutOp` data preservation (`d3dd13f`), and fixed
+    `DynamicBatcher` / `GpuPipelineExecutor` / `perno_compute` fallible
+    `StopToken` propagation (`db4fdf6`, `3beb9eb`).
+- **Core Runtime, Service & Offload Robustness**:
+  - `CoreShard.block_on` and `perno.sched.ops.block_on` now invoke
+    `LinearCancelable.release_on_cancel()` on reentrant rejection instead of
+    leaking linear senders via `forget_deinit`.
+  - `PureService` and `StopCheckService` now enforce `Deinitable` or
+    `LinearCancelable` request bounds and unconditionally honor
+    `StopToken.stop_requested()`.
+  - `SpawnBlockingOp`, `SpawnBlockingStoppableOp`, and `AsyncComputeOp` now
+    preserve user exception messages via `err_out` and shard/executor
+    `take_last_offload_error()` while keeping zero-alloc `IoError` hot paths.
+  - `LayeredMakeService.on_shard_shutdown` now delegates through
+    `Layer.shutdown_wrapped` to `self._inner.on_shard_shutdown` for all
+    built-in layers and composed `StackLayer` chains.
+  - Documented `is_structurally_send[StaticString]()` exclusion (Mojo 1.3.0
+    origin erasure on `T == StaticString` would unsoundly admit borrowed
+    `StringSpan[origin_of(local)]`) and added zero-cost `SendStaticString`
+    for `Send + Sync` immortal static strings inside `SendValue[T]`.
+- **Mojo `1.3.0` Hygiene & Test Infrastructure**:
+  - Migrated `MutUntrackedOrigin` / `ImmUntrackedOrigin` to
+    `MutUnsafeUntrackedOrigin` / `ImmUnsafeUntrackedOrigin`.
+  - Synced `tests/support/alloc_spy.c` with `KGEN_CompilerRT_AlignedFree` and
+    `live_count` / `live_delta` tracking, added `test_core_p2300.mojo` and
+    `test_resilience.mojo` to `test-tsan`, and enabled `--Werror` + `alloc_spy`
+    on `test-challenger`.
+
+## [v1.3.0] - 2026-12-20
+
+Tagged at commit `14a2689` (package version `0.2.0`, aligned to stable Mojo
+`1.3.0` (`421b1046`)).
+
+### Added
+
+- **`RuntimeHandle.serve_service_all_shards` & Unified Docs Portal (`14a2689`, `8364561`)**:
+  - Forwarded `RuntimeHandle.serve_service_all_shards`, added GitHub issue/PR
+    templates, unified MkDocs portal, and enabled README/sibling doc-tests.
+
 ### Changed
 
-- **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
+- **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade (`b76a915`, `460f062`)**:
   - Switched Conda channels to `https://conda.modular.com/max/` and pinned
     `mojo ==1.3.0` / `mojo-compiler ==1.3.0` across `pixi.toml` (including
     `test-pixi-build`), `perno_compute/pixi.toml`, `perno_gpu/pixi.toml`,
@@ -18,7 +66,7 @@ Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`per
   - Migrated to stabilized `enum` and `union` keywords across `perno/` and
     `perno_gpu/`, added explicit `MutOpaquePointer` imports from `std.memory`,
     and updated `pop.global_alloc` `Pointer` construction to `kgen_pointer=`.
-- **Documentation & Benchmarks**:
+- **Documentation & Benchmarks (`460f062`, `8364561`)**:
   - Refreshed `README.md`, `DESIGN.md`, `COMPATIBILITY.md`, and `docs/*.md` for
     stable Mojo `1.3.0` (`421b1046`), removing stale prerelease references and
     updating all quiet-host `-O3` (`alloc_spy == 0`) benchmark tables and
@@ -36,7 +84,7 @@ Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`per
     `VyukovMpscQueue`, `SlabAllocator`, `CoreShard` inbox drains, and
     `VirtualStack`/`FiberExecutor.spawn_fiber`, preserving leaf inlining and
     zero-allocation `-O3` performance on Mojo `1.3.0`.
-- **`ReadinessAdapter` `connect_pending` / `EVFILT_READ` Race (`perno/proactor/readiness.mojo`)**:
+- **`ReadinessAdapter` `connect_pending` / `EVFILT_READ` Race (`d839428`, `perno/proactor/readiness.mojo`)**:
   - Guarded inline read submissions while `connect_pending` is set and resolved
     `connect_pending` via `getsockopt(SO_ERROR)` at the start of
     `ReadinessAdapter.on_fd_event` before dispatching queued read waiters, so

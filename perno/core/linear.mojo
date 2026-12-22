@@ -19,7 +19,7 @@ from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 
 
 def _inflight_complete_cb(
-    op_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -50,7 +50,7 @@ def _inflight_complete_cb(
 def _pump_until_done[
     P: AsyncCancelSink
 ](
-    header_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    header_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut proactor: P,
     mut worker: WorkerHandle,
 ):
@@ -83,7 +83,9 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
     """
 
     var _header: IntrusiveOpHeader
-    var _pinned_hdr: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var _pinned_hdr: Optional[
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ]
     var _buf_ptr: MutPointer[UInt8, Self.buf_origin]
     var _buf_len: Int
     var _fd: Int32
@@ -107,9 +109,9 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
     @inline(.always)
     def header_ptr(
         mut self,
-    ) -> MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]:
+    ) -> MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]:
         var p = Pointer(to=self._header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._pinned_hdr = p
         return p
@@ -175,7 +177,9 @@ struct InFlightOp[buf_origin: MutOrigin, P: AsyncCancelSink](
         """Drains completions until `DONE` (including any dynamic `CQE_F_NOTIF`).
         """
         var hdr_ptr = self._pinned_hdr.or_else(
-            Pointer(to=self._header).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=self._header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         if hdr_ptr[].state == OpStateCode.INIT:
             raise IoError.INVAL
@@ -253,7 +257,7 @@ struct ScopedInFlightOp[
     @inline(.always)
     def header_ptr(
         mut self,
-    ) -> MutPointer[IntrusiveOpHeader, MutUntrackedOrigin] __accesses(
+    ) -> MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin] __accesses(
         none Self.proactor_origin, none Self.worker_origin
     ):
         return self._op.header_ptr()
@@ -290,7 +294,7 @@ struct ScopedInFlightOp[
         """
         var hdr_ptr = self._op._pinned_hdr.or_else(
             Pointer(to=self._op._header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         if hdr_ptr[].state == OpStateCode.INIT:
@@ -330,15 +334,15 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
     the pointer without moving `IntrusiveOpHeader`.
     """
 
-    var slab_header: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
-    var buf_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var slab_header: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    var buf_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var buf_len: Int
     var fd: Int32
 
     def __init__(
         out self,
-        slab_header: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        buf_ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        slab_header: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        buf_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         buf_len: Int,
         fd: Int32,
         op_kind: OpKind = OpKind.RECV,
@@ -356,7 +360,7 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
     @inline(.always)
     def header_ptr(
         self,
-    ) -> MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]:
+    ) -> MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]:
         return self.slab_header
 
     @inline(.always)
@@ -384,7 +388,7 @@ struct OwnedInFlightOp[P: AsyncCancelSink](
         mut proactor: Self.P,
         mut quarantine: CancelQuarantine,
         cleanup_fn: CleanupFn,
-        cleanup_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        cleanup_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         """Non-blocking cancellation: moves only the slab pointer into `CancelQuarantine`.
         """
@@ -417,7 +421,7 @@ struct BufLease(
 
     var bgid: UInt16
     var bid: UInt16
-    var ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var len: Int
     var flags: UInt32
 
@@ -426,7 +430,7 @@ struct BufLease(
         out self,
         bgid: UInt16,
         bid: UInt16,
-        ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         flags: UInt32 = 0,
     ):

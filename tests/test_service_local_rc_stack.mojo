@@ -8,7 +8,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.core.error import IoError
 from perno.core.stop import StopSource, StopToken
-from perno.core.traits import Send, SendInt, Sync
+from perno.core.traits import LinearCancelable, Send, SendInt, Sync
 from perno.fiber.stack_pool import (
     DEFAULT_WARM_STACK_WATERMARK,
     FIBER_STACK_LARGE_BYTES,
@@ -320,6 +320,48 @@ struct _ShardTagLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
         S: Service
     ](deinit self, var inner: S, shard_idx: Int) -> _ShardTagService[S]:
         return _ShardTagService[S](inner^, shard_idx, self.factor)
+
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](
+        mut self,
+        mut io: I,
+        mut svc: _ShardTagService[M.Svc],
+        mut inner_make: M,
+    ):
+        inner_make.on_shard_shutdown(io, svc._inner)
+
+
+struct _LinearReq(
+    not Deinitable else "_LinearReq must be consumed or canceled",
+    LinearCancelable,
+    Movable,
+):
+    var val: Int
+    var cancels: MutPointer[Int, MutUnsafeUntrackedOrigin]
+
+    def __init__(
+        out self,
+        val: Int,
+        cancels: MutPointer[Int, MutUnsafeUntrackedOrigin],
+    ):
+        self.val = val
+        self.cancels = cancels
+
+    def __init__(out self, *, deinit move: Self):
+        self.val = move.val
+        self.cancels = move.cancels
+
+    def consume(deinit self) -> Int:
+        return self.val
+
+    def release_on_cancel(deinit self):
+        self.cancels[] += 1
+
+
+def _linear_req_double(var req: _LinearReq) -> Int:
+    return req^.consume() * 2
 
 
 struct _ShutdownLog(Deinitable, Movable):
@@ -683,6 +725,80 @@ def test_on_shard_shutdown_forwarding() raises:
     id_make.on_shard_shutdown(io, sid)
     assert_equal(hook_marker, 1006)
     assert_equal(sid._log.get().shutdowns, 1)
+
+    # 3. Custom `MakeService.on_shard_shutdown` preserved through ALL built-in layers,
+    #    chained `.with_layer(...)`, `StackLayer`, and custom `shutdown_wrapped` (exactly once!)
+    hook_marker = 0
+    var sc_make = _TrackedMakeService(hp, custom_shutdown_hook=True).with_layer(
+        stop_check()
+    )
+    var sc_svc = sc_make.make_service(9)
+    sc_make.on_shard_shutdown(io, sc_svc)
+    assert_equal(hook_marker, 1009)
+    assert_equal(sc_svc._inner._log.get().shutdowns, 1)
+
+    hook_marker = 0
+    var deep_custom = (
+        _TrackedMakeService(hp, custom_shutdown_hook=True)
+        .with_layer(map_request(_fn_add3))
+        .with_layer(map_response(_fn_mul2))
+        .with_layer(map_error(_fn_err_id))
+        .with_layer(observe(_fn_obs_noop, _fn_obs_noop))
+        .with_layer(_ShardTagLayer(100))
+        .with_layer(stop_check())
+    )
+    var deep_svc = deep_custom.make_service(11)
+    var deep_log = (
+        deep_svc._inner._inner._inner._inner._inner._inner._log.copy()
+    )
+    deep_custom.on_shard_shutdown(io, deep_svc)
+    assert_equal(hook_marker, 1011)
+    assert_equal(deep_log.get().shutdowns, 1)
+
+    hook_marker = 0
+    var stacked_custom = _TrackedMakeService(
+        hp, custom_shutdown_hook=True
+    ).with_layer(map_request(_fn_add3) | map_response(_fn_mul2) | stop_check())
+    var stacked_svc = stacked_custom.make_service(14)
+    var stacked_log = stacked_svc._inner._inner._inner._log.copy()
+    stacked_custom.on_shard_shutdown(io, stacked_svc)
+    assert_equal(hook_marker, 1014)
+    assert_equal(stacked_log.get().shutdowns, 1)
+
+
+def test_linear_cancelable_request_stop_checks() raises:
+    """P2-8: `PureService` and `StopCheckService` never skip `tok.stop_requested()`
+    for linear (`not Deinitable`, `LinearCancelable`) requests."""
+    var io = EagerIo()
+    var cancels = 0
+    var cp = Pointer(to=cancels).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+
+    var pure_svc = service_fn(_linear_req_double)
+    var wrapped_svc = service_fn(_linear_req_double) | stop_check()
+
+    # Non-stopped calls execute normally and consume the linear request
+    assert_equal(pure_svc.call(io, _LinearReq(21, cp), StopToken()), 42)
+    assert_equal(wrapped_svc.call(io, _LinearReq(15, cp), StopToken()), 30)
+    assert_equal(cancels, 0)
+
+    # Stopped token cancels via `LinearCancelable.release_on_cancel()` and raises STOPPED
+    var ss = StopSource()
+    _ = ss.request_stop(io.worker())
+    var pure_stopped = False
+    try:
+        _ = pure_svc.call(io, _LinearReq(99, cp), ss.token())
+    except err:
+        pure_stopped = err == IoError.STOPPED
+    assert_true(pure_stopped)
+    assert_equal(cancels, 1)
+
+    var sc_stopped = False
+    try:
+        _ = wrapped_svc.call(io, _LinearReq(88, cp), ss.token())
+    except err:
+        sc_stopped = err == IoError.STOPPED
+    assert_true(sc_stopped)
+    assert_equal(cancels, 2)
 
 
 # ===-----------------------------------------------------------------------===#

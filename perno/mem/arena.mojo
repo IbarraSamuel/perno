@@ -29,7 +29,7 @@ comptime SEGMENT_64K_SIZE: Int = 65536  # 64 KiB
 struct ArenaChunk(Copyable, Movable):
     """Owned virtual memory region mapped by `HugeArena`."""
 
-    var base: MutOpaquePointer[MutUntrackedOrigin]
+    var base: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var size: Int
 
 
@@ -38,7 +38,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
     """
 
     var _chunks: List[ArenaChunk]
-    var _cur_base: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _cur_base: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _cur_offset: Int
     var _cur_size: Int
 
@@ -50,7 +50,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
 
     def alloc_aligned_chunk(
         mut self, size: Int = HUGE_CHUNK_SIZE, align: Int = HUGE_CHUNK_SIZE
-    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    ) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
         """Maps a `size`-byte region strictly aligned to `align` (power of 2 >= page size).
         """
         if size <= 0 or align <= 0 or (align & (align - 1)) != 0:
@@ -83,13 +83,13 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
             _ = munmap(raw_ptr, head_trim)
         if tail_trim > 0:
             _ = munmap(
-                MutOpaquePointer[MutUntrackedOrigin](
+                MutOpaquePointer[MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(tail_addr)
                 ),
                 tail_trim,
             )
 
-        var aligned_ptr = MutOpaquePointer[MutUntrackedOrigin](
+        var aligned_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(aligned_addr)
         )
         comptime if CompilationTarget.is_linux():
@@ -100,7 +100,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
 
     def alloc_segment_64k(
         mut self,
-    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    ) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
         """Carves a strictly 64 KiB-aligned 64 KiB segment from 2 MiB arena chunks.
         """
         if (
@@ -119,7 +119,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
         if case .some(base_ptr) = self._cur_base:
             var seg_addr = UInt(Int(base_ptr)) + UInt(self._cur_offset)
             self._cur_offset += SEGMENT_64K_SIZE
-            return MutOpaquePointer[MutUntrackedOrigin](
+            return MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(seg_addr)
             )
         return None
@@ -129,7 +129,9 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
         return len(self._chunks)
 
     @inline(.always)
-    def chunk_base_at(self, idx: Int) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def chunk_base_at(
+        self, idx: Int
+    ) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return self._chunks[idx].base
 
     @inline(.always)
@@ -146,7 +148,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
     @inline(.never)
     @staticmethod
     def advise_pages_free(
-        addr: MutOpaquePointer[MutUntrackedOrigin], length: Int
+        addr: MutOpaquePointer[MutUnsafeUntrackedOrigin], length: Int
     ) -> Bool:
         """Cold-path advisory release of physical pages back to the OS."""
         if length <= 0:
@@ -160,7 +162,7 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
 
     @inline(.never)
     def release_chunk(
-        mut self, base: MutOpaquePointer[MutUntrackedOrigin]
+        mut self, base: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ) -> Bool:
         """Cold-path `munmap` of a completely empty arena chunk."""
         var target = UInt(Int(base))
@@ -187,8 +189,8 @@ struct HugeArena(Defaultable, Deinitable, not Movable):
 
 
 comptime CleanupFn = def(
-    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 
@@ -196,9 +198,9 @@ comptime CleanupFn = def(
 struct QuarantineEntry(Copyable, Movable):
     """Quarantined slab-allocated operation pointer and cleanup callback."""
 
-    var header: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var header: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var cleanup_fn: CleanupFn
-    var cleanup_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var cleanup_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 struct CancelQuarantine(Defaultable, Deinitable, not Movable):
@@ -226,9 +228,9 @@ struct CancelQuarantine(Defaultable, Deinitable, not Movable):
 
     def push(
         mut self,
-        header: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        header: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         cleanup_fn: CleanupFn,
-        cleanup_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        cleanup_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         """Takes ownership of a slab-allocated `IntrusiveOpHeader` without moving it.
         """

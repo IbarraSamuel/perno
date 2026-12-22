@@ -94,7 +94,9 @@ comptime USE_DIRECT_FIBER_ENTRY: Bool = (
     and not PERNO_FIBER_LINK_CALLER_FP
 )
 
-comptime FiberEntryFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime FiberEntryFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 
 
 @inline(.always)
@@ -130,7 +132,7 @@ def asan_fiber_hooks_enabled() -> Bool:
 
 @inline(.always)
 def asan_start_switch_fiber(
-    fake_stack_save: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    fake_stack_save: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
     bottom: UInt,
     size: UInt,
 ):
@@ -142,9 +144,11 @@ def asan_start_switch_fiber(
     """
     comptime if sanitize_address:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var bot_opt: Optional[ImmOpaquePointer[ImmUntrackedOrigin]] = (
+            var bot_opt: Optional[
+                ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
+            ] = (
                 Optional(
-                    ImmOpaquePointer[ImmUntrackedOrigin](
+                    ImmOpaquePointer[ImmUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(bottom)
                     )
                 ) if bottom
@@ -159,9 +163,9 @@ def asan_start_switch_fiber(
 
 @inline(.always)
 def asan_finish_switch_fiber(
-    fake_stack_save: Optional[MutOpaquePointer[MutUntrackedOrigin]],
-    bottom_old: MutPointer[UInt, MutUntrackedOrigin],
-    size_old: MutPointer[UInt, MutUntrackedOrigin],
+    fake_stack_save: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+    bottom_old: MutPointer[UInt, MutUnsafeUntrackedOrigin],
+    size_old: MutPointer[UInt, MutUnsafeUntrackedOrigin],
 ):
     """Notifies AddressSanitizer immediately after arriving on the target stack.
 
@@ -407,33 +411,35 @@ comptime FiberContext = (
 
 @inline(.always)
 def _asan_meta_ptr(
-    ctx: MutPointer[FiberContext, MutUntrackedOrigin],
-) -> MutPointer[_AsanFiberMeta, MutUntrackedOrigin]:
+    ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
+) -> MutPointer[_AsanFiberMeta, MutUnsafeUntrackedOrigin]:
     comptime assert sanitize_address
     comptime if CompilationTarget.is_x86():
         var c = ctx.unsafe_bitcast[FiberContextX86_64]()
         return (
             Pointer(to=c[]._asan)
             .unsafe_bitcast[_AsanFiberMeta]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
     else:
         var c = ctx.unsafe_bitcast[FiberContextArm64]()
         return (
             Pointer(to=c[]._asan)
             .unsafe_bitcast[_AsanFiberMeta]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
 
-def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
+def _asan_finish_for_ctx(
+    ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin]
+):
     comptime if sanitize_address:
         var meta = _asan_meta_ptr(ctx)
         var old_bot: UInt = 0
         var old_sz: UInt = 0
-        var fake_opt: Optional[MutOpaquePointer[MutUntrackedOrigin]] = (
+        var fake_opt: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = (
             Optional(
-                MutOpaquePointer[MutUntrackedOrigin](
+                MutOpaquePointer[MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(meta[].fake_stack)
                 )
             ) if meta[].fake_stack
@@ -441,12 +447,12 @@ def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
         )
         asan_finish_switch_fiber(
             fake_opt,
-            Pointer(to=old_bot).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=old_sz).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=old_bot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=old_sz).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         meta[].fake_stack = 0
         if meta[].prev_ctx != 0:
-            var prev = MutPointer[FiberContext, MutUntrackedOrigin](
+            var prev = MutPointer[FiberContext, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(meta[].prev_ctx)
             )
             var pm = _asan_meta_ptr(prev)
@@ -457,7 +463,7 @@ def _asan_finish_for_ctx(ctx: MutPointer[FiberContext, MutUntrackedOrigin]):
 
 
 def _asan_entry_finish_trampoline(
-    ctx_raw: MutOpaquePointer[MutUntrackedOrigin],
+    ctx_raw: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     comptime if sanitize_address:
         _asan_finish_for_ctx(ctx_raw.unsafe_bitcast[FiberContext]())
@@ -465,8 +471,8 @@ def _asan_entry_finish_trampoline(
 
 @inline(.always)
 def _asan_start_for_switch(
-    from_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
-    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    from_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
     exiting: Bool,
 ):
     comptime if sanitize_address:
@@ -474,11 +480,11 @@ def _asan_start_for_switch(
         var to_meta = _asan_meta_ptr(to_ctx)
         to_meta[].prev_ctx = UInt(Int(from_ctx))
         var save_opt: Optional[
-            MutOpaquePointer[MutUntrackedOrigin]
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
         ] = None if exiting else Optional(
             Pointer(to=from_meta[].fake_stack)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         asan_start_switch_fiber(
             save_opt, to_meta[].stack_bottom, to_meta[].stack_size
@@ -493,7 +499,7 @@ def set_context_stack_bounds(
     """
     comptime if sanitize_address:
         var meta = _asan_meta_ptr(
-            Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=ctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         meta[].stack_bottom = stack_bottom
         meta[].stack_size = stack_size
@@ -501,7 +507,7 @@ def set_context_stack_bounds(
 
 @inline(.always)
 def _link_fp_root_addr(
-    ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
 ) -> UInt64:
     comptime if PERNO_FIBER_LINK_CALLER_FP:
         comptime if CompilationTarget.is_x86():
@@ -739,7 +745,7 @@ def init_context(
     mut ctx: FiberContext,
     stack_top: UInt,
     entry_fn: FiberEntryFn,
-    arg_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    arg_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     stack_bottom: UInt = 0,
     stack_size: UInt = 0,
 ):
@@ -761,7 +767,7 @@ def init_context(
             bot = UInt(aligned_top) - UInt(65536)
             sz = UInt(65536)
         var meta = _asan_meta_ptr(
-            Pointer(to=ctx).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=ctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         meta[].stack_bottom = bot
         meta[].stack_size = sz
@@ -784,13 +790,13 @@ def init_context(
         comptime if PERNO_FIBER_LINK_CALLER_FP:
             if aligned_top >= UInt64(32):
                 var root_fp = aligned_top - UInt64(16)
-                var fp_rec = MutPointer[UInt64, MutUntrackedOrigin](
+                var fp_rec = MutPointer[UInt64, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(root_fp)
                 )
                 fp_rec[unsafe_offset=0] = 0
                 fp_rec[unsafe_offset=1] = 0
                 var root_rsp = aligned_top - UInt64(24)
-                MutPointer[UInt64, MutUntrackedOrigin](
+                MutPointer[UInt64, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(root_rsp)
                 )[] = tramp_u64
                 c_ptr[].rbp = root_fp
@@ -803,7 +809,7 @@ def init_context(
         else:
             var root_rsp = aligned_top - UInt64(8)
             if aligned_top >= UInt64(8):
-                MutPointer[UInt64, MutUntrackedOrigin](
+                MutPointer[UInt64, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(root_rsp)
                 )[] = UInt64(0)
             c_ptr[].rsp = (
@@ -812,7 +818,7 @@ def init_context(
         c_ptr[].rip = tramp_u64
         comptime if PERNO_FIBER_SAVE_FP_CTRL:
             var fp_ptr = Pointer(to=c_ptr[]._fp_ctrl).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "stmxcsr 0($0)\nfnstcw 4($0)",
@@ -841,7 +847,7 @@ def init_context(
         c_ptr[].lr = tramp_u64
         if aligned_top >= UInt64(16):
             var root_sp = aligned_top - UInt64(16)
-            var sentinel = MutPointer[UInt64, MutUntrackedOrigin](
+            var sentinel = MutPointer[UInt64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(root_sp)
             )
             sentinel[unsafe_offset=0] = 0
@@ -875,8 +881,8 @@ def init_context(
 
 @inline(.never)
 def _switch_context_impl(
-    from_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
-    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    from_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
 ):
     """Non-inlined context-switch kernel (`pop.inline_asm` or `.s` oracle)."""
     comptime if PERNO_FIBER_USE_ASM_ORACLE:
@@ -1440,7 +1446,7 @@ def _switch_context_impl(
 
 @inline(.never)
 def _enter_new_fiber_impl(
-    caller_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    caller_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
     fiber_sp: UInt64,
     entry_fn: UInt64,
     arg_u64: UInt64,
@@ -1881,7 +1887,7 @@ def _enter_new_fiber_impl(
 
 @inline(.never)
 def _restore_context_impl(
-    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
 ):
     """One-way context restore on fiber exit: skips dead-fiber register saves
     and returns via RAS/RSB-predicted `ret`/`retq`.
@@ -2040,10 +2046,10 @@ def _restore_context_impl(
 
 @inline(.always)
 def enter_new_fiber(
-    caller_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    caller_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
     fiber_sp: UInt64,
     entry_fn: FiberEntryFn,
-    arg_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    arg_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     """Enters a brand-new fiber directly on `fiber_sp` (zero `init_context` stores, zero RAS push).
     """
@@ -2054,7 +2060,7 @@ def enter_new_fiber(
 
 @inline(.always)
 def restore_context(
-    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
 ):
     """One-way restore back to `to_ctx` on fiber exit (zero dead-fiber saves).
     """
@@ -2067,8 +2073,8 @@ def switch_context(
     to_ctx: MutPointer[FiberContext, _],
 ):
     """Switches execution from `from_ctx` to `to_ctx`."""
-    var f_raw = from_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
-    var t_raw = to_ctx.unsafe_origin_cast[MutUntrackedOrigin]()
+    var f_raw = from_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var t_raw = to_ctx.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     comptime if sanitize_address:
         _asan_start_for_switch(f_raw, t_raw, exiting=False)
         _switch_context_impl(f_raw, t_raw)
@@ -2079,8 +2085,8 @@ def switch_context(
 
 @inline(.always)
 def exit_fiber_context(
-    from_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
-    to_ctx: MutPointer[FiberContext, MutUntrackedOrigin],
+    from_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
+    to_ctx: MutPointer[FiberContext, MutUnsafeUntrackedOrigin],
 ):
     """Final one-way switch out of a completed fiber back to `to_ctx`.
 

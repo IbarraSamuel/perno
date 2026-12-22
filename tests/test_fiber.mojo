@@ -2683,7 +2683,10 @@ def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
         try:
             _ = io.spawn_blocking(_blk_fail)
         except err:
-            saw_io_err = err == IoError.IO
+            var detail = io.take_last_offload_error()
+            saw_io_err = (
+                err == IoError.IO and Bool(detail) and detail.value() == "boom"
+            )
         if not saw_io_err:
             raise IoError.INVAL
 
@@ -2715,6 +2718,22 @@ def test_w2_1_1_fiber_spawn_blocking_and_async_compute() raises:
     def _standalone_blk(mut io: FiberIo[SimProactor]) raises IoError -> Int:
         def _work() -> Int:
             return 42
+
+        def _fail_standalone() raises -> Int:
+            raise Error("standalone-offload-boom")
+
+        var saw_detail = False
+        try:
+            _ = io.spawn_blocking(_fail_standalone)
+        except err:
+            var d = io.take_last_offload_error()
+            saw_detail = (
+                err == IoError.IO
+                and Bool(d)
+                and d.value() == "standalone-offload-boom"
+            )
+        if not saw_detail:
+            raise IoError.INVAL
 
         return io.spawn_blocking(_work)
 

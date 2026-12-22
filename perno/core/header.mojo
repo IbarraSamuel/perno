@@ -109,7 +109,7 @@ enum OpStateCode(Equatable, TrivialRegisterPassable, Writable):
 
 
 comptime CompleteFn = def(
-    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut WorkerHandle,
     Int32,
     UInt32,
@@ -117,7 +117,7 @@ comptime CompleteFn = def(
 
 
 def _noop_complete_fn(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -128,36 +128,36 @@ def _noop_complete_fn(
 
 
 def _noop_push_fn(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     pass
 
 
 def _noop_schedule_timer_fn(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
     delay_ns: UInt64,
 ):
     pass
 
 
 comptime WakeRemoteFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 
 def _noop_cancel_timer_fn(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
 ):
     pass
 
 
 def _noop_wake_remote_fn(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     pass
 
@@ -170,7 +170,7 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
     any operation can be pushed onto a `VyukovMpscQueue` with zero wrappers.
     """
 
-    var next: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var next: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
     var complete_fn: CompleteFn
     var res: Int32
     var flags: UInt32
@@ -224,7 +224,9 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
     def complete(
         mut self, mut worker: WorkerHandle, res: Int32, flags: UInt32 = 0
     ):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self.complete_fn(self_ptr, worker, res, flags)
 
     @inline(.always)
@@ -234,19 +236,19 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
     @inline(.always)
     def as_mpsc_node_ptr(
         mut self,
-    ) -> MutPointer[VyukovMpscNode, MutUntrackedOrigin]:
+    ) -> MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin]:
         """Casts offset-0 `next` field directly to `VyukovMpscNode`."""
         return (
             Pointer(to=self)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[VyukovMpscNode]()
         )
 
     @inline(.always)
     @staticmethod
     def from_mpsc_node_ptr(
-        node: MutPointer[VyukovMpscNode, MutUntrackedOrigin],
-    ) -> MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]:
+        node: MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin],
+    ) -> MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]:
         """Recovers `IntrusiveOpHeader` pointer from an intrusive MPSC node."""
         return node.unsafe_bitcast[IntrusiveOpHeader]()
 
@@ -254,8 +256,8 @@ struct IntrusiveOpHeader(Defaultable, not Movable):
 struct IntrusiveOpQueue(Defaultable, not Movable):
     """O(1) intrusive singly-linked FIFO queue of `IntrusiveOpHeader` nodes."""
 
-    var _head: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
-    var _tail: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var _head: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
+    var _tail: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
     var _len: Int
 
     def __init__(out self):
@@ -273,7 +275,7 @@ struct IntrusiveOpQueue(Defaultable, not Movable):
 
     @inline(.always)
     def push_back(
-        mut self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         op[].next = None
         if case .some(tail_ptr) = self._tail:
@@ -286,7 +288,7 @@ struct IntrusiveOpQueue(Defaultable, not Movable):
     @inline(.always)
     def pop_front(
         mut self,
-    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]:
         var head_opt = self._head
         if case .some(head_ptr) = head_opt:
             var next_ptr = head_ptr[].next
@@ -303,9 +305,11 @@ struct TimerNode(Defaultable, not Movable):
     """Pinned intrusive doubly-linked timer node for `TimingWheel` and `WithTimeout`.
     """
 
-    var prev: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
-    var next: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
-    var header: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var prev: Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]]
+    var next: Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]]
+    var header: Optional[
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ]
     var deadline_tick: UInt64
     var level: UInt8
     var slot: UInt8
@@ -334,8 +338,8 @@ struct TimerNode(Defaultable, not Movable):
 struct WorkerHandle(TrivialRegisterPassable):
     """Explicit register-passed worker execution context (zero ambient TLS)."""
 
-    var shard_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var now_ns_ptr: ImmPointer[UInt64, ImmUntrackedOrigin]
+    var shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var now_ns_ptr: ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]
     var shard_id: UInt16
     var inline_depth: UInt8
     var in_block_on: Bool
@@ -343,54 +347,56 @@ struct WorkerHandle(TrivialRegisterPassable):
     var _has_wake_remote: Bool
     var _has_standalone_queue: Bool
     var push_lifo_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin],
-        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ) thin -> None
     var push_fifo_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin],
-        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ) thin -> None
     var schedule_timer_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin],
-        MutPointer[TimerNode, MutUntrackedOrigin],
+        MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         UInt64,
     ) thin -> None
     var cancel_timer_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin],
-        MutPointer[TimerNode, MutUntrackedOrigin],
+        MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
     ) thin -> None
     var wake_remote_fn: WakeRemoteFn
 
     @inline(.always)
     def __init__(
         out self,
-        shard_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         now_ns_ptr: ImmPointer[UInt64, _],
         shard_id: UInt16,
         inline_depth: UInt8,
         in_block_on: Bool,
         push_lifo_fn: def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ) thin -> None,
         push_fifo_fn: def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ) thin -> None,
         schedule_timer_fn: def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[TimerNode, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
             UInt64,
         ) thin -> None,
         cancel_timer_fn: def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[TimerNode, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         ) thin -> None,
         _is_standalone: Bool = False,
         wake_remote_fn: Optional[WakeRemoteFn] = None,
     ):
         self.shard_ptr = shard_ptr
-        self.now_ns_ptr = now_ns_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        self.now_ns_ptr = now_ns_ptr.unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         self.shard_id = shard_id
         self.inline_depth = inline_depth
         self.in_block_on = in_block_on
@@ -414,8 +420,8 @@ struct WorkerHandle(TrivialRegisterPassable):
     ) -> Self:
         """Creates a standalone `WorkerHandle` with local deferred trampoline support.
         """
-        var imm_now = now_ns_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
-        var dummy_shard = MutOpaquePointer[MutUntrackedOrigin](
+        var imm_now = now_ns_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+        var dummy_shard = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(imm_now)
         )
         return Self(
@@ -440,23 +446,29 @@ struct WorkerHandle(TrivialRegisterPassable):
         return self._is_standalone
 
     @inline(.always)
-    def push_lifo(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
+    def push_lifo(
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ):
         self.push_lifo_fn(self.shard_ptr, op)
 
     @inline(.always)
-    def push_fifo(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
+    def push_fifo(
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ):
         self.push_fifo_fn(self.shard_ptr, op)
 
     @inline(.always)
     def schedule_timer(
         self,
-        node: MutPointer[TimerNode, MutUntrackedOrigin],
+        node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         delay_ns: UInt64,
     ):
         self.schedule_timer_fn(self.shard_ptr, node, delay_ns)
 
     @inline(.always)
-    def cancel_timer(self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
+    def cancel_timer(
+        self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
+    ):
         self.cancel_timer_fn(self.shard_ptr, node)
 
     @inline(.always)
@@ -467,7 +479,7 @@ struct WorkerHandle(TrivialRegisterPassable):
 
     @inline(.always)
     def wake_remote(
-        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ) -> Bool:
         """Enqueues `op` onto the owning shard's MPSC inbox + rings doorbell if parked.
 
@@ -492,7 +504,9 @@ def verify_header_abi():
     comptime assert size_of[VyukovMpscNode]() == 8
     comptime assert align_of[VyukovMpscNode]() == 8
     comptime assert (
-        size_of[Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]]()
+        size_of[
+            Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
+        ]()
         == 8
     )
     comptime assert size_of[CompleteFn]() == 8

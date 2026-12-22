@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic, Ordering
 from std.collections import List
+from std.ffi import OwnedDLHandle
 from std.memory import (
     Allocation,
     Layout,
@@ -48,6 +49,7 @@ from perno.sys.linux_uring import IORING_CQE_F_MORE, IORING_CQE_F_NOTIF
 from perno.sys.thread import Thread
 
 from perno_gpu.domain import GpuCompletionBridge, _DefaultEventQuery
+from tests.support.alloc_spy_guard import assert_alloc_spy_required
 
 
 def _noop_done_cb(
@@ -942,6 +944,57 @@ def test_regression_runtime_owned_pointer_no_asap_uaf() raises:
     comptime assert size_of[OwnedPointer[Atomic[Int]]]() == 8
     for _ in range(8):
         assert_equal(_read_last_shard_id_no_keepalive(), UInt16(3))
+
+
+def test_challenger_alloc_spy_zero_alloc_and_live_delta() raises:
+    """P2-20a + P2-18a: verifies `--Werror` + `PERNO_REQUIRE_ALLOC_SPY=1` and
+    synced `alloc_spy.c` (`KGEN_CompilerRT_AlignedFree` / `live_delta`)."""
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    assert_alloc_spy_required(spy_active)
+
+    var slab = SlabAllocator(UInt16(0))
+    if case .some(p) = slab.alloc_class(0):
+        slab.free_class(0, p)
+
+    var ring = RigtorpSpsc[Int, 64]()
+
+    if spy_active:
+        if thread_spy:
+            dl.get_function[NoneType]("perno_alloc_spy_thread_reset")()
+        else:
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+
+    var acc = 0
+    for i in range(1000):
+        if case .some(blk) = slab.alloc_class(0):
+            slab.free_class(0, blk)
+        _ = ring.try_push(i)
+        if case .some(v) = ring.try_pop():
+            acc += v
+
+    if spy_active:
+        var allocs = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        )() if thread_spy else dl.get_function[UInt64](
+            "perno_alloc_spy_count"
+        )()
+        assert_equal(allocs, UInt64(0))
+        if dl.check_symbol("perno_alloc_spy_live_delta") and dl.check_symbol(
+            "perno_alloc_spy_reset"
+        ):
+            dl.get_function[NoneType]("perno_alloc_spy_reset")()
+            var buf = alloc(Layout[Int](length=16))
+            dealloc(buf^)
+            var delta = dl.get_function[Int64]("perno_alloc_spy_live_delta")()
+            assert_equal(delta, Int64(0))
+    assert_true(acc > 0)
 
 
 def main() raises:

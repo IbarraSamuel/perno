@@ -656,7 +656,7 @@ struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
 
     @staticmethod
     def _on_outer_stop_marshaled(
-        hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -673,7 +673,8 @@ struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
 
     @staticmethod
     def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].outer_stopped.store[ordering=Ordering.release](UInt8(1))
@@ -689,7 +690,7 @@ struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
             ](expected, _IO_RACE_MARSHAL_IN_FLIGHT):
                 var hdr_ptr = Pointer(
                     to=sp[].stop_marshal_wait.header
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 hdr_ptr[].next = None
                 hdr_ptr[].state = OpStateCode.SUBMITTED
                 _ = sp[].owner_worker.wake_remote(hdr_ptr)
@@ -710,14 +711,14 @@ struct _IoRaceBranchBox[
     V: Movable & Deinitable,
     F: def(mut I, StopToken) raises IoError -> V,
 ](Deinitable, not Movable):
-    var shared: MutPointer[_IoRaceShared[Self.V], MutUntrackedOrigin]
+    var shared: MutPointer[_IoRaceShared[Self.V], MutUnsafeUntrackedOrigin]
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var is_primary: Bool
 
     def __init__(
         out self,
-        shared: MutPointer[_IoRaceShared[Self.V], MutUntrackedOrigin],
+        shared: MutPointer[_IoRaceShared[Self.V], MutUnsafeUntrackedOrigin],
         var func: Self.F,
         is_primary: Bool,
     ):
@@ -737,8 +738,8 @@ def _io_race_branch_entry[
     V: Movable & Deinitable,
     F: def(mut I, StopToken) raises IoError -> V,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var bp = arg.unsafe_bitcast[_IoRaceBranchBox[I, V, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -803,13 +804,17 @@ def hedged_race[
         raise IoError.CONCURRENCY_UNAVAILABLE
 
     var shared = _IoRaceShared[V]()
-    var sp = Pointer(to=shared).unsafe_origin_cast[MutUntrackedOrigin]()
+    var sp = Pointer(to=shared).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var box1 = _IoRaceBranchBox[I, V, F1](sp, primary^, is_primary=True)
     var box2 = _IoRaceBranchBox[I, V, F2](sp, backup^, is_primary=False)
-    var b1p = Pointer(to=box1).unsafe_origin_cast[MutUntrackedOrigin]()
-    var b2p = Pointer(to=box2).unsafe_origin_cast[MutUntrackedOrigin]()
-    var dn1 = Pointer(to=shared.done1).unsafe_origin_cast[MutUntrackedOrigin]()
-    var dn2 = Pointer(to=shared.done2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var b1p = Pointer(to=box1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var b2p = Pointer(to=box2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var dn1 = Pointer(to=shared.done1).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var dn2 = Pointer(to=shared.done2).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
     ](sp)
@@ -832,7 +837,7 @@ def hedged_race[
             _IO_RACE_MARSHAL_IDLE
         )
         var onode = Pointer(to=sp[].outer_stop_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         onode[].reset(
             _IoRaceShared[V]._on_outer_stop,
@@ -917,7 +922,7 @@ def hedged_race[
         ](expected, _IO_RACE_MARSHAL_DONE)
         stop_token.unregister_callback(
             Pointer(to=sp[].outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         if (
@@ -927,7 +932,7 @@ def hedged_race[
             try:
                 io.io_await_wait_node(
                     Pointer(to=sp[].stop_marshal_wait).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
             except _:

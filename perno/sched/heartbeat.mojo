@@ -50,25 +50,29 @@ comptime COMPUTE_DEQUE_MASK: Int = COMPUTE_DEQUE_CAP - 1
 comptime COMPUTE_PUBLISH_DEPTH: Int = 8
 
 comptime ForkWorkFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
 ) thin -> None
-comptime WakeSiblingsFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime WakeSiblingsFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 comptime HeartbeatIoPollFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> Int
 
 
 def _noop_fork_work(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], mut compute: ComputeCtx
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut compute: ComputeCtx
 ):
     pass
 
 
-def _noop_wake_siblings(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_wake_siblings(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
-def _noop_heartbeat_io_poll(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+def _noop_heartbeat_io_poll(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Int:
     return 0
 
 
@@ -106,7 +110,7 @@ struct ComputeWorkerSlot(Defaultable, not Movable):
     var bottom: Atomic[Int64]
     var q_buf: Array[_AtomicUIntSlot, COMPUTE_DEQUE_CAP]
     var _wake_fn: WakeSiblingsFn
-    var _wake_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _wake_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _pad1: Array[UInt64, 13]
 
     def __init__(out self):
@@ -124,7 +128,7 @@ struct ComputeWorkerSlot(Defaultable, not Movable):
     def set_wake_siblings_hook(
         mut self,
         wake_fn: WakeSiblingsFn,
-        wake_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        wake_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         """Registers an on-demand sibling wake callback for `push_tail` (`10.7`).
         """
@@ -219,10 +223,10 @@ def verify_heartbeat_abi():
 struct ForkFrame(Defaultable, not Movable):
     """Stack-allocated intrusive fork-join frame promoted oldest-first."""
 
-    var prev: Optional[MutPointer[ForkFrame, MutUntrackedOrigin]]
-    var next: Optional[MutPointer[ForkFrame, MutUntrackedOrigin]]
+    var prev: Optional[MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]]
+    var next: Optional[MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]]
     var work_fn: ForkWorkFn
-    var work_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var work_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var state: Atomic[UInt8]
     var done: Atomic[UInt8]
 
@@ -230,7 +234,7 @@ struct ForkFrame(Defaultable, not Movable):
         self.prev = None
         self.next = None
         self.work_fn = _noop_fork_work
-        self.work_ctx = MutOpaquePointer[MutUntrackedOrigin](
+        self.work_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self.state = Atomic[UInt8](FRAME_LOCAL)
@@ -239,7 +243,7 @@ struct ForkFrame(Defaultable, not Movable):
     def __init__(
         out self,
         work_fn: ForkWorkFn,
-        work_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        work_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.prev = None
         self.next = None
@@ -253,13 +257,13 @@ struct _RightResultBox[R: Movable & Deinitable](not Movable):
     """Stack-pinned container holding erased right-branch pointer, result, and error.
     """
 
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var has_error: Bool
     var err: MaybeUninit[Error]
 
-    def __init__(out self, fn_ptr: MutOpaquePointer[MutUntrackedOrigin]):
+    def __init__(out self, fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         self.fn_ptr = fn_ptr
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
@@ -278,7 +282,7 @@ struct _RightResultBox[R: Movable & Deinitable](not Movable):
 def _run_right_thunk[
     R: Movable & Deinitable,
     RightFn: def(mut ComputeCtx) raises -> R,
-](box_raw: MutOpaquePointer[MutUntrackedOrigin], mut ctx: ComputeCtx):
+](box_raw: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ctx: ComputeCtx):
     var box = box_raw.unsafe_bitcast[_RightResultBox[R]]()
     try:
         var fn_p = box[].fn_ptr.unsafe_bitcast[RightFn]()
@@ -294,11 +298,11 @@ struct _PureRightBox[R: Movable & Deinitable](not Movable):
     """Stack-pinned container for non-raising right-branch result (`join_pure`).
     """
 
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
 
-    def __init__(out self, fn_ptr: MutOpaquePointer[MutUntrackedOrigin]):
+    def __init__(out self, fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         self.fn_ptr = fn_ptr
         self.result = MaybeUninit[Self.R]()
         self.has_result = False
@@ -312,7 +316,7 @@ struct _PureRightBox[R: Movable & Deinitable](not Movable):
 def _run_right_pure_thunk[
     R: Movable & Deinitable,
     RightFn: def(mut ComputeCtx) -> R,
-](box_raw: MutOpaquePointer[MutUntrackedOrigin], mut ctx: ComputeCtx):
+](box_raw: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ctx: ComputeCtx):
     var box = box_raw.unsafe_bitcast[_PureRightBox[R]]()
     var fn_p = box[].fn_ptr.unsafe_bitcast[RightFn]()
     var res = fn_p[](ctx)
@@ -349,7 +353,7 @@ struct _RecBox[Arg: Copyable & Deinitable, R: Movable & Deinitable](
 
 def _rec_thunk[
     Arg: Copyable & Deinitable, R: Movable & Deinitable
-](raw: MutOpaquePointer[MutUntrackedOrigin], mut ctx: ComputeCtx):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ctx: ComputeCtx):
     var box = raw.unsafe_bitcast[_RecBox[Arg, R]]()
     var v = box[].func(ctx, box[].arg)
     box[].res.unsafe_ptr().unsafe_write(v^)
@@ -392,7 +396,7 @@ struct _RecRaisesBox[Arg: Copyable & Deinitable, R: Movable & Deinitable](
 
 def _rec_raises_thunk[
     Arg: Copyable & Deinitable, R: Movable & Deinitable
-](raw: MutOpaquePointer[MutUntrackedOrigin], mut ctx: ComputeCtx):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ctx: ComputeCtx):
     var box = raw.unsafe_bitcast[_RecRaisesBox[Arg, R]]()
     try:
         var v = box[].func(ctx, box[].arg)
@@ -407,7 +411,7 @@ comptime _STEAL_SLOT_CLAIMED: UInt = 1
 
 
 @inline(.always)
-def _pin_keep_alive(p: ImmOpaquePointer[MutUntrackedOrigin]):
+def _pin_keep_alive(p: ImmOpaquePointer[MutUnsafeUntrackedOrigin]):
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
     ](p)
@@ -429,35 +433,41 @@ struct ComputeCtx(Copyable, Movable):
          constructor with demand-driven promotion when `idle_workers > 0`.
     """
 
-    var heartbeat: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var steal_slot: MutPointer[Atomic[UInt], MutUntrackedOrigin]
+    var heartbeat: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var steal_slot: MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin]
     var global_idle_workers: Optional[
-        MutPointer[Atomic[Int], MutUntrackedOrigin]
+        MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
     ]
     var _depth_to_fast: Int
-    var worker_slot: Optional[MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]]
-    var all_slots: Optional[MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]]
+    var worker_slot: Optional[
+        MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]
+    ]
+    var all_slots: Optional[
+        MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]
+    ]
     var peer_slots: Optional[
         MutPointer[
-            MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
-            MutUntrackedOrigin,
+            MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ]
     ]
     var num_workers: Int
-    var oldest_frame: Optional[MutPointer[ForkFrame, MutUntrackedOrigin]]
-    var youngest_frame: Optional[MutPointer[ForkFrame, MutUntrackedOrigin]]
+    var oldest_frame: Optional[MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]]
+    var youngest_frame: Optional[
+        MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]
+    ]
     var worker_id: UInt16
     var _promoted_count: Int
     var _stolen_count: Int
     var _rng_state: UInt64
     var _io_poll_fn: HeartbeatIoPollFn
-    var _io_poll_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _io_poll_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
-        heartbeat: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        steal_slot: MutPointer[Atomic[UInt], MutUntrackedOrigin],
-        global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        heartbeat: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        steal_slot: MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin],
+        global_idle_workers: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
         worker_id: UInt16 = 0,
     ):
         self.heartbeat = heartbeat
@@ -483,8 +493,8 @@ struct ComputeCtx(Copyable, Movable):
 
     def __init__(
         out self,
-        heartbeat: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        steal_slot: MutPointer[Atomic[UInt], MutUntrackedOrigin],
+        heartbeat: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        steal_slot: MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin],
         worker_id: UInt16 = 0,
     ):
         self.heartbeat = heartbeat
@@ -510,19 +520,19 @@ struct ComputeCtx(Copyable, Movable):
 
     def __init__(
         out self,
-        slot: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
-        all_slots: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
+        slot: MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
+        all_slots: MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
         num_workers: Int,
-        global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        global_idle_workers: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
         worker_id: UInt16 = 0,
     ):
         """Constructs a deque-backed `ComputeCtx` over a contiguous `ComputeWorkerSlot` pool.
         """
         self.heartbeat = Pointer(to=slot[].heartbeat).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.steal_slot = Pointer(to=slot[].steal_slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.global_idle_workers = Optional(global_idle_workers)
         self._depth_to_fast = COMPUTE_PUBLISH_DEPTH if num_workers > 1 else 0
@@ -545,24 +555,24 @@ struct ComputeCtx(Copyable, Movable):
 
     def __init__(
         out self,
-        slot: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
+        slot: MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
         peer_slots: MutPointer[
-            MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
-            MutUntrackedOrigin,
+            MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ],
         num_peers: Int,
         global_idle_workers: Optional[
-            MutPointer[Atomic[Int], MutUntrackedOrigin]
+            MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
         ],
         worker_id: UInt16 = 0,
     ):
         """Constructs a deque-backed `ComputeCtx` wired to `CoreShard` peer slots.
         """
         self.heartbeat = Pointer(to=slot[].heartbeat).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.steal_slot = Pointer(to=slot[].steal_slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.global_idle_workers = global_idle_workers
         self._depth_to_fast = COMPUTE_PUBLISH_DEPTH if num_peers > 0 else 0
@@ -612,7 +622,7 @@ struct ComputeCtx(Copyable, Movable):
     def set_io_poll_hook(
         mut self,
         poll_fn: HeartbeatIoPollFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         """Registers an opt-in heartbeat-boundary I/O `harvest_completions` callback (`10.7`).
         """
@@ -662,7 +672,9 @@ struct ComputeCtx(Copyable, Movable):
         return False
 
     @inline(.always)
-    def _push_frame(mut self, frame: MutPointer[ForkFrame, MutUntrackedOrigin]):
+    def _push_frame(
+        mut self, frame: MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]
+    ):
         var prev_opt = self.youngest_frame
         frame[].prev = prev_opt
         frame[].next = None
@@ -673,7 +685,9 @@ struct ComputeCtx(Copyable, Movable):
         self.youngest_frame = Optional(frame)
 
     @inline(.always)
-    def _pop_frame(mut self, frame: MutPointer[ForkFrame, MutUntrackedOrigin]):
+    def _pop_frame(
+        mut self, frame: MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]
+    ):
         var prev_opt = frame[].prev
         var next_opt = frame[].next
         if case .some(p) = prev_opt:
@@ -707,7 +721,7 @@ struct ComputeCtx(Copyable, Movable):
 
     def try_steal_from_slot(
         mut self,
-        peer: MutPointer[ComputeWorkerSlot, MutUntrackedOrigin],
+        peer: MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin],
         adjust_idle: Bool = True,
     ) -> Bool:
         """Steals the oldest `ForkFrame` (FIFO at `q_head`) from `peer`'s 32-slot deque.
@@ -719,7 +733,7 @@ struct ComputeCtx(Copyable, Movable):
             if case .some(gi) = self.global_idle_workers:
                 _ = gi[].fetch_sub[ordering=Ordering.relaxed](1)
         self._stolen_count += 1
-        var frame = MutPointer[ForkFrame, MutUntrackedOrigin](
+        var frame = MutPointer[ForkFrame, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
         var wfn = frame[].work_fn
@@ -768,7 +782,7 @@ struct ComputeCtx(Copyable, Movable):
 
     def try_steal_from(
         mut self,
-        peer_steal_slot: MutPointer[Atomic[UInt], MutUntrackedOrigin],
+        peer_steal_slot: MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin],
     ) -> Bool:
         """Legacy 1-slot steal from `peer_steal_slot` (backward-compatible)."""
         var addr = peer_steal_slot[].load[ordering=Ordering.acquire]()
@@ -780,7 +794,7 @@ struct ComputeCtx(Copyable, Movable):
         ](addr, _STEAL_SLOT_CLAIMED):
             return False
 
-        var frame = MutPointer[ForkFrame, MutUntrackedOrigin](
+        var frame = MutPointer[ForkFrame, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
         var expected = FRAME_PROMOTED
@@ -805,7 +819,7 @@ struct ComputeCtx(Copyable, Movable):
         return False
 
     def _drain_promoted_on_unwind(
-        mut self, frame: MutPointer[ForkFrame, MutUntrackedOrigin]
+        mut self, frame: MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]
     ):
         """Reclaims promoted `frame` (legacy 1-slot) or waits until thief sets `frame.done == 1`.
         """
@@ -856,16 +870,16 @@ struct ComputeCtx(Copyable, Movable):
             Pointer(to=right)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var frame = ForkFrame(
             _run_right_thunk[R, RightFn],
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var frame_ptr = Pointer(to=frame).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var slot_opt = self.worker_slot
@@ -901,17 +915,17 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=right)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 raise left_err^
 
@@ -922,12 +936,12 @@ struct ComputeCtx(Copyable, Movable):
                     _pin_keep_alive(
                         Pointer(to=frame)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     _pin_keep_alive(
                         Pointer(to=rbox)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     return (lval^, rval^)
                 except r_err:
@@ -945,17 +959,17 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=right)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 raise rerr^
 
@@ -964,17 +978,17 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=right)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lval^, rval^)
 
@@ -992,17 +1006,17 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=right)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             raise left_err^
 
@@ -1013,12 +1027,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lval^, rval^)
 
@@ -1036,12 +1050,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lval^, rval^)
 
@@ -1054,17 +1068,17 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=right)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             raise rerr^
 
@@ -1073,17 +1087,17 @@ struct ComputeCtx(Copyable, Movable):
         _pin_keep_alive(
             Pointer(to=right)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=frame)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return (lval^, rval^)
 
@@ -1117,16 +1131,16 @@ struct ComputeCtx(Copyable, Movable):
             Pointer(to=right)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var frame = ForkFrame(
             _run_right_pure_thunk[R, RightFn],
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var frame_ptr = Pointer(to=frame).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var slot_opt = self.worker_slot
@@ -1154,12 +1168,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lval^, rval^)
 
@@ -1173,17 +1187,17 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=right)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lval^, rval^)
 
@@ -1197,12 +1211,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lval^, rval^)
 
@@ -1220,12 +1234,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lval^, rval^)
 
@@ -1236,17 +1250,17 @@ struct ComputeCtx(Copyable, Movable):
         _pin_keep_alive(
             Pointer(to=right)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=frame)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return (lval^, rval^)
 
@@ -1291,9 +1305,11 @@ struct ComputeCtx(Copyable, Movable):
             _rec_thunk[Arg, R],
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
-        var fp = Pointer(to=frame).unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = Pointer(to=frame).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         var slot_opt = self.worker_slot
         if case .some(slot) = slot_opt:
@@ -1320,12 +1336,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lv^, rv^)
 
@@ -1339,12 +1355,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lv^, rv^)
 
@@ -1358,12 +1374,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lv^, rv^)
 
@@ -1381,12 +1397,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lv^, rv^)
 
@@ -1397,12 +1413,12 @@ struct ComputeCtx(Copyable, Movable):
         _pin_keep_alive(
             Pointer(to=frame)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return (lv^, rv^)
 
@@ -1438,9 +1454,11 @@ struct ComputeCtx(Copyable, Movable):
             _rec_raises_thunk[Arg, R],
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
-        var fp = Pointer(to=frame).unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = Pointer(to=frame).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         var slot_opt = self.worker_slot
         if case .some(slot) = slot_opt:
@@ -1475,12 +1493,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 raise left_err^
 
@@ -1491,12 +1509,12 @@ struct ComputeCtx(Copyable, Movable):
                     _pin_keep_alive(
                         Pointer(to=frame)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     _pin_keep_alive(
                         Pointer(to=rbox)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     return (lv^, rv^)
                 except r_err:
@@ -1514,12 +1532,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 raise rerr^
 
@@ -1528,12 +1546,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lv^, rv^)
 
@@ -1550,12 +1568,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             raise left_err^
 
@@ -1565,12 +1583,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return (lv^, rv^)
 
@@ -1588,12 +1606,12 @@ struct ComputeCtx(Copyable, Movable):
                 _pin_keep_alive(
                     Pointer(to=frame)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(
                     Pointer(to=rbox)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return (lv^, rv^)
 
@@ -1605,12 +1623,12 @@ struct ComputeCtx(Copyable, Movable):
             _pin_keep_alive(
                 Pointer(to=frame)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 Pointer(to=rbox)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             raise rerr^
         rbox.has_res = False
@@ -1618,12 +1636,12 @@ struct ComputeCtx(Copyable, Movable):
         _pin_keep_alive(
             Pointer(to=frame)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(
             Pointer(to=rbox)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return (lv^, rv^)
 
@@ -1744,17 +1762,17 @@ struct DisjointSpan[T: AnyType](ImplicitlyCopyable, Sized):
     Encapsulates the mutable origin boundary once at construction from a
     `Span[mut=True, T, _]` and enforces non-overlapping splits via clamped
     `split_disjoint(left_len, right_start)` / `split_at(mid)`, eliminating
-    `MutUntrackedOrigin` and `.unsafe_origin_cast` from user parallel code
+    `MutUnsafeUntrackedOrigin` and `.unsafe_origin_cast` from user parallel code
     with identical `-O3` machine code.
     """
 
-    var _span: Span[Self.T, MutUntrackedOrigin]
+    var _span: Span[Self.T, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(out self, span: Span[mut=True, Self.T, _]):
-        self._span = Span[Self.T, MutUntrackedOrigin](
+        self._span = Span[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_ptr=span.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ](),
             length=len(span),
         )
@@ -1762,10 +1780,12 @@ struct DisjointSpan[T: AnyType](ImplicitlyCopyable, Sized):
     @staticmethod
     @inline(.always)
     def _from_raw(
-        ptr: MutPointer[Self.T, MutUntrackedOrigin], length: Int
+        ptr: MutPointer[Self.T, MutUnsafeUntrackedOrigin], length: Int
     ) -> Self:
         return Self(
-            Span[Self.T, MutUntrackedOrigin](unsafe_ptr=ptr, length=length)
+            Span[Self.T, MutUnsafeUntrackedOrigin](
+                unsafe_ptr=ptr, length=length
+            )
         )
 
     @inline(.always)
@@ -1777,11 +1797,11 @@ struct DisjointSpan[T: AnyType](ImplicitlyCopyable, Sized):
         return len(self._span) == 0
 
     @inline(.always)
-    def __getitem__(self, idx: Int) -> ref[MutUntrackedOrigin] Self.T:
+    def __getitem__(self, idx: Int) -> ref[MutUnsafeUntrackedOrigin] Self.T:
         return self._span[idx]
 
     @inline(.always)
-    def unsafe_ptr(self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+    def unsafe_ptr(self) -> MutPointer[Self.T, MutUnsafeUntrackedOrigin]:
         return self._span.unsafe_ptr()
 
     @inline(.always)
@@ -1827,7 +1847,7 @@ struct DisjointSpan[T: AnyType](ImplicitlyCopyable, Sized):
 def split_disjoint_mut[
     T: AnyType, origin: MutOrigin
 ](data: Span[T, origin], left_len: Int, right_start: Int) -> Tuple[
-    Span[T, MutUntrackedOrigin], Span[T, MutUntrackedOrigin]
+    Span[T, MutUnsafeUntrackedOrigin], Span[T, MutUnsafeUntrackedOrigin]
 ]:
     """Splits a mutable `Span` into two clamped non-overlapping mutable spans.
 
@@ -1835,7 +1855,7 @@ def split_disjoint_mut[
     with `clamped_left_len <= clamped_right_start`, enabling disjoint parallel mutation
     inside `join_recurse` / `join_pure` without violating Mojo exclusivity.
     """
-    var base = data.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var base = data.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var n = len(data)
     var l_len = left_len if left_len >= 0 else 0
     if l_len > n:
@@ -1844,8 +1864,8 @@ def split_disjoint_mut[
     if r_start > n:
         r_start = n
     return (
-        Span[T, MutUntrackedOrigin](unsafe_ptr=base, length=l_len),
-        Span[T, MutUntrackedOrigin](
+        Span[T, MutUnsafeUntrackedOrigin](unsafe_ptr=base, length=l_len),
+        Span[T, MutUnsafeUntrackedOrigin](
             unsafe_ptr=base.unsafe_offset(r_start), length=n - r_start
         ),
     )
@@ -1861,7 +1881,7 @@ struct _PforRange(Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
     var min_chunk: Int
-    var body_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var body_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 def _pfor_raises_step[
@@ -1897,12 +1917,12 @@ def parallel_for_chunks[
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     try:
         _ = _pfor_raises_step[BodyFn](
@@ -1912,13 +1932,13 @@ def parallel_for_chunks[
         _pin_keep_alive(
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         raise e^
     _pin_keep_alive(
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
@@ -1948,18 +1968,18 @@ def parallel_for_pure[
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _ = _pfor_pure_step[BodyFn](ctx, _PforRange(start, end, eff_min, body_ptr))
     _pin_keep_alive(
         Pointer(to=body)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
@@ -1968,8 +1988,8 @@ struct _ReduceRange(Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
     var min_chunk: Int
-    var map_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var comb_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var map_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var comb_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 def _reduce_step[
@@ -2010,23 +2030,23 @@ def parallel_reduce[
         Pointer(to=map_chunk)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var cp = (
         Pointer(to=combine)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=map_chunk)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=combine)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var out = _reduce_step[T, MapFn, CombFn](
         ctx, _ReduceRange(start, end, eff_min, mp, cp)
@@ -2034,12 +2054,12 @@ def parallel_reduce[
     _pin_keep_alive(
         Pointer(to=map_chunk)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=combine)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     return out^
 
@@ -2050,16 +2070,20 @@ def parallel_reduce[
 
 
 @inline(.always)
-def _sched_pt_mutex_init(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_mutex_init(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_mutex_init", c_int](m, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _sched_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_mutex_destroy(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_destroy", c_int](m)
     else:
@@ -2067,7 +2091,9 @@ def _sched_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _sched_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_mutex_lock(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_lock", c_int](m)
     else:
@@ -2075,7 +2101,9 @@ def _sched_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _sched_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_mutex_unlock(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_unlock", c_int](m)
     else:
@@ -2083,16 +2111,18 @@ def _sched_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _sched_pt_cond_init(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_cond_init(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_cond_init", c_int](c, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _sched_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_cond_destroy(
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_destroy", c_int](c)
     else:
@@ -2101,8 +2131,8 @@ def _sched_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 @inline(.always)
 def _sched_pt_cond_wait(
-    c: MutOpaquePointer[MutUntrackedOrigin],
-    m: MutOpaquePointer[MutUntrackedOrigin],
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_wait", c_int](c, m)
@@ -2112,9 +2142,9 @@ def _sched_pt_cond_wait(
 
 @inline(.always)
 def _sched_pt_cond_timedwait(
-    c: MutOpaquePointer[MutUntrackedOrigin],
-    m: MutOpaquePointer[MutUntrackedOrigin],
-    abstime: MutPointer[timespec_t, MutUntrackedOrigin],
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    abstime: MutPointer[timespec_t, MutUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_timedwait", c_int](c, m, abstime)
@@ -2123,7 +2153,9 @@ def _sched_pt_cond_timedwait(
 
 
 @inline(.always)
-def _sched_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_cond_signal(
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_signal", c_int](c)
     else:
@@ -2131,7 +2163,9 @@ def _sched_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _sched_pt_cond_broadcast(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _sched_pt_cond_broadcast(
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_broadcast", c_int](c)
     else:
@@ -2156,19 +2190,19 @@ struct _PosixCondPark(Defaultable, Deinitable, not Movable):
         return self._initialized
 
     @inline(.always)
-    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._mutex.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
-    def _cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _cond_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._cond.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def init(mut self) -> Bool:
@@ -2208,7 +2242,7 @@ struct _PosixCondPark(Defaultable, Deinitable, not Movable):
         var rc = _sched_pt_cond_timedwait(
             self._cond_ptr(),
             self._mutex_ptr(),
-            Pointer(to=ts).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ts).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         _ = ts
         return Int32(rc)
@@ -2241,8 +2275,8 @@ struct _HbAlignedAtomicU8(Defaultable, not Movable):
 
 
 def _heartbeat_monitor_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
     var mon = arg.unsafe_bitcast[HeartbeatMonitor]()
     mon[]._thread_ready.store[ordering=Ordering.release](UInt8(1))
@@ -2338,8 +2372,8 @@ struct HeartbeatMonitor(Deinitable, not Movable):
     shards are idle so idle runtimes burn ~0% CPU with zero cache-line thrash.
     """
 
-    var _hb_ptrs: List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
-    var _global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin]
+    var _hb_ptrs: List[MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]]
+    var _global_idle_workers: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
     var _interval_us: Int
     var _total_workers: Int
     var _park_when_idle: Bool
@@ -2351,20 +2385,20 @@ struct HeartbeatMonitor(Deinitable, not Movable):
     var _sync: _PosixCondPark
     var _started: Bool
     var _thread: Thread
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
-        hb_flags: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        hb_flags: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
         num_shards: Int,
-        global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        global_idle_workers: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
         interval_us: Int = 150,
         total_workers: Int = 0,
         park_when_idle: Bool = False,
     ):
-        self._hb_ptrs = List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]](
-            capacity=num_shards
-        )
+        self._hb_ptrs = List[
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+        ](capacity=num_shards)
         for i in range(num_shards):
             self._hb_ptrs.append(hb_flags.unsafe_offset(i))
         self._global_idle_workers = global_idle_workers
@@ -2383,12 +2417,14 @@ struct HeartbeatMonitor(Deinitable, not Movable):
 
     def __init__(
         out self,
-        global_idle_workers: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        global_idle_workers: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
         interval_us: Int = 150,
         total_workers: Int = 0,
         park_when_idle: Bool = False,
     ):
-        self._hb_ptrs = List[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]()
+        self._hb_ptrs = List[
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+        ]()
         self._global_idle_workers = global_idle_workers
         self._interval_us = interval_us if interval_us > 0 else 150
         self._total_workers = total_workers if total_workers > 0 else 0
@@ -2404,7 +2440,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         self._pin = None
 
     def register_shard(
-        mut self, hb_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self, hb_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
     ):
         self._hb_ptrs.append(hb_ptr)
 
@@ -2445,7 +2481,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _ = self._sync.init()
         self._stop_flag.store[ordering=Ordering.release](UInt8(0))
@@ -2455,7 +2491,7 @@ struct HeartbeatMonitor(Deinitable, not Movable):
             _heartbeat_monitor_entry,
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         self._started = True
         # Cold-path startup fence: wait for the monitor pthread to finish OS/QoS

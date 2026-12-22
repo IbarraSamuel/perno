@@ -24,12 +24,12 @@ comptime _CB_EXECUTING: UInt8 = 2
 
 
 comptime StopCallbackFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> None
 
 
 def _noop_stop_callback(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     pass
 
@@ -38,10 +38,10 @@ struct StopCallbackNode(Defaultable, not Movable):
     """Pinned intrusive doubly-linked callback node registered with a `StopToken`.
     """
 
-    var next: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
-    var prev: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
+    var next: Optional[MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]]
+    var prev: Optional[MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]]
     var callback: StopCallbackFn
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var _state: Atomic[UInt8]
 
     @inline(.always)
@@ -49,14 +49,16 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.next = None
         self.prev = None
         self.callback = _noop_stop_callback
-        self.ctx = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
+        self.ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self._state = Atomic[UInt8](_CB_UNREGISTERED)
 
     @inline(.always)
     def __init__(
         out self,
         callback: StopCallbackFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.next = None
         self.prev = None
@@ -76,8 +78,8 @@ struct StopCallbackNode(Defaultable, not Movable):
     def reset(
         mut self,
         callback: StopCallbackFn = _noop_stop_callback,
-        ctx: MutOpaquePointer[MutUntrackedOrigin] = MutOpaquePointer[
-            MutUntrackedOrigin
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin] = MutOpaquePointer[
+            MutUnsafeUntrackedOrigin
         ](unsafe_from_address=8),
     ):
         self.next = None
@@ -100,9 +102,9 @@ struct StopState(Defaultable, not Movable):
 
     var _stopped: Atomic[UInt8]
     var _lock: Atomic[UInt8]
-    var _head: Optional[MutPointer[StopCallbackNode, MutUntrackedOrigin]]
+    var _head: Optional[MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]]
     var _executing_node: Optional[
-        MutPointer[StopCallbackNode, MutUntrackedOrigin]
+        MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]
     ]
     var _executing_tid: UInt
     var _exec_seq: Atomic[UInt64]
@@ -137,7 +139,7 @@ struct StopState(Defaultable, not Movable):
 
     def register_callback(
         mut self,
-        node: MutPointer[StopCallbackNode, MutUntrackedOrigin],
+        node: MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ) -> Bool:
         """Registers `node`; if already stopped, invokes callback inline and returns `False`.
@@ -162,7 +164,7 @@ struct StopState(Defaultable, not Movable):
         return True
 
     def unregister_callback(
-        mut self, node: MutPointer[StopCallbackNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]
     ):
         """Unlinks `node` if registered, or waits if its callback is executing on another thread.
         """
@@ -273,7 +275,7 @@ struct StopToken(Copyable, Defaultable, Movable, Send, Sync):
         `TimeoutStopGuard`, and `WithStopToken`).
     """
 
-    var _state: Optional[MutPointer[StopState, MutUntrackedOrigin]]
+    var _state: Optional[MutPointer[StopState, MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(out self):
@@ -292,7 +294,7 @@ struct StopToken(Copyable, Defaultable, Movable, Send, Sync):
     @inline(.always)
     def register_callback(
         self,
-        node: MutPointer[StopCallbackNode, MutUntrackedOrigin],
+        node: MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ) -> Bool:
         if case .some(st) = self._state:
@@ -301,7 +303,7 @@ struct StopToken(Copyable, Defaultable, Movable, Send, Sync):
 
     @inline(.always)
     def unregister_callback(
-        self, node: MutPointer[StopCallbackNode, MutUntrackedOrigin]
+        self, node: MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]
     ):
         if case .some(st) = self._state:
             st[].unregister_callback(node)
@@ -319,7 +321,9 @@ struct StopSource(Defaultable, not Movable):
     @inline(.always)
     def token(mut self) -> StopToken:
         return StopToken(
-            Pointer(to=self._state).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=self._state).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
 
     @inline(.always)
@@ -403,7 +407,7 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
         mut self,
         var tok: StopToken,
         callback: StopCallbackFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         comptime if Self.enabled:
             Pointer(to=self._tok).unsafe_bitcast[StopToken]()[] = tok^
@@ -419,7 +423,7 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
                 var cb_ptr = (
                     Pointer(to=self._cb)
                     .unsafe_bitcast[StopCallbackNode]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 return tok_ptr[].register_callback(cb_ptr, worker)
         return True
@@ -430,7 +434,7 @@ struct OptionalStopSlot[enabled: Bool](Defaultable, not Movable):
             var cb_ptr = (
                 Pointer(to=self._cb)
                 .unsafe_bitcast[StopCallbackNode]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if cb_ptr[]._is_active():
                 Pointer(to=self._tok).unsafe_bitcast[
@@ -443,18 +447,18 @@ comptime _MARSHAL_IN_FLIGHT: UInt8 = 1
 comptime _MARSHAL_DONE: UInt8 = 2
 
 comptime StopMarshalFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> None
 
 
 def _noop_stop_marshal_fn(
-    owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    owner: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     pass
 
 
 def _stop_marshal_hdr_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -482,7 +486,7 @@ struct _StopMarshalState(Defaultable, not Movable):
     """
 
     var _hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
-    var _owner: MutOpaquePointer[MutUntrackedOrigin]
+    var _owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var _on_owner: StopMarshalFn
     var _owner_tid: UInt
     var _owner_worker: WorkerHandle
@@ -494,7 +498,7 @@ struct _StopMarshalState(Defaultable, not Movable):
     def __init__(out self):
         var dummy_now: UInt64 = 0
         self._hdr = IntrusiveOpHeader(OpKind.TASK, _stop_marshal_hdr_cb)
-        self._owner = MutOpaquePointer[MutUntrackedOrigin](
+        self._owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self._on_owner = _noop_stop_marshal_fn
@@ -523,7 +527,7 @@ struct StopMarshalSlot[enabled: Bool](Defaultable, not Movable):
     def arm(
         mut self,
         worker: WorkerHandle,
-        owner: MutOpaquePointer[MutUntrackedOrigin],
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         on_owner: StopMarshalFn,
     ):
         comptime if Self.enabled:
@@ -581,7 +585,9 @@ struct StopMarshalSlot[enabled: Bool](Defaultable, not Movable):
             st[]._hdr.next = None
             st[]._hdr.state = OpStateCode.SUBMITTED
             _ = st[]._owner_worker.wake_remote(
-                Pointer(to=st[]._hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=st[]._hdr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
             return True
         return False
@@ -709,7 +715,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
 
     @staticmethod
     def _on_timer(
-        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -733,7 +739,8 @@ struct TimeoutStopGuard(Defaultable, not Movable):
 
     @staticmethod
     def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var gp = ctx.unsafe_bitcast[Self]()
         while True:
@@ -751,7 +758,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
                 gp[]._timer_scheduled = False
                 worker.cancel_timer(
                     Pointer(to=gp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         _ = gp[]._child_stop.request_stop(worker)
@@ -774,7 +781,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         self._state.store[ordering=Ordering.release](UInt8(0))
         self._timer_scheduled = False
 
-        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](gp)
@@ -787,7 +794,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
 
         if outer_stop_token.stop_possible():
             var node_ptr = Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             node_ptr[].reset(
                 Self._on_outer_stop,
@@ -803,7 +810,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
             gp[]._timer_hdr.reset(OpKind.TIMEOUT, Self._on_timer)
             gp[]._timer_hdr.state = OpStateCode.SUBMITTED
             var tn_ptr = Pointer(to=gp[]._timer_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tn_ptr[].header = Optional(gp.unsafe_bitcast[IntrusiveOpHeader]())
             gp[]._timer_scheduled = True
@@ -825,7 +832,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         self._owner_tid = pthread_self()
         self._state.store[ordering=Ordering.release](UInt8(0))
         self._timer_scheduled = False
-        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](gp)
@@ -836,7 +843,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
             return False
         if outer_stop_token.stop_possible():
             var node_ptr = Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             node_ptr[].reset(
                 Self._on_outer_stop,
@@ -858,7 +865,7 @@ struct TimeoutStopGuard(Defaultable, not Movable):
         any concurrently executing cross-thread `_on_outer_stop` finishes before
         owner-thread teardown proceeds.
         """
-        var gp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var gp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var prev: UInt8
         while True:
             var cur = gp[]._state.load[ordering=Ordering.acquire]()
@@ -875,14 +882,14 @@ struct TimeoutStopGuard(Defaultable, not Movable):
             if gp[]._outer_tok.stop_possible():
                 gp[]._outer_tok.unregister_callback(
                     Pointer(to=gp[]._outer_stop_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
             if gp[]._timer_scheduled:
                 gp[]._timer_scheduled = False
                 worker.cancel_timer(
                     Pointer(to=gp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         inlined_assembly[

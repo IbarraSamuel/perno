@@ -70,6 +70,7 @@ from perno.core.traits import (
     Receiver,
     Send,
     SendInt,
+    SendStaticString,
     SendValue,
     Sender,
     io_error_kind,
@@ -1990,18 +1991,31 @@ def test_wave3_reflect_send_value_field_offset_abi_and_std_io_error_11_2_11_3() 
     #    and strictly rejects raw Pointers, Spans, StringSpan, and structs holding them!
     comptime assert is_structurally_send[Int]()
     comptime assert is_structurally_send[String]()
+    comptime assert is_structurally_send[SendStaticString]()
     comptime assert is_structurally_send[SIMD[DType.float32, 4]]()
     comptime assert is_structurally_send[_SafeNestedPod]()
     comptime assert not is_structurally_send[
-        MutPointer[Int, MutUntrackedOrigin]
+        MutPointer[Int, MutUnsafeUntrackedOrigin]
     ]()
     comptime assert not is_structurally_send[_UnsafePtrHolder]()
     comptime assert not is_structurally_send[Span[UInt8, ImmStaticOrigin]]()
+    # StaticString is StringSpan[ImmStaticOrigin]; Mojo 1.3.0 erases origins in
+    # generic `T == StaticString`, so StringSpan[any origin] stays rejected and
+    # immortal static strings use `SendStaticString`.
+    comptime assert not is_structurally_send[StaticString]()
     comptime assert not is_structurally_send[StringSpan[ImmStaticOrigin]]()
-    comptime assert not is_structurally_send[StringSpan[ImmUntrackedOrigin]]()
     comptime assert not is_structurally_send[
-        List[MutPointer[Int, MutUntrackedOrigin]]
+        StringSpan[ImmUnsafeUntrackedOrigin]
     ]()
+    comptime assert not is_structurally_send[
+        List[MutPointer[Int, MutUnsafeUntrackedOrigin]]
+    ]()
+
+    var sv_static = _require_send(
+        SendValue(SendStaticString(StaticString("static-send-ok")))
+    )
+    assert_equal(String(sv_static), "static-send-ok")
+    assert_equal(sv_static^.into_inner().value, "static-send-ok")
 
     var pod = _SafeNestedPod(
         7,

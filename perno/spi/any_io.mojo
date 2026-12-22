@@ -56,288 +56,292 @@ from perno.sys.socket import iovec, msghdr, sockaddr_storage
 # ===-----------------------------------------------------------------------===#
 
 comptime _AnyWorkerFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> MutPointer[WorkerHandle, MutUntrackedOrigin]
-comptime _AnyBoolFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
-comptime _AnyU64Fn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> UInt64
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]
+comptime _AnyBoolFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> Bool
+comptime _AnyU64Fn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> UInt64
 comptime _AnySlabPtrFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]
 comptime _AnyFillRandomFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> None
 comptime _AnySpawnRawFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ImmPointer[_AnyIoOps, ImmStaticOrigin],
     IoSpawnEntryFn,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
 ) thin raises IoError -> None
 comptime _AnySpawnRawStackFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ImmPointer[_AnyIoOps, ImmStaticOrigin],
     IoSpawnEntryFn,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> None
 comptime _AnySpawnTaskFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ImmPointer[_AnyIoOps, ImmStaticOrigin],
-    def(mut AnyIo, MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
+    def(mut AnyIo, MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> None
 comptime _AnyAwaitWaitNodeFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
 ) thin raises IoError -> None
 comptime _AnyVoidErrFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin raises IoError -> None
 comptime _AnySleepNsFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], UInt64
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], UInt64
 ) thin raises IoError -> None
 comptime _AnySleepWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Duration, StopToken
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Duration, StopToken
 ) thin raises IoError -> None
 comptime _AnyAcceptFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32
 ) thin raises IoError -> Int32
 comptime _AnyAcceptStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, StopToken
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, StopToken
 ) thin raises IoError -> Int32
 comptime _AnyConnectFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmOpaquePointer[ImmUntrackedOrigin],
+    ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
     UInt32,
 ) thin raises IoError -> None
 comptime _AnyConnectWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmOpaquePointer[ImmUntrackedOrigin],
+    ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
     UInt32,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> None
 comptime _AnyTcpBindFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     sockaddr_storage,
     UInt32,
     Bool,
     Int32,
 ) thin raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]
 comptime _AnyTcpConnectFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     sockaddr_storage,
     UInt32,
 ) thin raises IoError -> Int32
 comptime _AnyTcpConnectWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     sockaddr_storage,
     UInt32,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> Int32
 comptime _AnyRecvFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> Int
 comptime _AnyRecvTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
     UInt64,
 ) thin raises IoError -> Int
 comptime _AnyRecvStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnyRecvWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnyRecvBufFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, UInt16
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, UInt16
 ) thin raises IoError -> BufLease
 comptime _AnyRecvBufTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, UInt16, UInt64
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, UInt16, UInt64
 ) thin raises IoError -> BufLease
 comptime _AnyRecvBufStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, UInt16, StopToken
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, UInt16, StopToken
 ) thin raises IoError -> BufLease
 comptime _AnyRecvBufTimeoutStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, UInt16, UInt64, StopToken
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, UInt16, UInt64, StopToken
 ) thin raises IoError -> BufLease
 comptime _AnySendFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
+    ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> Int
 comptime _AnySendTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
+    ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     Int,
     UInt64,
 ) thin raises IoError -> Int
 comptime _AnySendStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
+    ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     Int,
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnySendWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
+    ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     Int,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnyWritevFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[iovec, ImmUntrackedOrigin],
+    ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> Int
 comptime _AnyWritevWithFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[iovec, ImmUntrackedOrigin],
+    ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
     Int,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnyReadvFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[iovec, MutUntrackedOrigin],
+    MutPointer[iovec, MutUnsafeUntrackedOrigin],
     Int,
 ) thin raises IoError -> Int
 comptime _AnyPollFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
     Optional[Duration],
     StopToken,
 ) thin raises IoError -> None
 comptime _AnyShutdownFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, Int32
 ) thin raises IoError -> None
 comptime _AnyAddrFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32
 ) thin raises IoError -> Tuple[sockaddr_storage, UInt32]
 comptime _AnyCloseFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32
 ) thin raises IoError -> None
 comptime _AnyUdpUnboundFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin raises IoError -> Int32
 comptime _AnyUdpBindFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     sockaddr_storage,
     UInt32,
     Bool,
 ) thin raises IoError -> Tuple[Int32, sockaddr_storage, UInt32]
 comptime _AnyMsgFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[msghdr, MutUntrackedOrigin],
+    MutPointer[msghdr, MutUnsafeUntrackedOrigin],
 ) thin raises IoError -> Int
 comptime _AnyMsgTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[msghdr, MutUntrackedOrigin],
+    MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     UInt64,
 ) thin raises IoError -> Int
 comptime _AnyMsgStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[msghdr, MutUntrackedOrigin],
+    MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     StopToken,
 ) thin raises IoError -> Int
 comptime _AnyWaitPidFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32
 ) thin raises IoError -> None
 comptime _AnyWaitPidStopFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, StopToken
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, StopToken
 ) thin raises IoError -> None
 comptime _AnyRecycleBufFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], UInt16, UInt16, UInt32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], UInt16, UInt16, UInt32
 ) thin -> None
 comptime _AnyFileOpenFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, c_int, c_int
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String, c_int, c_int
 ) thin raises IoError -> Int32
 comptime _AnyOpenatDirfdFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, String, c_int, c_int
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, String, c_int, c_int
 ) thin raises IoError -> Int32
 comptime _AnyFileReadFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     Int,
     Int64,
 ) thin raises IoError -> Int
 comptime _AnyFileWriteFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
+    ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     Int,
     Int64,
 ) thin raises IoError -> Int
 comptime _AnyFsyncFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, Bool
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, Bool
 ) thin raises IoError -> None
 comptime _AnyFstatFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32
 ) thin raises IoError -> ProactorFileStat
 comptime _AnyStatxFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, Bool
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String, Bool
 ) thin raises IoError -> ProactorFileStat
 comptime _AnyMkdiratFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, c_int
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String, c_int
 ) thin raises IoError -> None
 comptime _AnyUnlinkatFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, Bool
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String, Bool
 ) thin raises IoError -> None
 comptime _AnyUnlinkatDirfdFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, String, Bool
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, String, Bool
 ) thin raises IoError -> None
 comptime _AnyRenameatFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, String
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String, String
 ) thin raises IoError -> None
 comptime _AnyFtruncateFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, Int64
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int32, Int64
 ) thin raises IoError -> None
 comptime _AnyReadDirFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String
 ) thin raises IoError -> List[String]
 comptime _AnyCanonicalizeFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String
 ) thin raises IoError -> String
 comptime _AnyBlockingFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     BlockingWorkFn,
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin raises IoError -> Int32
 comptime _AnySimDnsLookupFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String
 ) thin raises IoError -> Tuple[List[String], UInt16]
 
 
@@ -424,16 +428,16 @@ struct _AnyIoOps(Copyable, Movable, TrivialRegisterPassable):
 struct _AnySpawnRawBox(Deinitable, Movable):
     var ops: ImmPointer[_AnyIoOps, ImmStaticOrigin]
     var entry: IoSpawnEntryFn
-    var arg: MutOpaquePointer[MutUntrackedOrigin]
-    var slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    var arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var slab: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(
         out self,
         ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        slab: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
     ):
         self.ops = ops
         self.entry = entry
@@ -445,8 +449,8 @@ struct _AnySpawnRawBox(Deinitable, Movable):
 def _alloc_any_spawn_raw_box[
     I: Io
 ](mut io: I) -> Tuple[
-    MutPointer[_AnySpawnRawBox, MutUntrackedOrigin],
-    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    MutPointer[_AnySpawnRawBox, MutUnsafeUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ]:
     comptime assert size_of[_AnySpawnRawBox]() <= 64
     comptime cls = size_class_for_bytes(size_of[_AnySpawnRawBox]())
@@ -457,14 +461,14 @@ def _alloc_any_spawn_raw_box[
                 return (blk.unsafe_bitcast[_AnySpawnRawBox](), slab_opt)
     var ba = alloc(Layout[_AnySpawnRawBox](length=1))
     return (
-        ba^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin](),
-        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+        ba^.unsafe_leak().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]](None),
     )
 
 
 @inline(.always)
 def _free_any_spawn_raw_box(
-    box_ptr: MutPointer[_AnySpawnRawBox, MutUntrackedOrigin]
+    box_ptr: MutPointer[_AnySpawnRawBox, MutUnsafeUntrackedOrigin]
 ):
     var slab_opt = box_ptr[].slab
     box_ptr.unsafe_deinit_pointee()
@@ -482,8 +486,8 @@ def _free_any_spawn_raw_box(
 
 
 def _any_spawn_raw_trampoline(
-    concrete_io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    concrete_io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    box_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     """Re-wraps the child fiber's concrete `I` into `AnyIo` before invoking `entry`.
 
@@ -499,7 +503,7 @@ def _any_spawn_raw_trampoline(
     var child_ptr = (
         Pointer(to=child_any)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -514,20 +518,20 @@ def _any_spawn_raw_trampoline(
 struct _AnySpawnTaskBox(Deinitable, Movable):
     var ops: ImmPointer[_AnyIoOps, ImmStaticOrigin]
     var fn_ptr: def(
-        mut AnyIo, MutOpaquePointer[MutUntrackedOrigin]
+        mut AnyIo, MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ) thin -> None
-    var user_arg: MutOpaquePointer[MutUntrackedOrigin]
-    var slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    var user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var slab: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]
 
     @inline(.always)
     def __init__(
         out self,
         ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
         fn_ptr: def(
-            mut AnyIo, MutOpaquePointer[MutUntrackedOrigin]
+            mut AnyIo, MutOpaquePointer[MutUnsafeUntrackedOrigin]
         ) thin -> None,
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-        slab: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+        user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        slab: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
     ):
         self.ops = ops
         self.fn_ptr = fn_ptr
@@ -539,8 +543,8 @@ struct _AnySpawnTaskBox(Deinitable, Movable):
 def _alloc_any_spawn_task_box[
     I: Io
 ](mut io: I) -> Tuple[
-    MutPointer[_AnySpawnTaskBox, MutUntrackedOrigin],
-    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    MutPointer[_AnySpawnTaskBox, MutUnsafeUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ]:
     comptime assert size_of[_AnySpawnTaskBox]() <= 64
     comptime cls = size_class_for_bytes(size_of[_AnySpawnTaskBox]())
@@ -551,14 +555,14 @@ def _alloc_any_spawn_task_box[
                 return (blk.unsafe_bitcast[_AnySpawnTaskBox](), slab_opt)
     var ba = alloc(Layout[_AnySpawnTaskBox](length=1))
     return (
-        ba^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin](),
-        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+        ba^.unsafe_leak().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]](None),
     )
 
 
 @inline(.always)
 def _free_any_spawn_task_box(
-    box_ptr: MutPointer[_AnySpawnTaskBox, MutUntrackedOrigin]
+    box_ptr: MutPointer[_AnySpawnTaskBox, MutUnsafeUntrackedOrigin]
 ):
     var slab_opt = box_ptr[].slab
     box_ptr.unsafe_deinit_pointee()
@@ -576,8 +580,8 @@ def _free_any_spawn_task_box(
 
 
 def _any_spawn_task_trampoline(
-    concrete_io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    concrete_io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    box_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = box_opaque.unsafe_bitcast[_AnySpawnTaskBox]()
     var child_any = AnyIo(concrete_io_opaque, box_ptr[].ops)
@@ -594,48 +598,54 @@ def _any_spawn_task_trampoline(
 
 def _any_worker[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> MutPointer[
-    WorkerHandle, MutUntrackedOrigin
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutPointer[
+    WorkerHandle, MutUnsafeUntrackedOrigin
 ]:
     return Pointer(to=p.unsafe_bitcast[I]()[].worker()).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
 
 def _any_supports_concurrency[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     return p.unsafe_bitcast[I]()[].supports_concurrency()
 
 
-def _any_is_simulated[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+def _any_is_simulated[
+    I: Io
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     return p.unsafe_bitcast[I]()[].io_is_simulated()
 
 
-def _any_now_ns[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) -> UInt64:
+def _any_now_ns[I: Io](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> UInt64:
     return p.unsafe_bitcast[I]()[].io_now_ns()
 
 
-def _any_wall_now_ns[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) -> UInt64:
+def _any_wall_now_ns[
+    I: Io
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> UInt64:
     return p.unsafe_bitcast[I]()[].io_wall_now_ns()
 
 
 def _any_fill_random[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_fill_random(
-        Span[mut=True, UInt8, MutUntrackedOrigin](unsafe_ptr=buf, length=length)
+        Span[mut=True, UInt8, MutUnsafeUntrackedOrigin](
+            unsafe_ptr=buf, length=length
+        )
     )
 
 
 def _any_shard_slab_ptr[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> Optional[
-    MutPointer[SlabAllocator[], MutUntrackedOrigin]
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Optional[
+    MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
 ]:
     return p.unsafe_bitcast[I]()[].io_shard_slab_ptr()
 
@@ -643,11 +653,11 @@ def _any_shard_slab_ptr[
 def _any_spawn_raw[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
     entry: IoSpawnEntryFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
 ) raises IoError:
     ref concrete = p.unsafe_bitcast[I]()[]
     var alloc_res = _alloc_any_spawn_raw_box(concrete)
@@ -667,11 +677,11 @@ def _any_spawn_raw[
 def _any_spawn_raw_stack[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
     entry: IoSpawnEntryFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     usable_stack_bytes: Int,
 ) raises IoError:
     ref concrete = p.unsafe_bitcast[I]()[]
@@ -693,11 +703,13 @@ def _any_spawn_raw_stack[
 def _any_spawn_task[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
-    fn_ptr: def(mut AnyIo, MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
-    user_arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+    fn_ptr: def(
+        mut AnyIo, MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    ) thin -> None,
+    user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     usable_stack_bytes: Int,
 ) raises IoError:
     ref concrete = p.unsafe_bitcast[I]()[]
@@ -726,26 +738,30 @@ def _any_spawn_task[
 def _any_await_wait_node[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[WaitNode, MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_await_wait_node(node)
 
 
-def _any_yield[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) raises IoError:
+def _any_yield[
+    I: Io
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises IoError:
     p.unsafe_bitcast[I]()[].io_yield()
 
 
 def _any_sleep_ns[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], delay_ns: UInt64) raises IoError:
+](
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], delay_ns: UInt64
+) raises IoError:
     p.unsafe_bitcast[I]()[].io_sleep_ns(delay_ns)
 
 
 def _any_sleep_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     duration: Duration,
     stop_token: StopToken,
 ) raises IoError:
@@ -755,7 +771,7 @@ def _any_sleep_with[
 def _any_accept[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], listen_fd: Int32
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], listen_fd: Int32
 ) raises IoError -> Int32:
     return p.unsafe_bitcast[I]()[].io_accept(listen_fd)
 
@@ -763,7 +779,7 @@ def _any_accept[
 def _any_accept_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     listen_fd: Int32,
     stop_token: StopToken,
 ) raises IoError -> Int32:
@@ -773,9 +789,9 @@ def _any_accept_stop[
 def _any_connect[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+    addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
     addr_len: UInt32,
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_connect(fd, addr_ptr, addr_len)
@@ -784,9 +800,9 @@ def _any_connect[
 def _any_connect_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+    addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
     addr_len: UInt32,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -799,7 +815,7 @@ def _any_connect_with[
 def _any_tcp_bind[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
     reuse_port: Bool,
@@ -813,7 +829,7 @@ def _any_tcp_bind[
 def _any_tcp_connect[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
 ) raises IoError -> Int32:
@@ -823,7 +839,7 @@ def _any_tcp_connect[
 def _any_tcp_connect_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
     timeout: Optional[Duration],
@@ -837,9 +853,9 @@ def _any_tcp_connect_with[
 def _any_recv[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_recv(fd, buf, length)
@@ -848,9 +864,9 @@ def _any_recv[
 def _any_recv_timeout[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
     timeout_ns: UInt64,
 ) raises IoError -> Int:
@@ -860,9 +876,9 @@ def _any_recv_timeout[
 def _any_recv_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
     stop_token: StopToken,
 ) raises IoError -> Int:
@@ -874,9 +890,9 @@ def _any_recv_stop[
 def _any_recv_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -889,9 +905,9 @@ def _any_recv_with[
 def _any_try_recv[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_try_recv(fd, buf, length)
@@ -900,7 +916,7 @@ def _any_try_recv[
 def _any_recv_buf[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32, bgid: UInt16
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32, bgid: UInt16
 ) raises IoError -> BufLease:
     return p.unsafe_bitcast[I]()[].io_recv_buffered(fd, bgid)
 
@@ -908,7 +924,7 @@ def _any_recv_buf[
 def _any_recv_buf_timeout[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
     bgid: UInt16,
     timeout_ns: UInt64,
@@ -921,7 +937,7 @@ def _any_recv_buf_timeout[
 def _any_recv_buf_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
     bgid: UInt16,
     stop_token: StopToken,
@@ -934,7 +950,7 @@ def _any_recv_buf_stop[
 def _any_recv_buf_timeout_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
     bgid: UInt16,
     timeout_ns: UInt64,
@@ -948,9 +964,9 @@ def _any_recv_buf_timeout_stop[
 def _any_send[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_send(fd, buf, length)
@@ -959,9 +975,9 @@ def _any_send[
 def _any_send_timeout[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
     timeout_ns: UInt64,
 ) raises IoError -> Int:
@@ -971,9 +987,9 @@ def _any_send_timeout[
 def _any_send_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
     stop_token: StopToken,
 ) raises IoError -> Int:
@@ -985,9 +1001,9 @@ def _any_send_stop[
 def _any_send_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -1000,9 +1016,9 @@ def _any_send_with[
 def _any_writev[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    iov: ImmPointer[iovec, ImmUntrackedOrigin],
+    iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
     iovcnt: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_writev(fd, iov, iovcnt)
@@ -1011,9 +1027,9 @@ def _any_writev[
 def _any_writev_with[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    iov: ImmPointer[iovec, ImmUntrackedOrigin],
+    iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
     iovcnt: Int,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -1026,9 +1042,9 @@ def _any_writev_with[
 def _any_readv[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    iov: MutPointer[iovec, MutUntrackedOrigin],
+    iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
     iovcnt: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_readv(fd, iov, iovcnt)
@@ -1037,7 +1053,7 @@ def _any_readv[
 def _any_poll_readable[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -1048,7 +1064,7 @@ def _any_poll_readable[
 def _any_poll_writable[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
     timeout: Optional[Duration],
     stop_token: StopToken,
@@ -1059,43 +1075,43 @@ def _any_poll_writable[
 def _any_shutdown[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32, how: Int32
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32, how: Int32
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_shutdown(fd, how)
 
 
 def _any_local_addr[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32) raises IoError -> Tuple[
-    sockaddr_storage, UInt32
-]:
+](
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32
+) raises IoError -> Tuple[sockaddr_storage, UInt32]:
     return p.unsafe_bitcast[I]()[].io_local_addr(fd)
 
 
 def _any_peer_addr[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32) raises IoError -> Tuple[
-    sockaddr_storage, UInt32
-]:
+](
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32
+) raises IoError -> Tuple[sockaddr_storage, UInt32]:
     return p.unsafe_bitcast[I]()[].io_peer_addr(fd)
 
 
 def _any_close[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32) raises IoError:
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32) raises IoError:
     p.unsafe_bitcast[I]()[].io_close(fd)
 
 
 def _any_udp_unbound[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) raises IoError -> Int32:
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises IoError -> Int32:
     return p.unsafe_bitcast[I]()[].io_udp_unbound()
 
 
 def _any_udp_bind[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     addr_storage: sockaddr_storage,
     addr_len: UInt32,
     reuse_port: Bool,
@@ -1108,9 +1124,9 @@ def _any_udp_bind[
 def _any_recv_from[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_recv_from(fd, msg)
 
@@ -1118,9 +1134,9 @@ def _any_recv_from[
 def _any_recv_from_timeout[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     timeout_ns: UInt64,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_recv_from_timeout(fd, msg, timeout_ns)
@@ -1129,9 +1145,9 @@ def _any_recv_from_timeout[
 def _any_recv_from_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     stop_token: StopToken,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_recv_from_stoppable(fd, msg, stop_token)
@@ -1140,9 +1156,9 @@ def _any_recv_from_stop[
 def _any_send_to[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_send_to(fd, msg)
 
@@ -1150,9 +1166,9 @@ def _any_send_to[
 def _any_pipe_read[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_pipe_read(fd, buf, length)
@@ -1161,9 +1177,9 @@ def _any_pipe_read[
 def _any_pipe_write[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
 ) raises IoError -> Int:
     return p.unsafe_bitcast[I]()[].io_pipe_write(fd, buf, length)
@@ -1171,14 +1187,16 @@ def _any_pipe_write[
 
 def _any_wait_pid[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], pid: Int32) raises IoError:
+](p: MutOpaquePointer[MutUnsafeUntrackedOrigin], pid: Int32) raises IoError:
     p.unsafe_bitcast[I]()[].io_wait_pid(pid)
 
 
 def _any_wait_pid_stop[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], pid: Int32, stop_token: StopToken
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    pid: Int32,
+    stop_token: StopToken,
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_wait_pid_stoppable(pid, stop_token)
 
@@ -1186,7 +1204,7 @@ def _any_wait_pid_stop[
 def _any_recycle_buf[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     bgid: UInt16,
     bid: UInt16,
     flags: UInt32,
@@ -1197,7 +1215,7 @@ def _any_recycle_buf[
 def _any_file_open[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     path: String,
     flags: c_int,
     mode: c_int,
@@ -1208,7 +1226,7 @@ def _any_file_open[
 def _any_openat[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     path: String,
     flags: c_int,
     mode: c_int,
@@ -1219,7 +1237,7 @@ def _any_openat[
 def _any_openat_dirfd[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     dirfd: Int32,
     rel_path: String,
     flags: c_int,
@@ -1231,9 +1249,9 @@ def _any_openat_dirfd[
 def _any_file_read[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     length: Int,
     offset: Int64,
 ) raises IoError -> Int:
@@ -1243,9 +1261,9 @@ def _any_file_read[
 def _any_file_write[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+    buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     length: Int,
     offset: Int64,
 ) raises IoError -> Int:
@@ -1255,7 +1273,7 @@ def _any_file_write[
 def _any_fsync[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32, full_sync: Bool
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32, full_sync: Bool
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_fsync(fd, full_sync)
 
@@ -1263,7 +1281,7 @@ def _any_fsync[
 def _any_fstat[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32
 ) raises IoError -> ProactorFileStat:
     return p.unsafe_bitcast[I]()[].io_fstat(fd)
 
@@ -1271,7 +1289,9 @@ def _any_fstat[
 def _any_statx[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], path: String, follow_symlinks: Bool
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    path: String,
+    follow_symlinks: Bool,
 ) raises IoError -> ProactorFileStat:
     return p.unsafe_bitcast[I]()[].io_statx(path, follow_symlinks)
 
@@ -1279,7 +1299,7 @@ def _any_statx[
 def _any_mkdirat[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], path: String, mode: c_int
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], path: String, mode: c_int
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_mkdirat(path, mode)
 
@@ -1287,7 +1307,7 @@ def _any_mkdirat[
 def _any_unlinkat[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], path: String, is_dir: Bool
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], path: String, is_dir: Bool
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_unlinkat(path, is_dir)
 
@@ -1295,7 +1315,7 @@ def _any_unlinkat[
 def _any_unlinkat_dirfd[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     dirfd: Int32,
     rel_path: String,
     is_dir: Bool,
@@ -1306,7 +1326,7 @@ def _any_unlinkat_dirfd[
 def _any_renameat[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], src: String, dst: String
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], src: String, dst: String
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_renameat(src, dst)
 
@@ -1314,23 +1334,23 @@ def _any_renameat[
 def _any_ftruncate[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32, size: Int64
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], fd: Int32, size: Int64
 ) raises IoError:
     p.unsafe_bitcast[I]()[].io_ftruncate(fd, size)
 
 
 def _any_read_dir[
     I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], path: String) raises IoError -> List[
-    String
-]:
+](
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], path: String
+) raises IoError -> List[String]:
     return p.unsafe_bitcast[I]()[].io_read_dir(path)
 
 
 def _any_canonicalize[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], path: String
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], path: String
 ) raises IoError -> String:
     return p.unsafe_bitcast[I]()[].io_canonicalize(path)
 
@@ -1338,9 +1358,9 @@ def _any_canonicalize[
 def _any_blocking[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin],
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     work_fn: BlockingWorkFn,
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) raises IoError -> Int32:
     return p.unsafe_bitcast[I]()[].io_blocking(work_fn, ctx)
 
@@ -1348,7 +1368,7 @@ def _any_blocking[
 def _any_sim_dns_lookup[
     I: Io
 ](
-    p: MutOpaquePointer[MutUntrackedOrigin], host: String
+    p: MutOpaquePointer[MutUnsafeUntrackedOrigin], host: String
 ) raises IoError -> Tuple[List[String], UInt16]:
     return p.unsafe_bitcast[I]()[].io_sim_dns_lookup(host)
 
@@ -1441,14 +1461,14 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     The underlying concrete `I: Io` must outlive every `AnyIo` derived from it.
     """
 
-    var _io_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var _io_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var _ops: ImmPointer[_AnyIoOps, ImmStaticOrigin]
 
     @doc_hidden
     @inline(.always)
     def __init__(
         out self,
-        io_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        io_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         ops: ImmPointer[_AnyIoOps, ImmStaticOrigin],
     ):
         self._io_ptr = io_ptr
@@ -1465,7 +1485,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return Self(
             Pointer(to=io)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             Pointer(to=global_constant[static_ops]()),
         )
 
@@ -1499,23 +1519,23 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_fill_random(mut self, buf: Span[mut=True, UInt8, _]) raises IoError:
         self._ops[].fill_random_fn(
             self._io_ptr,
-            buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             len(buf),
         )
 
     @inline(.always)
     def io_shard_slab_ptr(
         mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]:
         return self._ops[].shard_slab_ptr_fn(self._io_ptr)
 
     def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
         var state = _WaitOpState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var wn_ptr = Pointer(to=state.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(_WaitOpReceiver[S.Value, S.Error](state_ptr))
         op.start(self.worker())
@@ -1544,16 +1564,16 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) raises IoError:
         self._ops[].spawn_raw_fn(self._io_ptr, self._ops, entry, arg, done_node)
 
     def io_spawn_raw_with_stack(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         usable_stack_bytes: Int,
     ) raises IoError:
         self._ops[].spawn_raw_stack_fn(
@@ -1568,10 +1588,10 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def spawn_task(
         mut self,
         fn_ptr: def(
-            mut AnyIo, MutOpaquePointer[MutUntrackedOrigin]
+            mut AnyIo, MutOpaquePointer[MutUnsafeUntrackedOrigin]
         ) thin -> None,
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         usable_stack_bytes: Int = 0,
     ) raises IoError:
         """Spawns a fiber task receiving a valid child `AnyIo` bound to the spawned fiber's `Io`.
@@ -1586,7 +1606,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         )
 
     def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ) raises IoError:
         self._ops[].await_wait_node_fn(self._io_ptr, node)
 
@@ -1620,7 +1640,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         self._ops[].connect_fn(
             self._io_ptr,
             fd,
-            addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin](),
+            addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             addr_len,
         )
 
@@ -1635,7 +1655,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         self._ops[].connect_with_fn(
             self._io_ptr,
             fd,
-            addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin](),
+            addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             addr_len,
             timeout,
             stop_token,
@@ -1673,7 +1693,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         return self._ops[].recv_fn(self._io_ptr, fd, buf, length)
@@ -1681,7 +1701,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv_timeout(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
@@ -1692,7 +1712,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv_stoppable(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -1703,7 +1723,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv_with(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -1715,7 +1735,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         return self._ops[].try_recv_fn(self._io_ptr, fd, buf, length)
@@ -1757,7 +1777,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].send_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
         )
 
@@ -1771,7 +1791,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].send_timeout_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
             timeout_ns,
         )
@@ -1786,7 +1806,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].send_stop_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
             stop_token,
         )
@@ -1802,7 +1822,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].send_with_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
             timeout,
             stop_token,
@@ -1811,7 +1831,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_writev(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         return self._ops[].writev_fn(self._io_ptr, fd, iov, iovcnt)
@@ -1819,7 +1839,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_writev_with(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -1831,7 +1851,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_readv(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         return self._ops[].readv_fn(self._io_ptr, fd, iov, iovcnt)
@@ -1884,14 +1904,14 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv_from(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         return self._ops[].recv_from_fn(self._io_ptr, fd, msg)
 
     def io_recv_from_timeout(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
         return self._ops[].recv_from_timeout_fn(
@@ -1901,7 +1921,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_recv_from_stoppable(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
         return self._ops[].recv_from_stop_fn(self._io_ptr, fd, msg, stop_token)
@@ -1909,14 +1929,14 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_send_to(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         return self._ops[].send_to_fn(self._io_ptr, fd, msg)
 
     def io_pipe_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         return self._ops[].pipe_read_fn(self._io_ptr, fd, buf, length)
@@ -1930,7 +1950,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].pipe_write_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
         )
 
@@ -1972,7 +1992,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_file_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
@@ -1988,7 +2008,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
         return self._ops[].file_write_fn(
             self._io_ptr,
             fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
             offset,
         )
@@ -2032,7 +2052,7 @@ struct AnyIo(BufferRecycler, Copyable, Io, Movable):
     def io_blocking(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         return self._ops[].blocking_fn(self._io_ptr, work_fn, ctx)
 

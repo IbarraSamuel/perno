@@ -524,7 +524,8 @@ struct _RetryAttemptRecv[
     Pred.Error == S.Error
 ):
     var _state: MutPointer[
-        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred], MutUntrackedOrigin
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
+        MutUnsafeUntrackedOrigin,
     ]
 
     @inline(.always)
@@ -532,7 +533,7 @@ struct _RetryAttemptRecv[
         out self,
         state: MutPointer[
             RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
-            MutUntrackedOrigin,
+            MutUnsafeUntrackedOrigin,
         ],
     ):
         self._state = state
@@ -578,7 +579,8 @@ struct _RetrySleepRecv[
     Pred.Error == S.Error
 ):
     var _state: MutPointer[
-        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred], MutUntrackedOrigin
+        RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
+        MutUnsafeUntrackedOrigin,
     ]
 
     @inline(.always)
@@ -586,7 +588,7 @@ struct _RetrySleepRecv[
         out self,
         state: MutPointer[
             RetryOp[Self.S, Self.F, Self.R, Self.P, Self.Pred],
-            MutUntrackedOrigin,
+            MutUnsafeUntrackedOrigin,
         ],
     ):
         self._state = state
@@ -629,7 +631,7 @@ def _retry_drive_trampoline[
     P: BackoffPolicy = RetryPolicy,
     Pred: RetryPredicate = AlwaysRetry[S.Error],
 ](
-    state_raw: MutOpaquePointer[MutUntrackedOrigin],
+    state_raw: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     start_with_sleep: Bool,
     sleep_delay: Duration,
     mut worker: WorkerHandle,
@@ -683,7 +685,7 @@ struct RetryOp[
     var _err: MaybeUninit[Self.S.Error]
     var _has_err: Bool
     var _drive_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin],
+        MutOpaquePointer[MutUnsafeUntrackedOrigin],
         Bool,
         Duration,
         mut WorkerHandle,
@@ -761,7 +763,7 @@ struct RetryOp[
     @staticmethod
     @inline(.always)
     def _should_retry(
-        sp: MutPointer[Self, MutUntrackedOrigin], err: Self.S.Error
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], err: Self.S.Error
     ) -> Bool:
         comptime if Self.Pred == AlwaysRetry[Self.S.Error]:
             return True
@@ -771,7 +773,9 @@ struct RetryOp[
 
     @staticmethod
     @inline(.always)
-    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+    def _get_stop_token(
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin]
+    ) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
                 return (
@@ -784,7 +788,7 @@ struct RetryOp[
 
     @staticmethod
     @inline(.always)
-    def _stop_requested(sp: MutPointer[Self, MutUntrackedOrigin]) -> Bool:
+    def _stop_requested(sp: MutPointer[Self, MutUnsafeUntrackedOrigin]) -> Bool:
         comptime if conforms_to(Self.R, StopTokenProvider):
             return Self._get_stop_token(sp).stop_requested()
         return False
@@ -792,7 +796,7 @@ struct RetryOp[
     @staticmethod
     @inline(.always)
     def _deliver_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if not sp[]._has_recv:
             return
@@ -803,7 +807,7 @@ struct RetryOp[
     @staticmethod
     @inline(.always)
     def _deliver_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var val: Self.S.Value,
         mut worker: WorkerHandle,
     ):
@@ -827,7 +831,7 @@ struct RetryOp[
     @staticmethod
     @inline(.always)
     def _deliver_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var err: Self.S.Error,
         mut worker: WorkerHandle,
     ):
@@ -840,7 +844,7 @@ struct RetryOp[
 
     @staticmethod
     def _begin_attempt(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._has_attempt_op:
             sp[]._attempt_op.unsafe_deinit_in_place()
@@ -850,8 +854,12 @@ struct RetryOp[
         var staged_r = MaybeUninit[
             _RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
         ](_RetryAttemptRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred](sp))
-        var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_attempt() {
             imm ssp, imm rp
@@ -870,7 +878,7 @@ struct RetryOp[
 
     @staticmethod
     def _begin_sleep(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         delay: Duration,
         mut worker: WorkerHandle,
     ):
@@ -881,8 +889,12 @@ struct RetryOp[
         var staged_r = MaybeUninit[
             _RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred]
         ](_RetrySleepRecv[Self.S, Self.F, Self.R, Self.P, Self.Pred](sp))
-        var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ssp = staged_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_sleep() {
             imm ssp, imm rp
@@ -901,7 +913,7 @@ struct RetryOp[
 
     @staticmethod
     def _drive(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         start_with_sleep: Bool,
         sleep_delay: Duration,
         mut worker: WorkerHandle,
@@ -970,7 +982,7 @@ struct RetryOp[
                     cur_delay = delay
 
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if Self._stop_requested(sp):
             Self._deliver_stopped(sp, worker)
             return
@@ -978,7 +990,7 @@ struct RetryOp[
 
     @staticmethod
     def _on_attempt_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var v: Self.S.Value,
         mut worker: WorkerHandle,
     ):
@@ -991,7 +1003,7 @@ struct RetryOp[
 
     @staticmethod
     def _on_attempt_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var e: Self.S.Error,
         mut worker: WorkerHandle,
     ):
@@ -1029,7 +1041,7 @@ struct RetryOp[
 
     @staticmethod
     def _on_attempt_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._in_drive:
             sp[]._pending_ev = _RETRY_EV_STOPPED
@@ -1038,7 +1050,7 @@ struct RetryOp[
 
     @staticmethod
     def _on_sleep_done(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._in_drive:
             sp[]._pending_ev = _RETRY_EV_SLEEP_DONE
@@ -1051,7 +1063,7 @@ struct RetryOp[
 
     @staticmethod
     def _on_sleep_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._in_drive:
             sp[]._pending_ev = _RETRY_EV_STOPPED
@@ -1165,14 +1177,14 @@ struct _FallbackPrimaryRecv[S1: Sender, S2: Sender, R: Receiver](
     Receiver, StopTokenProvider
 ):
     var _state: MutPointer[
-        FallbackOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin
+        FallbackOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
     ]
 
     @inline(.always)
     def __init__(
         out self,
         state: MutPointer[
-            FallbackOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin
+            FallbackOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
         ],
     ):
         self._state = state
@@ -1244,13 +1256,19 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
 
     @inline(.always)
     def init_primary(mut self, var primary: Self.S1):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var st_s = MaybeUninit[Self.S1](primary^)
         var st_r = MaybeUninit[_FallbackPrimaryRecv[Self.S1, Self.S2, Self.R]](
             _FallbackPrimaryRecv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = st_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk1() {
             imm sp, imm rp
@@ -1264,7 +1282,9 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
 
     @staticmethod
     @inline(.always)
-    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+    def _get_stop_token(
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin]
+    ) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
                 return (
@@ -1277,20 +1297,20 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
 
     @staticmethod
     @inline(.always)
-    def _stop_requested(sp: MutPointer[Self, MutUntrackedOrigin]) -> Bool:
+    def _stop_requested(sp: MutPointer[Self, MutUnsafeUntrackedOrigin]) -> Bool:
         comptime if conforms_to(Self.R, StopTokenProvider):
             return Self._get_stop_token(sp).stop_requested()
         return False
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         Self._start_ptr(sp, worker)
 
     @staticmethod
     @inline(.always)
     def _start_ptr(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if Self._stop_requested(sp):
             if sp[]._has_recv:
@@ -1304,7 +1324,7 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
     @staticmethod
     @inline(.always)
     def _on_primary_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var v: Self.S1.Value,
         mut worker: WorkerHandle,
     ):
@@ -1329,7 +1349,7 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
     @staticmethod
     @inline(.always)
     def _on_primary_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         # Never mask cancellation / STOPPED with fallback!
         if sp[]._has_recv:
@@ -1339,7 +1359,7 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
 
     @staticmethod
     def _on_primary_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var e: Self.S1.Error,
         mut worker: WorkerHandle,
     ):
@@ -1355,9 +1375,13 @@ struct FallbackOp[S1: Sender, S2: Sender, R: Receiver](
             return
         sp[]._has_s2 = False
         sp[]._has_recv = False
-        var s2p = sp[]._s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var s2p = (
+            sp[]._s2.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        )
         var rp = (
-            sp[]._recv.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            sp[]
+            ._recv.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
         def _mk2() {imm s2p, imm rp} -> Self.S2.OpState[Self.R]:
@@ -1527,8 +1551,12 @@ struct RecoverOp[
         var st_r = MaybeUninit[
             _RecoverRecv[Self.S, Self.E, Self.V, Self.F, Self.R]
         ](_RecoverRecv[Self.S, Self.E, Self.V, Self.F, Self.R](f^, recv^))
-        var sp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = st_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {
             imm sp, imm rp
@@ -1603,7 +1631,7 @@ struct Recover[
 
 
 def _resil_timer_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1613,7 +1641,7 @@ def _resil_timer_cb(
 
 
 def _noop_resil_fire(
-    owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    owner: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     pass
 
@@ -1623,25 +1651,27 @@ struct _ResilTimerBox(Defaultable, not Movable):
     """
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUntrackedOrigin]
+    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var on_fire: def(
-        MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+        MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     @inline(.always)
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, _resil_timer_cb)
-        self.owner = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
+        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.on_fire = _noop_resil_fire
 
 
 struct _TimeoutInnerRecv[S: Sender, R: Receiver](Receiver, StopTokenProvider):
-    var _state: MutPointer[TimeoutOp[Self.S, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[TimeoutOp[Self.S, Self.R], MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[TimeoutOp[Self.S, Self.R], MutUntrackedOrigin],
+        state: MutPointer[TimeoutOp[Self.S, Self.R], MutUnsafeUntrackedOrigin],
     ):
         self._state = state
 
@@ -1670,7 +1700,7 @@ struct _TimeoutInnerRecv[S: Sender, R: Receiver](Receiver, StopTokenProvider):
 
 def _dispatch_timeout_fire[
     S: Sender, R: Receiver
-](owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](owner: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle):
     TimeoutOp[S, R]._on_timer_fired(
         owner.unsafe_bitcast[TimeoutOp[S, R]](), worker
     )
@@ -1736,15 +1766,17 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         self._has_recv = True
 
     def init_inner(mut self, var sender: Self.S):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self_ptr[]._timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self_ptr[]._timer_box.on_fire = _dispatch_timeout_fire[Self.S, Self.R]
         var st = MaybeUninit[Self.S](sender^)
         var r = MaybeUninit[_TimeoutInnerRecv[Self.S, Self.R]](
             _TimeoutInnerRecv[Self.S, Self.R](self_ptr)
         )
-        var sp = st.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = st.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var rp = r.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
         def _mk() {
             imm sp, imm rp
@@ -1758,7 +1790,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _apply_outer_stop_on_owner(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
@@ -1767,7 +1799,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
             if not sp[]._timer_done:
                 worker.cancel_timer(
                     Pointer(to=sp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
                 sp[]._timer_done = True
@@ -1777,7 +1809,8 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_outer_stop_marshaled(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1786,7 +1819,8 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1796,12 +1830,12 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         Self._apply_outer_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         Self._start_ptr(sp, worker)
 
     @staticmethod
     def _start_ptr(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
@@ -1829,11 +1863,11 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
         sp[]._timer_box.hdr.state = OpStateCode.SUBMITTED
         var hdr_ptr = (
             Pointer(to=sp[]._timer_box)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[IntrusiveOpHeader]()
         )
         var tn_ptr = Pointer(to=sp[]._timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tn_ptr[].header = hdr_ptr
         sp[]._in_cb = True
@@ -1857,7 +1891,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _try_complete(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         comptime assert (
             Self.S.Error == IoError
@@ -1892,7 +1926,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_inner_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var v: Self.S.Value,
         mut worker: WorkerHandle,
     ):
@@ -1903,7 +1937,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                 sp[]._timer_done = True
                 worker.cancel_timer(
                     Pointer(to=sp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         else:
@@ -1924,7 +1958,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_inner_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var e: Self.S.Error,
         mut worker: WorkerHandle,
     ):
@@ -1935,7 +1969,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                 sp[]._timer_done = True
                 worker.cancel_timer(
                     Pointer(to=sp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         sp[]._inner_done = True
@@ -1943,7 +1977,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_inner_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._outcome == 0:
             sp[]._outcome = 3
@@ -1951,7 +1985,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
                 sp[]._timer_done = True
                 worker.cancel_timer(
                     Pointer(to=sp[]._timer_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
         sp[]._inner_done = True
@@ -1959,7 +1993,7 @@ struct TimeoutOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_timer_fired(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
@@ -2075,12 +2109,16 @@ struct Timeout[S: Sender](
 struct _AfterDelaySleepRecv[S: Sender, R: Receiver](
     Receiver, StopTokenProvider
 ):
-    var _state: MutPointer[AfterDelayOp[Self.S, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        AfterDelayOp[Self.S, Self.R], MutUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[AfterDelayOp[Self.S, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            AfterDelayOp[Self.S, Self.R], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._state = state
 
@@ -2142,7 +2180,9 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     @inline(.always)
-    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+    def _get_stop_token(
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin]
+    ) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
                 return (
@@ -2155,17 +2195,21 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _start_inner(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if not sp[]._has_sender or not sp[]._has_recv:
             return
         sp[]._has_sender = False
         sp[]._has_recv = False
         var ssp = (
-            sp[]._sender.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            sp[]
+            ._sender.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var rp = (
-            sp[]._recv.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            sp[]
+            ._recv.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
         def _mk() {imm ssp, imm rp} -> Self.S.OpState[Self.R]:
@@ -2176,12 +2220,12 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
         sp[]._inner_op.unsafe_assume_init().start(worker)
 
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         Self._start_ptr(sp, worker)
 
     @staticmethod
     def _start_ptr(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if Self._get_stop_token(sp).stop_requested():
             Self._on_delay_stopped(sp, worker)
@@ -2193,8 +2237,12 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
         var st_r = MaybeUninit[_AfterDelaySleepRecv[Self.S, Self.R]](
             _AfterDelaySleepRecv[Self.S, Self.R](sp)
         )
-        var ssp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ssp = st_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_sleep() {
             imm ssp, imm rp
@@ -2209,7 +2257,7 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_delay_done(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if Self._get_stop_token(sp).stop_requested():
             Self._on_delay_stopped(sp, worker)
@@ -2218,7 +2266,7 @@ struct AfterDelayOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_delay_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._has_recv:
             sp[]._has_recv = False
@@ -2289,12 +2337,16 @@ struct AfterDelay[S: Sender](
 struct _RaceBranch1Recv[S1: Sender, S2: Sender, R: Receiver](
     Receiver, StopTokenProvider
 ):
-    var _state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._state = state
 
@@ -2324,12 +2376,16 @@ struct _RaceBranch1Recv[S1: Sender, S2: Sender, R: Receiver](
 struct _RaceBranch2Recv[S1: Sender, S2: Sender, R: Receiver](
     Receiver, StopTokenProvider
 ):
-    var _state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._state = state
 
@@ -2359,12 +2415,16 @@ struct _RaceBranch2Recv[S1: Sender, S2: Sender, R: Receiver](
 struct _RaceHedgeRecv[S1: Sender, S2: Sender, R: Receiver](
     Receiver, StopTokenProvider
 ):
-    var _state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[RaceOp[Self.S1, Self.S2, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            RaceOp[Self.S1, Self.S2, Self.R], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._state = state
 
@@ -2489,13 +2549,17 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         self._has_recv = True
 
     def init_primary(mut self, var s1: Self.S1):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var st1 = MaybeUninit[Self.S1](s1^)
         var r1 = MaybeUninit[_RaceBranch1Recv[Self.S1, Self.S2, Self.R]](
             _RaceBranch1Recv[Self.S1, Self.S2, Self.R](self_ptr)
         )
-        var sp1 = st1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp1 = r1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp1 = st1.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp1 = r1.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
         def _mk1() {
             imm sp1, imm rp1
@@ -2509,7 +2573,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _launch_branch2(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._b2_started or sp[]._b2_done or not sp[]._has_s2:
             return
@@ -2518,8 +2582,10 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         var r2 = MaybeUninit[_RaceBranch2Recv[Self.S1, Self.S2, Self.R]](
             _RaceBranch2Recv[Self.S1, Self.S2, Self.R](sp)
         )
-        var sp2 = sp[]._s2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp2 = r2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp2 = (
+            sp[]._s2.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        )
+        var rp2 = r2.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
         def _mk2() {
             imm sp2, imm rp2
@@ -2533,14 +2599,18 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _launch_hedge_timer(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var st_s = MaybeUninit[SleepSender](SleepSender(sp[]._hedge_delay))
         var st_r = MaybeUninit[_RaceHedgeRecv[Self.S1, Self.S2, Self.R]](
             _RaceHedgeRecv[Self.S1, Self.S2, Self.R](sp)
         )
-        var ssp = st_s.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ssp = st_s.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_h() {
             imm ssp, imm rp
@@ -2555,7 +2625,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _apply_outer_stop_on_owner(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
@@ -2571,7 +2641,8 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_outer_stop_marshaled(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -2580,7 +2651,8 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -2590,12 +2662,12 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
         Self._apply_outer_stop_on_owner(sp, worker)
 
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         Self._start_ptr(sp, worker)
 
     @staticmethod
     def _start_ptr(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
@@ -2660,7 +2732,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _try_complete(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if (
             sp[]._in_cb
@@ -2698,7 +2770,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_value1(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var v: Self.S1.Value,
         mut worker: WorkerHandle,
     ):
@@ -2719,7 +2791,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_value2(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var v: Self.S2.Value,
         mut worker: WorkerHandle,
     ):
@@ -2737,7 +2809,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_error1(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var e: Self.S1.Error,
         mut worker: WorkerHandle,
     ):
@@ -2761,7 +2833,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_error2(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var e: Self.S2.Error,
         mut worker: WorkerHandle,
     ):
@@ -2778,7 +2850,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stopped1(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
@@ -2791,14 +2863,14 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stopped2(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         sp[]._b2_done = True
         Self._try_complete(sp, worker)
 
     @staticmethod
     def _on_hedge_fired(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var prev_in_cb = sp[]._in_cb
         sp[]._in_cb = True
@@ -2814,7 +2886,7 @@ struct RaceOp[S1: Sender, S2: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_hedge_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         sp[]._hedge_done = True
         Self._try_complete(sp, worker)
@@ -3473,7 +3545,7 @@ struct CircuitBreaker(Copyable, Defaultable, Movable, Writable):
         """
         return CircuitBreakerSender[S](
             sender^,
-            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
 
     @inline(.always)
@@ -3483,7 +3555,7 @@ struct CircuitBreaker(Copyable, Defaultable, Movable, Writable):
         This `CircuitBreaker` must outlive the resulting pipeline.
         """
         return CircuitBreakerStage(
-            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def write_to(self, mut writer: Some[Writer]):
@@ -3501,12 +3573,16 @@ struct CircuitBreaker(Copyable, Defaultable, Movable, Writable):
 
 
 struct _CircuitBreakerRecv[S: Sender, R: Receiver](Receiver, StopTokenProvider):
-    var _state: MutPointer[CircuitBreakerOp[Self.S, Self.R], MutUntrackedOrigin]
+    var _state: MutPointer[
+        CircuitBreakerOp[Self.S, Self.R], MutUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[CircuitBreakerOp[Self.S, Self.R], MutUntrackedOrigin],
+        state: MutPointer[
+            CircuitBreakerOp[Self.S, Self.R], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._state = state
 
@@ -3544,7 +3620,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
     var _has_inner: Bool
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+    var _breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin]
     var _ticket: CircuitBreakerTicket
     var _in_flight: Bool
 
@@ -3552,7 +3628,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
     def __init__(
         out self,
         var sender: Self.S,
-        breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin],
+        breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin],
         var recv: Self.R,
     ):
         self._sender = MaybeUninit[Self.S](sender^)
@@ -3569,7 +3645,9 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     @inline(.always)
-    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+    def _get_stop_token(
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin]
+    ) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
                 return (
@@ -3582,7 +3660,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     @inline(.always)
-    def _dispose_unused_sender(sp: MutPointer[Self, MutUntrackedOrigin]):
+    def _dispose_unused_sender(sp: MutPointer[Self, MutUnsafeUntrackedOrigin]):
         if not sp[]._has_sender:
             return
         sp[]._has_sender = False
@@ -3601,7 +3679,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
             )
 
     def start(mut self, mut worker: WorkerHandle):
-        var sp = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if Self._get_stop_token(sp).stop_requested():
             Self._dispose_unused_sender(sp)
             if sp[]._has_recv:
@@ -3623,12 +3701,16 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
         sp[]._in_flight = True
         sp[]._has_sender = False
         var ssp = (
-            sp[]._sender.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            sp[]
+            ._sender.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var staged_r = MaybeUninit[_CircuitBreakerRecv[Self.S, Self.R]](
             _CircuitBreakerRecv[Self.S, Self.R](sp)
         )
-        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = staged_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {
             imm ssp, imm rp
@@ -3643,7 +3725,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
     @staticmethod
     @inline(.always)
     def _on_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var val: Self.S.Value,
         mut worker: WorkerHandle,
     ):
@@ -3671,7 +3753,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
     @staticmethod
     @inline(.always)
     def _on_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         err: IoError,
         mut worker: WorkerHandle,
     ):
@@ -3698,7 +3780,7 @@ struct CircuitBreakerOp[S: Sender, R: Receiver](not Movable, OperationState):
     @staticmethod
     @inline(.always)
     def _on_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._in_flight:
             sp[]._in_flight = False
@@ -3757,13 +3839,13 @@ struct CircuitBreakerSender[S: Sender](
     comptime OpState[R: Receiver] = CircuitBreakerOp[Self.S, R]
 
     var _sender: Self.S
-    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+    var _breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(
         out self,
         var sender: Self.S,
-        breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin],
+        breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin],
     ):
         comptime assert (
             Self.S.Error == IoError
@@ -3784,11 +3866,11 @@ struct CircuitBreakerStage(SenderAdaptor):
 
     comptime OutSender[S: Sender] = CircuitBreakerSender[S]
 
-    var _breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+    var _breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(
-        out self, breaker: MutPointer[CircuitBreaker, MutUntrackedOrigin]
+        out self, breaker: MutPointer[CircuitBreaker, MutUnsafeUntrackedOrigin]
     ):
         self._breaker = breaker
 
@@ -3804,7 +3886,7 @@ def with_circuit_breaker(mut breaker: CircuitBreaker) -> CircuitBreakerStage:
     `breaker` must outlive the resulting pipeline operation state.
     """
     return CircuitBreakerStage(
-        Pointer(to=breaker).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=breaker).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
@@ -3814,7 +3896,8 @@ def circuit_breaker_sender[
 ](mut breaker: CircuitBreaker, var sender: S) -> CircuitBreakerSender[S]:
     """Creates a Layer-0 zero-allocation `CircuitBreakerSender`."""
     return CircuitBreakerSender[S](
-        sender^, Pointer(to=breaker).unsafe_origin_cast[MutUntrackedOrigin]()
+        sender^,
+        Pointer(to=breaker).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
 

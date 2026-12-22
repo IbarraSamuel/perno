@@ -12,28 +12,31 @@ comptime PARK_RUNNING: UInt8 = 0
 comptime PARK_PARKED: UInt8 = 1
 comptime PARK_WAKING: UInt8 = 2
 
-comptime WakeFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime WakeFn = def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
 comptime ResumeWaitFn = def(
-    MutPointer[WaitNode, MutUntrackedOrigin], mut WorkerHandle
+    MutPointer[WaitNode, MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> None
 comptime TickPollFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> Int
-comptime TickPendingFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
+comptime TickPendingFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> Bool
 
 
-def _noop_wake_fn(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_wake_fn(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
 def _noop_resume_fn(
-    node: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle
+    node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
 ):
     pass
 
 
 def _noop_tick_poll_fn(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ) -> Int:
     return 0
 
@@ -48,9 +51,9 @@ struct DoorbellHandle(Copyable, Movable, Send, Sync):
     avoid OS syscalls.
     """
 
-    var park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
     var wake_fn: WakeFn
-    var wake_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var wake_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def ring_if_parked(self):
@@ -69,12 +72,12 @@ struct ShardWaker(Copyable, Movable, Send, Sync):
     """External cross-thread handle to enqueue an intrusive node and wake a shard.
     """
 
-    var mpsc_queue: MutPointer[VyukovMpscQueue, MutUntrackedOrigin]
+    var mpsc_queue: MutPointer[VyukovMpscQueue, MutUnsafeUntrackedOrigin]
     var doorbell: DoorbellHandle
 
     @inline(.always)
     def wake_with_node(
-        self, node: MutPointer[VyukovMpscNode, MutUntrackedOrigin]
+        self, node: MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin]
     ):
         """Enqueues `node` onto the shard's MPSC inbox and rings doorbell if parked.
         """
@@ -83,7 +86,7 @@ struct ShardWaker(Copyable, Movable, Send, Sync):
 
     @inline(.always)
     def wake_header(
-        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         """Zero-wrapper intrusive wake using offset-0 `VyukovMpscNode` ABI overlay.
         """
@@ -99,7 +102,7 @@ struct WaitNode(Defaultable, not Movable):
     var err_code: Int32
     var result: Int64
     var resume_fn: ResumeWaitFn
-    var fiber_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var fiber_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.header = IntrusiveOpHeader()
@@ -113,7 +116,7 @@ struct WaitNode(Defaultable, not Movable):
     def reset(
         mut self,
         resume_fn: ResumeWaitFn = _noop_resume_fn,
-        fiber_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+        fiber_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = None,
     ):
         self.header.reset()
         self.done.store[ordering=Ordering.relaxed](UInt8(0))
@@ -142,7 +145,9 @@ struct WaitNode(Defaultable, not Movable):
         self.header.res = err_code
         self.header.state = OpStateCode.DONE
         self.done.store[ordering=Ordering.release](UInt8(1))
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self.resume_fn(self_ptr, worker)
 
 
@@ -158,7 +163,7 @@ struct TickPollHook(Copyable, Defaultable, Movable):
     """
 
     var poll_fn: TickPollFn
-    var ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var pending_poll_interval_ns: UInt64
     var has_pending_fn: Optional[TickPendingFn]
 
@@ -171,7 +176,7 @@ struct TickPollHook(Copyable, Defaultable, Movable):
     def __init__(
         out self,
         poll_fn: TickPollFn,
-        ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
         pending_poll_interval_ns: UInt64 = UInt64(0),
         has_pending_fn: Optional[TickPendingFn] = None,
     ):

@@ -214,7 +214,7 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
     @staticmethod
     @inline(.always)
     def _complete(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         var deadline = sp[]._iv[].on_tick(worker.now_ns())
         if sp[]._has_recv:
@@ -224,7 +224,7 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
 
     @staticmethod
     def _on_timer(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -244,14 +244,16 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
 
     @staticmethod
     def _complete_stopped_on_owner(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._done:
             return
         sp[]._done = True
         sp[]._header.state = OpStateCode.DONE
         worker.cancel_timer(
-            Pointer(to=sp[]._timer).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=sp[]._timer).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         if sp[]._has_recv:
             sp[]._has_recv = False
@@ -260,7 +262,8 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
 
     @staticmethod
     def _on_stop_marshaled(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -269,7 +272,8 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -281,7 +285,9 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
 
     @inline(.always)
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self_ptr[]._has_recv:
                 var tok = (
@@ -316,7 +322,7 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
         self_ptr[]._header.state = OpStateCode.SUBMITTED
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         var t_ptr = Pointer(to=self_ptr[]._timer).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         t_ptr[].header = Optional(hdr_ptr)
         worker.schedule_timer(t_ptr, delay)

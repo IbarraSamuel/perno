@@ -276,12 +276,12 @@ struct RuntimeConfig(Copyable, Movable):
 
 
 comptime Sigusr1DiagTrampolineFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[String, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[String, MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 comptime DiagnosticsHandlerFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], String
 ) thin -> None
 """Callback invoked by `Runtime.enable_sigusr1_diagnostics()` upon receiving `SIGUSR1` (`12.7`)."""
 
@@ -309,7 +309,9 @@ def _rt_write_stderr(msg: String):
 
 
 @inline(.always)
-def _acquire_u8_spinlock(lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]):
+def _acquire_u8_spinlock(
+    lock: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+):
     while True:
         var expected = UInt8(0)
         if lock[].compare_exchange[
@@ -322,33 +324,35 @@ def _acquire_u8_spinlock(lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]):
 
 
 @inline(.always)
-def _release_u8_spinlock(lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]):
+def _release_u8_spinlock(
+    lock: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+):
     lock[].store[ordering=Ordering.release](UInt8(0))
 
 
 @fieldwise_init
 struct _SignalWatcherArgs(Copyable, Movable):
-    var watcher: MutPointer[SignalWatcher, MutUntrackedOrigin]
-    var multi_stop: MutPointer[MultiShardStopSource, MutUntrackedOrigin]
-    var phase: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var last_signal: MutPointer[Atomic[Int32], MutUntrackedOrigin]
-    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var watcher: MutPointer[SignalWatcher, MutUnsafeUntrackedOrigin]
+    var multi_stop: MutPointer[MultiShardStopSource, MutUnsafeUntrackedOrigin]
+    var phase: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var last_signal: MutPointer[Atomic[Int32], MutUnsafeUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
     var shutdown_enabled: Bool
     var shutdown_signals: SignalSet
     var diag_enabled: Bool
     var diag_write_stderr: Bool
-    var diag_dump_count: MutPointer[Atomic[UInt64], MutUntrackedOrigin]
-    var diag_last_lock: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var diag_last_dump: MutPointer[String, MutUntrackedOrigin]
-    var diag_rt_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var diag_dump_count: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+    var diag_last_lock: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var diag_last_dump: MutPointer[String, MutUnsafeUntrackedOrigin]
+    var diag_rt_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var diag_rt_fn: Optional[Sigusr1DiagTrampolineFn]
     var diag_user_cb: Optional[DiagnosticsHandlerFn]
-    var diag_user_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var diag_user_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
 
 def _signal_watcher_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_SignalWatcherArgs]()
     while a[].stop_flag[].load[ordering=Ordering.acquire]() == 0:
         var sig = a[].watcher[].wait(250)
@@ -358,7 +362,7 @@ def _signal_watcher_entry(
                     init_with=lambda () -> String: String()
                 )
                 var dump_ptr = Pointer(to=dump_box[]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 if case .some(rt_p) = a[].diag_rt_ptr:
                     if case .some(rt_fn) = a[].diag_rt_fn:
@@ -367,7 +371,7 @@ def _signal_watcher_entry(
                     _rt_write_stderr(dump_box[])
                 if case .some(ucb) = a[].diag_user_cb:
                     var ctx_p = a[].diag_user_ctx.or_else(
-                        MutOpaquePointer[MutUntrackedOrigin](
+                        MutOpaquePointer[MutUnsafeUntrackedOrigin](
                             unsafe_from_address=8
                         )
                     )
@@ -407,9 +411,9 @@ def _signal_watcher_entry(
 
 @fieldwise_init
 struct _PWorkerArgs[P: Proactor](Copyable, Movable):
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
-    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var ready_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var ready_count: MutPointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
     var cpu_id: Int
     var qos_class: UInt32
 
@@ -421,7 +425,7 @@ struct _WorkerSigAltStack(not Movable):
     the backing buffer when the worker thread exits.
     """
 
-    var _buf: Optional[MutPointer[UInt8, MutUntrackedOrigin]]
+    var _buf: Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]]
     var _old_ss: stack_t
     var _installed: Bool
 
@@ -434,11 +438,11 @@ struct _WorkerSigAltStack(not Movable):
             var sp_ptr = (
                 alt_alloc.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var rc: c_int
             var old_ptr = Pointer(to=self._old_ss).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             comptime if CompilationTarget.is_macos():
                 var st_m = stack_macos_t()
@@ -449,7 +453,7 @@ struct _WorkerSigAltStack(not Movable):
                     Optional(
                         Pointer(to=st_m)
                         .unsafe_bitcast[stack_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     ),
                     Optional(old_ptr),
                 )
@@ -463,7 +467,7 @@ struct _WorkerSigAltStack(not Movable):
                     Optional(
                         Pointer(to=st_l)
                         .unsafe_bitcast[stack_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     ),
                     Optional(old_ptr),
                 )
@@ -471,7 +475,9 @@ struct _WorkerSigAltStack(not Movable):
             if rc == 0:
                 self._buf = Optional(
                     alt_alloc
-                    ^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+                    ^.unsafe_leak().unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
                 )
                 self._installed = True
             else:
@@ -508,7 +514,7 @@ struct _WorkerSigAltStack(not Movable):
                 _ = sigaltstack(
                     Optional(
                         Pointer(to=restore_ss).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     ),
                     None,
@@ -526,9 +532,9 @@ struct _WorkerSigAltStack(not Movable):
 def _p_worker_entry[
     P: Proactor
 ](
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> MutOpaquePointer[
-    MutUntrackedOrigin
+    MutUnsafeUntrackedOrigin
 ]:
     var a = arg.unsafe_bitcast[_PWorkerArgs[P]]()
     comptime if CompilationTarget.is_macos():
@@ -542,16 +548,16 @@ def _p_worker_entry[
     _rt_pin_keep_alive(
         Pointer(to=alt_stack)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     return arg
 
 
 @fieldwise_init
 struct _EWorkerArgs(Copyable, Movable):
-    var state: MutPointer[_ECoreWorkerState, MutUntrackedOrigin]
-    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var ready_count: MutPointer[Atomic[Int64], MutUntrackedOrigin]
+    var state: MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var ready_count: MutPointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
     var cpu_id: Int
 
 
@@ -559,8 +565,8 @@ comptime _ECORE_SPIN_ITERS: Int = 32
 
 
 def _e_worker_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_EWorkerArgs]()
     comptime if CompilationTarget.is_macos():
         _ = set_current_thread_qos(QOS_CLASS_UTILITY)
@@ -570,7 +576,7 @@ def _e_worker_entry(
 
     var st = a[].state
     var wh = WorkerHandle.standalone(
-        Pointer(to=st[].now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=st[].now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         st[].worker_id,
     )
 
@@ -640,7 +646,7 @@ def _e_worker_entry(
 
 
 @inline(.always)
-def _rt_pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
+def _rt_pin_keep_alive(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
     ](p)
@@ -657,7 +663,7 @@ comptime _WAIT_NOTIFYING: UInt8 = 3
 @inline(.always)
 def _signal_wait_park(
     mut done: Atomic[UInt8],
-    park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]],
+    park: Optional[MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]],
 ):
     var expected = _WAIT_INIT
     if done.compare_exchange[
@@ -684,7 +690,9 @@ def _signal_wait_park(
 @inline(.always)
 def _rt_is_done_or_teardown(
     mut done: Atomic[UInt8],
-    force_teardown: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]],
+    force_teardown: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ],
 ) -> Bool:
     if done.load[ordering=Ordering.acquire]() == _WAIT_DONE:
         return True
@@ -698,10 +706,12 @@ def _rt_wait_done(
     clock: CalibratedClock,
     spin_budget_raw: UInt64,
     mut done: Atomic[UInt8],
-    park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]] = None,
-    park_count: Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]] = None,
+    park: Optional[MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]] = None,
+    park_count: Optional[
+        MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+    ] = None,
     force_teardown: Optional[
-        MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
     ] = None,
 ):
     """Adaptive time-bounded spin (~50 us) then OS `_PosixCondPark` wait for `done == _WAIT_DONE`.
@@ -755,9 +765,11 @@ struct _RuntimeComputeTask[
     F: def(mut ComputeCtx) -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var poll_io_on_heartbeat: Bool
     var result: MaybeUninit[Self.R]
     var has_result: Bool
@@ -765,10 +777,10 @@ struct _RuntimeComputeTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
-        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
         poll_io_on_heartbeat: Bool = False,
     ):
@@ -794,7 +806,7 @@ def _rt_compute_cb[
     R: Movable & Deinitable,
     F: def(mut ComputeCtx) -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -815,9 +827,11 @@ struct _RuntimeComputeRaisesTask[
     F: def(mut ComputeCtx) raises -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var poll_io_on_heartbeat: Bool
     var result: MaybeUninit[Self.R]
     var has_result: Bool
@@ -827,10 +841,10 @@ struct _RuntimeComputeRaisesTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
-        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
         poll_io_on_heartbeat: Bool = False,
     ):
@@ -861,7 +875,7 @@ def _rt_compute_raises_cb[
     R: Movable & Deinitable,
     F: def(mut ComputeCtx) raises -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -885,17 +899,19 @@ struct _RuntimeComputeBgTask[
     F: def(mut ComputeCtx) -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var done: Atomic[UInt8]
 
     def __init__(
         out self,
-        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -917,7 +933,7 @@ def _rt_compute_bg_cb[
     R: Movable & Deinitable,
     F: def(mut ComputeCtx) -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -926,8 +942,8 @@ def _rt_compute_bg_cb[
     var hb = Atomic[UInt8](0)
     var ss = Atomic[UInt](0)
     var ctx = ComputeCtx(
-        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker.shard_id,
     )
     var fp = task[].fn_ptr.unsafe_bitcast[F]()
@@ -945,8 +961,10 @@ struct _RuntimeComputeBgRaisesTask[
     F: def(mut ComputeCtx) raises -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var err: MaybeUninit[Error]
@@ -955,9 +973,9 @@ struct _RuntimeComputeBgRaisesTask[
 
     def __init__(
         out self,
-        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -984,7 +1002,7 @@ def _rt_compute_bg_raises_cb[
     R: Movable & Deinitable,
     F: def(mut ComputeCtx) raises -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -993,8 +1011,8 @@ def _rt_compute_bg_raises_cb[
     var hb = Atomic[UInt8](0)
     var ss = Atomic[UInt](0)
     var ctx = ComputeCtx(
-        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker.shard_id,
     )
     var fp = task[].fn_ptr.unsafe_bitcast[F]()
@@ -1022,12 +1040,14 @@ struct _RtBlockOnResult[V: Movable, E: Movable & Deinitable](not Movable):
     var stopped: Bool
     var phase: Atomic[UInt8]
     var done: Atomic[UInt8]
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.value = MaybeUninit[Self.V]()
@@ -1052,12 +1072,14 @@ struct _RtBlockOnResult[V: Movable, E: Movable & Deinitable](not Movable):
 
 
 struct _RtBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
-    var result: MutPointer[_RtBlockOnResult[Self.V, Self.E], MutUntrackedOrigin]
+    var result: MutPointer[
+        _RtBlockOnResult[Self.V, Self.E], MutUnsafeUntrackedOrigin
+    ]
 
     def __init__(
         out self,
         result: MutPointer[
-            _RtBlockOnResult[Self.V, Self.E], MutUntrackedOrigin
+            _RtBlockOnResult[Self.V, Self.E], MutUnsafeUntrackedOrigin
         ],
     ):
         self.result = result
@@ -1114,7 +1136,7 @@ struct _RtBlockOnTask[S: Sender](not Movable):
         out self,
         var sender: Self.S,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _rt_block_on_cb[Self.S])
@@ -1145,7 +1167,7 @@ struct _RtBlockOnTask[S: Sender](not Movable):
 def _rt_block_on_cb[
     S: Sender
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1156,9 +1178,11 @@ def _rt_block_on_cb[
         var sp = (
             t[]
             .sender_slot.unsafe_ptr()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
-        var rp = Pointer(to=t[].result).unsafe_origin_cast[MutUntrackedOrigin]()
+        var rp = Pointer(to=t[].result).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_op() {
             imm sp, imm rp
@@ -1185,11 +1209,13 @@ struct _RtFiberRetIoErrTask[
     F: def(mut FiberIo[P]) raises IoError -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var has_err: Bool
@@ -1198,11 +1224,11 @@ struct _RtFiberRetIoErrTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -1233,8 +1259,8 @@ def _rt_fiber_ret_ioerr_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises IoError -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtFiberRetIoErrTask[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1257,7 +1283,7 @@ def _rt_fiber_ret_ioerr_cb[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises IoError -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1284,11 +1310,13 @@ struct _RtFiberRetErrTask[
     F: def(mut FiberIo[P]) raises -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var err: MaybeUninit[Error]
@@ -1297,11 +1325,11 @@ struct _RtFiberRetErrTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -1335,8 +1363,8 @@ def _rt_fiber_ret_err_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtFiberRetErrTask[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1359,7 +1387,7 @@ def _rt_fiber_ret_err_cb[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1386,11 +1414,13 @@ struct _RtFiberRetPureTask[
     F: def(mut FiberIo[P]) -> R,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var result: MaybeUninit[Self.R]
     var has_result: Bool
     var has_err: Bool
@@ -1399,11 +1429,11 @@ struct _RtFiberRetPureTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -1434,8 +1464,8 @@ def _rt_fiber_ret_pure_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtFiberRetPureTask[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1454,7 +1484,7 @@ def _rt_fiber_ret_pure_cb[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) -> R,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1481,20 +1511,24 @@ struct _RtShutdownStopTask(not Movable):
 
     var header: IntrusiveOpHeader
     var sources_ptr: MutPointer[
-        MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
+        MutPointer[StopSource, MutUnsafeUntrackedOrigin],
+        MutUnsafeUntrackedOrigin,
     ]
     var count: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var done: Atomic[UInt8]
 
     def __init__(
         out self,
         sources_ptr: MutPointer[
-            MutPointer[StopSource, MutUntrackedOrigin], MutUntrackedOrigin
+            MutPointer[StopSource, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ],
         count: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _rt_shutdown_stop_cb)
@@ -1505,7 +1539,7 @@ struct _RtShutdownStopTask(not Movable):
 
 
 def _rt_shutdown_stop_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1540,7 +1574,9 @@ struct StopSourceGuard[
         self._src = Pointer(to=src)
         self._active = True
         self._rt[].register_stop_source(
-            Pointer(to=self._src[]).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=self._src[]).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
 
     def release(mut self):
@@ -1548,7 +1584,9 @@ struct StopSourceGuard[
         if self._active:
             self._active = False
             self._rt[].unregister_stop_source(
-                Pointer(to=self._src[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=self._src[]).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
 
     def __enter__(mut self) -> MutPointer[StopSource, Self.src_origin]:
@@ -1560,7 +1598,9 @@ struct StopSourceGuard[
     def __deinit__(deinit self):
         if self._active:
             self._rt[].unregister_stop_source(
-                Pointer(to=self._src[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=self._src[]).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
 
 
@@ -1573,7 +1613,7 @@ comptime _FdHandoffRing = RigtorpSpsc[Int32, 1024]
 
 
 def _fd_handoff_wake_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1583,7 +1623,7 @@ def _fd_handoff_wake_cb(
     slot[].wait_op_ptr.store[ordering=Ordering.release](UInt(0))
     if op_addr != UInt(0):
         slot[].complete_wait_fn(
-            MutOpaquePointer[MutUntrackedOrigin](
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(op_addr)
             ),
             worker,
@@ -1591,7 +1631,8 @@ def _fd_handoff_wake_cb(
 
 
 def _noop_handoff_complete(
-    op_opaque: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    op_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
 ):
     pass
 
@@ -1608,7 +1649,7 @@ struct _FdHandoffSlot(Defaultable, not Movable):
     var closed: Atomic[UInt8]
     var wait_op_ptr: Atomic[UInt]
     var complete_wait_fn: def(
-        MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+        MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     def __init__(out self):
@@ -1632,7 +1673,7 @@ struct _FdHandoffSlot(Defaultable, not Movable):
                 self.wake_hdr.state = OpStateCode.SUBMITTED
                 w.wake_header(
                     Pointer(to=self.wake_hdr).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
 
@@ -1649,29 +1690,32 @@ struct _FdHandoffSlot(Defaultable, not Movable):
 
 def _fd_handoff_complete_typed[
     R: Receiver
-](op_opaque: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](
+    op_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
     op_opaque.unsafe_bitcast[_FdHandoffWaitOp[R]]()[]._on_woken(worker)
 
 
 def _fd_handoff_stop_cb[
     R: Receiver
-](ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle):
     ctx.unsafe_bitcast[_FdHandoffWaitOp[R]]()[]._on_stop(worker)
 
 
 struct _FdHandoffWaitOp[R: Receiver](not Movable, OperationState):
-    var _slot: MutPointer[_FdHandoffSlot, MutUntrackedOrigin]
+    var _slot: MutPointer[_FdHandoffSlot, MutUnsafeUntrackedOrigin]
     var _stop_tok: StopToken
     var _stop_cb: StopCallbackNode
     var _stop_armed: Bool
     var _cancel_pending: Bool
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
-        slot: MutPointer[_FdHandoffSlot, MutUntrackedOrigin],
+        slot: MutPointer[_FdHandoffSlot, MutUnsafeUntrackedOrigin],
         var recv: Self.R,
     ):
         self._slot = slot
@@ -1688,7 +1732,7 @@ struct _FdHandoffWaitOp[R: Receiver](not Movable, OperationState):
             self._stop_armed = False
             self._stop_tok.unregister_callback(
                 Pointer(to=self._stop_cb).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
 
@@ -1725,7 +1769,7 @@ struct _FdHandoffWaitOp[R: Receiver](not Movable, OperationState):
         var self_opaque = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._pin = Optional(self_opaque)
         comptime if conforms_to(Self.R, StopTokenProvider):
@@ -1754,7 +1798,7 @@ struct _FdHandoffWaitOp[R: Receiver](not Movable, OperationState):
             self._stop_cb.reset(_fd_handoff_stop_cb[Self.R], self_opaque)
             if self._stop_tok.register_callback(
                 Pointer(to=self._stop_cb).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 worker,
             ):
@@ -1794,10 +1838,10 @@ struct _FdHandoffWaitSender(ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _FdHandoffWaitOp[R]
 
-    var _slot: MutPointer[_FdHandoffSlot, MutUntrackedOrigin]
+    var _slot: MutPointer[_FdHandoffSlot, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, slot: MutPointer[_FdHandoffSlot, MutUntrackedOrigin]
+        out self, slot: MutPointer[_FdHandoffSlot, MutUnsafeUntrackedOrigin]
     ):
         self._slot = slot
 
@@ -1815,12 +1859,16 @@ struct _RtDetachedFiberTask[
     F: def(mut FiberIo[P]) raises -> None,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var func: MaybeUninit[Self.F]
     var has_func: Bool
     var usable_stack_bytes: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
-    var active_counter: Optional[MutPointer[Atomic[Int], MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
+    var active_counter: Optional[
+        MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+    ]
     var counter_dec: Atomic[UInt8]
     var err: MaybeUninit[Error]
     var has_err: Bool
@@ -1828,14 +1876,14 @@ struct _RtDetachedFiberTask[
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         var func: Self.F,
         usable_stack_bytes: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
         active_counter: Optional[
-            MutPointer[Atomic[Int], MutUntrackedOrigin]
+            MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -1875,8 +1923,8 @@ def _rt_detached_fiber_entry[
     P: Proactor,
     F: def(mut FiberIo[P]) raises -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtDetachedFiberTask[P, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1897,7 +1945,7 @@ def _rt_detached_fiber_cb[
     P: Proactor,
     F: def(mut FiberIo[P]) raises -> None,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1932,7 +1980,9 @@ struct ShardFiberHandle[
     var _task: Optional[OwnedPointer[_RtDetachedFiberTask[Self.P, Self.F]]]
     var _clock: CalibratedClock
     var _spin_raw: UInt64
-    var _wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var _wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var _force_teardown: Optional[ArcPointer[Atomic[UInt8]]]
 
     def __init__(
@@ -1941,7 +1991,7 @@ struct ShardFiberHandle[
         clock: CalibratedClock,
         spin_raw: UInt64,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
         force_teardown: Optional[ArcPointer[Atomic[UInt8]]] = None,
     ):
@@ -1966,10 +2016,10 @@ struct ShardFiberHandle[
 
     def _ft_ptr(
         self,
-    ) -> Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]]:
         if case .some(ref ft) = self._force_teardown:
             return Optional(
-                Pointer(to=ft[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=ft[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
         return None
 
@@ -2008,25 +2058,27 @@ struct _RtShardFiberTask[
     F: def(mut FiberIo[P], Int, StopToken) raises -> None,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
-    var fn_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    var fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var shard_idx: Int
     var stop_tok: StopToken
     var usable_stack_bytes: Int
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var err: MaybeUninit[Error]
     var has_err: Bool
     var done: Atomic[UInt8]
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
-        fn_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        fn_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         shard_idx: Int,
         stop_tok: StopToken,
         usable_stack_bytes: Int,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -2052,8 +2104,8 @@ def _rt_shard_fiber_entry[
     P: Proactor,
     F: def(mut FiberIo[P], Int, StopToken) raises -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtShardFiberTask[P, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -2073,7 +2125,7 @@ def _rt_shard_fiber_cb[
     P: Proactor,
     F: def(mut FiberIo[P], Int, StopToken) raises -> None,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -2095,23 +2147,13 @@ def _rt_shard_fiber_cb[
 
 
 struct _RtServeShared(Defaultable, not Movable):
-    """Cross-shard coordination block for `Runtime.serve_all_shards`."""
+    """Cross-shard runtime counters for `Runtime.serve_all_shards`."""
 
-    var bound_addr: SockAddr
-    var bound_ready: Atomic[UInt8]
-    var bound_failed: Atomic[UInt8]
-    var shards_bound: Atomic[Int]
     var active_shards: Atomic[Int]
-    var total_accepted: Atomic[UInt64]
     var total_shed: Atomic[UInt64]
 
     def __init__(out self):
-        self.bound_addr = SockAddr()
-        self.bound_ready = Atomic[UInt8](0)
-        self.bound_failed = Atomic[UInt8](0)
-        self.shards_bound = Atomic[Int](0)
         self.active_shards = Atomic[Int](0)
-        self.total_accepted = Atomic[UInt64](0)
         self.total_shed = Atomic[UInt64](0)
 
 
@@ -2120,47 +2162,31 @@ struct _RtServeShardTask[
     H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
-    var handler_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var shared: MutPointer[_RtServeShared, MutUntrackedOrigin]
-    var handoff_ptrs: Optional[
-        MutPointer[
-            MutPointer[_FdHandoffSlot, MutUntrackedOrigin],
-            MutUntrackedOrigin,
-        ]
-    ]
-    var num_shards: Int
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    var handler_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var shared: MutPointer[_RtServeShared, MutUnsafeUntrackedOrigin]
+    var listener: MutPointer[ShardedTcpListener, MutUnsafeUntrackedOrigin]
     var shard_idx: Int
-    var addr: SockAddr
-    var backlog: Int32
     var stop_tok: StopToken
     var usable_stack_bytes: Int
-    var use_mac_handoff: Bool
-    var wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var err: MaybeUninit[Error]
     var has_err: Bool
     var done: Atomic[UInt8]
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
-        handler_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        shared: MutPointer[_RtServeShared, MutUntrackedOrigin],
-        handoff_ptrs: Optional[
-            MutPointer[
-                MutPointer[_FdHandoffSlot, MutUntrackedOrigin],
-                MutUntrackedOrigin,
-            ]
-        ],
-        num_shards: Int,
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        handler_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        shared: MutPointer[_RtServeShared, MutUnsafeUntrackedOrigin],
+        listener: MutPointer[ShardedTcpListener, MutUnsafeUntrackedOrigin],
         shard_idx: Int,
-        addr: SockAddr,
-        backlog: Int32,
         stop_tok: StopToken,
         usable_stack_bytes: Int,
-        use_mac_handoff: Bool,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(
@@ -2169,14 +2195,10 @@ struct _RtServeShardTask[
         self.shard = shard
         self.handler_ptr = handler_ptr
         self.shared = shared
-        self.handoff_ptrs = handoff_ptrs
-        self.num_shards = num_shards
+        self.listener = listener
         self.shard_idx = shard_idx
-        self.addr = addr.copy()
-        self.backlog = backlog
         self.stop_tok = stop_tok.copy()
         self.usable_stack_bytes = usable_stack_bytes
-        self.use_mac_handoff = use_mac_handoff
         self.wait_park = wait_park
         self.err = MaybeUninit[Error]()
         self.has_err = False
@@ -2193,23 +2215,17 @@ def _rt_serve_shard_run[
     H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](
     mut sio: FiberIo[P],
-    t: MutPointer[_RtServeShardTask[P, H], MutUntrackedOrigin],
+    t: MutPointer[_RtServeShardTask[P, H], MutUnsafeUntrackedOrigin],
 ) raises:
     var shard_ptr = t[].shard
     var hp = t[].handler_ptr
     var sh = t[].shared
-    var hptrs = t[].handoff_ptrs
-    var n_shards = t[].num_shards
+    var listener_ptr = t[].listener
     var sid = t[].shard_idx
-    var bind_addr_ptr = Pointer(to=t[].addr).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-    var backlog = t[].backlog
     var tok_ptr = Pointer(to=t[].stop_tok).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var stack_bytes = t[].usable_stack_bytes
-    var use_mac = t[].use_mac_handoff
 
     var tok = tok_ptr[].copy()
     var cap = shard_ptr[].limits.connection_cap()
@@ -2217,162 +2233,46 @@ def _rt_serve_shard_run[
     if cap > 0:
         conn_grp.set_max_concurrency(cap)
 
-    if use_mac and sid > 0:
-        # macOS worker shard: receive accepted FDs handed off from Shard 0.
-        var my_slot = hptrs.value().unsafe_offset(sid)[]
-        _ = sh[].shards_bound.fetch_add[ordering=Ordering.release](1)
-        comptime if CompilationTarget.is_macos() and P != SimProactor:
-            while True:
-                var drained_any = False
-                while case .some(fd) = my_slot[].ring.try_pop():
-                    drained_any = True
-                    if tok.stop_requested():
-                        try:
-                            sio.io_close(fd)
-                        except _:
-                            pass
-                        continue
-                    if not shard_ptr[].within_slab_limit():
-                        _ = sh[].total_shed.fetch_add[
-                            ordering=Ordering.relaxed
-                        ](UInt64(1))
-                        try:
-                            sio.io_close(fd)
-                        except _:
-                            pass
-                        continue
-                    var conn = TcpStream.from_fd(fd)
-
-                    def _conn_entry(
-                        mut cio: FiberIo[P], var c: TcpStream
-                    ) raises {imm hp, imm sid, imm tok_ptr}:
-                        try:
-                            hp.unsafe_bitcast[H]()[](
-                                cio, c^, sid, tok_ptr[].copy()
-                            )
-                        except _:
-                            pass
-
-                    conn_grp.spawn(sio, conn^, _conn_entry, stack_bytes)
-                    _ = conn_grp.reap_completed(sio.worker())
-                if (
-                    tok.stop_requested()
-                    or my_slot[].closed.load[ordering=Ordering.acquire]() != 0
-                ):
-                    while case .some(rem_fd) = my_slot[].ring.try_pop():
-                        try:
-                            sio.io_close(rem_fd)
-                        except _:
-                            pass
-                    break
-                if not drained_any:
-                    try:
-                        sio.async_op_stoppable(
-                            _FdHandoffWaitSender(my_slot), tok
-                        )
-                    except err:
-                        if err == IoError.STOPPED or err == IoError.CANCELED:
-                            break
-                        break
-        _ = conn_grp^.wait_all(sio)
-        return
-
-    # Listener shard:
-    # - Linux SO_REUSEPORT: Shard 0 binds first (resolving port 0), then
-    #   shards 1..N-1 bind the resolved port with SO_REUSEPORT.
-    # - macOS / single-shard / SimProactor: Shard 0 binds and either handles
-    #   all connections or hands off round-robin to shards 1..N-1.
-    var target_addr = bind_addr_ptr[].copy()
-    if not use_mac and sid > 0:
-        while (
-            sh[].bound_ready.load[ordering=Ordering.acquire]() == 0
-            and sh[].bound_failed.load[ordering=Ordering.acquire]() == 0
-            and not tok.stop_requested()
-        ):
-            sio.io_sleep_ns(UInt64(200_000))
-        if (
-            sh[].bound_failed.load[ordering=Ordering.acquire]() != 0
-            or tok.stop_requested()
-        ):
-            _ = conn_grp^.wait_all(sio)
-            return
-        target_addr = sh[].bound_addr.copy()
-
-    var listener: TcpListener
+    var acceptor: ShardTcpAcceptor
     try:
-        listener = TcpListener.bind(
-            sio, target_addr, reuse_port=True, backlog=backlog
-        )
+        acceptor = listener_ptr[].open_shard(sio, sid, tok)
     except err:
-        if sid == 0:
-            sh[].bound_failed.store[ordering=Ordering.release](UInt8(1))
-            if use_mac:
-                if case .some(ptrs) = hptrs:
-                    for k in range(1, n_shards):
-                        ptrs.unsafe_offset(k)[][].close()
         _ = conn_grp^.wait_all(sio)
+        if err == IoError.STOPPED or err == IoError.CANCELED:
+            return
         raise err.to_error()
 
-    if sid == 0:
-        try:
-            sh[].bound_addr = listener.local_addr()
-        except _:
-            sh[].bound_addr = listener.addr.copy()
-        sh[].bound_ready.store[ordering=Ordering.release](UInt8(1))
-    _ = sh[].shards_bound.fetch_add[ordering=Ordering.release](1)
-
-    var rr = 0
-    with listener^.closing(sio) as l:
+    with acceptor^.closing(sio) as acc:
         while not tok.stop_requested():
             var stream: TcpStream
             try:
-                stream = l[].accept_resilient(sio, tok)
+                stream = acc[]._accept_stream(sio, tok)
             except err:
                 if err == IoError.STOPPED or err == IoError.CANCELED:
                     break
                 raise err.to_error()
 
-            _ = sh[].total_accepted.fetch_add[ordering=Ordering.relaxed](
-                UInt64(1)
-            )
+            if not shard_ptr[].within_slab_limit():
+                _ = sh[].total_shed.fetch_add[ordering=Ordering.relaxed](
+                    UInt64(1)
+                )
+                try:
+                    stream^.close(sio)
+                except _:
+                    pass
+                continue
 
-            var handed_off = False
-            comptime if CompilationTarget.is_macos() and P != SimProactor:
-                if use_mac and n_shards > 1:
-                    var dst = rr % n_shards
-                    rr += 1
-                    if dst > 0:
-                        if case .some(ptrs) = hptrs:
-                            var raw_fd = stream.fd
-                            if ptrs.unsafe_offset(dst)[][].push_fd(raw_fd):
-                                handed_off = True
+            def _conn_entry(
+                mut cio: FiberIo[P], var c: TcpStream
+            ) raises {imm hp, imm sid, imm tok_ptr}:
+                try:
+                    hp.unsafe_bitcast[H]()[](cio, c^, sid, tok_ptr[].copy())
+                except _:
+                    pass
 
-            if not handed_off:
-                if not shard_ptr[].within_slab_limit():
-                    _ = sh[].total_shed.fetch_add[ordering=Ordering.relaxed](
-                        UInt64(1)
-                    )
-                    try:
-                        stream^.close(sio)
-                    except _:
-                        pass
-                    continue
+            conn_grp.spawn(sio, stream^, _conn_entry, stack_bytes)
+            _ = conn_grp.reap_completed(sio.worker())
 
-                def _local_conn_entry(
-                    mut cio: FiberIo[P], var c: TcpStream
-                ) raises {imm hp, imm sid, imm tok_ptr}:
-                    try:
-                        hp.unsafe_bitcast[H]()[](cio, c^, sid, tok_ptr[].copy())
-                    except _:
-                        pass
-
-                conn_grp.spawn(sio, stream^, _local_conn_entry, stack_bytes)
-                _ = conn_grp.reap_completed(sio.worker())
-
-    if sid == 0 and use_mac:
-        if case .some(ptrs) = hptrs:
-            for k in range(1, n_shards):
-                ptrs.unsafe_offset(k)[][].close()
     _ = conn_grp^.wait_all(sio)
 
 
@@ -2380,8 +2280,8 @@ def _rt_serve_shard_entry[
     P: Proactor,
     H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var t = arg.unsafe_bitcast[_RtServeShardTask[P, H]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -2400,7 +2300,7 @@ def _rt_serve_shard_cb[
     P: Proactor,
     H: def(mut FiberIo[P], var TcpStream, Int, StopToken) raises -> None,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -2433,30 +2333,25 @@ struct _RtServeState[
     var handler: MaybeUninit[Self.H]
     var has_handler: Bool
     var shared: _RtServeShared
-    var handoff_slots: List[OwnedPointer[_FdHandoffSlot]]
-    var handoff_ptrs: List[MutPointer[_FdHandoffSlot, MutUntrackedOrigin]]
+    var listener: ShardedTcpListener
     var tasks: List[OwnedPointer[_RtServeShardTask[Self.P, Self.H]]]
-    var active_counter: MutPointer[Atomic[Int], MutUntrackedOrigin]
-    var stop_src: MutPointer[MultiShardStopSource, MutUntrackedOrigin]
+    var active_counter: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+    var stop_src: MutPointer[MultiShardStopSource, MutUnsafeUntrackedOrigin]
     var n_active: Int
     var decremented: Bool
 
     def __init__(
         out self,
         var handler: Self.H,
-        active_counter: MutPointer[Atomic[Int], MutUntrackedOrigin],
-        stop_src: MutPointer[MultiShardStopSource, MutUntrackedOrigin],
+        var listener: ShardedTcpListener,
+        active_counter: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
+        stop_src: MutPointer[MultiShardStopSource, MutUnsafeUntrackedOrigin],
         n_active: Int,
     ):
         self.handler = MaybeUninit[Self.H](handler^)
         self.has_handler = True
         self.shared = _RtServeShared()
-        self.handoff_slots = List[OwnedPointer[_FdHandoffSlot]](
-            capacity=n_active
-        )
-        self.handoff_ptrs = List[
-            MutPointer[_FdHandoffSlot, MutUntrackedOrigin]
-        ](capacity=n_active)
+        self.listener = listener^
         self.tasks = List[OwnedPointer[_RtServeShardTask[Self.P, Self.H]]](
             capacity=n_active
         )
@@ -2494,7 +2389,9 @@ struct MultiShardServer[
     var _state: Optional[OwnedPointer[_RtServeState[Self.P, Self.H]]]
     var _clock: CalibratedClock
     var _spin_raw: UInt64
-    var _wait_park: Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]
+    var _wait_park: Optional[
+        MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
+    ]
     var _force_teardown: Optional[ArcPointer[Atomic[UInt8]]]
 
     def __init__(
@@ -2503,7 +2400,7 @@ struct MultiShardServer[
         clock: CalibratedClock,
         spin_raw: UInt64,
         wait_park: Optional[
-            MutPointer[_PosixCondPark, MutUntrackedOrigin]
+            MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]
         ] = None,
         force_teardown: Optional[ArcPointer[Atomic[UInt8]]] = None,
     ):
@@ -2522,22 +2419,22 @@ struct MultiShardServer[
 
     def _ft_ptr(
         self,
-    ) -> Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]]:
         if case .some(ref ft) = self._force_teardown:
             return Optional(
-                Pointer(to=ft[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=ft[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
         return None
 
     def local_addr(self) -> SockAddr:
         if case .some(ref st) = self._state:
-            return st[].shared.bound_addr.copy()
+            return st[].listener.local_addr()
         return SockAddr()
 
     @inline(.always)
     def total_accepted(self) -> UInt64:
         if case .some(ref st) = self._state:
-            return st[].shared.total_accepted.load[ordering=Ordering.acquire]()
+            return st[].listener.total_accepted()
         return UInt64(0)
 
     @inline(.always)
@@ -2613,8 +2510,10 @@ struct _ShardedTcpShared(not Movable):
     var handoff_slots: List[OwnedPointer[_FdHandoffSlot]]
     var bound_notifies: List[OwnedPointer[Notify]]
     var shard_wakers: List[ShardWaker]
-    var on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]]
-    var ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]]
+    var on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]]
+    var ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
@@ -2624,8 +2523,10 @@ struct _ShardedTcpShared(not Movable):
         n_shards: Int,
         use_mac_handoff: Bool,
         var shard_wakers: List[ShardWaker],
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]],
-        ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]],
+        on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]],
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+        ],
     ):
         self.addr = addr.copy()
         self.reuse_port = reuse_port
@@ -2691,7 +2592,7 @@ struct ShardTcpAcceptor(Movable):
       receive handed-off connections seamlessly from `.accept(io, stop_token)`.
     """
 
-    var _shared: MutPointer[_ShardedTcpShared, MutUntrackedOrigin]
+    var _shared: MutPointer[_ShardedTcpShared, MutUnsafeUntrackedOrigin]
     var _shard_idx: Int
     var _is_handoff_worker: Bool
     var _listener: Optional[TcpListener]
@@ -2700,7 +2601,7 @@ struct ShardTcpAcceptor(Movable):
 
     def __init__(
         out self,
-        shared: MutPointer[_ShardedTcpShared, MutUntrackedOrigin],
+        shared: MutPointer[_ShardedTcpShared, MutUnsafeUntrackedOrigin],
         shard_idx: Int,
         is_handoff_worker: Bool,
         var listener: Optional[TcpListener],
@@ -2728,14 +2629,15 @@ struct ShardTcpAcceptor(Movable):
     def local_addr(self) -> SockAddr:
         return self._shared[].bound_addr.copy()
 
-    def accept[
+    def _accept_stream[
         I: Io
     ](
         mut self,
         mut io: I,
         stop_token: StopToken = StopToken(),
-    ) raises IoError -> Tuple[TcpStream, SockAddr]:
-        """Accepts the next `(TcpStream, peer_addr)` destined for this shard."""
+    ) raises IoError -> TcpStream:
+        """Accepts the next `TcpStream` destined for this shard without calling `peer_addr`.
+        """
         if self._closed:
             raise IoError.BADF
         if stop_token.stop_requested():
@@ -2744,7 +2646,7 @@ struct ShardTcpAcceptor(Movable):
         if self._is_handoff_worker:
             var slot_ptr = Pointer(
                 to=self._shared[].handoff_slots[self._shard_idx][]
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             while True:
                 if case .some(fd) = slot_ptr[].ring.try_pop():
                     if stop_token.stop_requested():
@@ -2753,13 +2655,7 @@ struct ShardTcpAcceptor(Movable):
                         except _:
                             pass
                         continue
-                    var stream = TcpStream.from_fd(fd)
-                    var peer = SockAddr()
-                    try:
-                        peer = stream.peer_addr(io)
-                    except _:
-                        pass
-                    return (stream^, peer^)
+                    return TcpStream.from_fd(fd)
 
                 if (
                     stop_token.stop_requested()
@@ -2794,12 +2690,23 @@ struct ShardTcpAcceptor(Movable):
                     var raw_fd = stream.fd
                     if self._shared[].handoff_slots[dst][].push_fd(raw_fd):
                         continue
-            var peer = SockAddr()
-            try:
-                peer = stream.peer_addr(io)
-            except _:
-                pass
-            return (stream^, peer^)
+            return stream^
+
+    def accept[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        stop_token: StopToken = StopToken(),
+    ) raises IoError -> Tuple[TcpStream, SockAddr]:
+        """Accepts the next `(TcpStream, peer_addr)` destined for this shard."""
+        var stream = self._accept_stream(io, stop_token)
+        var peer = SockAddr()
+        try:
+            peer = stream.peer_addr(io)
+        except _:
+            pass
+        return (stream^, peer^)
 
     @inline(.always)
     def closing[
@@ -2820,7 +2727,7 @@ struct ShardTcpAcceptor(Movable):
         if self._is_handoff_worker:
             var slot_ptr = Pointer(
                 to=self._shared[].handoff_slots[self._shard_idx][]
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             while case .some(rem_fd) = slot_ptr[].ring.try_pop():
                 try:
                     io.io_close(rem_fd)
@@ -2931,14 +2838,19 @@ struct ShardedTcpListener(Movable):
         addr: SockAddr,
         reuse_port: Bool = True,
         backlog: Int32 = 128,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-        ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
         ] = None,
+        ready_flag: Optional[
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+        ] = None,
+        num_shards_override: Int = 0,
     ) -> ShardedTcpListener:
         """Creates a `ShardedTcpListener` configured for `rt`'s active P-core shards.
         """
-        var n_shards = rt.num_p_shards() if rt._started else 1
+        var n_shards = num_shards_override if num_shards_override > 0 else (
+            rt.num_p_shards() if rt._started else 1
+        )
         if n_shards < 1:
             n_shards = 1
         var use_mac = False
@@ -2949,10 +2861,12 @@ struct ShardedTcpListener(Movable):
             wakers.append(rt.waker(i))
         var wakers_box = MaybeUninit[List[ShardWaker]](wakers^)
         var wakers_ptr = wakers_box.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var a_copy = addr.copy()
-        var a_ptr = Pointer(to=a_copy).unsafe_origin_cast[MutUntrackedOrigin]()
+        var a_ptr = Pointer(to=a_copy).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk_shared() {
             imm a_ptr,
@@ -3013,7 +2927,7 @@ struct ShardedTcpListener(Movable):
         var sh = (
             Pointer(to=self._shared[])
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var my_waker: Optional[ShardWaker] = None
         if shard_idx < len(sh[].shard_wakers):
@@ -3120,11 +3034,11 @@ struct _PeerConnArg(Deinitable, Movable):
 def _rt_shard_fiber_dump[
     P: Proactor
 ](
-    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    out_str: MutPointer[String, MutUntrackedOrigin],
+    exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    out_str: MutPointer[String, MutUnsafeUntrackedOrigin],
 ):
     exec_opaque.unsafe_bitcast[
-        FiberExecutor[origin=MutUntrackedOrigin, P=P]
+        FiberExecutor[origin=MutUnsafeUntrackedOrigin, P=P]
     ]()[].dump_fibers(out_str[])
 
 
@@ -3178,7 +3092,7 @@ def _rt_write_shard_diag[
 
 struct _RtDiagProbe[P: Proactor](not Movable):
     var header: IntrusiveOpHeader
-    var shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var now_ns: UInt64
     var out_buf: String
     var done: Atomic[UInt8]
@@ -3186,7 +3100,7 @@ struct _RtDiagProbe[P: Proactor](not Movable):
 
     def __init__(
         out self,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         now_ns: UInt64,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _rt_diag_probe_cb[Self.P])
@@ -3200,7 +3114,7 @@ struct _RtDiagProbe[P: Proactor](not Movable):
 def _rt_diag_probe_cb[
     P: Proactor
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -3221,8 +3135,8 @@ def _rt_diag_probe_cb[
 def _rt_sigusr1_diag_trampoline[
     P: Proactor
 ](
-    rt_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    out_buf: MutPointer[String, MutUntrackedOrigin],
+    rt_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    out_buf: MutPointer[String, MutUnsafeUntrackedOrigin],
 ):
     rt_opaque.unsafe_bitcast[Runtime[P]]()[]._dump_diagnostics_impl(
         out_buf[], True
@@ -3255,7 +3169,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _p_threads: List[Thread]
 
     var _e_states: List[OwnedPointer[_ECoreWorkerState]]
-    var _e_state_ptrs: List[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]
+    var _e_state_ptrs: List[
+        MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
+    ]
     var _e_args: List[_EWorkerArgs]
     var _e_threads: List[Thread]
     var _e_rr: Atomic[UInt64]
@@ -3264,9 +3180,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _hb_monitor: OwnedPointer[HeartbeatMonitor]
     var _multi_stop: MultiShardStopSource
     var _owned_stop_active: Atomic[UInt8]
-    var _stop_sources: List[MutPointer[StopSource, MutUntrackedOrigin]]
+    var _stop_sources: List[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]
     var _ext_multi_stops: List[
-        MutPointer[MultiShardStopSource, MutUntrackedOrigin]
+        MutPointer[MultiShardStopSource, MutUnsafeUntrackedOrigin]
     ]
     var _phase: Atomic[UInt8]
     var _last_signal: Atomic[Int32]
@@ -3284,7 +3200,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _diag_sigusr1_enabled: Bool
     var _diag_write_stderr: Bool
     var _diag_user_cb: Optional[DiagnosticsHandlerFn]
-    var _diag_user_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _diag_user_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _diag_dump_count: OwnedPointer[Atomic[UInt64]]
     var _diag_last_lock: OwnedPointer[Atomic[UInt8]]
     var _diag_last_dump: OwnedPointer[String]
@@ -3323,7 +3239,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             init_with=lambda () -> Atomic[Int]: Atomic[Int](0)
         )
         var gi_ptr = Pointer(to=self._global_idle[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._stop_flag = OwnedPointer[Atomic[UInt8]](
             init_with=lambda () -> Atomic[UInt8]: Atomic[UInt8](0)
@@ -3353,7 +3269,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             capacity=self._num_e
         )
         self._e_state_ptrs = List[
-            MutPointer[_ECoreWorkerState, MutUntrackedOrigin]
+            MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
         ](capacity=self._num_e)
         self._e_args = List[_EWorkerArgs](capacity=self._num_e)
         self._e_threads = List[Thread](capacity=self._num_e)
@@ -3381,9 +3297,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         self._multi_stop = MultiShardStopSource()
         self._owned_stop_active = Atomic[UInt8](UInt8(0))
-        self._stop_sources = List[MutPointer[StopSource, MutUntrackedOrigin]]()
+        self._stop_sources = List[
+            MutPointer[StopSource, MutUnsafeUntrackedOrigin]
+        ]()
         self._ext_multi_stops = List[
-            MutPointer[MultiShardStopSource, MutUntrackedOrigin]
+            MutPointer[MultiShardStopSource, MutUnsafeUntrackedOrigin]
         ]()
         self._phase = Atomic[UInt8](RuntimePhase.STARTING.raw_value())
         self._last_signal = Atomic[Int32](0)
@@ -3426,9 +3344,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         # Allocate heap-pinned CoreShards via OwnedPointer (origin-tracked, leak-safe)
         var pcfg_ptr = Pointer(
             to=self.config.proactor_config
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var limits_ptr = Pointer(to=self.config.limits).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var min_spin = self.config.minimal_spin
         var watchdog_ns = self.config.stall_watchdog_ns
@@ -3488,7 +3406,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     )
                     var ring = Pointer(
                         to=self._spsc_mesh[m_idx][]
-                    ).unsafe_origin_cast[MutUntrackedOrigin]()
+                    ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     self._shards[dst][].register_spsc_in_opt(Optional(ring))
 
         for src in range(self._num_p):
@@ -3500,9 +3418,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 )
                 var ring = Pointer(
                     to=self._spsc_mesh[m_idx][]
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 var dst_sh = Pointer(to=self._shards[dst][]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 self._shards[src][].register_peer(
                     dst_sh,
@@ -3524,7 +3442,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             st[].worker_id = UInt16(self._num_p + e)
             _ = st[].init_park()
             var st_ptr = Pointer(to=st[]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._e_state_ptrs.append(st_ptr)
             self._e_states.append(st^)
@@ -3533,7 +3451,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         if self._num_e == 0:
             var lbp_ptr = Pointer(
                 to=self._lazy_blocking_pool[]
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             for i in range(self._num_p):
                 self._shards[i][].set_lazy_blocking_pool(lbp_ptr)
 
@@ -3569,9 +3487,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def shard(
         mut self, idx: Int
-    ) -> MutPointer[CoreShard[Self.P], MutUntrackedOrigin]:
+    ) -> MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]:
         return Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
@@ -3621,10 +3539,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 )
         return BlockingPoolHandle(
             self._e_state_ptrs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ](),
             self._num_e,
-            Pointer(to=self._e_rr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=self._e_rr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             self.config.limits.max_file_pool_depth,
         )
 
@@ -3689,13 +3609,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             _rt_pin_keep_alive(
                 Pointer(to=args[])
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
         if case .some(ref w) = self._sig_watcher:
             _rt_pin_keep_alive(
                 Pointer(to=w[])
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
         self._sig_thread = None
         self._sig_args = None
@@ -3722,37 +3642,37 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         boxed_w[].open(combined)
         self._sig_watcher = Optional(boxed_w^)
         var w_raw = Pointer(to=self._sig_watcher.value()[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var ms_raw = Pointer(to=self._multi_stop).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var ph_raw = Pointer(to=self._phase).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var ls_raw = Pointer(to=self._last_signal).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var sf_raw = Pointer(to=self._sig_stop_flag[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var sh_en = self._shutdown_sig_enabled
         var sh_set = self._shutdown_sig_set
         var dg_en = self._diag_sigusr1_enabled
         var dg_stderr = self._diag_write_stderr
         var dg_cnt = Pointer(to=self._diag_dump_count[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var dg_lock = Pointer(to=self._diag_last_lock[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var dg_last = Pointer(to=self._diag_last_dump[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var rt_p = Optional(
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var rt_fn: Optional[Sigusr1DiagTrampolineFn] = Optional[
             Sigusr1DiagTrampolineFn
@@ -3803,7 +3723,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var arg_opaque = (
             Pointer(to=self._sig_args.value()[])
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         try:
             self._sig_thread = Optional(
@@ -3838,7 +3758,9 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         mut self,
         write_to_stderr: Bool = True,
         callback: Optional[DiagnosticsHandlerFn] = None,
-        callback_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+        callback_ctx: Optional[
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
+        ] = None,
     ) raises IoError:
         """Enables opt-in `SIGUSR1` on-demand diagnostics without interfering with shutdown signals (`12.7`).
 
@@ -3876,7 +3798,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def last_sigusr1_diagnostics(mut self) -> String:
         """Returns the text of the most recent `SIGUSR1` diagnostic dump."""
         var lp = Pointer(to=self._diag_last_lock[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         _acquire_u8_spinlock(lp)
         var out = self._diag_last_dump[].copy()
@@ -3982,7 +3904,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         for i in range(self._num_p):
             var sh_ptr = Pointer(to=self._shards[i][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             if not use_probe:
                 if from_sig_thread:
@@ -4032,7 +3954,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
             var probe_alloc = alloc(Layout[_RtDiagProbe[Self.P]](length=1))
             var probe = probe_alloc.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _mk_probe() {imm sh_ptr, imm now_ns} -> _RtDiagProbe[Self.P]:
@@ -4042,7 +3964,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             _ = probe_alloc^.unsafe_leak()
             sh_ptr[].waker().wake_header(
                 Pointer(to=probe[].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
 
@@ -4198,12 +4120,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         """Registers an external `MultiShardStopSource` triggered on `request_stop()`/`shutdown()`.
         """
         self._ext_multi_stops.append(
-            Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=src).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def unregister_multi_stop_source(mut self, mut src: MultiShardStopSource):
         var target = UInt(
-            Int(Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin]())
+            Int(Pointer(to=src).unsafe_origin_cast[MutUnsafeUntrackedOrigin]())
         )
         var i = len(self._ext_multi_stops) - 1
         while i >= 0:
@@ -4216,7 +4138,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             i -= 1
 
     def register_stop_source(
-        mut self, src: MutPointer[StopSource, MutUntrackedOrigin]
+        mut self, src: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     ):
         """Registers an external `StopSource` pointer for shutdown quiescing.
 
@@ -4234,11 +4156,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         (RAII origin-tracked guard) when `src` is declared inside a `with Runtime()` block.
         """
         self._stop_sources.append(
-            Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=src).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def unregister_stop_source(
-        mut self, src: MutPointer[StopSource, MutUntrackedOrigin]
+        mut self, src: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     ):
         """Removes a previously registered `StopSource` pointer (idempotent)."""
         var target = UInt(Int(src))
@@ -4256,7 +4178,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def unregister_stop_source(mut self, mut src: StopSource):
         """Removes `src` from shutdown quiescing (idempotent)."""
         self.unregister_stop_source(
-            Pointer(to=src).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=src).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def register_stop_guard[
@@ -4273,7 +4195,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def submit_send_task(
         mut self,
         shard_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         var idx = shard_idx if (
             shard_idx >= 0 and shard_idx < self._num_p
@@ -4284,7 +4206,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def submit_local_task(
         mut self,
         shard_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         var idx = shard_idx if (
             shard_idx >= 0 and shard_idx < self._num_p
@@ -4295,11 +4217,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def _wait_park_ptr(
         mut self,
-    ) -> Optional[MutPointer[_PosixCondPark, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[_PosixCondPark, MutUnsafeUntrackedOrigin]]:
         if self._wait_park[].is_initialized():
             return Optional(
                 Pointer(to=self._wait_park[]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         return None
@@ -4307,10 +4229,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def _wait_park_count_ptr(
         mut self,
-    ) -> Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]]:
         return Optional(
             Pointer(to=self._wait_park_count).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
 
@@ -4323,7 +4245,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def submit_with_priority(
         mut self,
         priority: TaskPriority,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         shard_idx: Int = 0,
     ):
         """Routes `op` according to `LD-4` `TaskPriority` (`10.7`).
@@ -4340,7 +4262,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def spawn_with_priority(
         mut self,
         priority: TaskPriority,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         shard_idx: Int = 0,
     ):
         """Spawns an intrusive `op` onto P-core or E-core pool per `TaskPriority` (`10.7`).
@@ -4349,7 +4271,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def submit_ecore_offload(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         if self._num_e <= 0:
             self.submit_send_task(0, op)
@@ -4486,18 +4408,20 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 Pointer(to=func)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var task = _RuntimeComputeBgTask[R, F](fp, self._wait_park_ptr())
             var tp = (
                 Pointer(to=task)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _rt_pin_keep_alive(fp)
             _rt_pin_keep_alive(tp)
             self.submit_ecore_offload(
-                Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=task.header).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
             _rt_wait_done(
                 self._clock,
@@ -4541,7 +4465,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 Pointer(to=func)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var task = _RuntimeComputeBgRaisesTask[R, F](
                 fp, self._wait_park_ptr()
@@ -4549,12 +4473,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var tp = (
                 Pointer(to=task)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _rt_pin_keep_alive(fp)
             _rt_pin_keep_alive(tp)
             self.submit_ecore_offload(
-                Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=task.header).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
             _rt_wait_done(
                 self._clock,
@@ -4604,13 +4530,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var ctx = self._shards[idx][].make_compute_ctx(poll_io_on_heartbeat)
             return func(ctx)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var fp = (
             Pointer(to=func)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var task = _RuntimeComputeTask[Self.P, R, F](
             sh, fp, self._wait_park_ptr(), poll_io_on_heartbeat
@@ -4618,13 +4544,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(fp)
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         self._wait_compute_done(idx, task.done)
         _rt_pin_keep_alive(fp)
@@ -4658,13 +4586,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var ctx = self._shards[idx][].make_compute_ctx(poll_io_on_heartbeat)
             return func(ctx)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var fp = (
             Pointer(to=func)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var task = _RuntimeComputeRaisesTask[Self.P, R, F](
             sh, fp, self._wait_park_ptr(), poll_io_on_heartbeat
@@ -4672,13 +4600,15 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(fp)
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         self._wait_compute_done(idx, task.done)
         _rt_pin_keep_alive(fp)
@@ -4713,7 +4643,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4745,7 +4675,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4783,7 +4713,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4816,7 +4746,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4855,7 +4785,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4890,7 +4820,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=body)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(bp)
 
@@ -4965,19 +4895,19 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=identity)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var mp = (
             Pointer(to=map_chunk)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var cp = (
             Pointer(to=combine)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(id_p)
         _rt_pin_keep_alive(mp)
@@ -5037,12 +4967,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         _rt_wait_done(
             self._clock, self._wait_spin_raw, task.result.done, wp, wpc
@@ -5093,7 +5025,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var exec = FiberExecutor(self._shards[idx][])
             return exec.run_fiber(func^, usable_stack_bytes)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var wp = self._wait_park_ptr()
         var wpc = self._wait_park_count_ptr()
@@ -5103,12 +5035,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
@@ -5137,7 +5071,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var exec = FiberExecutor(self._shards[idx][])
             return exec.run_fiber(func^, usable_stack_bytes)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var wp = self._wait_park_ptr()
         var wpc = self._wait_park_count_ptr()
@@ -5147,12 +5081,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
@@ -5182,7 +5118,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var exec = FiberExecutor(self._shards[idx][])
             return exec.run_fiber(func^, usable_stack_bytes)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var wp = self._wait_park_ptr()
         var wpc = self._wait_park_count_ptr()
@@ -5192,12 +5128,14 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var tp = (
             Pointer(to=task)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _rt_pin_keep_alive(tp)
         self.submit_local_task(
             idx,
-            Pointer(to=task.header).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=task.header).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
         )
         _rt_wait_done(self._clock, self._wait_spin_raw, task.done, wp, wpc)
         _rt_pin_keep_alive(tp)
@@ -5222,15 +5160,17 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         """
         var idx = self._clamp_shard_idx(shard_idx)
         var sh = Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var func_box = MaybeUninit[F](func^)
-        var fp = func_box.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = func_box.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         var wp = self._wait_park_ptr()
         var ac = Optional(
             Pointer(to=self._active_spawned_fibers).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         var ft_copy = self._force_teardown.copy()
@@ -5265,7 +5205,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         _ = self._active_spawned_fibers.fetch_add[ordering=Ordering.relaxed](1)
         var hdr_ptr = Pointer(to=boxed[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.submit_local_task(idx, hdr_ptr)
         return ShardFiberHandle[Self.P, F](
@@ -5289,12 +5229,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=func)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not self._started:
             var tok0 = self.stop_token(0)
             var tok0_ptr = Pointer(to=tok0).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var exec = FiberExecutor(self._shards[0][])
 
@@ -5313,11 +5253,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         for i in range(self._num_p):
             var sh = Pointer(to=self._shards[i][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var tok = self.stop_token(i)
             var tok_ptr = Pointer(to=tok).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _mk_shard_task() {
@@ -5343,7 +5283,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self.submit_local_task(
                 i,
                 Pointer(to=tasks[i][].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
             )
 
@@ -5383,29 +5323,41 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         - Enforces `RuntimeLimits` (`13.7`), zero-leak `IoGroup` reaping (`3.2`),
           and coordinates shutdown across all shards via `MultiShardStopSource`.
         """
-        var use_mac_handoff = False
-        comptime if CompilationTarget.is_macos() and Self.P != SimProactor:
-            use_mac_handoff = self._num_p > 1
-
         var n_active = 1 if (
             not self._started or Self.P == SimProactor
         ) else self._num_p
+        var sharded_listener = ShardedTcpListener.create(
+            self,
+            addr,
+            reuse_port=True,
+            backlog=backlog,
+            num_shards_override=n_active,
+        )
         var active_ptr = Pointer(
             to=self._active_served_shards
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var stop_ptr = Pointer(to=self._multi_stop).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var h_box = MaybeUninit[H](handler^)
         var h_box_ptr = h_box.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
+        ]()
+        var l_box = MaybeUninit[ShardedTcpListener](sharded_listener^)
+        var l_box_ptr = l_box.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _mk_state() {
-            imm h_box_ptr, imm active_ptr, imm stop_ptr, imm n_active
+            imm h_box_ptr,
+            imm l_box_ptr,
+            imm active_ptr,
+            imm stop_ptr,
+            imm n_active,
         } -> _RtServeState[Self.P, H]:
             return _RtServeState[Self.P, H](
                 h_box_ptr.unsafe_take_pointee(),
+                l_box_ptr.unsafe_take_pointee(),
                 active_ptr,
                 stop_ptr,
                 n_active,
@@ -5413,85 +5365,49 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
         var state = OwnedPointer[_RtServeState[Self.P, H]](init_with=_mk_state)
         forget_deinit(h_box^)
+        forget_deinit(l_box^)
 
         var hp = (
             state[]
             .handler.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var shared_ptr = Pointer(to=state[].shared).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-
-        if use_mac_handoff and n_active > 1:
-            for i in range(n_active):
-                var w = self._shards[i][].waker()
-
-                def _mk_hslot() -> _FdHandoffSlot:
-                    return _FdHandoffSlot()
-
-                var hs = OwnedPointer[_FdHandoffSlot](init_with=_mk_hslot)
-                hs[].waker = Optional(w^)
-                state[].handoff_ptrs.append(
-                    Pointer(to=hs[]).unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-                state[].handoff_slots.append(hs^)
-
-        var hptrs_opt: Optional[
-            MutPointer[
-                MutPointer[_FdHandoffSlot, MutUntrackedOrigin],
-                MutUntrackedOrigin,
-            ]
-        ] = (
-            Optional(
-                state[]
-                .handoff_ptrs.unsafe_ptr()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
-            ) if len(state[].handoff_ptrs)
-            > 0 else None
-        )
+        var listener_ptr = Pointer(to=state[].listener).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         var wp = self._wait_park_ptr()
         for i in range(n_active):
             var sh = Pointer(to=self._shards[i][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var tok = self.stop_token(i)
             var tok_ptr = Pointer(to=tok).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            var a_copy = addr.copy()
-            var a_ptr = Pointer(to=a_copy).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _mk_serve_task() {
                 imm sh,
                 imm hp,
                 imm shared_ptr,
-                imm hptrs_opt,
-                imm n_active,
+                imm listener_ptr,
                 imm i,
-                imm a_ptr,
-                imm backlog,
                 imm tok_ptr,
                 imm usable_stack_bytes,
-                imm use_mac_handoff,
                 imm wp,
             } -> _RtServeShardTask[Self.P, H]:
                 return _RtServeShardTask[Self.P, H](
                     sh,
                     hp,
                     shared_ptr,
-                    hptrs_opt,
-                    n_active,
+                    listener_ptr,
                     i,
-                    a_ptr[].copy(),
-                    backlog,
                     tok_ptr[].copy(),
                     usable_stack_bytes,
-                    use_mac_handoff,
                     wp,
                 )
 
@@ -5501,7 +5417,6 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 )
             )
             deinit(tok^)
-            deinit(a_copy^)
 
         _ = self._active_served_shards.fetch_add[ordering=Ordering.relaxed](
             n_active
@@ -5510,7 +5425,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         if not self._started:
             var exec = FiberExecutor(self._shards[0][])
             var task_ptr = Pointer(to=state[].tasks[0][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _ = state[].shared.active_shards.fetch_add[
                 ordering=Ordering.relaxed
@@ -5539,15 +5454,19 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self.submit_local_task(
                 i,
                 Pointer(to=state[].tasks[i][].header).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
             )
 
         # Wait until all listener/worker shards are bound (or failed/exited).
         while (
-            state[].shared.shards_bound.load[ordering=Ordering.acquire]()
+            state[]
+            .listener._shared[]
+            .shards_ready.load[ordering=Ordering.acquire]()
             < n_active
-            and state[].shared.bound_failed.load[ordering=Ordering.acquire]()
+            and state[]
+            .listener._shared[]
+            .bound_failed.load[ordering=Ordering.acquire]()
             == 0
             and not self.stop_requested()
         ):
@@ -5563,7 +5482,12 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 break
             sleep(0.0001)
 
-        if state[].shared.bound_failed.load[ordering=Ordering.acquire]() != 0:
+        if (
+            state[]
+            .listener._shared[]
+            .bound_failed.load[ordering=Ordering.acquire]()
+            != 0
+        ):
             var srv = MultiShardServer[Self.P, H](
                 state^,
                 self._clock,
@@ -5592,9 +5516,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         var handler: H,
         backlog: Int32 = 128,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Blocking multi-shard TCP server orchestration across all P-core shards (`1.3`).
@@ -5619,9 +5545,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         handler: H,
         backlog: Int32 = 128,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Concise 2-argument handler overload of `serve_all_shards` (`1.3`)."""
@@ -5629,7 +5557,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Pointer(to=handler)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
         def _wrapped(
@@ -5661,9 +5589,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         backlog: Int32 = 128,
         max_connections_per_shard: Int = 0,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Multi-shard TCP server yielding `(TcpStream, peer_addr, shard_idx, stop_token)`.
@@ -5677,16 +5607,16 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             ready_flag=ready_flag,
         )
         var sharded_ptr = Pointer(to=sharded).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var hp = (
             Pointer(to=handler)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var shards_ptr = self._shards.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var n_shards_total = self._num_p
 
@@ -5708,7 +5638,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 grp.set_max_concurrency(cap)
             var tok_copy = tok.copy()
             var tok_ptr = Pointer(to=tok_copy).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var loop_err: Optional[Error] = None
             try:
@@ -5781,9 +5711,11 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         backlog: Int32 = 128,
         max_connections_per_shard: Int = 0,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         """Multi-shard TCP server integrating `MakeService` init + `on_shard_shutdown` hooks.
@@ -5808,22 +5740,22 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         var make_lock = SpinLock()
         var sharded_ptr = Pointer(to=sharded).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var make_ptr = Pointer(to=make_service).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var lock_ptr = Pointer(to=make_lock).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var hp = (
             Pointer(to=conn_handler)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var shards_ptr = self._shards.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var n_shards_total = self._num_p
 
@@ -5856,7 +5788,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 grp.set_max_concurrency(cap)
             var tok_copy = tok.copy()
             var tok_ptr = Pointer(to=tok_copy).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var loop_err: Optional[Error] = None
             try:
@@ -6051,10 +5983,10 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._stop_flag[].store[ordering=.release](UInt8(0))
         self._workers_ready[].store[ordering=Ordering.release](Int64(0))
         var stop_ptr = Pointer(to=self._stop_flag[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var ready_ptr = Pointer(to=self._workers_ready[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         self._p_args.clear()
@@ -6066,7 +5998,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
         )
         for i in range(self._num_p):
             var sh_ptr = Pointer(to=self._shards[i][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._p_args.append(
                 _PWorkerArgs[Self.P](
@@ -6079,7 +6011,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
             )
         for e in range(self._num_e):
             var st_ptr = Pointer(to=self._e_states[e][]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._e_args.append(
                 _EWorkerArgs(
@@ -6097,7 +6029,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                         _e_worker_entry,
                         Pointer(to=self._e_args[e])
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     )
                 )
 
@@ -6114,7 +6046,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                         _p_worker_entry[Self.P],
                         Pointer(to=self._p_args[i])
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin](),
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                     )
                 )
 
@@ -6228,7 +6160,7 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 var wpc = self._wait_park_count_ptr()
                 var stop_task = _RtShutdownStopTask(
                     self._stop_sources.unsafe_ptr().unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ](),
                     len(self._stop_sources),
                     wp,
@@ -6236,13 +6168,13 @@ struct Runtime[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 var tp = (
                     Pointer(to=stop_task)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _rt_pin_keep_alive(tp)
                 self.submit_local_task(
                     0,
                     Pointer(to=stop_task)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     .unsafe_bitcast[IntrusiveOpHeader](),
                 )
                 _rt_wait_done(
@@ -6364,7 +6296,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
     @inline(.always)
     def shard(
         self, idx: Int
-    ) -> MutPointer[CoreShard[Self.P], MutUntrackedOrigin]:
+    ) -> MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]:
         return self._ptr[].shard(idx)
 
     @inline(.always)
@@ -6435,7 +6367,9 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         self,
         write_to_stderr: Bool = True,
         callback: Optional[DiagnosticsHandlerFn] = None,
-        callback_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+        callback_ctx: Optional[
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
+        ] = None,
     ) raises IoError:
         self._ptr[].enable_sigusr1_diagnostics(
             write_to_stderr, callback, callback_ctx
@@ -6495,7 +6429,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
 
     @inline(.always)
     def register_stop_source(
-        self, src: MutPointer[StopSource, MutUntrackedOrigin]
+        self, src: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     ):
         self._ptr[].register_stop_source(src)
 
@@ -6505,7 +6439,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
 
     @inline(.always)
     def unregister_stop_source(
-        self, src: MutPointer[StopSource, MutUntrackedOrigin]
+        self, src: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     ):
         self._ptr[].unregister_stop_source(src)
 
@@ -6527,7 +6461,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
     def submit_send_task(
         self,
         shard_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         self._ptr[].submit_send_task(shard_idx, op)
 
@@ -6535,7 +6469,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
     def submit_local_task(
         self,
         shard_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         self._ptr[].submit_local_task(shard_idx, op)
 
@@ -6547,7 +6481,7 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
     def submit_with_priority(
         self,
         priority: TaskPriority,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         shard_idx: Int = 0,
     ):
         self._ptr[].submit_with_priority(priority, op, shard_idx)
@@ -6556,14 +6490,14 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
     def spawn_with_priority(
         self,
         priority: TaskPriority,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         shard_idx: Int = 0,
     ):
         self._ptr[].spawn_with_priority(priority, op, shard_idx)
 
     @inline(.always)
     def submit_ecore_offload(
-        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         self._ptr[].submit_ecore_offload(op)
 
@@ -6873,9 +6807,11 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         var handler: H,
         backlog: Int32 = 128,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         self._ptr[].serve_all_shards(
@@ -6891,9 +6827,11 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         handler: H,
         backlog: Int32 = 128,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         self._ptr[].serve_all_shards(
@@ -6913,9 +6851,11 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         backlog: Int32 = 128,
         max_connections_per_shard: Int = 0,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         self._ptr[].serve_all_shards(
@@ -6949,9 +6889,11 @@ struct RuntimeHandle[origin: MutOrigin, P: Proactor = DefaultProactor](
         backlog: Int32 = 128,
         max_connections_per_shard: Int = 0,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
-        on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+        on_bound: Optional[
+            MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
+        ] = None,
         ready_flag: Optional[
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises:
         self._ptr[].serve_service_all_shards(

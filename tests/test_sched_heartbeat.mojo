@@ -8,6 +8,7 @@ from std.memory import (
     Allocation,
     ImmOpaquePointer,
     Layout,
+    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     OwnedPointer,
@@ -47,6 +48,7 @@ from perno.core.header import (
 from perno.core.stop import StopCallbackNode, StopSource, StopToken
 from perno.core.traits import (
     OperationState,
+    LinearCancelable,
     Receiver,
     Send,
     SendBytes,
@@ -496,7 +498,6 @@ def test_oneshot_channel_states_race_and_block_on() raises:
     )
     _ = shard^
     _pin_stack(idle_counter)
-
     _pin_mut_keep_alive(
         Pointer(to=st)
         .unsafe_bitcast[NoneType]()
@@ -1506,6 +1507,83 @@ def test_block_on_and_non_reentrancy_rejection() raises:
     _pin_stack(rctx)
     _ = shard^
     _pin_stack(idle_counter)
+
+
+struct _LinearCancelSenderOp[R: Receiver](not Movable, OperationState):
+    var _recv: MaybeUninit[Self.R]
+    var _has_recv: Bool
+
+    def __init__(out self, var recv: Self.R):
+        self._recv = MaybeUninit[Self.R](recv^)
+        self._has_recv = True
+
+    def start(mut self, mut worker: WorkerHandle):
+        if self._has_recv:
+            self._has_recv = False
+            var r = self._recv.unsafe_ptr().unsafe_take_pointee()
+            r^.set_value(worker, 1)
+
+    def __deinit__(deinit self):
+        if self._has_recv:
+            self._recv.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self._recv^)
+
+
+struct _LinearCancelSender(
+    not Deinitable else "_LinearCancelSender must be connected or canceled",
+    LinearCancelable,
+    Movable,
+    Sender,
+):
+    comptime Value = Int
+    comptime Error = IoError
+    comptime OpState[R: Receiver] = _LinearCancelSenderOp[R]
+
+    var cancels: MutPointer[Int, MutUnsafeUntrackedOrigin]
+
+    def __init__(out self, cancels: MutPointer[Int, MutUnsafeUntrackedOrigin]):
+        self.cancels = cancels
+
+    def __init__(out self, *, deinit move: Self):
+        self.cancels = move.cancels
+
+    def release_on_cancel(deinit self):
+        self.cancels[] += 1
+
+    def connect[
+        R: Receiver
+    ](deinit self, var receiver: R, out op: Self.OpState[R]):
+        op = Self.OpState[R](receiver^)
+
+
+def test_reentrant_block_on_cancels_linear_sender() raises:
+    """P2-8: Reentrant `CoreShard.block_on` and `ops.block_on` invoke
+    `LinearCancelable.release_on_cancel()` instead of leaking via `forget_deinit`.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var cancels = 0
+    var cp = Pointer(to=cancels).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+
+    shard.in_block_on = True
+    var rejected_shard = False
+    try:
+        _ = shard.block_on(_LinearCancelSender(cp))
+    except _:
+        rejected_shard = True
+    shard.in_block_on = False
+    assert_true(rejected_shard)
+    assert_equal(cancels, 1)
+
+    var wh = shard.worker_handle()
+    wh.in_block_on = True
+    var rejected_ops = False
+    try:
+        _ = block_on(shard.proactor_ref(), wh, _LinearCancelSender(cp))
+    except _:
+        rejected_ops = True
+    assert_true(rejected_ops)
+    assert_equal(cancels, 2)
+    _ = shard^
 
 
 # ===-----------------------------------------------------------------------===#
@@ -4072,17 +4150,29 @@ def test_wave2_spawn_blocking_and_async_compute_senders() raises:
                 )
 
                 # 3. Error mapping from raising blocking closure -> IoError.IO
+                #    while preserving exception message via err_out & shard diagnostic!
                 def _fail_work() raises -> Int:
-                    raise Error("boom")
+                    raise Error("boom-blocking-detail")
 
+                var err_out: Optional[String] = None
+                var err_out_ptr = Pointer(to=err_out).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
                 try:
                     _ = fio.async_op(
                         SpawnBlockingSender[P, Int, type_of(_fail_work)](
-                            _fail_work, sh0
+                            _fail_work, sh0, err_out=Optional(err_out_ptr)
                         )
                     )
                 except err:
-                    saw_err = err == IoError.IO
+                    var shard_detail = fio.take_last_offload_error()
+                    saw_err = (
+                        err == IoError.IO
+                        and Bool(err_out)
+                        and err_out.value() == "boom-blocking-detail"
+                        and Bool(shard_detail)
+                        and shard_detail.value() == "boom-blocking-detail"
+                    )
 
                 # 4. Pre-stopped StopToken short-circuits SpawnBlockingStoppableSender
                 var pre_src = StopSource()
@@ -4138,6 +4228,33 @@ def test_wave2_spawn_blocking_and_async_compute_senders() raises:
                         _pure_compute, sh0
                     )
                 )
+
+                # AsyncComputeSender preserves user Error detail on failure
+                def _fail_compute(mut ctx: ComputeCtx) raises -> Int:
+                    _ = ctx
+                    raise Error("compute-boom-detail")
+
+                var cmp_err_out: Optional[String] = None
+                var cmp_err_ptr = Pointer(to=cmp_err_out).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                var saw_cmp_err = False
+                try:
+                    _ = fio.async_op(
+                        AsyncComputeSender[P, Int, type_of(_fail_compute)](
+                            _fail_compute, sh0, err_out=Optional(cmp_err_ptr)
+                        )
+                    )
+                except err:
+                    var d = fio.take_last_offload_error()
+                    saw_cmp_err = (
+                        err == IoError.IO
+                        and Bool(cmp_err_out)
+                        and cmp_err_out.value() == "compute-boom-detail"
+                        and Bool(d)
+                        and d.value() == "compute-boom-detail"
+                    )
+                assert_true(saw_cmp_err)
                 compute_out = a + b
 
             grp.spawn(io, _blocking_worker)

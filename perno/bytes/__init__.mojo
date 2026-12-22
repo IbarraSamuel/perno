@@ -93,15 +93,15 @@ def _block_new(cap: Int) -> Int:
 
 
 @inline(.always)
-def _hdr_ptr(addr: Int) -> MutPointer[_BytesHeader, MutUntrackedOrigin]:
-    return MutPointer[_BytesHeader, MutUntrackedOrigin](
+def _hdr_ptr(addr: Int) -> MutPointer[_BytesHeader, MutUnsafeUntrackedOrigin]:
+    return MutPointer[_BytesHeader, MutUnsafeUntrackedOrigin](
         unsafe_from_address=addr
     )
 
 
 @inline(.always)
-def _block_data(addr: Int) -> MutPointer[UInt8, MutUntrackedOrigin]:
-    return MutPointer[UInt8, MutUntrackedOrigin](
+def _block_data(addr: Int) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
+    return MutPointer[UInt8, MutUnsafeUntrackedOrigin](
         unsafe_from_address=addr + _HDR_BYTES
     )
 
@@ -145,7 +145,9 @@ def _block_release_many(addr: Int, n: Int):
 @inline(.never)
 def _block_free(addr: Int):
     var cap = _hdr_ptr(addr)[].cap
-    var base = MutPointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
+    var base = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=addr
+    )
     dealloc(
         _BlockAlloc(
             unsafe_owned_ptr=base, layout=_BlockLayout(length=_HDR_BYTES + cap)
@@ -161,20 +163,22 @@ def _block_refcount(addr: Int) -> Int:
 
 
 @inline(.always)
-def _dangling() -> MutPointer[UInt8, MutUntrackedOrigin]:
-    return MutPointer[UInt8, MutUntrackedOrigin].unsafe_dangling()
+def _dangling() -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
+    return MutPointer[UInt8, MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 @inline(.always)
-def _imm_dangling() -> ImmPointer[UInt8, ImmUntrackedOrigin]:
-    return ImmPointer[UInt8, ImmUntrackedOrigin].unsafe_dangling()
+def _imm_dangling() -> ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]:
+    return ImmPointer[UInt8, ImmUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 @inline(.always)
 def _as_imm(
-    ptr: MutPointer[UInt8, MutUntrackedOrigin]
-) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
-    return ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+) -> ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]:
+    return ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
+        ImmUnsafeUntrackedOrigin
+    ]()
 
 
 @inline(.always)
@@ -210,7 +214,7 @@ struct Bytes(
 
     var _block: Int
     """Header address of the shared block (`0` for empty/static data)."""
-    var _ptr: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var _ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var _len: Int
 
     @inline(.always)
@@ -225,7 +229,7 @@ struct Bytes(
         out self,
         *,
         _block: Int,
-        _ptr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        _ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         _len: Int,
     ):
         self._block = _block
@@ -260,7 +264,7 @@ struct Bytes(
             return Self()
         return Self(
             _block=0,
-            _ptr=s.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+            _ptr=s.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             _len=n,
         )
 
@@ -308,7 +312,7 @@ struct Bytes(
         return self._block != 0 and _block_refcount(self._block) == 1
 
     @inline(.always)
-    def unsafe_ptr(self) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
+    def unsafe_ptr(self) -> ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -447,7 +451,7 @@ struct Bytes(
         var blk_cap = _hdr_ptr(blk)[].cap
         var rem_cap = blk_cap - (Int(self._ptr) - Int(_block_data(blk)))
         var mut_ptr = self._ptr.unsafe_mut_cast[True]().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var bm = BytesMut(
             _block=blk,
@@ -470,7 +474,7 @@ struct Bytes(
         var blk_cap = _hdr_ptr(blk)[].cap
         var rem_cap = blk_cap - (Int(self._ptr) - Int(_block_data(blk)))
         var mut_ptr = self._ptr.unsafe_mut_cast[True]().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         return Optional(
             BytesMut(
@@ -545,7 +549,7 @@ struct BytesBatch(Defaultable, Deinitable, Movable, Send, Sized, Writable):
     """
 
     var _block: Int
-    var _ptr: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var _ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var _len: Int
     var _remaining: Int
 
@@ -562,7 +566,7 @@ struct BytesBatch(Defaultable, Deinitable, Movable, Send, Sized, Writable):
         out self,
         *,
         _block: Int,
-        _ptr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        _ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         _len: Int,
         _remaining: Int,
     ):
@@ -590,7 +594,7 @@ struct BytesBatch(Defaultable, Deinitable, Movable, Send, Sized, Writable):
         return self._remaining
 
     @inline(.always)
-    def unsafe_ptr(self) -> ImmPointer[UInt8, ImmUntrackedOrigin]:
+    def unsafe_ptr(self) -> ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -655,7 +659,7 @@ struct BytesMut(
     """
 
     var _block: Int
-    var _ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var _len: Int
     var _cap: Int
 
@@ -679,7 +683,7 @@ struct BytesMut(
         out self,
         *,
         _block: Int,
-        _ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        _ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         _len: Int,
         _cap: Int,
     ):
@@ -709,7 +713,7 @@ struct BytesMut(
         return self._cap - self._len
 
     @inline(.always)
-    def unsafe_ptr(self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def unsafe_ptr(self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -1162,7 +1166,7 @@ struct BufChain(Defaultable, Deinitable, Movable, Send, Sized, Writable):
         self.push(b^.freeze())
 
     def fill_iovecs(
-        self, iov: MutPointer[iovec, MutUntrackedOrigin], max_iov: Int
+        self, iov: MutPointer[iovec, MutUnsafeUntrackedOrigin], max_iov: Int
     ) -> Int:
         """Writes up to `max_iov` `iovec`s for the remaining segments; returns count.
         """
@@ -1174,7 +1178,7 @@ struct BufChain(Defaultable, Deinitable, Movable, Send, Sized, Writable):
             iov[unsafe_offset=n] = iovec(
                 Optional(
                     seg._ptr.unsafe_mut_cast[True]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     .unsafe_bitcast[NoneType]()
                 ),
                 UInt(len(seg)),

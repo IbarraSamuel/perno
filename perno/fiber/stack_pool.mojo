@@ -150,7 +150,7 @@ comptime _ZERO_U64: UInt64 = 0
 
 @inline(.never)
 def _cached_guard_registry_slot() -> (
-    MutPointer[Atomic[UInt], MutUntrackedOrigin]
+    MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin]
 ):
     """Process-wide static atomic pointer caching `_GuardRegistry*`.
 
@@ -158,11 +158,13 @@ def _cached_guard_registry_slot() -> (
     slot. Signal handlers read ONLY this atomic pointer — never invoking
     async-signal-unsafe `KGEN_CompilerRT_GetGlobalOrNull`.
     """
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_guard_registry_ptr"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -212,7 +214,7 @@ struct _GuardChunk(Defaultable, not Movable):
 
 
 def _alloc_guard_chunk() -> (
-    Optional[MutPointer[_GuardChunk, MutUntrackedOrigin]]
+    Optional[MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin]]
 ):
     """Allocates a zeroed `_GuardChunk` via anonymous `mmap` (or fallback alloc).
     """
@@ -236,7 +238,7 @@ def _alloc_guard_chunk() -> (
         return None
     else:
         var a = alloc(Layout[_GuardChunk](length=1))
-        var p = a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var p = a.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
         def _mk_chunk() -> _GuardChunk:
             return _GuardChunk()
@@ -246,7 +248,7 @@ def _alloc_guard_chunk() -> (
         return p
 
 
-def _free_guard_chunk(chunk: MutPointer[_GuardChunk, MutUntrackedOrigin]):
+def _free_guard_chunk(chunk: MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin]):
     var sz = size_of[_GuardChunk]()
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var page_sz = os_page_size()
@@ -278,9 +280,11 @@ struct _GuardRegistry(Defaultable, not Movable):
 
     def register(
         mut self, guard_lo: UInt, guard_hi: UInt, stack_top: UInt
-    ) -> Tuple[Optional[MutPointer[_GuardChunk, MutUntrackedOrigin]], Int]:
+    ) -> Tuple[
+        Optional[MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin]], Int
+    ]:
         var cur = Pointer(to=self.head_chunk).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         while True:
             if cur[].used_hint.load[ordering=.relaxed]() < _GUARD_CHUNK_SLOTS:
@@ -316,7 +320,7 @@ struct _GuardRegistry(Defaultable, not Movable):
 
             var nxt_addr = cur[].next.load[ordering=.acquire]()
             if nxt_addr != 0:
-                cur = MutPointer[_GuardChunk, MutUntrackedOrigin](
+                cur = MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(nxt_addr)
                 )
                 continue
@@ -335,13 +339,13 @@ struct _GuardRegistry(Defaultable, not Movable):
                 cur = new_chunk
             else:
                 _free_guard_chunk(new_chunk)
-                cur = MutPointer[_GuardChunk, MutUntrackedOrigin](
+                cur = MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(expected_zero)
                 )
 
     def unregister(
         mut self,
-        chunk: MutPointer[_GuardChunk, MutUntrackedOrigin],
+        chunk: MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin],
         slot: Int,
     ):
         if slot >= 0 and slot < _GUARD_CHUNK_SLOTS:
@@ -355,9 +359,11 @@ struct _GuardRegistry(Defaultable, not Movable):
                 _ = self.active_count.fetch_sub[ordering=.relaxed](1)
 
 
-def _init_guard_registry() -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+def _init_guard_registry() -> (
+    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+):
     var a = alloc(Layout[_GuardRegistry](length=1))
-    var p = a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var p = a.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     def _mk() -> _GuardRegistry:
         return _GuardRegistry()
@@ -369,14 +375,14 @@ def _init_guard_registry() -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
 
 
 def _destroy_guard_registry(
-    ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
 ):
     _cached_guard_registry_slot()[].store[ordering=.release](UInt(0))
     if case .some(p) = ptr:
         var typed = p.unsafe_bitcast[_GuardRegistry]()
         var nxt_addr = typed[].head_chunk.next.load[ordering=.acquire]()
         while nxt_addr != 0:
-            var c = MutPointer[_GuardChunk, MutUntrackedOrigin](
+            var c = MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(nxt_addr)
             )
             nxt_addr = c[].next.load[ordering=.acquire]()
@@ -392,12 +398,12 @@ def _destroy_guard_registry(
 
 @inline(.always)
 def _get_cached_guard_registry() -> (
-    Optional[MutPointer[_GuardRegistry, MutUntrackedOrigin]]
+    Optional[MutPointer[_GuardRegistry, MutUnsafeUntrackedOrigin]]
 ):
     """Lock-free, async-signal-safe lookup of the cached `_GuardRegistry*`."""
     var addr = _cached_guard_registry_slot()[].load[ordering=.acquire]()
     if addr > UInt(1):
-        return MutPointer[_GuardRegistry, MutUntrackedOrigin](
+        return MutPointer[_GuardRegistry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(addr)
         )
     return None
@@ -405,14 +411,14 @@ def _get_cached_guard_registry() -> (
 
 @inline(.never)
 def _get_or_create_guard_registry_slow() -> (
-    Optional[MutPointer[_GuardRegistry, MutUntrackedOrigin]]
+    Optional[MutPointer[_GuardRegistry, MutUnsafeUntrackedOrigin]]
 ):
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var slot = _cached_guard_registry_slot()
         while True:
             var cur = slot[].load[ordering=.acquire]()
             if cur > UInt(1):
-                return MutPointer[_GuardRegistry, MutUntrackedOrigin](
+                return MutPointer[_GuardRegistry, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(cur)
                 )
             if cur == UInt(1):
@@ -426,7 +432,7 @@ def _get_or_create_guard_registry_slow() -> (
                 var key = _GUARD_REGISTRY_KEY
                 var p = external_call[
                     "KGEN_CompilerRT_GetOrCreateGlobal",
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
                 ](key, _init_guard_registry, _destroy_guard_registry)
                 if case .some(raw) = p:
                     var reg = raw.unsafe_bitcast[_GuardRegistry]()
@@ -439,7 +445,7 @@ def _get_or_create_guard_registry_slow() -> (
 
 @inline(.always)
 def _get_or_create_guard_registry() -> (
-    Optional[MutPointer[_GuardRegistry, MutUntrackedOrigin]]
+    Optional[MutPointer[_GuardRegistry, MutUnsafeUntrackedOrigin]]
 ):
     var cached = _get_cached_guard_registry()
     if Bool(cached):
@@ -534,7 +540,7 @@ def _buf_append_int[N: Int](mut buf: Array[UInt8, N], mut pos: Int, val: Int):
 
 @inline(.always)
 def _read_u64_at(
-    base: MutOpaquePointer[MutUntrackedOrigin], offset: Int
+    base: MutOpaquePointer[MutUnsafeUntrackedOrigin], offset: Int
 ) -> UInt:
     var p = (
         base.unsafe_bitcast[UInt8]()
@@ -546,7 +552,7 @@ def _read_u64_at(
 
 @inline(.always)
 def _decode_ucontext_regs(
-    uctx: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    uctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
 ) -> Tuple[UInt, UInt, UInt, UInt]:
     """Async-signal-safe extraction of `(pc, sp, fp, lr)` from `ucontext_t*`."""
     guard case .some(uc_ptr) = uctx else:
@@ -556,7 +562,7 @@ def _decode_ucontext_regs(
         var mc_addr = _read_u64_at(uc_ptr, _DARWIN_UC_MCONTEXT_PTR_OFF)
         if mc_addr == 0 or (mc_addr & UInt(7)) != 0:
             return (UInt(0), UInt(0), UInt(0), UInt(0))
-        var mc_ptr = MutOpaquePointer[MutUntrackedOrigin](
+        var mc_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(mc_addr)
         )
         var fp = _read_u64_at(mc_ptr, _DARWIN_ARM64_MC_FP_OFF)
@@ -593,7 +599,7 @@ def _restore_sig_dfl_and_reraise(sig: c_int):
             var act_ptr = (
                 Pointer(to=sa_dfl)
                 .unsafe_bitcast[sigaction_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _ = sigaction(sig, Optional(act_ptr), None)
             _ = sa_dfl
@@ -605,7 +611,7 @@ def _restore_sig_dfl_and_reraise(sig: c_int):
                 _ = external_call["sigprocmask", c_int](
                     _SIG_UNBLOCK,
                     Pointer(to=mask).unsafe_bitcast[NoneType](),
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]](),
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]](),
                 )
                 _ = mask
         else:
@@ -618,7 +624,7 @@ def _restore_sig_dfl_and_reraise(sig: c_int):
             var act_ptr = (
                 Pointer(to=sa_dfl)
                 .unsafe_bitcast[sigaction_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _ = sigaction(sig, Optional(act_ptr), None)
             _ = sa_dfl
@@ -630,7 +636,7 @@ def _restore_sig_dfl_and_reraise(sig: c_int):
                 _ = external_call["sigprocmask", c_int](
                     _SIG_UNBLOCK,
                     Pointer(to=mask).unsafe_bitcast[NoneType](),
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]](),
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]](),
                 )
                 _ = mask
 
@@ -641,8 +647,8 @@ def _restore_sig_dfl_and_reraise(sig: c_int):
 
 def _fiber_fault_handler(
     sig: c_int,
-    info: Optional[MutOpaquePointer[MutUntrackedOrigin]],
-    uctx: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    info: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+    uctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
 ):
     """Async-signal-safe `SA_SIGINFO | SA_ONSTACK` fault handler.
 
@@ -673,7 +679,7 @@ def _fiber_fault_handler(
 
     if case .some(reg) = _get_cached_guard_registry():
         var cur = Pointer(to=reg[].head_chunk).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var chunks_walked = 0
         while chunks_walked < _GUARD_MAX_WALK_CHUNKS:
@@ -699,7 +705,7 @@ def _fiber_fault_handler(
             var nxt_addr = cur[].next.load[ordering=.acquire]()
             if nxt_addr == 0 or (nxt_addr & UInt(7)) != 0:
                 break
-            cur = MutPointer[_GuardChunk, MutUntrackedOrigin](
+            cur = MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(nxt_addr)
             )
 
@@ -774,7 +780,7 @@ def _fiber_fault_handler(
                 break
             if cur_fp < min_fp or cur_fp > max_fp:
                 break
-            var frame_ptr = MutPointer[UInt, MutUntrackedOrigin](
+            var frame_ptr = MutPointer[UInt, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(cur_fp)
             )
             var next_fp = frame_ptr[unsafe_offset=0]
@@ -803,7 +809,7 @@ def _fiber_fault_handler(
 
 def _install_thread_sigaltstack_saving_prev(
     mut prev_stack: stack_t,
-) raises -> MutPointer[UInt8, MutUntrackedOrigin]:
+) raises -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
     """Allocates and activates a `SIGSTKSZ_BYTES` alternate signal stack, saving `prev_stack`.
     """
     var alt_alloc = alloc(Layout[UInt8](length=SIGSTKSZ_BYTES))
@@ -811,12 +817,12 @@ def _install_thread_sigaltstack_saving_prev(
         var sp_ptr = (
             alt_alloc.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var old_ptr = (
             Pointer(to=prev_stack)
             .unsafe_bitcast[stack_t]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var rc: c_int
         comptime if CompilationTarget.is_macos():
@@ -828,7 +834,7 @@ def _install_thread_sigaltstack_saving_prev(
                 Optional(
                     Pointer(to=st_m)
                     .unsafe_bitcast[stack_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 ),
                 Optional(old_ptr),
             )
@@ -842,7 +848,7 @@ def _install_thread_sigaltstack_saving_prev(
                 Optional(
                     Pointer(to=st_l)
                     .unsafe_bitcast[stack_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 ),
                 Optional(old_ptr),
             )
@@ -851,7 +857,9 @@ def _install_thread_sigaltstack_saving_prev(
             var err = IoError.from_errno(errno_val())
             dealloc(alt_alloc^)
             raise err.to_error()
-    return alt_alloc^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+    return (
+        alt_alloc^.unsafe_leak().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    )
 
 
 def _restore_thread_sigaltstack(mut prev_stack: stack_t, has_prev: Bool):
@@ -872,7 +880,7 @@ def _restore_thread_sigaltstack(mut prev_stack: stack_t, has_prev: Bool):
                 var rp = (
                     Pointer(to=restore)
                     .unsafe_bitcast[stack_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _ = sigaltstack(Optional(rp), None)
                 _ = restore
@@ -882,7 +890,7 @@ def _restore_thread_sigaltstack(mut prev_stack: stack_t, has_prev: Bool):
         var dp = (
             Pointer(to=dm)
             .unsafe_bitcast[stack_t]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _ = sigaltstack(Optional(dp), None)
         _ = dm
@@ -901,7 +909,7 @@ def _restore_thread_sigaltstack(mut prev_stack: stack_t, has_prev: Bool):
                 var rp = (
                     Pointer(to=restore)
                     .unsafe_bitcast[stack_t]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _ = sigaltstack(Optional(rp), None)
                 _ = restore
@@ -911,13 +919,15 @@ def _restore_thread_sigaltstack(mut prev_stack: stack_t, has_prev: Bool):
         var dp = (
             Pointer(to=dl)
             .unsafe_bitcast[stack_t]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _ = sigaltstack(Optional(dp), None)
         _ = dl
 
 
-def setup_thread_sigaltstack() raises -> MutPointer[UInt8, MutUntrackedOrigin]:
+def setup_thread_sigaltstack() raises -> (
+    MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+):
     """Allocates and activates a `SIGSTKSZ_BYTES` alternate signal stack on this thread.
     """
     var ignored_prev = stack_t()
@@ -961,7 +971,7 @@ def install_fiber_signal_handler() raises:
             var act_ptr = (
                 Pointer(to=sa_m)
                 .unsafe_bitcast[sigaction_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if sigaction(SIGSEGV, Optional(act_ptr), None) != 0:
                 err_code = errno_val()
@@ -978,7 +988,7 @@ def install_fiber_signal_handler() raises:
             var act_ptr = (
                 Pointer(to=sa_l)
                 .unsafe_bitcast[sigaction_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if sigaction(SIGSEGV, Optional(act_ptr), None) != 0:
                 err_code = errno_val()
@@ -1018,11 +1028,11 @@ def _normalize_pooled_stack_bytes(usable_bytes: Int) -> Int:
 struct VirtualStack(Defaultable, Deinitable, not Movable):
     """Mmap-backed fiber stack with bottom `mprotect(PROT_NONE)` guard page."""
 
-    var _base: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _base: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _total_bytes: Int
     var _guard_bytes: Int
     var _usable_bytes: Int
-    var _reg_chunk: Optional[MutPointer[_GuardChunk, MutUntrackedOrigin]]
+    var _reg_chunk: Optional[MutPointer[_GuardChunk, MutUnsafeUntrackedOrigin]]
     var _reg_slot: Int
 
     def __init__(out self):
@@ -1089,7 +1099,7 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
                 fallback
                 ^.unsafe_leak()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             self._guard_bytes = guard_sz
             self._usable_bytes = usable_sz
@@ -1128,7 +1138,7 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
     @inline(.always)
     def top_aligned_ptr[
         T: AnyType
-    ](self) -> Tuple[MutPointer[T, MutUntrackedOrigin], UInt]:
+    ](self) -> Tuple[MutPointer[T, MutUnsafeUntrackedOrigin], UInt]:
         """Returns `(aligned_ptr, aligned_addr)` for `T` at stack top without `unsafe_from_address`.
         """
         comptime cb_align = align_of[T]() if align_of[T]() >= 16 else 16
@@ -1142,7 +1152,10 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
                 Int(cb_addr - base_addr)
             ).unsafe_bitcast[T]()
             return (ptr, cb_addr)
-        return (MutPointer[T, MutUntrackedOrigin].unsafe_dangling(), UInt(0))
+        return (
+            MutPointer[T, MutUnsafeUntrackedOrigin].unsafe_dangling(),
+            UInt(0),
+        )
 
     @inline(.always)
     def usable_bytes(self) -> Int:
@@ -1192,7 +1205,7 @@ struct VirtualStack(Defaultable, Deinitable, not Movable):
 
 
 def _destroy_virtual_stack(
-    stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+    stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
 ):
     stack.unsafe_deinit_pointee()
     dealloc(
@@ -1205,9 +1218,9 @@ def _destroy_virtual_stack(
 
 @inline(.never)
 def _stack_pool_acquire_slow(
-    pool: MutPointer[_StackPoolState, MutUntrackedOrigin],
+    pool: MutPointer[_StackPoolState, MutUnsafeUntrackedOrigin],
     usable_bytes: Int,
-) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
+) raises -> MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]:
     """Cold `StackPool.acquire` path (large class pop or fresh `mmap`)."""
     var target_bytes = _normalize_pooled_stack_bytes(usable_bytes)
 
@@ -1224,7 +1237,9 @@ def _stack_pool_acquire_slow(
                 return buf.unsafe_offset(pool[]._len_1m)[]
 
     var st_alloc = alloc(Layout[VirtualStack](length=1))
-    var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _mk_uninit() -> VirtualStack:
         return VirtualStack()
@@ -1243,8 +1258,8 @@ def _stack_pool_acquire_slow(
 
 @inline(.never)
 def _stack_pool_release_slow(
-    pool: MutPointer[_StackPoolState, MutUntrackedOrigin],
-    stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+    pool: MutPointer[_StackPoolState, MutUnsafeUntrackedOrigin],
+    stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
 ):
     """Cold `StackPool.release` path (multi-class cache, `madvise` reclamation, or `munmap`).
     """
@@ -1296,7 +1311,8 @@ struct _StackPoolState(Deinitable, not Movable):
     """
 
     var _buf: MutPointer[
-        MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+        MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+        MutUnsafeUntrackedOrigin,
     ]
     var _len: Int
     var _max_cached: Int
@@ -1304,19 +1320,21 @@ struct _StackPoolState(Deinitable, not Movable):
     var _warm_watermark_256k: Int
     var _buf_256k: Optional[
         MutPointer[
-            MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+            MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ]
     ]
     var _len_256k: Int
     var _buf_1m: Optional[
         MutPointer[
-            MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+            MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ]
     ]
     var _len_1m: Int
     var _total_allocated: Int
     var _total_reclaimed: Int
-    var _alt_stack: Optional[MutPointer[UInt8, MutUntrackedOrigin]]
+    var _alt_stack: Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]]
     var _prev_alt_stack: stack_t
     var _has_prev_alt_stack: Bool
 
@@ -1328,9 +1346,13 @@ struct _StackPoolState(Deinitable, not Movable):
     ):
         var cap = max_cached if max_cached > 0 else 1
         var mem = alloc(
-            Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](length=cap)
+            Layout[MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]](
+                length=cap
+            )
         )
-        self._buf = mem.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self._buf = mem.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _ = mem^.unsafe_leak()
         self._len = 0
         self._max_cached = cap
@@ -1358,16 +1380,19 @@ struct _StackPoolState(Deinitable, not Movable):
     def _ensure_buf_256k(
         mut self,
     ) -> MutPointer[
-        MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+        MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+        MutUnsafeUntrackedOrigin,
     ]:
         if case .some(b) = self._buf_256k:
             return b
         var mem = alloc(
-            Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
+            Layout[MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]](
                 length=self._max_cached
             )
         )
-        var ptr = mem.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ptr = mem.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _ = mem^.unsafe_leak()
         self._buf_256k = Optional(ptr)
         return ptr
@@ -1375,16 +1400,19 @@ struct _StackPoolState(Deinitable, not Movable):
     def _ensure_buf_1m(
         mut self,
     ) -> MutPointer[
-        MutPointer[VirtualStack, MutUntrackedOrigin], MutUntrackedOrigin
+        MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+        MutUnsafeUntrackedOrigin,
     ]:
         if case .some(b) = self._buf_1m:
             return b
         var mem = alloc(
-            Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
+            Layout[MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]](
                 length=self._max_cached
             )
         )
-        var ptr = mem.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ptr = mem.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _ = mem^.unsafe_leak()
         self._buf_1m = Optional(ptr)
         return ptr
@@ -1432,7 +1460,7 @@ struct _StackPoolState(Deinitable, not Movable):
     @inline(.always)
     def acquire(
         mut self, usable_bytes: Int = FIBER_STACK_USABLE_BYTES
-    ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
+    ) raises -> MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]:
         if usable_bytes <= FIBER_STACK_USABLE_BYTES:
             if self._len > 0:
                 self._len -= 1
@@ -1447,14 +1475,14 @@ struct _StackPoolState(Deinitable, not Movable):
                         self._len_256k -= 1
                         return buf.unsafe_offset(self._len_256k)[]
         return _stack_pool_acquire_slow(
-            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             usable_bytes,
         )
 
     @inline(.always)
     def release(
         mut self,
-        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+        stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
     ):
         var usable = stack[].usable_bytes()
         if usable == FIBER_STACK_USABLE_BYTES:
@@ -1473,13 +1501,13 @@ struct _StackPoolState(Deinitable, not Movable):
                         self._len_256k += 1
                         return
         _stack_pool_release_slow(
-            Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=self).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             stack,
         )
 
     def release(
         mut self,
-        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+        stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
         reclaim: Bool,
     ):
         if reclaim:
@@ -1526,9 +1554,9 @@ struct _StackPoolState(Deinitable, not Movable):
         dealloc(
             Allocation(
                 unsafe_owned_ptr=self._buf,
-                layout=Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
-                    length=self._max_cached
-                ),
+                layout=Layout[
+                    MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]
+                ](length=self._max_cached),
             )
         )
         if case .some(buf_m) = self._buf_256k:
@@ -1537,9 +1565,9 @@ struct _StackPoolState(Deinitable, not Movable):
             dealloc(
                 Allocation(
                     unsafe_owned_ptr=buf_m,
-                    layout=Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
-                        length=self._max_cached
-                    ),
+                    layout=Layout[
+                        MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]
+                    ](length=self._max_cached),
                 )
             )
         if case .some(buf_l) = self._buf_1m:
@@ -1548,9 +1576,9 @@ struct _StackPoolState(Deinitable, not Movable):
             dealloc(
                 Allocation(
                     unsafe_owned_ptr=buf_l,
-                    layout=Layout[MutPointer[VirtualStack, MutUntrackedOrigin]](
-                        length=self._max_cached
-                    ),
+                    layout=Layout[
+                        MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]
+                    ](length=self._max_cached),
                 )
             )
         if case .some(alt_ptr) = self._alt_stack:
@@ -1575,7 +1603,7 @@ struct StackPool(Deinitable, not Movable):
     shard-persistent pools (`borrow_raw`).
     """
 
-    var _state: MutPointer[_StackPoolState, MutUntrackedOrigin]
+    var _state: MutPointer[_StackPoolState, MutUnsafeUntrackedOrigin]
     var _owned: Bool
 
     def __init__(
@@ -1591,7 +1619,7 @@ struct StackPool(Deinitable, not Movable):
         self._owned = True
 
     def __init__(
-        out self, *, borrowed_state: MutOpaquePointer[MutUntrackedOrigin]
+        out self, *, borrowed_state: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ):
         self._state = borrowed_state.unsafe_bitcast[_StackPoolState]()
         self._owned = False
@@ -1601,12 +1629,12 @@ struct StackPool(Deinitable, not Movable):
         max_cached: Int = 64,
         warm_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
         warm_watermark_256k: Int = -1,
-    ) -> MutOpaquePointer[MutUntrackedOrigin]:
+    ) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         """Allocates a heap-pinned `_StackPoolState` for shard-persistent storage.
         """
         var st_alloc = alloc(Layout[_StackPoolState](length=1))
         var st_ptr = st_alloc.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _mk_state() {
@@ -1621,7 +1649,9 @@ struct StackPool(Deinitable, not Movable):
         return st_ptr.unsafe_bitcast[NoneType]()
 
     @staticmethod
-    def destroy_raw_state(raw_state: MutOpaquePointer[MutUntrackedOrigin]):
+    def destroy_raw_state(
+        raw_state: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    ):
         """Destroys and frees a `_StackPoolState` created via `alloc_raw_state`.
         """
         var st_ptr = raw_state.unsafe_bitcast[_StackPoolState]()
@@ -1636,7 +1666,7 @@ struct StackPool(Deinitable, not Movable):
     @staticmethod
     @inline(.always)
     def borrow_raw(
-        raw_state: MutOpaquePointer[MutUntrackedOrigin],
+        raw_state: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) -> StackPool:
         """Creates a non-owning `StackPool` handle borrowing `raw_state`."""
         return StackPool(borrowed_state=raw_state)
@@ -1673,13 +1703,13 @@ struct StackPool(Deinitable, not Movable):
     @inline(.always)
     def acquire(
         mut self, usable_bytes: Int = FIBER_STACK_USABLE_BYTES
-    ) raises -> MutPointer[VirtualStack, MutUntrackedOrigin]:
+    ) raises -> MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]:
         return self._state[].acquire(usable_bytes)
 
     @inline(.always)
     def release(
         mut self,
-        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+        stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
     ):
         """Returns `stack` to the pool, invoking `madvise` lazily ONLY when
         the free cache exceeds `_warm_watermark` (zero syscalls on hot reuse).
@@ -1688,7 +1718,7 @@ struct StackPool(Deinitable, not Movable):
 
     def release(
         mut self,
-        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
+        stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
         reclaim: Bool,
     ):
         """Returns `stack` to the pool with explicit `madvise` reclamation control.

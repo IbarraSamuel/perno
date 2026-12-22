@@ -41,7 +41,14 @@ from perno.core.header import (
     WakeRemoteFn,
     WorkerHandle,
 )
-from perno.core.traits import OperationState, Receiver, Send, Sender, Sync
+from perno.core.traits import (
+    LinearCancelable,
+    OperationState,
+    Receiver,
+    Send,
+    Sender,
+    Sync,
+)
 from perno.core.trampoline import dispatch_deferred
 from perno.core.waker import (
     DoorbellHandle,
@@ -95,21 +102,21 @@ comptime StallWatchdogHook = def(UInt16, UInt64, UInt64) thin -> None
 """Optional cold-path callback `(shard_id, stall_ns, total_warnings)` invoked when a tick exceeds `stall_watchdog_ns` (`7.1`)."""
 
 comptime FiberDumpActiveFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[String, MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutPointer[String, MutUnsafeUntrackedOrigin],
 ) thin -> None
 """Opaque callback emitting live fiber snapshots from a shard's `FiberExecutor` without importing `perno.fiber.*` (`12.7`)."""
 
 comptime SimSpscTransitFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     Int,
     Int,
-    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ) thin -> Bool
 """Opaque virtual SPSC transit hook for `SimShardWorld` (`12.1`); compiled away on `DefaultProactor`."""
 
 comptime ShardSpscRing = RigtorpSpsc[
-    MutPointer[IntrusiveOpHeader, MutUntrackedOrigin], 256
+    MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin], 256
 ]
 
 
@@ -273,15 +280,17 @@ struct BlockingPoolHandle(Copyable, Movable, Send, Sync):
     `SpawnBlockingSender` then falls back to the stealable P-core send queue.
     """
 
-    var _states: Optional[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]
+    var _states: Optional[
+        MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
+    ]
     var _stride_ptrs: Optional[
         MutPointer[
-            MutPointer[_ECoreWorkerState, MutUntrackedOrigin],
-            MutUntrackedOrigin,
+            MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ]
     ]
     var _count: Int
-    var _rr: Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]
+    var _rr: Optional[MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]]
     var _max_depth: Int
 
     def __init__(out self):
@@ -294,11 +303,11 @@ struct BlockingPoolHandle(Copyable, Movable, Send, Sync):
     def __init__(
         out self,
         state_ptrs: MutPointer[
-            MutPointer[_ECoreWorkerState, MutUntrackedOrigin],
-            MutUntrackedOrigin,
+            MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ],
         count: Int,
-        rr: MutPointer[Atomic[UInt64], MutUntrackedOrigin],
+        rr: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin],
         max_depth: Int = 0,
     ):
         self._states = None
@@ -327,7 +336,7 @@ struct BlockingPoolHandle(Copyable, Movable, Send, Sync):
         return total
 
     def submit(
-        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ) -> IoError:
         """Enqueues `op` on the next worker (round-robin) and wakes it if parked.
 
@@ -360,19 +369,19 @@ comptime _LAZY_POOL_SPIN_ITERS: Int = 32
 
 @fieldwise_init
 struct _LazyPoolArg(Copyable, Movable):
-    var state: MutPointer[_ECoreWorkerState, MutUntrackedOrigin]
-    var stop_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var state: MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
+    var stop_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
 
 
 def _lazy_pool_worker_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_LazyPoolArg]()
     comptime if CompilationTarget.is_macos():
         _ = set_current_thread_qos(QOS_CLASS_UTILITY)
     var st = a[].state
     var wh = WorkerHandle.standalone(
-        Pointer(to=st[].now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=st[].now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         st[].worker_id,
     )
     while True:
@@ -444,7 +453,7 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
     var _state: Atomic[UInt8]
     var _stop: Atomic[UInt8]
     var _states: List[OwnedPointer[_ECoreWorkerState]]
-    var _ptrs: List[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]
+    var _ptrs: List[MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]]
     var _args: List[_LazyPoolArg]
     var _threads: List[Thread]
     var _rr: Atomic[UInt64]
@@ -453,7 +462,9 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
         self._state = Atomic[UInt8](UInt8(0))
         self._stop = Atomic[UInt8](UInt8(0))
         self._states = List[OwnedPointer[_ECoreWorkerState]]()
-        self._ptrs = List[MutPointer[_ECoreWorkerState, MutUntrackedOrigin]]()
+        self._ptrs = List[
+            MutPointer[_ECoreWorkerState, MutUnsafeUntrackedOrigin]
+        ]()
         self._args = List[_LazyPoolArg]()
         self._threads = List[Thread]()
         self._rr = Atomic[UInt64](0)
@@ -474,7 +485,7 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
                 failure_ordering=Ordering.acquire,
             ](expected, UInt8(1)):
                 var stop_ptr = Pointer(to=self._stop).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 for i in range(_LAZY_POOL_THREADS):
 
@@ -485,7 +496,7 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
                     box[].worker_id = UInt16(0x8000 + i)
                     _ = box[].init_park()
                     var ptr = Pointer(to=box[]).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     self._ptrs.append(ptr)
                     self._args.append(_LazyPoolArg(ptr, stop_ptr))
@@ -498,7 +509,7 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
                                 _lazy_pool_worker_entry,
                                 Pointer(to=self._args[i])
                                 .unsafe_bitcast[NoneType]()
-                                .unsafe_origin_cast[MutUntrackedOrigin](),
+                                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                             )
                         )
                     except:
@@ -528,9 +539,11 @@ struct LazyBlockingPool(Defaultable, Deinitable, not Movable):
             if not self._ensure_started():
                 return BlockingPoolHandle()
         return BlockingPoolHandle(
-            self._ptrs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            self._ptrs.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             len(self._ptrs),
-            Pointer(to=self._rr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=self._rr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             max_depth,
         )
 
@@ -628,8 +641,8 @@ struct RuntimeLimits(Copyable, Movable):
 def _shard_push_lifo[
     P: Proactor
 ](
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     shard.unsafe_bitcast[CoreShard[P]]()[].push_lifo(op)
 
@@ -637,8 +650,8 @@ def _shard_push_lifo[
 def _shard_push_fifo[
     P: Proactor
 ](
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     shard.unsafe_bitcast[CoreShard[P]]()[].push_fifo(op)
 
@@ -646,8 +659,8 @@ def _shard_push_fifo[
 def _shard_schedule_timer[
     P: Proactor
 ](
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
     delay_ns: UInt64,
 ):
     var s = shard.unsafe_bitcast[CoreShard[P]]()
@@ -658,8 +671,8 @@ def _shard_schedule_timer[
 def _shard_cancel_timer[
     P: Proactor
 ](
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
 ):
     shard.unsafe_bitcast[CoreShard[P]]()[].wheel.cancel(node)
 
@@ -667,8 +680,8 @@ def _shard_cancel_timer[
 def _shard_wake_remote[
     P: Proactor
 ](
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     var s = shard.unsafe_bitcast[CoreShard[P]]()
     s[].mpsc_inbox.push(op[].as_mpsc_node_ptr())
@@ -679,7 +692,7 @@ def _shard_wake_remote[
 
 def _shard_wake_compute_sibling[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     fence[ordering=.sequential]()
     if case .some(gi) = s[].global_idle_workers:
@@ -690,7 +703,7 @@ def _shard_wake_compute_sibling[
 
 def _shard_heartbeat_io_poll[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int:
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     s[]._refresh_wh()
     return s[].proactor_ref().harvest_completions(64, s[]._wh)
@@ -731,13 +744,13 @@ struct _ShardBlockOnState[V: Movable, E: Movable & Deinitable](not Movable):
 
 struct _ShardBlockOnReceiver[V: Movable, E: Movable & Deinitable](Receiver):
     var state: MutPointer[
-        _ShardBlockOnState[Self.V, Self.E], MutUntrackedOrigin
+        _ShardBlockOnState[Self.V, Self.E], MutUnsafeUntrackedOrigin
     ]
 
     def __init__(
         out self,
         state: MutPointer[
-            _ShardBlockOnState[Self.V, Self.E], MutUntrackedOrigin
+            _ShardBlockOnState[Self.V, Self.E], MutUnsafeUntrackedOrigin
         ],
     ):
         self.state = state
@@ -796,7 +809,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var slab: SlabAllocator[]
     var quarantine: CancelQuarantine
 
-    var runnext: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var runnext: Optional[
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ]
     var lifo_streak: UInt8
     var _spsc_rr: UInt8
     var fifo_queue: IntrusiveOpQueue
@@ -810,7 +825,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _liveness: _ShardLiveness
 
     var global_idle_workers: Optional[
-        MutPointer[Atomic[Int], MutUntrackedOrigin]
+        MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
     ]
     var in_block_on: Bool
     var stall_watchdog_ns: UInt64
@@ -819,7 +834,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var limits: RuntimeLimits
     var _blocking_pool: BlockingPoolHandle
     var _shared_lazy_pool: Optional[
-        MutPointer[LazyBlockingPool, MutUntrackedOrigin]
+        MutPointer[LazyBlockingPool, MutUnsafeUntrackedOrigin]
     ]
     var _owned_lazy_pool: Optional[OwnedPointer[LazyBlockingPool]]
     var _active_connections: Int
@@ -828,36 +843,44 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var _doorbell_init_state: Atomic[UInt8]
     var _doorbell: Optional[DoorbellHandle]
 
-    var _fiber_stack_pool: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _fiber_stack_pool: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _fiber_pool_destroy_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
     ]
-    var _fiber_exec_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _fiber_exec_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _fiber_exec_step_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Int
     ]
     var _fiber_exec_has_work_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Bool
     ]
     var _fiber_exec_destroy_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
     ]
     var _fiber_dump_active_fn: Optional[FiberDumpActiveFn]
     var _sim_sched_shuffle_pct: UInt8
-    var _sim_world_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _sim_world_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _sim_spsc_transit_fn: Optional[SimSpscTransitFn]
 
-    var _spsc_in: List[Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]]
-    var _spsc_out: List[Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]]
+    var _spsc_in: List[
+        Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]]
+    ]
+    var _spsc_out: List[
+        Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]]
+    ]
     var _peer_non_empty: List[
-        Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]
+        Optional[MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]]
     ]
     var _peer_doorbells: List[Optional[DoorbellHandle]]
-    var _peer_shards: List[MutPointer[CoreShard[Self.P], MutUntrackedOrigin]]
+    var _peer_shards: List[
+        MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
+    ]
     var _peer_numa: List[UInt16]
-    var _peer_steal_slots: List[MutPointer[Atomic[UInt], MutUntrackedOrigin]]
+    var _peer_steal_slots: List[
+        MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin]
+    ]
     var _peer_compute_slots: List[
-        MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
+        MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]
     ]
     var _pin_addr: Atomic[UInt]
     var _wh: WorkerHandle
@@ -868,13 +891,14 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     var tick_budget_yields: UInt64
     var _abandoned_fibers: Atomic[UInt64]
     var _abandoned_fibers_quarantined: Atomic[UInt64]
+    var _last_offload_err: Optional[String]
 
     def __init__(
         out self,
         shard_id: UInt16 = 0,
         config: ProactorConfig = ProactorConfig(),
         global_idle_workers: Optional[
-            MutPointer[Atomic[Int], MutUntrackedOrigin]
+            MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
         ] = None,
         numa_node: UInt16 = 0,
         is_e_core: Bool = False,
@@ -891,7 +915,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._proactor = PinnedSlot[Self.P]()
         var cfg_copy = config.copy()
         var cfg_ptr = Pointer(to=cfg_copy).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         comptime match Self.P:
             case == SimProactor:
@@ -1015,32 +1039,32 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._fiber_dump_active_fn = None
 
         self._spsc_in = List[
-            Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]
+            Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]]
         ]()
         self._spsc_out = List[
-            Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]]
+            Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]]
         ]()
         self._peer_non_empty = List[
-            Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]
+            Optional[MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]]
         ]()
         self._peer_doorbells = List[Optional[DoorbellHandle]]()
         self._peer_shards = List[
-            MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+            MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
         ]()
         self._peer_numa = List[UInt16]()
         self._peer_steal_slots = List[
-            MutPointer[Atomic[UInt], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin]
         ]()
         self._peer_compute_slots = List[
-            MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
+            MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]
         ]()
         self._pin_addr = Atomic[UInt](UInt(0))
         self._wh = WorkerHandle(
             shard_ptr=Pointer(to=self.now_ns)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             now_ns_ptr=Pointer(to=self.now_ns).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ](),
             shard_id=shard_id,
             inline_depth=UInt8(0),
@@ -1060,6 +1084,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self.tick_budget_yields = UInt64(0)
         self._abandoned_fibers = Atomic[UInt64](UInt64(0))
         self._abandoned_fibers_quarantined = Atomic[UInt64](UInt64(0))
+        self._last_offload_err = None
 
     @inline(.always)
     def _ensure_pinned(mut self):
@@ -1067,7 +1092,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             Int(
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
         )
         if self._pin_addr.load[ordering=.relaxed]() != cur_addr:
@@ -1079,10 +1104,10 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._wh.shard_ptr = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._wh.now_ns_ptr = Pointer(to=self.now_ns).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._wh.shard_id = self.shard_id
         self._wh.inline_depth = UInt8(0)
@@ -1104,66 +1129,66 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         return self._proactor.unsafe_assume_init()
 
     @inline(.always)
-    def proactor_ptr(mut self) -> MutPointer[Self.P, MutUntrackedOrigin]:
+    def proactor_ptr(mut self) -> MutPointer[Self.P, MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return self._proactor.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
     def park_state_ptr(
         mut self,
-    ) -> MutPointer[Atomic[UInt8], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return Pointer(to=self._park_state.value).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
     def non_empty_senders_ptr(
         mut self,
-    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return Pointer(
             to=self._non_empty_senders.words[0].v
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     @inline(.always)
     def non_empty_senders_word_ptr(
         mut self, word_idx: Int
-    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
         """Returns the 64-bit SPSC sender mask word `word_idx` (`0..3`, supporting up to 256 shards).
         """
         self._ensure_pinned()
         return Pointer(
             to=self._non_empty_senders.words[word_idx & (SPSC_MASK_WORDS - 1)].v
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     @inline(.always)
     def heartbeat_ptr(
         mut self,
-    ) -> MutPointer[Atomic[UInt8], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return Pointer(to=self._compute_slot.heartbeat).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
     def steal_slot_ptr(
         mut self,
-    ) -> MutPointer[Atomic[UInt], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return Pointer(to=self._compute_slot.steal_slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
     def compute_slot_ptr(
         mut self,
-    ) -> MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]:
+    ) -> MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]:
         self._ensure_pinned()
         return Pointer(to=self._compute_slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
@@ -1206,7 +1231,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 _shard_wake_compute_sibling[Self.P],
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
         self.now_ns = self._now_ns()
         self._liveness.last_progress_ns.store[ordering=.release](self.now_ns)
@@ -1232,7 +1257,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             var my_slot = self.compute_slot_ptr()
             var peers_ptr = (
                 self._peer_compute_slots.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
             ctx = ComputeCtx(
@@ -1255,7 +1280,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 _shard_heartbeat_io_poll[Self.P],
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
         return ctx^
 
@@ -1294,14 +1319,16 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def fiber_stack_pool_ptr(
         self,
-    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    ) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
         return self._fiber_stack_pool
 
     @inline(.always)
     def set_fiber_stack_pool(
         mut self,
-        pool_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        destroy_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+        pool_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        destroy_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
+        ) thin -> None,
     ):
         self._fiber_stack_pool = Optional(pool_ptr)
         self._fiber_pool_destroy_fn = Optional(destroy_fn)
@@ -1309,7 +1336,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def fiber_exec_ptr(
         self,
-    ) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    ) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
         return self._fiber_exec_ptr
 
     @inline(.always)
@@ -1319,10 +1346,14 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def set_fiber_exec(
         mut self,
-        exec_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        step_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int,
-        has_work_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool,
-        destroy_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+        exec_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        step_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Int,
+        has_work_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
+        ) thin -> Bool,
+        destroy_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
+        ) thin -> None,
     ):
         self._fiber_exec_ptr = Optional(exec_ptr)
         self._fiber_exec_step_fn = Optional(step_fn)
@@ -1349,7 +1380,9 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                 )
                 dfn(
                     ep,
-                    Pointer(to=buf[]).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=buf[]).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                 )
                 writer.write(buf[])
                 _ = buf^
@@ -1372,7 +1405,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     @inline(.always)
     def set_sim_spsc_transit_hook(
         mut self,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         hook_fn: SimSpscTransitFn,
     ):
         """Attaches `SimShardWorld`'s virtual SPSC transit delay hook (`12.1`).
@@ -1389,7 +1422,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._ensure_pinned()
         var db = self.doorbell()
         var q_ptr = Pointer(to=self.mpsc_inbox).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         return ShardWaker(q_ptr, db^)
 
@@ -1433,7 +1466,8 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def set_lazy_blocking_pool(
-        mut self, pool_ptr: MutPointer[LazyBlockingPool, MutUntrackedOrigin]
+        mut self,
+        pool_ptr: MutPointer[LazyBlockingPool, MutUnsafeUntrackedOrigin],
     ):
         self._shared_lazy_pool = Optional(pool_ptr)
 
@@ -1449,7 +1483,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
                 var lp = OwnedPointer[LazyBlockingPool](init_with=_mk_lp)
                 var ptr = Pointer(to=lp[]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 self._owned_lazy_pool = Optional(lp^)
                 self._shared_lazy_pool = Optional(ptr)
@@ -1518,6 +1552,28 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def quarantine_depth(self) -> Int:
         return self.quarantine.len()
 
+    @inline(.never)
+    def record_offload_error(mut self, var msg: String):
+        """Records the cold-path exception message from a failed offload task.
+        """
+        self._last_offload_err = Optional(msg^)
+
+    @inline(.never)
+    def last_offload_error(self) -> Optional[String]:
+        """Returns a copy of the last recorded offload exception message, if any.
+        """
+        if case .some(ref s) = self._last_offload_err:
+            return Optional(s.copy())
+        return None
+
+    @inline(.never)
+    def take_last_offload_error(mut self) -> Optional[String]:
+        """Takes and clears the last recorded offload exception message, if any.
+        """
+        var out = self._last_offload_err^
+        self._last_offload_err = None
+        return out^
+
     @inline(.always)
     def abandoned_fibers(self) -> UInt64:
         """Count of suspended fibers abandoned without frame unwinding during `FiberExecutor.__deinit__`.
@@ -1568,13 +1624,13 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self.stall_watchdog_hook = hook
 
     def register_spsc_in(
-        mut self, ring: MutPointer[ShardSpscRing, MutUntrackedOrigin]
+        mut self, ring: MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]
     ):
         self._spsc_in.append(Optional(ring))
 
     def register_spsc_in_opt(
         mut self,
-        ring: Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]],
+        ring: Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]],
     ):
         """Registers an optional incoming SPSC ring slot (`None` for the diagonal `src == dst` slot).
         """
@@ -1582,16 +1638,16 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def register_peer(
         mut self,
-        peer_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
-        spsc_out: Optional[MutPointer[ShardSpscRing, MutUntrackedOrigin]],
+        peer_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
+        spsc_out: Optional[MutPointer[ShardSpscRing, MutUnsafeUntrackedOrigin]],
         peer_non_empty: Optional[
-            MutPointer[Atomic[UInt64], MutUntrackedOrigin]
+            MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
         ],
         peer_doorbell: DoorbellHandle,
         peer_numa: UInt16,
-        peer_steal_slot: MutPointer[Atomic[UInt], MutUntrackedOrigin],
+        peer_steal_slot: MutPointer[Atomic[UInt], MutUnsafeUntrackedOrigin],
         peer_compute_slot: Optional[
-            MutPointer[ComputeWorkerSlot, MutUntrackedOrigin]
+            MutPointer[ComputeWorkerSlot, MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self._peer_shards.append(peer_shard)
@@ -1609,7 +1665,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def push_lifo(
-        mut self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         if case .some(prev) = self.runnext:
             self.fifo_queue.push_back(prev)
@@ -1617,7 +1673,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     @inline(.always)
     def push_fifo(
-        mut self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         self.fifo_queue.push_back(op)
 
@@ -1647,7 +1703,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def push_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         wake_sibling: Bool = False,
     ):
         """Enqueues a `Send` task into this shard's stealable work queue and wakes it.
@@ -1663,7 +1719,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def _pop_send_local(
         mut self,
-    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]:
         if self._send.count.load[ordering=.acquire]() == 0:
             return None
         self._acquire_send_lock()
@@ -1677,7 +1733,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
     def _try_steal_send(
         mut self,
-    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]:
         if self._send.count.load[ordering=.acquire]() == 0:
             return None
         if not self._try_acquire_send_lock():
@@ -1692,7 +1748,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def deliver_spsc_direct(
         mut self,
         dst_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ) -> Bool:
         """Directly pushes `op` into peer `dst_idx`'s SPSC ring and sets `non_empty_senders`.
         """
@@ -1719,7 +1775,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     def send_to_peer_spsc(
         mut self,
         dst_idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ) -> Bool:
         """Sends `op` to peer shard `dst_idx` via SPSC ring, setting `non_empty_senders`.
         """
@@ -1828,8 +1884,8 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         n_in: Int,
         mut wh: WorkerHandle,
         batch_ptr: MutPointer[
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-            MutUntrackedOrigin,
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+            MutUnsafeUntrackedOrigin,
         ],
         enforce_budget: Bool,
         start_raw: UInt64,
@@ -1838,7 +1894,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
     ) -> Int:
         var wptr = Pointer(
             to=self._non_empty_senders.words[word_idx].v
-        ).unsafe_origin_cast[MutUntrackedOrigin]()
+        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if wptr[].load[ordering=.acquire]() == 0:
             return 0
         # Claim all ready sender bits in one wait-free atomic swap BEFORE
@@ -1935,13 +1991,17 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         if not self._has_non_empty_senders():
             return 0
         var batch = Array[
-            MaybeUninit[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
+            MaybeUninit[
+                MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+            ],
             COOP_BUDGET,
         ](uninitialized=True)
         var batch_ptr = (
             batch.unsafe_ptr()
-            .unsafe_bitcast[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_bitcast[
+                MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+            ]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var budget_exceeded = False
         var dispatched = self._drain_spsc_mesh_word(
@@ -2039,13 +2099,17 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             return
         var n = qlen if qlen <= COOP_BUDGET else COOP_BUDGET
         var items = Array[
-            MaybeUninit[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
+            MaybeUninit[
+                MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+            ],
             COOP_BUDGET,
         ](uninitialized=True)
         var items_ptr = (
             items.unsafe_ptr()
-            .unsafe_bitcast[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_bitcast[
+                MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+            ]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var count = 0
         for _ in range(n):
@@ -2094,7 +2158,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self._liveness.last_progress_ns.store[ordering=.relaxed](self.now_ns)
         self._refresh_wh()
         var wh_ptr = Pointer(to=self._wh).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var dispatched = 0
 
@@ -2367,7 +2431,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
 
             self._refresh_wh()
             var wh_ptr = Pointer(to=self._wh).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             # Step G: Register idle & attempt bounded randomized steal (NUMA-local first)
@@ -2471,7 +2535,13 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                     .unsafe_bitcast[downcast[S, Deinitable]]()
                     .unsafe_take_pointee()
                 )
-            forget_deinit(sender^)
+                forget_deinit(sender^)
+            elif conforms_to(S, LinearCancelable):
+                rebind_var[downcast[S, LinearCancelable]](
+                    sender^
+                ).release_on_cancel()
+            else:
+                forget_deinit(sender^)
             raise Error("reentrant block_on on active CoreShard is forbidden")
         self._ensure_pinned()
         comptime if Self.P == IoUringProactor:
@@ -2483,7 +2553,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         self.in_block_on = True
         var state = _ShardBlockOnState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(
             _ShardBlockOnReceiver[S.Value, S.Error](state_ptr)
@@ -2493,7 +2563,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             self.now_ns = self._now_ns()
             self._refresh_wh()
             var wh_ptr = Pointer(to=self._wh).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             op.start(wh_ptr[])
 
@@ -2545,6 +2615,15 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
                         .unsafe_take_pointee()
                     )
                     forget_deinit(err_val^)
+                    if io_err == IoError.IO:
+                        if case .some(
+                            var detail
+                        ) = self.take_last_offload_error():
+                            raise io_err.with_context(
+                                "offload",
+                                shard_id=Int32(self.shard_id),
+                                detail=detail^,
+                            ).to_error()
                     raise io_err.to_error()
                 elif conforms_to(S.Error, Writable):
                     var s = String(

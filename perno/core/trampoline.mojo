@@ -9,8 +9,8 @@ comptime INLINE_DEPTH_LIMIT: UInt8 = 16
 
 
 def _standalone_push_fn(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     shard.unsafe_bitcast[IntrusiveOpQueue]()[].push_back(op)
 
@@ -18,7 +18,7 @@ def _standalone_push_fn(
 @inline(.never)
 def _defer_standalone_drain(
     mut worker: WorkerHandle,
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     """Drains deferred completions past `INLINE_DEPTH_LIMIT` for `WorkerHandle.standalone()`.
 
@@ -32,7 +32,9 @@ def _defer_standalone_drain(
         return
 
     var local_q = IntrusiveOpQueue()
-    var q_ptr = Pointer(to=local_q).unsafe_origin_cast[MutUntrackedOrigin]()
+    var q_ptr = Pointer(to=local_q).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     q_ptr[].push_back(op)
     var saved_shard = worker.shard_ptr
     var saved_lifo = worker.push_lifo_fn
@@ -53,7 +55,7 @@ def _defer_standalone_drain(
 @inline(.always)
 def run_or_defer(
     mut worker: WorkerHandle,
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     res: Int32,
     flags: UInt32 = 0,
 ):
@@ -75,7 +77,7 @@ def run_or_defer(
 @inline(.always)
 def dispatch_deferred(
     mut worker: WorkerHandle,
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     """Executes a previously deferred `IntrusiveOpHeader` completion."""
     op[].complete(worker, op[].res, op[].flags)

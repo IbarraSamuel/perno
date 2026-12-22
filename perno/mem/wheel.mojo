@@ -33,20 +33,22 @@ struct TimingWheel(Defaultable, not Movable):
     var current_tick: UInt64
     var _bitmaps: Array[UInt64, WHEEL_LEVELS]
     var _buckets: Array[
-        Optional[MutPointer[TimerNode, MutUntrackedOrigin]],
+        Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]],
         TOTAL_WHEEL_BUCKETS,
     ]
-    var _overflow: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
+    var _overflow: Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]]
     var _overflow_min_tick: UInt64
-    var _firing_head: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
-    var _deferred_head: Optional[MutPointer[TimerNode, MutUntrackedOrigin]]
+    var _firing_head: Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]]
+    var _deferred_head: Optional[
+        MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
+    ]
     var _active_count: Int
 
     def __init__(out self):
         self.current_tick = 0
         self._bitmaps = Array[UInt64, WHEEL_LEVELS](fill=UInt64(0))
         self._buckets = Array[
-            Optional[MutPointer[TimerNode, MutUntrackedOrigin]],
+            Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]],
             TOTAL_WHEEL_BUCKETS,
         ](fill=None)
         self._overflow = None
@@ -59,7 +61,7 @@ struct TimingWheel(Defaultable, not Movable):
         self.current_tick = start_ns >> TICK_SHIFT
         self._bitmaps = Array[UInt64, WHEEL_LEVELS](fill=UInt64(0))
         self._buckets = Array[
-            Optional[MutPointer[TimerNode, MutUntrackedOrigin]],
+            Optional[MutPointer[TimerNode, MutUnsafeUntrackedOrigin]],
             TOTAL_WHEEL_BUCKETS,
         ](fill=None)
         self._overflow = None
@@ -79,7 +81,7 @@ struct TimingWheel(Defaultable, not Movable):
     @inline(.always)
     def _link_bucket(
         mut self,
-        node: MutPointer[TimerNode, MutUntrackedOrigin],
+        node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         level: UInt8,
         slot: UInt8,
     ):
@@ -109,7 +111,7 @@ struct TimingWheel(Defaultable, not Movable):
 
     @inline(.never)
     def _link_overflow(
-        mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
     ):
         var old_head = self._overflow
         node[].prev = None
@@ -125,13 +127,13 @@ struct TimingWheel(Defaultable, not Movable):
 
     @inline(.never)
     def _cancel_reinsert(
-        mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
     ):
         self.cancel(node)
 
     @inline(.never)
     def _cancel_special(
-        mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
     ):
         var prev_opt = node[].prev
         var next_opt = node[].next
@@ -157,7 +159,9 @@ struct TimingWheel(Defaultable, not Movable):
                 self._recompute_overflow_min()
 
     @inline(.always)
-    def _place_node(mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
+    def _place_node(
+        mut self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
+    ):
         var deadline = node[].deadline_tick
         var delta: UInt64 = (
             deadline - self.current_tick if deadline
@@ -179,8 +183,8 @@ struct TimingWheel(Defaultable, not Movable):
     @inline(.always)
     def insert(
         mut self,
-        node: MutPointer[TimerNode, MutUntrackedOrigin],
-        header: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
+        header: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_ns: UInt64,
         now_ns: UInt64,
     ):
@@ -215,7 +219,7 @@ struct TimingWheel(Defaultable, not Movable):
         self._active_count += 1
 
     @inline(.always)
-    def cancel(mut self, node: MutPointer[TimerNode, MutUntrackedOrigin]):
+    def cancel(mut self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]):
         """Unlinks `node` in O(1)."""
         if not node[].active:
             return
@@ -363,7 +367,7 @@ struct TimingWheel(Defaultable, not Movable):
     @staticmethod
     @inline(.always)
     def _drain_firing_list(
-        wheel: MutPointer[Self, MutUntrackedOrigin],
+        wheel: MutPointer[Self, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ) -> Int:
         var fired = 0
@@ -388,7 +392,7 @@ struct TimingWheel(Defaultable, not Movable):
 
     @staticmethod
     def _advance_ptr(
-        wheel: MutPointer[Self, MutUntrackedOrigin],
+        wheel: MutPointer[Self, MutUnsafeUntrackedOrigin],
         now_ns: UInt64,
         mut worker: WorkerHandle,
     ) -> Int:
@@ -599,7 +603,9 @@ struct TimingWheel(Defaultable, not Movable):
     def advance(mut self, now_ns: UInt64, mut worker: WorkerHandle) -> Int:
         """Advances wheel to `now_ns >> TICK_SHIFT` and fires all expired timers.
         """
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](self_ptr.unsafe_bitcast[NoneType]())

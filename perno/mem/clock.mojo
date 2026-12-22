@@ -99,7 +99,9 @@ def _calibrate_x86_tsc_uncached() -> _X86TscCalibration:
     return best
 
 
-def _init_x86_tsc_cache() -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+def _init_x86_tsc_cache() -> (
+    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+):
     var page = mmap(
         None,
         4096,
@@ -117,7 +119,7 @@ def _init_x86_tsc_cache() -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
 
 
 def _destroy_x86_tsc_cache(
-    ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
 ):
     if case .some(raw) = ptr:
         _ = munmap(raw, 4096)
@@ -127,7 +129,7 @@ def _destroy_x86_tsc_cache(
 def _get_cached_x86_tsc_calibration() -> _X86TscCalibration:
     var p = external_call[
         "KGEN_CompilerRT_GetOrCreateGlobal",
-        Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
     ](_X86_TSC_CACHE_KEY, _init_x86_tsc_cache, _destroy_x86_tsc_cache)
     if case .some(raw) = p:
         return raw.unsafe_bitcast[_X86TscCalibration]()[]

@@ -52,7 +52,8 @@ from perno.sys.thread import pthread_self
 
 @inline(.always)
 def _atomic_set_bit(
-    target: MutPointer[Atomic[UInt64], MutUntrackedOrigin], bit_mask: UInt64
+    target: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin],
+    bit_mask: UInt64,
 ):
     while True:
         var cur = target[].load[ordering=.acquire]()
@@ -66,7 +67,7 @@ def _atomic_set_bit(
 
 @inline(.always)
 def _atomic_xchg_u8(
-    target: MutPointer[Atomic[UInt8], MutUntrackedOrigin], val: UInt8
+    target: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin], val: UInt8
 ) -> UInt8:
     return Atomic[UInt8]._xchg[ordering=.acquire_release](
         target.unsafe_bitcast[UInt8](), val
@@ -88,7 +89,9 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
 
     var _ring: RigtorpSpsc[Self.T, Self.CAP]
     var _doorbell: Optional[DoorbellHandle]
-    var _sender_bits: Optional[MutPointer[Atomic[UInt64], MutUntrackedOrigin]]
+    var _sender_bits: Optional[
+        MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+    ]
     var _sender_bit_mask: UInt64
 
     def __init__(out self):
@@ -100,7 +103,7 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
     def __init__(
         out self,
         doorbell: DoorbellHandle,
-        sender_bits: MutPointer[Atomic[UInt64], MutUntrackedOrigin],
+        sender_bits: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin],
         sender_id: UInt8,
     ):
         self._ring = RigtorpSpsc[Self.T, Self.CAP]()
@@ -117,7 +120,7 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
     def bind(
         mut self,
         doorbell: DoorbellHandle,
-        sender_bits: MutPointer[Atomic[UInt64], MutUntrackedOrigin],
+        sender_bits: MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin],
         sender_id: UInt8,
     ):
         """Binds consumer doorbell and `non_empty_senders` bit after construction.
@@ -137,7 +140,9 @@ struct CoreSpscChannel[T: Send, CAP: Int = 256](
         """
         self.bind(
             doorbell,
-            Pointer(to=sender_bits).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=sender_bits).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             sender_id,
         )
 
@@ -258,12 +263,12 @@ comptime _WAITER_OP_HEADER: UInt8 = 2
 
 
 comptime _OneshotOpCompleteFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> None
 
 
 def _noop_oneshot_op_complete(
-    op_ptr: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    op_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     pass
 
@@ -271,7 +276,7 @@ def _noop_oneshot_op_complete(
 def _oneshot_slot_wake_cb[
     T: Send & Deinitable
 ](
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -288,7 +293,7 @@ def _oneshot_slot_wake_cb[
     if op_addr != 0:
         var complete_fn = slot_ptr[].op_complete_fn
         complete_fn(
-            MutOpaquePointer[MutUntrackedOrigin](
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(op_addr)
             ),
             worker,
@@ -315,7 +320,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
     var owner_tid: UInt
     var op_state_ptr: Atomic[UInt]
     var op_complete_fn: _OneshotOpCompleteFn
-    var waiter_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var waiter_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var waker: Optional[ShardWaker]
     var doorbell: Optional[DoorbellHandle]
     var local_worker: Optional[WorkerHandle]
@@ -333,7 +338,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         self.owner_tid = 0
         self.op_state_ptr = Atomic[UInt](0)
         self.op_complete_fn = _noop_oneshot_op_complete
-        self.waiter_ptr = MutOpaquePointer[MutUntrackedOrigin](
+        self.waiter_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self.waker = None
@@ -358,7 +363,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         self.owner_tid = 0
         self.op_state_ptr = Atomic[UInt](0)
         self.op_complete_fn = _noop_oneshot_op_complete
-        self.waiter_ptr = MutOpaquePointer[MutUntrackedOrigin](
+        self.waiter_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         if case .some(wk) = waker:
@@ -378,7 +383,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
 @inline(.always)
 def _release_oneshot_slot[
     T: Send & Deinitable
-](slot_ptr: MutPointer[OneshotSlot[T], MutUntrackedOrigin]):
+](slot_ptr: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin]):
     if not slot_ptr[].owns_alloc:
         return
     var prev = slot_ptr[].refcount.fetch_sub[ordering=.acquire_release](
@@ -397,7 +402,7 @@ def _release_oneshot_slot[
 @inline(.always)
 def _load_oneshot_settled_state[
     T: Send & Deinitable
-](slot_ptr: MutPointer[OneshotSlot[T], MutUntrackedOrigin]) -> UInt8:
+](slot_ptr: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin]) -> UInt8:
     """Loads `slot_ptr[].state`, waiting out the transient `ONESHOT_NOTIFYING` state.
 
     Guarantees that any receiver observing `ONESHOT_VALUE_READY` or `ONESHOT_CLOSED`
@@ -415,7 +420,7 @@ def _load_oneshot_settled_state[
 def _notify_parked_oneshot[
     T: Send & Deinitable
 ](
-    slot_ptr: MutPointer[OneshotSlot[T], MutUntrackedOrigin],
+    slot_ptr: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin],
     final_state: UInt8,
     has_value: Bool,
 ) -> Bool:
@@ -440,7 +445,7 @@ def _notify_parked_oneshot[
     # publishing VALUE_READY / CLOSED so the receiver cannot UAF WaitNode or slot.
     if w_kind == _WAITER_OP_HEADER:
         var hdr_ptr = Pointer(to=slot_ptr[].wake_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         hdr_ptr[].res = Int32(0) if has_value else IoError.CANCELED.code
         hdr_ptr[].state = OpStateCode.SUBMITTED
@@ -481,7 +486,7 @@ def _notify_parked_oneshot[
 @inline(.always)
 def _send_oneshot_slot[
     T: Send & Deinitable
-](slot: MutPointer[OneshotSlot[T], MutUntrackedOrigin], var val: T):
+](slot: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin], var val: T):
     var owns_alloc = slot[].owns_alloc
     if slot[].state.load[ordering=.acquire]() == ONESHOT_CLOSED:
         if owns_alloc:
@@ -514,7 +519,7 @@ def _send_oneshot_slot[
 @inline(.always)
 def _close_oneshot_sender_slot[
     T: Send & Deinitable
-](slot_ptr: MutPointer[OneshotSlot[T], MutUntrackedOrigin]):
+](slot_ptr: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin]):
     var owns_alloc = slot_ptr[].owns_alloc
     var expected = ONESHOT_INIT
     if slot_ptr[].state.compare_exchange[
@@ -536,7 +541,7 @@ def _close_oneshot_sender_slot[
 @inline(.always)
 def _close_oneshot_receiver_slot[
     T: Send & Deinitable
-](slot_ptr: MutPointer[OneshotSlot[T], MutUntrackedOrigin]):
+](slot_ptr: MutPointer[OneshotSlot[T], MutUnsafeUntrackedOrigin]):
     var owns_alloc = slot_ptr[].owns_alloc
     while True:
         var cur = _load_oneshot_settled_state(slot_ptr)
@@ -561,11 +566,12 @@ struct LocalOneshotSender[T: Send & Deinitable](Deinitable, Movable):
     `local_worker.push_fifo` with zero cross-shard `ShardWaker` setup.
     """
 
-    var _slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+    var _slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin]
     var _active: Bool
 
     def __init__(
-        out self, slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+        out self,
+        slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin],
     ):
         self._slot = slot
         self._active = True
@@ -596,11 +602,12 @@ struct OneshotSender[T: Send & Deinitable](Deinitable, Movable, Send):
     """Single-use sending half of a oneshot channel (`deinit self` on `send`/`close`).
     """
 
-    var _slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+    var _slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin]
     var _active: Bool
 
     def __init__(
-        out self, slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+        out self,
+        slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin],
     ):
         self._slot = slot
         self._active = True
@@ -631,7 +638,10 @@ struct OneshotSender[T: Send & Deinitable](Deinitable, Movable, Send):
 def _oneshot_op_trampoline[
     T: Send & Deinitable,
     R: Receiver,
-](op_ptr: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle,):
+](
+    op_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
     var self_ptr = op_ptr.unsafe_bitcast[OneshotOpState[T, R]]()
     self_ptr[]._complete_from_slot(worker)
 
@@ -646,15 +656,15 @@ struct OneshotOpState[T: Send & Deinitable, R: Receiver](
     an op-state while a cross-thread wake is queued in `mpsc_inbox` never UAFs.
     """
 
-    var _slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+    var _slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin]
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
     var _has_slot: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
-        slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin],
+        slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin],
         var recv: Self.R,
         has_slot: Bool,
     ):
@@ -680,7 +690,9 @@ struct OneshotOpState[T: Send & Deinitable, R: Receiver](
             recv^.set_error(worker, IoError.CANCELED)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self._pin = self_ptr.unsafe_bitcast[NoneType]()
         if not self._has_slot or not self._has_recv:
             if self._has_recv:
@@ -728,11 +740,12 @@ struct OneshotReceiver[T: Send & Deinitable](Deinitable, Movable, Send, Sender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = OneshotOpState[Self.T, R]
 
-    var _slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+    var _slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin]
     var _active: Bool
 
     def __init__(
-        out self, slot: MutPointer[OneshotSlot[Self.T], MutUntrackedOrigin]
+        out self,
+        slot: MutPointer[OneshotSlot[Self.T], MutUnsafeUntrackedOrigin],
     ):
         self._slot = slot
         self._active = True
@@ -780,7 +793,7 @@ struct OneshotReceiver[T: Send & Deinitable](Deinitable, Movable, Send, Sender):
 
     def attach_waiter(
         mut self,
-        wait_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        wait_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         doorbell: Optional[DoorbellHandle] = None,
     ) -> Bool:
         """Parks `wait_node` for `block_on`/poll; returns `True` if already ready/closed.
@@ -844,7 +857,7 @@ struct OneshotChannel[T: Send & Deinitable](
     """Caller-pinned zero-heap-allocation oneshot channel container."""
 
     var _slot: OneshotSlot[Self.T]
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self._slot = OneshotSlot[Self.T](None, False, UInt8(0))
@@ -862,10 +875,10 @@ struct OneshotChannel[T: Send & Deinitable](
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var ptr = Pointer(to=self._slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         return (OneshotSender[Self.T](ptr), OneshotReceiver[Self.T](ptr))
 
@@ -877,10 +890,10 @@ struct OneshotChannel[T: Send & Deinitable](
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var ptr = Pointer(to=self._slot).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         return (LocalOneshotSender[Self.T](ptr), OneshotReceiver[Self.T](ptr))
 
@@ -906,7 +919,9 @@ def oneshot_channel[
     """
     var slot_ptr = alloc(Layout[OneshotSlot[T]](length=1)).unsafe_leak()
     var wk_copy = waker.copy()
-    var wk_ptr = Pointer(to=wk_copy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var wk_ptr = Pointer(to=wk_copy).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _init_slot() {imm wk_ptr} -> OneshotSlot[T]:
         return OneshotSlot[T](Optional(wk_ptr[].copy()), True, UInt8(2))
@@ -955,12 +970,12 @@ struct _MpscEnvelope[T: Send & Deinitable](not Movable):
 def _init_mpsc_envelope[
     T: Send & Deinitable
 ](
-    env_ptr: MutPointer[_MpscEnvelope[T], MutUntrackedOrigin],
+    env_ptr: MutPointer[_MpscEnvelope[T], MutUnsafeUntrackedOrigin],
     var item: T,
     from_slab: Bool,
 ):
     var node_ptr = Pointer(to=env_ptr[].node).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     def _mk_node() -> VyukovMpscNode:
@@ -1003,7 +1018,7 @@ struct CoreMpscChannel[T: Send & Deinitable](
         ).unsafe_leak()
         _init_mpsc_envelope(env_ptr, item^, False)
         var node_ptr = Pointer(to=env_ptr[].node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._queue.push(node_ptr)
         if case .some(db) = self._doorbell:
@@ -1019,7 +1034,7 @@ struct CoreMpscChannel[T: Send & Deinitable](
             if case .some(env_ptr) = slab.alloc[_MpscEnvelope[Self.T]]():
                 _init_mpsc_envelope(env_ptr, item^, True)
                 var node_ptr = Pointer(to=env_ptr[].node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 self._queue.push(node_ptr)
                 if case .some(db) = self._doorbell:

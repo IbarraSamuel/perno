@@ -148,7 +148,7 @@ comptime FIBER_DONE: UInt8 = 3
 
 
 def _fiber_wait_resume_cb(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    node_ptr: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     """`WaitNode.resume_fn` re-enqueuing a suspended `Fiber` via `worker.push_lifo`.
@@ -161,7 +161,7 @@ def _fiber_wait_resume_cb(
 
 
 def _fiber_io_op_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -198,7 +198,7 @@ def _fiber_io_op_cb(
 
 
 def _fiber_timer_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -208,7 +208,7 @@ def _fiber_timer_cb(
 
 
 def _fiber_forward_stop_cb(
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     """Forwards a caller `StopToken` request into a fiber's local `StopSource`.
@@ -403,7 +403,7 @@ struct FiberSnapshot(Copyable, Movable, Writable):
 
 
 def _snapshot_fiber(
-    f: MutPointer[Fiber, MutUntrackedOrigin],
+    f: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
     now_ns: UInt64,
 ) -> FiberSnapshot:
     var age_ms: UInt64 = 0
@@ -437,7 +437,7 @@ def _snapshot_fiber(
             var io_wn = (
                 f[]
                 .io_wait.unsafe_ptr()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if io_wn[].header.state != OpStateCode.DONE:
                 op_kind = io_wn[].header.op_kind
@@ -498,14 +498,14 @@ struct _FiberForwardStopLink(not Movable):
 
     var tok: StopToken
     var cb: StopCallbackNode
-    var target: MutPointer[StopSource, MutUntrackedOrigin]
+    var target: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     var armed: Bool
 
     @inline(.always)
     def __init__(
         out self,
         tok: StopToken,
-        target: MutPointer[StopSource, MutUntrackedOrigin],
+        target: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
     ):
         self.tok = tok.copy()
         self.cb = StopCallbackNode()
@@ -522,32 +522,38 @@ struct Fiber(Deinitable, not Movable):
     """
 
     var resume_header: IntrusiveOpHeader  # Offset 0 ABI overlay!
-    var stack: MutPointer[VirtualStack, MutUntrackedOrigin]
-    var pool: MutPointer[StackPool, MutUntrackedOrigin]
-    var proactor_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var exec_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var worker_ptr: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
-    var live_prev: Optional[MutPointer[Fiber, MutUntrackedOrigin]]
-    var live_next: Optional[MutPointer[Fiber, MutUntrackedOrigin]]
+    var stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin]
+    var pool: MutPointer[StackPool, MutUnsafeUntrackedOrigin]
+    var proactor_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var exec_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var worker_ptr: Optional[MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]]
+    var live_prev: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]]
+    var live_next: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]]
     var state: UInt8
     var io_wait_init: Bool
     var io_timer_init: Bool
     var ctx_saved: Bool
-    var user_entry: MutOpaquePointer[MutUntrackedOrigin]
-    var user_arg: MutOpaquePointer[MutUntrackedOrigin]
-    var done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var user_entry: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var done_node: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]]
     var entry_sp: UInt64
-    var active_stop_src: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
-    var active_async_wait: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var active_stop_src: Optional[
+        MutPointer[StopSource, MutUnsafeUntrackedOrigin]
+    ]
+    var active_async_wait: Optional[
+        MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+    ]
     var active_fwd_stop: Optional[
-        MutPointer[_FiberForwardStopLink, MutUntrackedOrigin]
+        MutPointer[_FiberForwardStopLink, MutUnsafeUntrackedOrigin]
     ]
     # Introspection metadata packed with control fields BEFORE untouched
     # PinnedSlots (`ctx`, `caller_ctx`, `io_*`) so spawn touches only 3 cachelines.
     var fiber_id: UInt64
     var state_entered_ns: UInt64
     var tag: StaticString
-    var active_wait_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var active_wait_node: Optional[
+        MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+    ]
     var caller_ctx: PinnedSlot[FiberContext]
     var ctx: PinnedSlot[FiberContext]
     var io_storage: PinnedSlot[Array[UInt64, 3]]
@@ -558,19 +564,19 @@ struct Fiber(Deinitable, not Movable):
     def __init__(
         out self,
         complete_fn: def(
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
             mut WorkerHandle,
             Int32,
             UInt32,
         ) thin -> None,
-        stack: MutPointer[VirtualStack, MutUntrackedOrigin],
-        pool: MutPointer[StackPool, MutUntrackedOrigin],
-        proactor_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        exec_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        live_next: Optional[MutPointer[Fiber, MutUntrackedOrigin]],
-        user_entry: MutOpaquePointer[MutUntrackedOrigin],
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]],
+        stack: MutPointer[VirtualStack, MutUnsafeUntrackedOrigin],
+        pool: MutPointer[StackPool, MutUnsafeUntrackedOrigin],
+        proactor_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        exec_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        live_next: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]],
+        user_entry: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        user_arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]],
         entry_sp: UInt64,
         fiber_id: UInt64 = 0,
         tag: StaticString = "",
@@ -616,29 +622,31 @@ struct Fiber(Deinitable, not Movable):
     @inline(.always)
     def header_ptr(
         mut self,
-    ) -> MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]:
+    ) -> MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]:
         return (
             Pointer(to=self)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[IntrusiveOpHeader]()
         )
 
     @inline(.always)
-    def ctx_ptr(mut self) -> MutPointer[FiberContext, MutUntrackedOrigin]:
-        return self.ctx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    def ctx_ptr(mut self) -> MutPointer[FiberContext, MutUnsafeUntrackedOrigin]:
+        return self.ctx.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
     @inline(.always)
     def caller_ctx_ptr(
         mut self,
-    ) -> MutPointer[FiberContext, MutUntrackedOrigin]:
+    ) -> MutPointer[FiberContext, MutUnsafeUntrackedOrigin]:
         return self.caller_ctx.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
 
 def fiber_suspend(
-    fiber: MutPointer[Fiber, MutUntrackedOrigin],
-    wait_node: MutPointer[WaitNode, MutUntrackedOrigin],
+    fiber: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
+    wait_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
 ):
     """Suspends `fiber` until `wait_node` completes (0 switches if already done!).
     """
@@ -662,15 +670,15 @@ def fiber_suspend(
 
 
 comptime _ErasedFiberExecutor[P: Proactor] = FiberExecutor[
-    origin=MutUntrackedOrigin, P=P
+    origin=MutUnsafeUntrackedOrigin, P=P
 ]
 
 
 def _exec_push_lifo[
     P: Proactor
 ](
-    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     if case .some(prev) = ex[]._lifo_slot:
@@ -681,8 +689,8 @@ def _exec_push_lifo[
 def _exec_push_fifo[
     P: Proactor
 ](
-    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     ex[]._fifo_queue.push_back(op)
@@ -691,8 +699,8 @@ def _exec_push_fifo[
 def _exec_sched_timer[
     P: Proactor
 ](
-    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
     delay_ns: UInt64,
 ):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
@@ -705,8 +713,8 @@ def _exec_sched_timer[
 def _exec_cancel_timer[
     P: Proactor
 ](
-    exec_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
 ):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     if ex[]._wheel_init:
@@ -715,14 +723,14 @@ def _exec_cancel_timer[
 
 def _exec_shard_tick[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int:
     return shard_opaque.unsafe_bitcast[CoreShard[P]]()[].run_one_tick()
 
 
 def _exec_shard_drain_ready[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     flush_sq_now: Bool,
 ) -> Int:
     """Drains `CoreShard[P]` ready queues, inboxes, and timers without issuing a
@@ -732,7 +740,9 @@ def _exec_shard_drain_ready[
     """
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     s[]._refresh_wh()
-    var wh_ptr = Pointer(to=s[]._wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var wh_ptr = Pointer(to=s[]._wh).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var dispatched = 0
     var dispatched_b = 0
     while dispatched_b < COOP_BUDGET:
@@ -802,8 +812,8 @@ def _exec_shard_drain_ready[
 def _exec_shard_park_and_poll[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    done_node: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]],
     timeout_override_ns: Optional[UInt64],
 ) -> Int:
     """Dekker-synchronized park + `poll_and_wait` on `CoreShard[P]` (Gap 1.6).
@@ -817,7 +827,9 @@ def _exec_shard_park_and_poll[
     if not s[].is_doorbell_bound():
         _ = s[].doorbell()
     s[]._refresh_wh()
-    var wh_ptr = Pointer(to=s[]._wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var wh_ptr = Pointer(to=s[]._wh).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var park_ptr = s[].park_state_ptr()
 
     park_ptr[].store[ordering=.release](PARK_PARKED)
@@ -859,8 +871,8 @@ def _exec_shard_park_and_poll[
 
 
 def _quarantine_free_abandoned_fiber_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     """Deferred `CancelQuarantine` cleanup for an abandoned `Fiber` whose
     in-flight proactor operation outlived `FiberExecutor.__deinit__`'s bounded
@@ -880,9 +892,9 @@ def _quarantine_free_abandoned_fiber_cb(
 def _exec_shard_quarantine_fiber[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    fiber_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+    fiber_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     s[].quarantine.push(hdr, _quarantine_free_abandoned_fiber_cb, fiber_opaque)
@@ -891,7 +903,7 @@ def _exec_shard_quarantine_fiber[
 def _exec_shard_record_abandoned[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     abandoned: UInt64,
     quarantined: UInt64,
 ):
@@ -901,13 +913,13 @@ def _exec_shard_record_abandoned[
 
 def _exec_shard_has_work[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     return shard_opaque.unsafe_bitcast[CoreShard[P]]()[]._has_runnable_work()
 
 
 def _exec_shard_next_deadline[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Optional[UInt64]:
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Optional[UInt64]:
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     var dl: Optional[UInt64] = None
     if s[].wheel.active_count() > 0:
@@ -927,8 +939,8 @@ def _exec_shard_next_deadline[
 def _exec_shard_purge_header[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    target_hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    target_hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     """Unlinks an abandoned fiber's header from its `CoreShard`'s ready queues.
     """
@@ -946,7 +958,7 @@ def _exec_shard_purge_header[
 
 def _fiber_trampoline_p[
     P: Proactor
-](raw_fiber: MutOpaquePointer[MutUntrackedOrigin]):
+](raw_fiber: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var f = raw_fiber.unsafe_bitcast[Fiber]()
     var ex = f[].exec_ptr.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     var proactor = f[].proactor_ptr.unsafe_bitcast[P]()
@@ -954,7 +966,7 @@ def _fiber_trampoline_p[
     var io_ptr = (
         f[]
         .io_storage.unsafe_ptr()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[FiberIo[P]]()
     )
 
@@ -980,8 +992,8 @@ def _fiber_trampoline_p[
 def _fiber_on_finish_inline[
     P: Proactor
 ](
-    ex: MutPointer[_ErasedFiberExecutor[P], MutUntrackedOrigin],
-    f: MutPointer[Fiber, MutUntrackedOrigin],
+    ex: MutPointer[_ErasedFiberExecutor[P], MutUnsafeUntrackedOrigin],
+    f: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
 ):
     if case .some(prev_f) = f[].live_prev:
         prev_f[].live_next = f[].live_next
@@ -996,7 +1008,7 @@ def _fiber_on_finish_inline[
 def _fiber_resume_cb[
     P: Proactor
 ](
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1005,7 +1017,9 @@ def _fiber_resume_cb[
     var f = op.unsafe_bitcast[Fiber]()
     if f[].state == FIBER_DONE:
         return
-    f[].worker_ptr = Pointer(to=worker).unsafe_origin_cast[MutUntrackedOrigin]()
+    f[].worker_ptr = Pointer(to=worker).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     f[].state = FIBER_RUNNING
     comptime if USE_DIRECT_FIBER_ENTRY:
         var sp = f[].entry_sp
@@ -1042,11 +1056,11 @@ def spawn_fiber[
 ](
     mut exec: FiberExecutor[origin=origin, P=P],
     entry: IoSpawnEntryFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None,
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    done_node: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]] = None,
     usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
     tag: StaticString = "",
-) raises -> MutPointer[Fiber, MutUntrackedOrigin]:
+) raises -> MutPointer[Fiber, MutUnsafeUntrackedOrigin]:
     """Allocates a guard-protected stack with an embedded `Fiber` CB and enqueues it.
     """
     return exec.spawn_fiber(entry, arg, done_node, usable_stack_bytes, tag)
@@ -1088,8 +1102,8 @@ def _run_box_ret_ioerr_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises IoError -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var bp = arg.unsafe_bitcast[_RunBoxRetIoErr[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1144,8 +1158,8 @@ def _run_box_ret_err_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) raises -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var bp = arg.unsafe_bitcast[_RunBoxRetErr[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1193,8 +1207,8 @@ def _run_box_ret_pure_entry[
     R: Movable & Deinitable,
     F: def(mut FiberIo[P]) -> R,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var bp = arg.unsafe_bitcast[_RunBoxRetPure[P, R, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[FiberIo[P]]()
@@ -1207,7 +1221,7 @@ def _run_box_ret_pure_entry[
 
 
 def _destroy_shard_stack_pool(
-    raw_state: MutOpaquePointer[MutUntrackedOrigin],
+    raw_state: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     StackPool.destroy_raw_state(raw_state)
 
@@ -1219,7 +1233,7 @@ def _borrow_or_init_shard_stack_pool[
     mut shard: CoreShard[P],
     max_cached_stacks: Int = 64,
     warm_stack_watermark: Int = DEFAULT_WARM_STACK_WATERMARK,
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     if case .some(existing) = shard.fiber_stack_pool_ptr():
         return existing
     var created = StackPool.alloc_raw_state(
@@ -1231,7 +1245,7 @@ def _borrow_or_init_shard_stack_pool[
 
 def _shard_fiber_exec_step[
     P: Proactor
-](exec_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+](exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int:
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     if Bool(ex[]._lifo_slot) or not ex[]._fifo_queue.is_empty():
         return ex[]._drain_standalone_ready()
@@ -1240,14 +1254,14 @@ def _shard_fiber_exec_step[
 
 def _shard_fiber_exec_has_work[
     P: Proactor
-](exec_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+](exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     return Bool(ex[]._lifo_slot) or not ex[]._fifo_queue.is_empty()
 
 
 def _shard_fiber_exec_destroy[
     P: Proactor
-](exec_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+](exec_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var ex = exec_opaque.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     ex.unsafe_deinit_pointee()
     dealloc(
@@ -1263,15 +1277,19 @@ def ensure_shard_fiber_executor[
 ](
     mut shard: CoreShard[P],
 ) -> MutPointer[
-    _ErasedFiberExecutor[P], MutUntrackedOrigin
+    _ErasedFiberExecutor[P], MutUnsafeUntrackedOrigin
 ]:
     """Lazily allocates and attaches a shard-persistent `FiberExecutor` to `shard` (Gaps 1.5 + 1.6).
     """
     if case .some(ep) = shard.fiber_exec_ptr():
         return ep.unsafe_bitcast[_ErasedFiberExecutor[P]]()
     var ex_alloc = alloc(Layout[_ErasedFiberExecutor[P]](length=1))
-    var ex_ptr = ex_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var sh_ptr = Pointer(to=shard).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ex_ptr = ex_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var sh_ptr = Pointer(to=shard).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var max_fibs = shard.limits.max_fibers_per_shard
 
     def _mk_exec() {imm sh_ptr, imm max_fibs} -> _ErasedFiberExecutor[P]:
@@ -1306,54 +1324,59 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     var pool: StackPool
     var _now_ns: UInt64
     var _wheel_init: Bool
-    var _lifo_slot: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var _lifo_slot: Optional[
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ]
     var _fifo_queue: IntrusiveOpQueue
-    var _live_head: Optional[MutPointer[Fiber, MutUntrackedOrigin]]
+    var _live_head: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]]
     var active_fibers: Int
     var _max_active_fibers: Int
     var _next_fiber_id: UInt64
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var _shard_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var _shard_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _shard_slab_ptr: Optional[
-        MutPointer[SlabAllocator[], MutUntrackedOrigin]
+        MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
     ]
     var _wh: WorkerHandle
     var clock: CalibratedClock
     var _shard_tick_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Int
     ]
     var _shard_drain_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin], Bool) thin -> Int
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin], Bool) thin -> Int
     ]
     var _shard_park_fn: Optional[
         def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            Optional[MutPointer[WaitNode, MutUntrackedOrigin]],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]],
             Optional[UInt64],
         ) thin -> Int
     ]
     var _shard_has_work_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Bool
     ]
     var _shard_deadline_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Optional[UInt64]
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Optional[UInt64]
     ]
     var _shard_purge_fn: Optional[
         def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ) thin -> None
     ]
     var _shard_quarantine_fn: Optional[
         def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-            MutOpaquePointer[MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
         ) thin -> None
     ]
     var _shard_record_abandoned_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin], UInt64, UInt64) thin -> None
+        def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin], UInt64, UInt64
+        ) thin -> None
     ]
+    var _last_offload_err: Optional[String]
     var _wheel: PinnedSlot[TimingWheel]
 
     def __init__(
@@ -1375,7 +1398,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._wheel = PinnedSlot[TimingWheel]()
         self._wheel_init = False
         self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8),
+            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
             UInt16(0),
         )
         self._lifo_slot = None
@@ -1390,6 +1413,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_purge_fn = None
         self._shard_quarantine_fn = None
         self._shard_record_abandoned_fn = None
+        self._last_offload_err = None
         self._live_head = None
         self.active_fibers = 0
         self._max_active_fibers = (
@@ -1428,10 +1452,12 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_ptr = (
             Pointer(to=shard)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._shard_slab_ptr = Optional(
-            Pointer(to=shard.slab).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=shard.slab).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         self._shard_tick_fn = _exec_shard_tick[Self.P]
         self._shard_drain_fn = _exec_shard_drain_ready[Self.P]
@@ -1441,6 +1467,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_purge_fn = _exec_shard_purge_header[Self.P]
         self._shard_quarantine_fn = _exec_shard_quarantine_fiber[Self.P]
         self._shard_record_abandoned_fn = _exec_shard_record_abandoned[Self.P]
+        self._last_offload_err = None
         self._live_head = None
         self.active_fibers = 0
         self._max_active_fibers = (
@@ -1452,7 +1479,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @inline(.never)
     def _ensure_wheel_init(
         mut self,
-    ) -> MutPointer[TimingWheel, MutUntrackedOrigin]:
+    ) -> MutPointer[TimingWheel, MutUnsafeUntrackedOrigin]:
         """Lazily initializes the standalone `TimingWheel` on first timer insert
         (saves >2.1 KiB zero-init on every shard-backed or timer-free executor).
         """
@@ -1464,7 +1491,9 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
             self._wheel.unsafe_write(init_with=_mk_wheel)
             self._wheel_init = True
-        return self._wheel.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        return self._wheel.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
     @inline(.always)
     def _has_active_standalone_timers(self) -> Bool:
@@ -1477,15 +1506,15 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not Bool(self._shard_ptr):
             self._wh = WorkerHandle(
                 shard_ptr=Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 now_ns_ptr=Pointer(to=self._now_ns).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 shard_id=UInt16(0),
                 inline_depth=UInt8(0),
@@ -1570,11 +1599,13 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def spawn_fiber(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None,
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: Optional[
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+        ] = None,
         usable_stack_bytes: Int = FIBER_STACK_USABLE_BYTES,
         tag: StaticString = "",
-    ) raises -> MutPointer[Fiber, MutUntrackedOrigin]:
+    ) raises -> MutPointer[Fiber, MutUnsafeUntrackedOrigin]:
         if self.active_fibers >= self._max_active_fibers:
             _raise_fiber_cap_nomem()
         self._ensure_pinned()
@@ -1583,19 +1614,19 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         var fp = top_cb[0]
         var cb_addr = top_cb[1]
         var pool_ptr = Pointer(to=self.pool).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var proactor_opaque = self.proactor.unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]().unsafe_bitcast[NoneType]()
         var exec_opaque = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var entry_val = entry
         var entry_opaque = Pointer(to=entry_val).unsafe_bitcast[
-            MutOpaquePointer[MutUntrackedOrigin]
+            MutOpaquePointer[MutUnsafeUntrackedOrigin]
         ]()[]
         var old_head = self._live_head
         var fiber_stack_top = UInt64(cb_addr & ~UInt(15))
@@ -1760,7 +1791,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             _ = self.proactor[].poll_and_wait(dl, self._wh)
 
     def run_until_done(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ):
         self._ensure_pinned()
         if case .some(var sp) = self._shard_ptr:
@@ -1808,9 +1839,9 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         """
         self._ensure_pinned()
         var box = _RunBoxRetIoErr[Self.P, R, F](f^)
-        var bp = Pointer(to=box).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=box).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var dn_ptr = Pointer(to=box.done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1851,9 +1882,9 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         """
         self._ensure_pinned()
         var box = _RunBoxRetErr[Self.P, R, F](f^)
-        var bp = Pointer(to=box).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=box).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var dn_ptr = Pointer(to=box.done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1892,9 +1923,9 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         """
         self._ensure_pinned()
         var box = _RunBoxRetPure[Self.P, R, F](f^)
-        var bp = Pointer(to=box).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=box).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var dn_ptr = Pointer(to=box.done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1922,13 +1953,13 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @staticmethod
     @inline(.always)
     def _fiber_io_wait_inflight(
-        f: MutPointer[Fiber, MutUntrackedOrigin],
+        f: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
     ) -> Bool:
         if f[].io_wait_init:
             var wn_ptr = (
                 f[]
                 .io_wait.unsafe_ptr()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var st = wn_ptr[].header.state
             if st != OpStateCode.INIT and st != OpStateCode.DONE:
@@ -1938,7 +1969,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @staticmethod
     @inline(.always)
     def _fiber_has_inflight_io(
-        f: MutPointer[Fiber, MutUntrackedOrigin],
+        f: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
     ) -> Bool:
         if Self._fiber_io_wait_inflight(f):
             return True
@@ -1975,7 +2006,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     if fwd[].armed:
                         fwd[].armed = False
                         var cb_ptr = Pointer(to=fwd[].cb).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                         fwd[].tok.unregister_callback(cb_ptr)
                 var stop_opt = f[].active_stop_src
@@ -1988,7 +2019,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     var tn_ptr = (
                         f[]
                         .io_timer.unsafe_ptr()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     if tn_ptr[].active:
                         self._wh.cancel_timer(tn_ptr)
@@ -1997,7 +2028,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     var wn_ptr = (
                         f[]
                         .io_wait.unsafe_ptr()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     wn_ptr[].fiber_ctx = None
                     if (
@@ -2014,7 +2045,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     if st == OpStateCode.SUBMITTED:
                         var io_hdr = Pointer(
                             to=wn_ptr[].header
-                        ).unsafe_origin_cast[MutUntrackedOrigin]()
+                        ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                         self.proactor[].submit_cancel(io_hdr)
                         had_canceled_ops = True
                     elif (
@@ -2086,16 +2117,18 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                                 var wn_ptr = (
                                     f[]
                                     .io_wait.unsafe_ptr()
-                                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                                    .unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 )
                                 var io_hdr = Pointer(
                                     to=wn_ptr[].header
-                                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                                 q_fn(sp, io_hdr, f.unsafe_bitcast[NoneType]())
                             elif case .some(awn) = f[].active_async_wait:
                                 var awn_hdr = Pointer(
                                     to=awn[].header
-                                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                                 q_fn(sp, awn_hdr, f.unsafe_bitcast[NoneType]())
                 cur = nxt
             if abandoned_count > 0:
@@ -2177,13 +2210,17 @@ struct _FiberAsyncOpReceiver[V: Movable, E: Movable & Deinitable](
     (timers, proactor I/O, combinators) before unmapping an abandoned fiber's stack.
     """
 
-    var state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin]
+    var state: MutPointer[
+        _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+    ]
     var stop_token: StopToken
 
     @inline(.always)
     def __init__(
         out self,
-        state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin],
+        state: MutPointer[
+            _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+        ],
         stop_token: StopToken,
     ):
         self.state = state
@@ -2233,15 +2270,19 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
 
     comptime Fd = Self.P.Fd
 
-    var _fiber: Optional[MutPointer[Fiber, MutUntrackedOrigin]]
-    var _proactor: MutPointer[Self.P, MutUntrackedOrigin]
-    var _exec: MutPointer[_ErasedFiberExecutor[Self.P], MutUntrackedOrigin]
+    var _fiber: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]]
+    var _proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
+    var _exec: MutPointer[
+        _ErasedFiberExecutor[Self.P], MutUnsafeUntrackedOrigin
+    ]
 
     def __init__(
         out self,
-        fiber: Optional[MutPointer[Fiber, MutUntrackedOrigin]],
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
-        exec: MutPointer[_ErasedFiberExecutor[Self.P], MutUntrackedOrigin],
+        fiber: Optional[MutPointer[Fiber, MutUnsafeUntrackedOrigin]],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
+        exec: MutPointer[
+            _ErasedFiberExecutor[Self.P], MutUnsafeUntrackedOrigin
+        ],
     ):
         self._fiber = fiber
         self._proactor = proactor
@@ -2251,15 +2292,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         exec_origin: MutOrigin
     ](out self, mut exec: FiberExecutor[origin=exec_origin, P=Self.P]):
         self._fiber = None
-        self._proactor = exec.proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+        self._proactor = exec.proactor.unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self._exec = (
             Pointer(to=exec)
             .unsafe_bitcast[_ErasedFiberExecutor[Self.P]]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
-    def proactor_ptr(mut self) -> MutPointer[Self.P, MutUntrackedOrigin]:
+    def proactor_ptr(mut self) -> MutPointer[Self.P, MutUnsafeUntrackedOrigin]:
         return self._proactor
 
     def worker[origin: MutOrigin](ref[origin] self) -> ref[origin] WorkerHandle:
@@ -2268,7 +2311,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     @inline(.always)
     def io_shard_slab_ptr(
         mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]:
         return self._exec[]._shard_slab_ptr
 
     @inline(.always)
@@ -2306,20 +2349,22 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     @staticmethod
     @inline(.always)
     def _prep_fiber_wait_node(
-        f: MutPointer[Fiber, MutUntrackedOrigin],
+        f: MutPointer[Fiber, MutUnsafeUntrackedOrigin],
         op_kind: OpKind,
         cb: def(
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
             mut WorkerHandle,
             Int32,
             UInt32,
         ) thin -> None,
         wait_tag: UInt32 = NO_WAIT_FD,
-    ) -> MutPointer[WaitNode, MutUntrackedOrigin]:
+    ) -> MutPointer[WaitNode, MutUnsafeUntrackedOrigin]:
         """Prepares `f[].io_wait` in-place with zero stack `WaitNode` allocation
         and a single `IntrusiveOpHeader` reset (Gap 10.2 & 12.7)."""
         var wn_ptr = (
-            f[].io_wait.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            f[]
+            .io_wait.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not f[].io_wait_init:
 
@@ -2339,7 +2384,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
 
     @inline(.always)
     def _await_or_pump(
-        mut self, wn_ptr: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, wn_ptr: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ):
         if wn_ptr[].is_done():
             return
@@ -2353,14 +2398,14 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var state = _WaitOpState[S.Value, S.Error]()
         var stop_src = StopSource()
         var prev_stop: Optional[
-            MutPointer[StopSource, MutUntrackedOrigin]
+            MutPointer[StopSource, MutUnsafeUntrackedOrigin]
         ] = None
         var prev_async_wait: Optional[
-            MutPointer[WaitNode, MutUntrackedOrigin]
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
         ] = None
         var stop_tok = StopToken()
         var wn_ptr = Pointer(to=state.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         if case .some(f) = self._fiber:
             state.wait_node.resume_fn = _fiber_wait_resume_cb
@@ -2368,13 +2413,15 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             prev_stop = f[].active_stop_src
             prev_async_wait = f[].active_async_wait
             f[].active_stop_src = Optional(
-                Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=stop_src).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
             comptime if conforms_to(S, StopAwareSender):
                 f[].active_async_wait = Optional(wn_ptr)
             stop_tok = stop_src.token()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(
             _FiberAsyncOpReceiver[S.Value, S.Error](state_ptr, stop_tok)
@@ -2400,24 +2447,24 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var state = _WaitOpState[S.Value, S.Error]()
         var stop_src = StopSource()
         var stop_src_ptr = Pointer(to=stop_src).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var fwd_link = _FiberForwardStopLink(stop_token, stop_src_ptr)
         var fwd_cb_ptr = Pointer(to=fwd_link.cb).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var prev_stop: Optional[
-            MutPointer[StopSource, MutUntrackedOrigin]
+            MutPointer[StopSource, MutUnsafeUntrackedOrigin]
         ] = None
         var prev_async_wait: Optional[
-            MutPointer[WaitNode, MutUntrackedOrigin]
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
         ] = None
         var prev_fwd_stop: Optional[
-            MutPointer[_FiberForwardStopLink, MutUntrackedOrigin]
+            MutPointer[_FiberForwardStopLink, MutUnsafeUntrackedOrigin]
         ] = None
         var stop_tok = stop_src.token()
         var wn_ptr = Pointer(to=state.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         if case .some(f) = self._fiber:
             state.wait_node.resume_fn = _fiber_wait_resume_cb
@@ -2441,11 +2488,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 if case .some(f) = self._fiber:
                     f[].active_fwd_stop = Optional(
                         Pointer(to=fwd_link).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(
             _FiberAsyncOpReceiver[S.Value, S.Error](state_ptr, stop_tok)
@@ -2485,8 +2532,8 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) raises IoError:
         try:
             _ = self._exec[].spawn_fiber(entry, arg, Optional(done_node))
@@ -2496,8 +2543,8 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_spawn_raw_with_stack(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         usable_stack_bytes: Int,
     ) raises IoError:
         try:
@@ -2508,7 +2555,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             raise IoError.NOMEM
 
     def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ) raises IoError:
         if not node[].is_done():
             if case .some(f) = self._fiber:
@@ -2537,9 +2584,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.ACCEPT, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_accept_multi(
             hdr_ptr, listen_fd, self._exec[]._wh
@@ -2559,7 +2608,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.ACCEPT, _fiber_io_op_cb, Self._fd_wait_tag(listen_fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_accept_multi(
                 hdr_ptr, listen_fd, self._exec[]._wh
@@ -2576,15 +2625,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_connect_nonfiber(
         mut self,
         fd: Int32,
-        raw_addr: ImmOpaquePointer[ImmUntrackedOrigin],
+        raw_addr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
     ) raises IoError:
         var fb = WaitNode()
         fb.header.reset(OpKind.CONNECT, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2606,13 +2657,13 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         addr_len: UInt32,
     ) raises IoError:
         self._exec[]._ensure_pinned()
-        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         if case .some(f) = self._fiber:
             var wn_ptr = Self._prep_fiber_wait_node(
                 f, OpKind.CONNECT, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2632,15 +2683,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_recv_nonfiber(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.RECV, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2660,7 +2713,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
@@ -2669,7 +2722,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.RECV, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2695,9 +2748,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.RECV_BUFFERED, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_recv_buffered(
             hdr_ptr, fd, bgid, self._exec[]._wh
@@ -2724,7 +2779,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.RECV_BUFFERED, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_recv_buffered(
                 hdr_ptr, fd, bgid, self._exec[]._wh
@@ -2746,15 +2801,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_send_nonfiber(
         mut self,
         fd: Int32,
-        raw_buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        raw_buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.SEND, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2777,13 +2834,13 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         length: Int,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
-        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         if case .some(f) = self._fiber:
             var wn_ptr = Self._prep_fiber_wait_node(
                 f, OpKind.SEND, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2803,15 +2860,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_writev_nonfiber(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.SEND, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2830,7 +2889,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_writev(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
@@ -2839,7 +2898,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.SEND, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2859,15 +2918,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_readv_nonfiber(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.RECV, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2886,7 +2947,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_readv(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
@@ -2895,7 +2956,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.RECV, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2916,9 +2977,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.POLL, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_proc_exit(hdr_ptr, pid, self._exec[]._wh)
         if not fb.is_done():
@@ -2935,7 +2998,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.POLL, _fiber_io_op_cb, UInt32(pid)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_proc_exit(hdr_ptr, pid, self._exec[]._wh)
             if not wn_ptr[].is_done():
@@ -2962,16 +3025,18 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_file_read_nonfiber(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.READ_AT, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -2993,7 +3058,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_file_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
@@ -3003,7 +3068,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.READ_AT, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3026,16 +3091,18 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_file_write_nonfiber(
         mut self,
         fd: Int32,
-        raw_buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        raw_buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
         var fb = WaitNode()
         fb.header.reset(OpKind.WRITE_AT, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3059,13 +3126,13 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         offset: Int64,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
-        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         if case .some(f) = self._fiber:
             var wn_ptr = Self._prep_fiber_wait_node(
                 f, OpKind.WRITE_AT, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3086,9 +3153,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.FSYNC, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_fsync(hdr_ptr, fd, full_sync, self._exec[]._wh)
         if not fb.is_done():
@@ -3105,7 +3174,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.FSYNC, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_fsync(
                 hdr_ptr, fd, full_sync, self._exec[]._wh
@@ -3123,9 +3192,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.CLOSE, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_close(hdr_ptr, fd, self._exec[]._wh)
         if not fb.is_done():
@@ -3142,7 +3213,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.CLOSE, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_close(hdr_ptr, fd, self._exec[]._wh)
             if not wn_ptr[].is_done():
@@ -3158,13 +3229,17 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.TIMEOUT, _fiber_timer_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tn = TimerNode()
         tn.header = Optional(hdr_ptr)
-        var tn_ptr = Pointer(to=tn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var tn_ptr = Pointer(to=tn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self._exec[]._wh.schedule_timer(tn_ptr, delay_ns)
         if not fb.is_done():
             self._exec[].run_until_done(wn_ptr)
@@ -3181,12 +3256,12 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TIMEOUT, _fiber_timer_cb
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var tn_ptr = (
                 f[]
                 .io_timer.unsafe_ptr()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if not f[].io_timer_init:
 
@@ -3269,7 +3344,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 Pointer(to=addr_copy)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             self.io_connect(vfd, raw_addr, addr_len)
             deinit(addr_copy^)
@@ -3295,7 +3370,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 Pointer(to=addr_copy)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             try:
                 self.io_connect_with(
@@ -3328,14 +3403,16 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def _io_blocking_nonfiber(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         var fb = WaitNode()
         fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_blocking(
             hdr_ptr, work_fn, ctx, self._exec[]._wh
@@ -3351,7 +3428,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_blocking(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         self._exec[]._ensure_pinned()
         if case .some(f) = self._fiber:
@@ -3359,7 +3436,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_blocking(
                 hdr_ptr, work_fn, ctx, self._exec[]._wh
@@ -3381,7 +3458,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3392,7 +3469,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_openat(
                 hdr_ptr, cstr, Int32(flags), Int32(mode), self._exec[]._wh
@@ -3404,9 +3481,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_openat(
                 hdr_ptr, cstr, Int32(flags), Int32(mode), self._exec[]._wh
@@ -3432,10 +3511,12 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var sbuf = ProactorStatBuf()
-        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](cstr)
@@ -3448,7 +3529,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_statx(
                 hdr_ptr, cstr, follow_symlinks, sbuf_ptr, self._exec[]._wh
@@ -3460,9 +3541,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_statx(
                 hdr_ptr, cstr, follow_symlinks, sbuf_ptr, self._exec[]._wh
@@ -3488,7 +3571,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3499,7 +3582,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_mkdirat(
                 hdr_ptr, cstr, Int32(mode), self._exec[]._wh
@@ -3511,9 +3594,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_mkdirat(
                 hdr_ptr, cstr, Int32(mode), self._exec[]._wh
@@ -3538,7 +3623,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3549,7 +3634,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_unlinkat(
                 hdr_ptr, cstr, is_dir, self._exec[]._wh
@@ -3561,9 +3646,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_unlinkat(
                 hdr_ptr, cstr, is_dir, self._exec[]._wh
@@ -3588,7 +3675,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3599,7 +3686,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_unlinkat_dirfd(
                 hdr_ptr, dirfd, cstr, is_dir, self._exec[]._wh
@@ -3611,9 +3698,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_unlinkat_dirfd(
                 hdr_ptr, dirfd, cstr, is_dir, self._exec[]._wh
@@ -3637,13 +3726,13 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             s.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var dcstr = (
             d.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3657,7 +3746,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_renameat(
                 hdr_ptr, scstr, dcstr, self._exec[]._wh
@@ -3669,9 +3758,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_renameat(
                 hdr_ptr, scstr, dcstr, self._exec[]._wh
@@ -3696,7 +3787,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_ftruncate(
                 hdr_ptr, fd, size, self._exec[]._wh
@@ -3708,9 +3799,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_ftruncate(
                 hdr_ptr, fd, size, self._exec[]._wh
@@ -3730,12 +3823,13 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         else:
             var out = List[String]()
             var ctx = _TraitsReadDirCtx(
-                path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
+                path,
+                Pointer(to=out).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             var ctx_ptr = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3750,7 +3844,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_timeout(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
@@ -3782,7 +3876,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             _IoSendTimeoutSender[Self.P](
                 self._proactor,
                 fd,
-                buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 length,
                 timeout_ns,
             )
@@ -3800,7 +3894,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             _IoSendSender[Self.P](
                 self._proactor,
                 fd,
-                buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 length,
             ),
             stop_token,
@@ -3809,7 +3903,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_stoppable(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -3964,7 +4058,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_from(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
         if case .some(f) = self._fiber:
@@ -3972,7 +4066,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.RECV_FROM, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -3992,9 +4086,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.RECV_FROM, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_recv_from(hdr_ptr, fd, msg, self._exec[]._wh)
         if not fb.is_done():
@@ -4008,7 +4104,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_send_to(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
         if case .some(f) = self._fiber:
@@ -4016,7 +4112,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.SEND_TO, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -4034,9 +4130,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         var fb = WaitNode()
         fb.header.reset(OpKind.SEND_TO, _fiber_io_op_cb)
         fb.header.state = OpStateCode.SUBMITTED
-        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._proactor[].submit_send_to(hdr_ptr, fd, msg, self._exec[]._wh)
         if not fb.is_done():
@@ -4050,7 +4148,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_from_timeout(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
@@ -4063,7 +4161,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_from_stoppable(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
         self._exec[]._ensure_pinned()
@@ -4093,7 +4191,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         var rc = self._proactor[].try_recv(fd, buf, length)
@@ -4152,7 +4250,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_recv_with(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -4183,7 +4281,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         if stop_token.stop_requested():
             raise IoError.STOPPED
         if case .some(dur) = timeout:
-            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             var s = WithTimeout(
                 _IoSendSender[Self.P](self._proactor, fd, raw_buf, length), dur
             )
@@ -4197,7 +4295,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_writev_with(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -4230,7 +4328,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
         self._exec[]._ensure_pinned()
         if stop_token.stop_requested():
             raise IoError.STOPPED
-        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         if case .some(dur) = timeout:
             var s = WithTimeout(
                 _IoConnectSender[Self.P](
@@ -4281,7 +4379,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -4292,7 +4390,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, UInt32(0)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_openat_dirfd(
                 hdr_ptr,
@@ -4309,9 +4407,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_openat_dirfd(
                 hdr_ptr,
@@ -4336,7 +4436,9 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     def io_fstat(mut self, fd: Int32) raises IoError -> ProactorFileStat:
         self._exec[]._ensure_pinned()
         var sbuf = ProactorStatBuf()
-        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](sbuf_ptr)
@@ -4346,7 +4448,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
                 f, OpKind.TASK, _fiber_io_op_cb, Self._fd_wait_tag(fd)
             )
             var hdr_ptr = Pointer(to=wn_ptr[].header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_fstat(
                 hdr_ptr, fd, sbuf_ptr, self._exec[]._wh
@@ -4358,9 +4460,11 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var fb = WaitNode()
             fb.header.reset(OpKind.TASK, _fiber_io_op_cb)
             fb.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=fb).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var hdr_ptr = Pointer(to=fb.header).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._proactor[].submit_fstat(
                 hdr_ptr, fd, sbuf_ptr, self._exec[]._wh
@@ -4388,7 +4492,7 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             var ctx_ptr = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -4399,10 +4503,10 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             ](ctx_ptr)
             var out = String(
                 StringSpan(
-                    unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_from_utf8=Span[UInt8, ImmUnsafeUntrackedOrigin](
                         unsafe_ptr=ctx.out_buf.unsafe_ptr()
                         .unsafe_mut_cast[False]()
-                        .unsafe_origin_cast[ImmUntrackedOrigin](),
+                        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                         length=ctx.out_len,
                     )
                 )
@@ -4414,12 +4518,39 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
     # Gap 1.1: Zero-Alloc Fiber Offload (`spawn_blocking` & `async_compute`)
     # ===-------------------------------------------------------------------===#
 
+    @inline(.never)
+    def last_offload_error(self) -> Optional[String]:
+        """Returns a copy of the last offload exception message on this shard/executor.
+        """
+        if case .some(sp) = self._exec[]._shard_ptr:
+            return sp.unsafe_bitcast[CoreShard[Self.P]]()[].last_offload_error()
+        if case .some(ref s) = self._exec[]._last_offload_err:
+            return Optional(s.copy())
+        return None
+
+    @inline(.never)
+    def take_last_offload_error(mut self) -> Optional[String]:
+        """Takes and clears the last offload exception message on this shard/executor.
+        """
+        if case .some(sp) = self._exec[]._shard_ptr:
+            return sp.unsafe_bitcast[
+                CoreShard[Self.P]
+            ]()[].take_last_offload_error()
+        var out: Optional[String] = None
+        if case .some(ref s) = self._exec[]._last_offload_err:
+            out = Optional(s.copy())
+        self._exec[]._last_offload_err = None
+        return out^
+
     def spawn_blocking[
         R: Movable & Deinitable,
         F: def() raises -> R,
     ](mut self, var func: F) raises IoError -> R:
         """Offloads a raising blocking closure onto the parked blocking/E-core pool
         without stalling the reactor shard (zero-alloc fiber suspension, Gap 1.1).
+
+        If `func` raises an `Error`, raises `IoError.IO` and preserves the
+        exception message in `self.take_last_offload_error()`.
         """
         self._exec[]._ensure_pinned()
         if case .some(sp) = self._exec[]._shard_ptr:
@@ -4429,7 +4560,8 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             )
         try:
             return func()
-        except _:
+        except err:
+            self._exec[]._last_offload_err = Optional(String(err))
             raise IoError.IO
 
     def spawn_blocking[
@@ -4467,7 +4599,10 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             raise IoError.STOPPED
         try:
             return func(stop_token)
-        except _:
+        except err:
+            if stop_token.stop_requested():
+                raise IoError.STOPPED
+            self._exec[]._last_offload_err = Optional(String(err))
             raise IoError.IO
 
     def spawn_blocking_stoppable[
@@ -4487,7 +4622,8 @@ struct FiberIo[P: Proactor = DefaultProactor](Io, not Movable):
             raise IoError.STOPPED
         try:
             return func()
-        except _:
+        except err:
+            self._exec[]._last_offload_err = Optional(String(err))
             raise IoError.IO
 
     def async_compute[

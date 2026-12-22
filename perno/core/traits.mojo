@@ -372,9 +372,17 @@ def is_structurally_send[T: AnyType]() -> Bool:
 
     Recursively approves values that either conform to `Send`, are owned
     value primitives (`Bool`, `Int`, `UInt`, `SIMD`/`Scalar`, `String`,
-    `StaticString`, `NoneType`), or are structs whose fields are ALL
-    recursively `is_structurally_send` (explicitly rejecting raw `Pointer`,
-    `Span`, `StringSpan`, and non-`Send` handles).
+    `NoneType`), or are structs whose fields are ALL recursively
+    `is_structurally_send` (explicitly rejecting raw `Pointer`, `Span`,
+    `StringSpan`, and non-`Send` handles).
+
+    Note on `StaticString`: in Mojo 1.3.0 `StaticString` is a type alias for
+    `StringSpan[ImmStaticOrigin]`, and generic type equality `T == StaticString`
+    erases origin parameters — whitelisting `StaticString` would unsoundly admit
+    stack-borrowed `StringSpan[origin_of(local)]` values. `StaticString` is
+    therefore intentionally excluded here; wrap immortal static strings in
+    `SendStaticString` (which enforces `ImmStaticOrigin` at construction and
+    conforms to `Send, Sync`) or convert to an owned `String`.
     """
     comptime if conforms_to(T, Send):
         return True
@@ -416,6 +424,39 @@ def is_structurally_send[T: AnyType]() -> Bool:
                 return False
         return True
     return False
+
+
+struct SendStaticString(
+    Defaultable,
+    Equatable,
+    Send,
+    Sync,
+    TrivialRegisterPassable,
+    Writable,
+):
+    """Zero-cost `Send + Sync` wrapper for an immortal `StaticString` (`StringSpan[ImmStaticOrigin]`).
+
+    Enforces `ImmStaticOrigin` at construction so stack-borrowed `StringSpan`
+    values are rejected at compile time while immortal static strings can be
+    embedded inside `SendValue[T]` structs.
+    """
+
+    var value: StaticString
+
+    @inline(.always)
+    def __init__(out self):
+        self.value = StaticString("")
+
+    @inline(.always)
+    def __init__(out self, value: StaticString):
+        self.value = value
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.value == other.value
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.value)
 
 
 struct SendValue[T: Movable & Deinitable](
@@ -559,7 +600,8 @@ trait AsyncCancelSink:
     """
 
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         ...
 
@@ -628,7 +670,7 @@ trait IoBuffer(Movable):
     """Memory-domain descriptor bridging host, registered, slab, and GPU pinned buffers.
     """
 
-    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         ...
 
     def io_len(self) -> Int:
@@ -668,14 +710,14 @@ enum IoBufferDomain(Equatable, TrivialRegisterPassable, Writable):
 struct RawIoBuffer(IoBuffer):
     """Lightweight host `IoBuffer` view over a caller-managed byte range."""
 
-    var ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var len: Int
     var domain_kind: IoBufferDomain
     var reg_index: Int32
 
     def __init__(
         out self,
-        ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         domain_kind: IoBufferDomain = IoBufferDomain.HOST,
         reg_index: Int32 = -1,
@@ -686,7 +728,7 @@ struct RawIoBuffer(IoBuffer):
         self.reg_index = reg_index
 
     @inline(.always)
-    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self.ptr
 
     @inline(.always)

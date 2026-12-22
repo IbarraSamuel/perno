@@ -35,23 +35,27 @@ var resp = svc.call(io, req^, stop_token)
 """
 
 from std.builtin.rebind import downcast, rebind_var
-from std.memory import Pointer, forget_deinit
+from std.memory import MutPointer, Pointer, forget_deinit
 
 from perno.core.error import IoError
 from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
+from perno.core.traits import LinearCancelable, Send, Sync
 from perno.io.traits import Io
 
 
 @inline(.always)
-def _drop_if_deinitable[T: Movable](var val: T):
+def _cancel_or_drop_req[T: Movable](var val: T):
     comptime if conforms_to(T, Deinitable):
         _ = (
             Pointer(to=val)
             .unsafe_bitcast[downcast[T, Deinitable]]()
             .unsafe_take_pointee()
         )
-    forget_deinit(val^)
+        forget_deinit(val^)
+    elif conforms_to(T, LinearCancelable):
+        rebind_var[downcast[T, LinearCancelable]](val^).release_on_cancel()
+    else:
+        forget_deinit(val^)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -79,6 +83,28 @@ trait Layer(Movable):
         """
         _ = shard_idx
         return self^.layer(inner^)
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        """Forwards `LayeredMakeService.on_shard_shutdown` through this `Layer`.
+
+        Layers wrapping an inner service without extra shutdown state delegate
+        directly to `inner_make.on_shard_shutdown(io, svc._inner)` so custom
+        `MakeService.on_shard_shutdown` hooks run even behind middleware stacks.
+        Custom layers with their own per-shard teardown may override this method
+        to bracket `inner_make.on_shard_shutdown(io, svc._inner)` with their
+        own pre/post shutdown work; the default preserves `IdentityLayer`-like
+        passthroughs and otherwise invokes `svc.on_shard_shutdown(io)`.
+        """
+        comptime if Self.Wrapped[M.Svc] == M.Svc:
+            inner_make.on_shard_shutdown(
+                io, Pointer(to=svc).unsafe_bitcast[M.Svc]()[]
+            )
+        else:
+            svc.on_shard_shutdown(io)
 
     @inline(.always)
     def __or__[
@@ -246,12 +272,11 @@ struct LayeredMakeService[
 
     @inline(.always)
     def on_shard_shutdown[I: Io](mut self, mut io: I, mut svc: Self.Svc):
-        comptime if Self.L == IdentityLayer:
-            self._inner.on_shard_shutdown(
-                io, Pointer(to=svc).unsafe_bitcast[Self.M.Svc]()[]
-            )
-        else:
-            svc.on_shard_shutdown(io)
+        self._layer.shutdown_wrapped[I, Self.M](
+            io,
+            Pointer(to=svc).unsafe_bitcast[Self.L.Wrapped[Self.M.Svc]]()[],
+            self._inner,
+        )
 
 
 @inline(.always)
@@ -282,6 +307,45 @@ struct IdentityLayer(
     @inline(.always)
     def layer[S: Service](deinit self, var inner: S) -> S:
         return inner^
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: M.Svc, mut inner_make: M):
+        inner_make.on_shard_shutdown(io, svc)
+
+
+struct _ShutdownForwardMake[M: MakeService, L: Layer](MakeService, Movable):
+    """Internal zero-cost adapter forwarding `StackLayer.shutdown_wrapped`."""
+
+    comptime Svc = downcast[
+        Self.L.Wrapped[Self.M.Svc], Service & Copyable & Deinitable
+    ]
+
+    var _inner: MutPointer[Self.M, MutUnsafeUntrackedOrigin]
+    var _layer: MutPointer[Self.L, MutUnsafeUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(
+        out self,
+        inner: MutPointer[Self.M, MutUnsafeUntrackedOrigin],
+        layer: MutPointer[Self.L, MutUnsafeUntrackedOrigin],
+    ):
+        self._inner = inner
+        self._layer = layer
+
+    def make_service(mut self, shard_idx: Int) raises -> Self.Svc:
+        _ = shard_idx
+        raise Error("_ShutdownForwardMake.make_service is unreachable")
+
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I, mut svc: Self.Svc):
+        self._layer[].shutdown_wrapped[I, Self.M](
+            io,
+            Pointer(to=svc).unsafe_bitcast[Self.L.Wrapped[Self.M.Svc]]()[],
+            self._inner[],
+        )
 
 
 struct StackLayer[Inner: Layer, Outer: Layer](
@@ -324,6 +388,34 @@ struct StackLayer[Inner: Layer, Outer: Layer](
         return self._outer^.layer_for_shard(
             self._inner^.layer_for_shard(inner^, shard_idx), shard_idx
         )
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        comptime if conforms_to(
+            Self.Inner.Wrapped[M.Svc], Service & Copyable & Deinitable
+        ):
+            var fwd = _ShutdownForwardMake[M, Self.Inner](
+                Pointer(to=inner_make).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=self._inner).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+            )
+            self._outer.shutdown_wrapped[
+                I, _ShutdownForwardMake[M, Self.Inner]
+            ](
+                io,
+                Pointer(to=svc).unsafe_bitcast[
+                    Self.Outer.Wrapped[_ShutdownForwardMake[M, Self.Inner].Svc]
+                ]()[],
+                fwd,
+            )
+        else:
+            svc.on_shard_shutdown(io)
 
 
 struct ServiceBuilder[L: Layer = IdentityLayer](
@@ -392,8 +484,11 @@ struct PureService[
 ):
     """Lifts a pure `def(var Req) -> Resp` function/closure into a `Service`.
 
-    Honors cooperative cancellation: if `tok.stop_requested()` is true and
-    `Req` is `Deinitable`, raises `IoError.STOPPED` without invoking `F`.
+    Honors cooperative cancellation unconditionally: if `tok.stop_requested()`
+    is true, drops `req` (or calls `LinearCancelable.release_on_cancel()`) and
+    raises `IoError.STOPPED` without invoking `F`. Requires `Req` to conform to
+    `Deinitable` or `LinearCancelable` (use `TryService` / `try_service_fn` for
+    custom linear request disposal).
     """
 
     comptime Request = Self.Req
@@ -404,6 +499,14 @@ struct PureService[
 
     @inline(.always)
     def __init__(out self, var f: Self.F):
+        comptime assert conforms_to(Self.Req, Deinitable) or conforms_to(
+            Self.Req, LinearCancelable
+        ), (
+            "PureService requires Req to conform to Deinitable or"
+            " LinearCancelable so stopped requests can be safely"
+            " dropped/canceled; use TryService (try_service_fn) for custom"
+            " linear request disposal"
+        )
         self._f = f^
 
     @inline(.always)
@@ -412,10 +515,17 @@ struct PureService[
     ](
         mut self, mut io: I, var req: Self.Req, tok: StopToken
     ) raises IoError -> Self.Resp:
-        comptime if conforms_to(Self.Req, Deinitable):
-            if tok.stop_requested():
-                _drop_if_deinitable(req^)
-                raise IoError.STOPPED
+        comptime assert conforms_to(Self.Req, Deinitable) or conforms_to(
+            Self.Req, LinearCancelable
+        ), (
+            "PureService requires Req to conform to Deinitable or"
+            " LinearCancelable so stopped requests can be safely"
+            " dropped/canceled; use TryService (try_service_fn) for custom"
+            " linear request disposal"
+        )
+        if tok.stop_requested():
+            _cancel_or_drop_req(req^)
+            raise IoError.STOPPED
         return self._f(req^)
 
 
@@ -563,6 +673,13 @@ struct MapRequestLayer[
             inner^, self._f^
         )
 
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        inner_make.on_shard_shutdown(io, svc._inner)
+
 
 @inline(.always)
 def map_request[
@@ -654,6 +771,13 @@ struct MapResponseLayer[
         return MapResponseService[S, Self.InnerResp, Self.OuterResp, Self.F](
             inner^, self._f^
         )
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        inner_make.on_shard_shutdown(io, svc._inner)
 
 
 @inline(.always)
@@ -748,6 +872,13 @@ struct MapErrorLayer[
             inner^, self._f^
         )
 
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        inner_make.on_shard_shutdown(io, svc._inner)
+
 
 @inline(.always)
 def map_error[
@@ -781,6 +912,13 @@ struct StopCheckService[S: Service](
         comptime assert (
             Self.S.Error == IoError
         ), "StopCheckService requires inner S.Error == IoError"
+        comptime assert conforms_to(Self.S.Request, Deinitable) or conforms_to(
+            Self.S.Request, LinearCancelable
+        ), (
+            "StopCheckService requires S.Request to conform to Deinitable or"
+            " LinearCancelable so stopped requests can be safely"
+            " dropped/canceled"
+        )
         self._inner = inner^
 
     @inline(.always)
@@ -792,10 +930,16 @@ struct StopCheckService[S: Service](
         comptime assert (
             Self.S.Error == IoError
         ), "StopCheckService requires inner S.Error == IoError"
-        comptime if conforms_to(Self.S.Request, Deinitable):
-            if tok.stop_requested():
-                _drop_if_deinitable(req^)
-                raise IoError.STOPPED
+        comptime assert conforms_to(Self.S.Request, Deinitable) or conforms_to(
+            Self.S.Request, LinearCancelable
+        ), (
+            "StopCheckService requires S.Request to conform to Deinitable or"
+            " LinearCancelable so stopped requests can be safely"
+            " dropped/canceled"
+        )
+        if tok.stop_requested():
+            _cancel_or_drop_req(req^)
+            raise IoError.STOPPED
         try:
             return self._inner.call(io, req^, tok)
         except err:
@@ -821,6 +965,13 @@ struct StopCheckLayer(
     @inline(.always)
     def layer[S: Service](deinit self, var inner: S) -> StopCheckService[S]:
         return StopCheckService[S](inner^)
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        inner_make.on_shard_shutdown(io, svc._inner)
 
 
 @inline(.always)
@@ -951,6 +1102,13 @@ struct ObserveLayer[
         return ObserveService[S, Self.Req, Self.Resp, Self.OnReq, Self.OnResp](
             inner^, self._on_req^, self._on_resp^
         )
+
+    @inline(.always)
+    def shutdown_wrapped[
+        I: Io,
+        M: MakeService,
+    ](mut self, mut io: I, mut svc: Self.Wrapped[M.Svc], mut inner_make: M,):
+        inner_make.on_shard_shutdown(io, svc._inner)
 
 
 @inline(.always)

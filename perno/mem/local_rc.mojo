@@ -30,7 +30,7 @@ struct LocalRc[T: Movable & Deinitable](Copyable, Deinitable, Movable):
     """Non-atomic, explicitly `!Send` / `!Sync` shard-local reference-counted pointer.
     """
 
-    var _ptr: MutPointer[_LocalRcBox[Self.T], MutUntrackedOrigin]
+    var _ptr: MutPointer[_LocalRcBox[Self.T], MutUnsafeUntrackedOrigin]
 
     def __init__(out self, var value: Self.T):
         """Allocates a new control block on the heap with `strong_count() == 1`.
@@ -72,18 +72,18 @@ struct LocalRc[T: Movable & Deinitable](Copyable, Deinitable, Movable):
         return self._ptr[].value
 
     @inline(.always)
-    def as_mut_ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+    def as_mut_ptr(mut self) -> MutPointer[Self.T, MutUnsafeUntrackedOrigin]:
         """Returns an untracked mutable pointer to the shard-local inner value.
 
         Caller is responsible for avoiding aliased mutable references on the
         same shard when `strong_count() > 1`.
         """
         return Pointer(to=self._ptr[].value).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
-    def get_mut_ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+    def get_mut_ptr(mut self) -> MutPointer[Self.T, MutUnsafeUntrackedOrigin]:
         """Alias for `as_mut_ptr()`."""
         return self.as_mut_ptr()
 

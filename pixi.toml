@@ -144,7 +144,9 @@ def main() raises:
     assert_true(any_nonzero)
 
     var backing: Array[UInt8, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
-    var raw = Pointer(to=backing[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var raw = Pointer(to=backing[0]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var rec = _TestRecycler()
     var lease = BufLease(UInt16(1), UInt16(7), raw, 8, UInt32(0))
     var lease_len = lease.len
@@ -215,7 +217,7 @@ test-pipeline = { cmd = "sh -c 'set -e; mojo build -O2 -I . -I perno_compute tes
 test-simd = { cmd = "sh -c 'set -e; mojo build -O2 -I . -I perno_compute tests/test_simd.mojo -o /tmp/perno_test_simd && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_simd; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_simd; fi'", depends-on = ["build-alloc-spy"] }
 test-gpu = "mojo run -I . -I perno_gpu tests/test_gpu_bridge.mojo"
 test-gpu-pipeline = { cmd = "sh -c 'set -e; mojo build -O2 -I . -I perno_gpu tests/test_gpu_pipeline.mojo -o /tmp/perno_test_gpu_pipeline && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_gpu_pipeline; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_gpu_pipeline; fi'", depends-on = ["build-alloc-spy"] }
-test-challenger = "mojo run -I . -I perno_gpu tests/test_challenger_concurrency.mojo"
+test-challenger = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . -I perno_gpu tests/test_challenger_concurrency.mojo -o /tmp/perno_test_challenger && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_challenger; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_challenger; fi && rm -f /tmp/perno_test_challenger'", depends-on = ["build-alloc-spy"] }
 test-challenger-runtime = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test_challenger_runtime_sync.mojo -o /tmp/perno_test_challenger_runtime && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_challenger_runtime; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_challenger_runtime; fi && rm -f /tmp/perno_test_challenger_runtime'", depends-on = ["build-alloc-spy"] }
 test-challenger-io = { cmd = "sh -c 'set -e; mojo build -O2 -I . tests/test_challenger_io_net.mojo -o /tmp/perno_test_challenger_io && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_alloc_spy.dylib /tmp/perno_test_challenger_io; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_alloc_spy.so /tmp/perno_test_challenger_io; fi && rm -f /tmp/perno_test_challenger_io'", depends-on = ["build-alloc-spy"] }
 test-regressions = "mojo run -I . tests/test_gate2_regressions.mojo"
@@ -294,7 +296,7 @@ EOF
   TSAN_FLAGS="-Xlinker /tmp/perno_tsan_kgen_shim.o"
 fi
 trap "rm -f /tmp/perno_tsan_bin /tmp/perno_tsan_kgen_shim.c /tmp/perno_tsan_kgen_shim.o" EXIT
-for f in tests/test_sync.mojo tests/test_service_local_rc_stack.mojo tests/test_sched_heartbeat.mojo tests/test_challenger_concurrency.mojo tests/test_fiber.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo tests/test_wave1_io_spi_runtime.mojo tests/test_v02_foundation.mojo; do
+for f in tests/test_core_p2300.mojo tests/test_resilience.mojo tests/test_sync.mojo tests/test_service_local_rc_stack.mojo tests/test_sched_heartbeat.mojo tests/test_challenger_concurrency.mojo tests/test_fiber.mojo tests/test_runtime_diagnostics.mojo tests/test_challenger_runtime_sync.mojo tests/test_wave1_io_spi_runtime.mojo tests/test_v02_foundation.mojo; do
   echo "=== TSan: $f ==="
   mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . -I perno_gpu $TSAN_FLAGS "$f" -o /tmp/perno_tsan_bin
   if [ "$(uname -s)" = "Linux" ]; then

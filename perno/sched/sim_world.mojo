@@ -48,7 +48,7 @@ struct _SimShardEnvelope(Copyable, Movable):
     var kind: UInt8
     var src_shard: Int
     var dst_shard: Int
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var deliver_at_ns: UInt64
     var seq: UInt64
 
@@ -112,7 +112,9 @@ struct _SimWorldTransitState(not Movable):
     var spsc_max_delay_ns: UInt64
     var mpsc_min_delay_ns: UInt64
     var mpsc_max_delay_ns: UInt64
-    var shard_ptrs: List[MutPointer[CoreShard[SimProactor], MutUntrackedOrigin]]
+    var shard_ptrs: List[
+        MutPointer[CoreShard[SimProactor], MutUnsafeUntrackedOrigin]
+    ]
     var envelopes: List[_SimShardEnvelope]
     var next_seq: UInt64
     var spsc_sent: Int
@@ -138,7 +140,7 @@ struct _SimWorldTransitState(not Movable):
         self.mpsc_min_delay_ns = mpsc_min_delay_ns
         self.mpsc_max_delay_ns = mpsc_max_delay_ns
         self.shard_ptrs = List[
-            MutPointer[CoreShard[SimProactor], MutUntrackedOrigin]
+            MutPointer[CoreShard[SimProactor], MutUnsafeUntrackedOrigin]
         ]()
         self.envelopes = List[_SimShardEnvelope]()
         self.next_seq = 1
@@ -167,7 +169,7 @@ struct _SimWorldTransitState(not Movable):
         mut self,
         src_shard: Int,
         dst_shard: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_override: Optional[UInt64] = None,
     ) -> Bool:
         var n = len(self.shard_ptrs)
@@ -214,7 +216,7 @@ struct _SimWorldTransitState(not Movable):
     def enqueue_mpsc(
         mut self,
         dst_shard: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_override: Optional[UInt64] = None,
     ) -> Bool:
         var n = len(self.shard_ptrs)
@@ -301,10 +303,10 @@ struct _SimWorldTransitState(not Movable):
 
 
 def _sim_world_spsc_transit_hook(
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     src_shard_id: Int,
     peer_idx: Int,
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ) -> Bool:
     var transit = ctx.unsafe_bitcast[_SimWorldTransitState]()
     var n = len(transit[].shard_ptrs)
@@ -401,7 +403,7 @@ struct SimShardWorld(Deinitable, not Movable):
 
         var transit_seed = self.rng.next_u64()
         var faults_ptr = Pointer(to=config.faults).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var smin = config.spsc_min_delay_ns
         var smax = config.spsc_max_delay_ns
@@ -440,10 +442,10 @@ struct SimShardWorld(Deinitable, not Movable):
         self.trace_digest = UInt64(0x9E3779B97F4A7C15) ^ config.seed
 
         var gi_ptr = Pointer(to=self._global_idle[]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var limits_ptr = Pointer(to=config.limits).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         for i in range(count):
             var sid = UInt16(i)
@@ -452,7 +454,7 @@ struct SimShardWorld(Deinitable, not Movable):
             pcfg.seed = shard_seed
             pcfg.sim_faults = config.faults.copy()
             var pcfg_ptr = Pointer(to=pcfg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _mk_shard() {
@@ -468,7 +470,7 @@ struct SimShardWorld(Deinitable, not Movable):
             var sh = OwnedPointer[CoreShard[SimProactor]](init_with=_mk_shard)
             _ = sh[].doorbell()
             var sh_ptr = Pointer(to=sh[]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._transit[].shard_ptrs.append(sh_ptr)
             self._shards.append(sh^)
@@ -493,13 +495,13 @@ struct SimShardWorld(Deinitable, not Movable):
                     )
                     var ring = Pointer(
                         to=self._spsc_mesh[m_idx][]
-                    ).unsafe_origin_cast[MutUntrackedOrigin]()
+                    ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     self._shards[dst][].register_spsc_in_opt(Optional(ring))
 
         var transit_ctx = (
             Pointer(to=self._transit[])
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         for src in range(count):
             self._shards[src][].set_sim_spsc_transit_hook(
@@ -511,9 +513,9 @@ struct SimShardWorld(Deinitable, not Movable):
                 var m_idx = src * (count - 1) + (dst if dst < src else dst - 1)
                 var ring = Pointer(
                     to=self._spsc_mesh[m_idx][]
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 var dst_sh = Pointer(to=self._shards[dst][]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 self._shards[src][].register_peer(
                     dst_sh,
@@ -538,9 +540,9 @@ struct SimShardWorld(Deinitable, not Movable):
     @inline(.always)
     def shard_ptr(
         mut self, idx: Int
-    ) -> MutPointer[CoreShard[SimProactor], MutUntrackedOrigin]:
+    ) -> MutPointer[CoreShard[SimProactor], MutUnsafeUntrackedOrigin]:
         return Pointer(to=self._shards[idx][]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     comptime _ShardOrigin[origin: Origin] = OwnedPointer[
@@ -579,7 +581,7 @@ struct SimShardWorld(Deinitable, not Movable):
         mut self,
         src_shard: Int,
         dst_shard: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_ns: Optional[UInt64] = None,
     ) -> Bool:
         """Queues a virtual SPSC message from `src_shard` to `dst_shard` with configured or explicit delay.
@@ -590,7 +592,7 @@ struct SimShardWorld(Deinitable, not Movable):
     def send_mpsc(
         mut self,
         dst_shard: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_ns: Optional[UInt64] = None,
     ) -> Bool:
         """Queues a virtual MPSC message to `dst_shard` with configured or explicit delay.
