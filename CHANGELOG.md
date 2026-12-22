@@ -6,8 +6,25 @@ Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`per
 
 ## [Unreleased]
 
+## [v1.3.1] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
+
+### Changed
+
+- **Packaging (`pixi-build-mojo >=0.3.0,<1`)**:
+  - Updated `pixi.toml`, `perno_compute/pixi.toml`, and `perno_gpu/pixi.toml` to
+    require `pixi-build-mojo >=0.3.0,<1` with explicit `format = "precompiled"`
+    under `[package.build.config.pkg]` so `.mojoc` precompiled packages continue
+    to be emitted cleanly under `pixi-build-mojo 0.3.0+`.
+
 ### Fixed
 
+- **Linux `io_uring` Split-Half Test FD-Reuse Race (`tests/test_io_api.mojo`)**:
+  - Joined `_accept_six` before asserting `fcntl(fd6, F_GETFL, 0) < 0` in
+    `test_p2_21a_owned_split_halves_drop_order_closes_fd` Order 6 so concurrent
+    `accept()` completions on Linux `io_uring` cannot recycle `fd6` before the
+    closed-FD assertion runs.
 - **Cross-Thread `StopToken` Marshaling & Reactor Safety**:
   - Marshaled cross-thread `StopToken` callbacks onto the owning `CoreShard`
     (`66d4a1d`), packed `WorkerHandle` back to 64 B (`13df540`), clamped

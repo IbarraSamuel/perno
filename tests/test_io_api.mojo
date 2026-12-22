@@ -4577,12 +4577,16 @@ def test_p2_21a_owned_split_halves_drop_order_closes_fd() raises:
                         fcntl(c_int(fd6), F_GETFL, 0) >= c_int(0),
                         "FD must stay open while ClosingReadHalf is still live",
                     )
+
+                # Wait for `_accept_six` to finish accepting/closing all 6
+                # server sockets before checking `fd6`: on Linux io_uring the
+                # kernel can recycle `fd6` into a concurrent `accept()` during
+                # the async close tick of `rh`.
+                grp[].join_all_raising(io)
                 assert_true(
                     fcntl(c_int(fd6), F_GETFL, 0) < c_int(0),
                     "FD must close once both closing guards exit",
                 )
-
-                grp[].join_all_raising(io)
         return 1
 
     assert_equal(exec.run_fiber(_run), 1)
