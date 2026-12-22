@@ -1291,9 +1291,10 @@ def _async_compute_exec_cb[
     elif op[]._has_func:
         op[]._has_func = False
         var fn_val = op[]._func.unsafe_ptr().unsafe_take_pointee()
-        var exec_shard = op[]._home_shard if worker._is_standalone else worker.shard_ptr.unsafe_bitcast[
-            CoreShard[P]
-        ]()
+        var exec_shard = op[]._home_shard
+        if not worker._is_standalone:
+            if case .some(sp) = worker.shard_ptr:
+                exec_shard = sp.unsafe_bitcast[CoreShard[P]]()
         var ctx = exec_shard[].make_compute_ctx()
         try:
             var out_val = fn_val(ctx)
@@ -1567,9 +1568,10 @@ def _async_compute_pure_exec_cb[
     elif op[]._has_func:
         op[]._has_func = False
         var fn_val = op[]._func.unsafe_ptr().unsafe_take_pointee()
-        var exec_shard = op[]._home_shard if worker._is_standalone else worker.shard_ptr.unsafe_bitcast[
-            CoreShard[P]
-        ]()
+        var exec_shard = op[]._home_shard
+        if not worker._is_standalone:
+            if case .some(sp) = worker.shard_ptr:
+                exec_shard = sp.unsafe_bitcast[CoreShard[P]]()
         var ctx = exec_shard[].make_compute_ctx()
         var out_val = fn_val(ctx)
         op[]._result.unsafe_ptr().unsafe_write(out_val^)

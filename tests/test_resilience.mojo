@@ -181,7 +181,9 @@ def _make_worker(mut env: _LocalWorkerEnv) -> WorkerHandle:
 
 
 def _drain_worker(mut worker: WorkerHandle):
-    var env = worker.shard_ptr.unsafe_bitcast[_LocalWorkerEnv]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var env = sp.unsafe_bitcast[_LocalWorkerEnv]()
     while True:
         if case .some(op) = env[].lifo_slot:
             var op_ptr = op

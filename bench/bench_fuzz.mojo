@@ -464,9 +464,9 @@ def _wheel_fuzz_cb(
     flags: UInt32,
 ):
     var idx = Int(op[].user_tag)
-    var oracle = MutPointer[_WheelFuzzOracle, MutUntrackedOrigin](
-        unsafe_from_address=Int(worker.shard_ptr)
-    )
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var oracle = sp.unsafe_bitcast[_WheelFuzzOracle]()
     if not oracle[].active[idx]:
         # Must never fire an inactive or cancelled node
         oracle[].fired_count[idx] = -999999

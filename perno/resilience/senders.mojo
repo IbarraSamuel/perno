@@ -1637,7 +1637,8 @@ def _resil_timer_cb(
     flags: UInt32,
 ):
     var box_ptr = hdr_ptr.unsafe_bitcast[_ResilTimerBox]()
-    box_ptr[].on_fire(box_ptr[].owner, worker)
+    if case .some(owner) = box_ptr[].owner:
+        box_ptr[].on_fire(owner, worker)
 
 
 def _noop_resil_fire(
@@ -1651,7 +1652,7 @@ struct _ResilTimerBox(Defaultable, not Movable):
     """
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var on_fire: def(
         MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
@@ -1659,9 +1660,7 @@ struct _ResilTimerBox(Defaultable, not Movable):
     @inline(.always)
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, _resil_timer_cb)
-        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.owner = None
         self.on_fire = _noop_resil_fire
 
 

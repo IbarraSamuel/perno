@@ -226,7 +226,7 @@ struct ForkFrame(Defaultable, not Movable):
     var prev: Optional[MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]]
     var next: Optional[MutPointer[ForkFrame, MutUnsafeUntrackedOrigin]]
     var work_fn: ForkWorkFn
-    var work_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var work_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var state: Atomic[UInt8]
     var done: Atomic[UInt8]
 
@@ -234,9 +234,7 @@ struct ForkFrame(Defaultable, not Movable):
         self.prev = None
         self.next = None
         self.work_fn = _noop_fork_work
-        self.work_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.work_ctx = None
         self.state = Atomic[UInt8](FRAME_LOCAL)
         self.done = Atomic[UInt8](0)
 
@@ -248,7 +246,7 @@ struct ForkFrame(Defaultable, not Movable):
         self.prev = None
         self.next = None
         self.work_fn = work_fn
-        self.work_ctx = work_ctx
+        self.work_ctx = Optional(work_ctx)
         self.state = Atomic[UInt8](FRAME_LOCAL)
         self.done = Atomic[UInt8](0)
 
@@ -737,13 +735,14 @@ struct ComputeCtx(Copyable, Movable):
             unsafe_from_address=Int(addr)
         )
         var wfn = frame[].work_fn
-        var wctx = frame[].work_ctx
+        var wctx_opt = frame[].work_ctx
         var saved_dtf = self._depth_to_fast
         self._depth_to_fast = COMPUTE_PUBLISH_DEPTH if (
             (Bool(self.all_slots) and self.num_workers > 1)
             or (Bool(self.peer_slots) and self.num_workers > 0)
         ) else 0
-        wfn(wctx, self)
+        if case .some(wctx) = wctx_opt:
+            wfn(wctx, self)
         self._depth_to_fast = saved_dtf
         frame[].done.store[ordering=Ordering.release](UInt8(1))
         if adjust_idle:
@@ -807,9 +806,10 @@ struct ComputeCtx(Copyable, Movable):
                 _ = gi[].fetch_sub[ordering=Ordering.relaxed](1)
             self._stolen_count += 1
             var wfn = frame[].work_fn
-            var wctx = frame[].work_ctx
+            var wctx_opt = frame[].work_ctx
             peer_steal_slot[].store[ordering=Ordering.release](UInt(0))
-            wfn(wctx, self)
+            if case .some(wctx) = wctx_opt:
+                wfn(wctx, self)
             frame[].done.store[ordering=Ordering.release](UInt8(1))
             if case .some(gi) = self.global_idle_workers:
                 _ = gi[].fetch_add[ordering=Ordering.relaxed](1)

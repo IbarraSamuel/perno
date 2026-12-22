@@ -1896,10 +1896,6 @@ def cqe_sock_nonempty_needs_immediate_rearm(
 # ===-----------------------------------------------------------------------===#
 
 
-def _uring_noop_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
-    pass
-
-
 @fieldwise_init
 struct _UringDoorbellCtx(Defaultable, TrivialRegisterPassable):
     var wakeup_efd: c_int
@@ -2113,22 +2109,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self._fallback_mpsc = VyukovMpscQueue()
         self._fallback_local_park = Atomic[UInt8](PARK_RUNNING)
         self._fallback_doorbell_bound = False
-        var dummy_db = DoorbellHandle(
-            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin](
-                unsafe_from_address=8
-            ),
-            _uring_noop_wake,
-            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=8),
-        )
-        var dummy_waker = ShardWaker(
-            MutPointer[VyukovMpscQueue, MutUnsafeUntrackedOrigin](
-                unsafe_from_address=8
-            ),
-            dummy_db^,
-        )
-        self._fallback_pool = BlockingFilePool(
-            dummy_waker, FILE_POOL_DEFAULT_THREADS
-        )
+        self._fallback_pool = BlockingFilePool(FILE_POOL_DEFAULT_THREADS)
         self._proc_waiters = List[_UringProcWaiter]()
 
     def __deinit__(deinit self):

@@ -683,8 +683,8 @@ struct _SimEvent(Copyable, Movable):
 
 struct _SimRecvWaiter(Copyable, Movable):
     var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
-    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
-    var iov: MutPointer[iovec, MutUnsafeUntrackedOrigin]
+    var buf: Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]]
+    var iov: Optional[MutPointer[iovec, MutUnsafeUntrackedOrigin]]
     var length: Int
     var is_iov: Bool
 
@@ -695,10 +695,8 @@ struct _SimRecvWaiter(Copyable, Movable):
         length: Int,
     ):
         self.op = op
-        self.buf = buf
-        self.iov = MutPointer[iovec, MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.buf = Optional(buf)
+        self.iov = None
         self.length = length
         self.is_iov = False
 
@@ -709,10 +707,8 @@ struct _SimRecvWaiter(Copyable, Movable):
         iovcnt: Int,
     ):
         self.op = op
-        self.buf = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
-        self.iov = iov
+        self.buf = None
+        self.iov = Optional(iov)
         self.length = iovcnt
         self.is_iov = True
 
@@ -734,8 +730,8 @@ struct _SimSendWaiter(Copyable, Movable):
 
     var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var src_fd: Int32
-    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
-    var iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin]
+    var buf: Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
+    var iov: Optional[ImmPointer[iovec, ImmUnsafeUntrackedOrigin]]
     var length: Int
     var is_zc: Bool
     var is_iov: Bool
@@ -750,10 +746,8 @@ struct _SimSendWaiter(Copyable, Movable):
     ):
         self.op = op
         self.src_fd = src_fd
-        self.buf = buf
-        self.iov = ImmPointer[iovec, ImmUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.buf = Optional(buf)
+        self.iov = None
         self.length = length
         self.is_zc = is_zc
         self.is_iov = False
@@ -767,10 +761,8 @@ struct _SimSendWaiter(Copyable, Movable):
     ):
         self.op = op
         self.src_fd = src_fd
-        self.buf = ImmPointer[UInt8, ImmUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
-        self.iov = iov
+        self.buf = None
+        self.iov = Optional(iov)
         self.length = iovcnt
         self.is_zc = False
         self.is_iov = True
@@ -2610,8 +2602,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 var copied = (
                     len(dgram.data) if len(dgram.data) <= w.length else w.length
                 )
-                for i in range(copied):
-                    w.buf[unsafe_offset=i] = dgram.data[i]
+                if case .some(buf_ptr) = w.buf:
+                    for i in range(copied):
+                        buf_ptr[unsafe_offset=i] = dgram.data[i]
                 var delay = self._sample_delay()
                 self._schedule_event(w.op, delay, Int32(copied), 0)
 
@@ -3044,34 +3037,36 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             var total_len = sw.length
             if sw.is_iov:
                 total_len = 0
-                for v in range(sw.length):
-                    total_len += Int(sw.iov[unsafe_offset=v].iov_len)
+                if case .some(iov_ptr) = sw.iov:
+                    for v in range(sw.length):
+                        total_len += Int(iov_ptr[unsafe_offset=v].iov_len)
             var want = self._apply_short_len(total_len)
             var sent = want if want <= free_space else free_space
             if not self.is_blackholed(sw.src_fd) and not self.is_partitioned(
                 sw.src_fd, Int32(dst_idx)
             ):
                 if sw.is_iov:
-                    var rem_send = sent
-                    for v in range(sw.length):
-                        if rem_send <= 0:
-                            break
-                        var vbase = sw.iov[unsafe_offset=v].iov_base
-                        var vlen = Int(sw.iov[unsafe_offset=v].iov_len)
-                        var take = vlen if vlen <= rem_send else rem_send
-                        if vbase:
-                            var src_p = ImmPointer[
-                                UInt8, ImmUnsafeUntrackedOrigin
-                            ](unsafe_from_address=Int(vbase.value()))
-                            for i in range(take):
-                                self._fds[dst_idx].rx_buf.append(
-                                    src_p[unsafe_offset=i]
-                                )
-                        rem_send -= take
-                else:
+                    if case .some(iov_ptr) = sw.iov:
+                        var rem_send = sent
+                        for v in range(sw.length):
+                            if rem_send <= 0:
+                                break
+                            var vbase = iov_ptr[unsafe_offset=v].iov_base
+                            var vlen = Int(iov_ptr[unsafe_offset=v].iov_len)
+                            var take = vlen if vlen <= rem_send else rem_send
+                            if vbase:
+                                var src_p = ImmPointer[
+                                    UInt8, ImmUnsafeUntrackedOrigin
+                                ](unsafe_from_address=Int(vbase.value()))
+                                for i in range(take):
+                                    self._fds[dst_idx].rx_buf.append(
+                                        src_p[unsafe_offset=i]
+                                    )
+                            rem_send -= take
+                elif case .some(buf_ptr) = sw.buf:
                     for i in range(sent):
                         self._fds[dst_idx].rx_buf.append(
-                            sw.buf[unsafe_offset=i]
+                            buf_ptr[unsafe_offset=i]
                         )
                 self._drain_recv_waiters(dst_idx)
             var delay = self._sample_delay()
@@ -3133,33 +3128,35 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                     var cap_len = w.length
                     if w.is_iov:
                         cap_len = 0
-                        for v in range(w.length):
-                            cap_len += Int(w.iov[unsafe_offset=v].iov_len)
+                        if case .some(iov_ptr) = w.iov:
+                            for v in range(w.length):
+                                cap_len += Int(iov_ptr[unsafe_offset=v].iov_len)
                     var n = self._apply_short_len(
                         cap_len if cap_len <= avail else avail
                     )
                     if w.is_iov:
-                        var rx_off = 0
-                        for v in range(w.length):
-                            if rx_off >= n:
-                                break
-                            var vbase = w.iov[unsafe_offset=v].iov_base
-                            var vlen = Int(w.iov[unsafe_offset=v].iov_len)
-                            var take = vlen if vlen <= (n - rx_off) else (
-                                n - rx_off
-                            )
-                            if vbase:
-                                var dst_p = MutPointer[
-                                    UInt8, MutUnsafeUntrackedOrigin
-                                ](unsafe_from_address=Int(vbase.value()))
-                                for i in range(take):
-                                    dst_p[unsafe_offset=i] = self._fds[
-                                        idx
-                                    ].rx_buf[rx_off + i]
-                            rx_off += take
-                    else:
+                        if case .some(iov_ptr) = w.iov:
+                            var rx_off = 0
+                            for v in range(w.length):
+                                if rx_off >= n:
+                                    break
+                                var vbase = iov_ptr[unsafe_offset=v].iov_base
+                                var vlen = Int(iov_ptr[unsafe_offset=v].iov_len)
+                                var take = vlen if vlen <= (n - rx_off) else (
+                                    n - rx_off
+                                )
+                                if vbase:
+                                    var dst_p = MutPointer[
+                                        UInt8, MutUnsafeUntrackedOrigin
+                                    ](unsafe_from_address=Int(vbase.value()))
+                                    for i in range(take):
+                                        dst_p[unsafe_offset=i] = self._fds[
+                                            idx
+                                        ].rx_buf[rx_off + i]
+                                rx_off += take
+                    elif case .some(buf_ptr) = w.buf:
                         for i in range(n):
-                            w.buf[unsafe_offset=i] = self._fds[idx].rx_buf[i]
+                            buf_ptr[unsafe_offset=i] = self._fds[idx].rx_buf[i]
                     var rem = avail - n
                     for i in range(rem):
                         self._fds[idx].rx_buf[i] = self._fds[idx].rx_buf[n + i]

@@ -320,7 +320,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
     var owner_tid: UInt
     var op_state_ptr: Atomic[UInt]
     var op_complete_fn: _OneshotOpCompleteFn
-    var waiter_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var waiter_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var waker: Optional[ShardWaker]
     var doorbell: Optional[DoorbellHandle]
     var local_worker: Optional[WorkerHandle]
@@ -338,9 +338,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         self.owner_tid = 0
         self.op_state_ptr = Atomic[UInt](0)
         self.op_complete_fn = _noop_oneshot_op_complete
-        self.waiter_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.waiter_ptr = None
         self.waker = None
         self.doorbell = None
         self.local_worker = None
@@ -363,9 +361,7 @@ struct OneshotSlot[T: Send & Deinitable](Defaultable, Deinitable, not Movable):
         self.owner_tid = 0
         self.op_state_ptr = Atomic[UInt](0)
         self.op_complete_fn = _noop_oneshot_op_complete
-        self.waiter_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.waiter_ptr = None
         if case .some(wk) = waker:
             self.doorbell = Optional(wk.doorbell.copy())
         else:
@@ -469,9 +465,10 @@ def _notify_parked_oneshot[
         elif case .some(db) = db_opt:
             db.ring_if_parked()
     elif w_kind == _WAITER_WAIT_NODE:
-        var wn_ptr = w_ptr.unsafe_bitcast[WaitNode]()
-        wn_ptr[].err_code = Int32(0) if has_value else IoError.CANCELED.code
-        wn_ptr[].mark_done()
+        if case .some(wp) = w_ptr:
+            var wn_ptr = wp.unsafe_bitcast[WaitNode]()
+            wn_ptr[].err_code = Int32(0) if has_value else IoError.CANCELED.code
+            wn_ptr[].mark_done()
         if case .some(db) = db_opt:
             db.ring_if_parked()
         elif case .some(wk) = wk_opt:

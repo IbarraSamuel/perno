@@ -1,5 +1,6 @@
 """32-byte ABI-locked `IntrusiveOpHeader`, `TimerNode`, and `WorkerHandle`."""
 
+from std.collections import OptionalReg
 from std.memory import (
     ImmPointer,
     MutOpaquePointer,
@@ -338,8 +339,8 @@ struct TimerNode(Defaultable, not Movable):
 struct WorkerHandle(TrivialRegisterPassable):
     """Explicit register-passed worker execution context (zero ambient TLS)."""
 
-    var shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
-    var now_ns_ptr: ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]
+    var shard_ptr: OptionalReg[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var now_ns_ptr: OptionalReg[ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]]
     var shard_id: UInt16
     var inline_depth: UInt8
     var in_block_on: Bool
@@ -368,7 +369,7 @@ struct WorkerHandle(TrivialRegisterPassable):
     @inline(.always)
     def __init__(
         out self,
-        shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        shard_ptr: OptionalReg[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
         now_ns_ptr: ImmPointer[UInt64, _],
         shard_id: UInt16,
         inline_depth: UInt8,
@@ -394,9 +395,55 @@ struct WorkerHandle(TrivialRegisterPassable):
         wake_remote_fn: Optional[WakeRemoteFn] = None,
     ):
         self.shard_ptr = shard_ptr
-        self.now_ns_ptr = now_ns_ptr.unsafe_origin_cast[
-            ImmUnsafeUntrackedOrigin
-        ]()
+        self.now_ns_ptr = OptionalReg(
+            now_ns_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+        )
+        self.shard_id = shard_id
+        self.inline_depth = inline_depth
+        self.in_block_on = in_block_on
+        self._is_standalone = _is_standalone
+        self._has_standalone_queue = False
+        self.push_lifo_fn = push_lifo_fn
+        self.push_fifo_fn = push_fifo_fn
+        self.schedule_timer_fn = schedule_timer_fn
+        self.cancel_timer_fn = cancel_timer_fn
+        if case .some(wfn) = wake_remote_fn:
+            self.wake_remote_fn = wfn
+            self._has_wake_remote = True
+        else:
+            self.wake_remote_fn = _noop_wake_remote_fn
+            self._has_wake_remote = False
+
+    @inline(.always)
+    def __init__(
+        out self,
+        shard_ptr: OptionalReg[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+        now_ns_ptr: OptionalReg[ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]],
+        shard_id: UInt16,
+        inline_depth: UInt8,
+        in_block_on: Bool,
+        push_lifo_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        ) thin -> None,
+        push_fifo_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        ) thin -> None,
+        schedule_timer_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
+            UInt64,
+        ) thin -> None,
+        cancel_timer_fn: def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
+        ) thin -> None,
+        _is_standalone: Bool = False,
+        wake_remote_fn: Optional[WakeRemoteFn] = None,
+    ):
+        self.shard_ptr = shard_ptr
+        self.now_ns_ptr = now_ns_ptr
         self.shard_id = shard_id
         self.inline_depth = inline_depth
         self.in_block_on = in_block_on
@@ -421,12 +468,30 @@ struct WorkerHandle(TrivialRegisterPassable):
         """Creates a standalone `WorkerHandle` with local deferred trampoline support.
         """
         var imm_now = now_ns_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
-        var dummy_shard = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=Int(imm_now)
-        )
         return Self(
-            shard_ptr=dummy_shard,
-            now_ns_ptr=imm_now,
+            shard_ptr=None,
+            now_ns_ptr=OptionalReg(imm_now),
+            shard_id=shard_id,
+            inline_depth=0,
+            in_block_on=False,
+            push_lifo_fn=_noop_push_fn,
+            push_fifo_fn=_noop_push_fn,
+            schedule_timer_fn=_noop_schedule_timer_fn,
+            cancel_timer_fn=_noop_cancel_timer_fn,
+            _is_standalone=True,
+        )
+
+    @staticmethod
+    def standalone(
+        shard_id: UInt16 = 0,
+    ) -> Self:
+        """Creates an unbound standalone `WorkerHandle` with no clock or shard pointer.
+        """
+        return Self(
+            shard_ptr=None,
+            now_ns_ptr=OptionalReg[
+                ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]
+            ](None),
             shard_id=shard_id,
             inline_depth=0,
             in_block_on=False,
@@ -439,7 +504,9 @@ struct WorkerHandle(TrivialRegisterPassable):
 
     @inline(.always)
     def now_ns(self) -> UInt64:
-        return self.now_ns_ptr[]
+        if case .some(p) = self.now_ns_ptr:
+            return p[]
+        return UInt64(0)
 
     @inline(.always)
     def is_standalone(self) -> Bool:
@@ -449,13 +516,15 @@ struct WorkerHandle(TrivialRegisterPassable):
     def push_lifo(
         self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
-        self.push_lifo_fn(self.shard_ptr, op)
+        if case .some(sp) = self.shard_ptr:
+            self.push_lifo_fn(sp, op)
 
     @inline(.always)
     def push_fifo(
         self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
-        self.push_fifo_fn(self.shard_ptr, op)
+        if case .some(sp) = self.shard_ptr:
+            self.push_fifo_fn(sp, op)
 
     @inline(.always)
     def schedule_timer(
@@ -463,13 +532,15 @@ struct WorkerHandle(TrivialRegisterPassable):
         node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         delay_ns: UInt64,
     ):
-        self.schedule_timer_fn(self.shard_ptr, node, delay_ns)
+        if case .some(sp) = self.shard_ptr:
+            self.schedule_timer_fn(sp, node, delay_ns)
 
     @inline(.always)
     def cancel_timer(
         self, node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin]
     ):
-        self.cancel_timer_fn(self.shard_ptr, node)
+        if case .some(sp) = self.shard_ptr:
+            self.cancel_timer_fn(sp, node)
 
     @inline(.always)
     def can_wake_remote(self) -> Bool:
@@ -487,8 +558,9 @@ struct WorkerHandle(TrivialRegisterPassable):
         standalone/test handles without an MPSC inbox.
         """
         if self._has_wake_remote:
-            self.wake_remote_fn(self.shard_ptr, op)
-            return True
+            if case .some(sp) = self.shard_ptr:
+                self.wake_remote_fn(sp, op)
+                return True
         return False
 
 
@@ -501,6 +573,13 @@ def verify_header_abi():
     comptime assert align_of[IntrusiveOpHeader]() == 8
     comptime assert size_of[WorkerHandle]() == 64
     comptime assert align_of[WorkerHandle]() == 8
+    comptime assert (
+        size_of[OptionalReg[MutOpaquePointer[MutUnsafeUntrackedOrigin]]]() == 8
+    )
+    comptime assert (
+        size_of[OptionalReg[ImmPointer[UInt64, ImmUnsafeUntrackedOrigin]]]()
+        == 8
+    )
     comptime assert size_of[VyukovMpscNode]() == 8
     comptime assert align_of[VyukovMpscNode]() == 8
     comptime assert (

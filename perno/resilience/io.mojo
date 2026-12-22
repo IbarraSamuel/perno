@@ -8,6 +8,7 @@ Locked Decision 5 (LD-5):
 """
 
 from std.atomic import Atomic, Ordering
+from std.benchmark import keep
 from std.builtin.rebind import downcast, rebind_var
 from std.memory import (
     MaybeUninit,
@@ -16,7 +17,6 @@ from std.memory import (
     Pointer,
     forget_deinit,
 )
-from std.sys import inlined_assembly
 
 from perno.core.combinators import SelectValue, SleepSender, WithStopToken
 from perno.core.duration import Duration
@@ -633,7 +633,6 @@ struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
     var done2: WaitNode
 
     def __init__(out self):
-        var dummy_now: UInt64 = 0
         self.stop_marshal_wait = WaitNode()
         self.winner_val = MaybeUninit[Self.V]()
         self.has_winner = False
@@ -645,7 +644,7 @@ struct _IoRaceShared[V: Movable & Deinitable](Defaultable, not Movable):
         self.hedge_stop = StopSource()
         self.outer_stop_node = StopCallbackNode()
         self.owner_tid = 0
-        self.owner_worker = WorkerHandle.standalone(Pointer(to=dummy_now))
+        self.owner_worker = WorkerHandle.standalone()
         self.stop_marshal_state = Atomic[UInt8](_IO_RACE_MARSHAL_DONE)
         self.done1 = WaitNode()
         self.done2 = WaitNode()
@@ -815,15 +814,9 @@ def hedged_race[
     var dn2 = Pointer(to=shared.done2).unsafe_origin_cast[
         MutUnsafeUntrackedOrigin
     ]()
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](sp)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](b1p)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](b2p)
+    keep(shared)
+    keep(box1)
+    keep(box2)
 
     var outer_reg = False
     if stop_token.stop_possible():
@@ -847,9 +840,7 @@ def hedged_race[
             sp[].stop_marshal_state.store[ordering=Ordering.release](
                 _IO_RACE_MARSHAL_DONE
             )
-            inlined_assembly[
-                "", NoneType, constraints="r,~{memory}", has_side_effect=True
-            ](sp)
+            keep(shared)
             _ = box2
             _ = box1
             _ = shared
@@ -938,15 +929,9 @@ def hedged_race[
             except _:
                 pass
 
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](sp)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](b1p)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](b2p)
+    keep(shared)
+    keep(box1)
+    keep(box2)
 
     if sp[].has_winner:
         sp[].has_winner = False

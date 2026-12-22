@@ -410,7 +410,8 @@ def _std_policy_cb(
     res: Int32,
     flags: UInt32,
 ):
-    w.shard_ptr.unsafe_bitcast[Int]()[] += 1
+    if case .some(sp) = w.shard_ptr:
+        sp.unsafe_bitcast[Int]()[] += 1
     op[].res = res
     op[].flags = flags
     op[].state = OpStateCode.DONE
@@ -422,7 +423,8 @@ def _multishot_policy_cb(
     res: Int32,
     flags: UInt32,
 ):
-    w.shard_ptr.unsafe_bitcast[Int]()[] += 1
+    if case .some(sp) = w.shard_ptr:
+        sp.unsafe_bitcast[Int]()[] += 1
     op[].res = res
     op[].flags = flags
     if (flags & IORING_CQE_F_MORE) == 0:

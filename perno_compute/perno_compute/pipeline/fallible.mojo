@@ -1582,9 +1582,10 @@ def _compute_stage_exec_cb[
         op[]._has_input = False
         var stg = op[]._stage.unsafe_ptr().unsafe_take_pointee()
         var arg = op[]._arg.unsafe_ptr().unsafe_take_pointee()
-        var exec_shard = op[]._home_shard if worker._is_standalone else worker.shard_ptr.unsafe_bitcast[
-            CoreShard[P]
-        ]()
+        var exec_shard = op[]._home_shard
+        if not worker._is_standalone:
+            if case .some(sp) = worker.shard_ptr:
+                exec_shard = sp.unsafe_bitcast[CoreShard[P]]()
         var ctx = exec_shard[].make_compute_ctx()
         var out_val = rebind_var[Out](stg.run(ctx, arg))
         op[]._result.unsafe_ptr().unsafe_write(out_val^)
@@ -1818,9 +1819,10 @@ def _try_compute_stage_exec_cb[
         op[]._has_input = False
         var stg = op[]._stage.unsafe_ptr().unsafe_take_pointee()
         var arg = op[]._arg.unsafe_ptr().unsafe_take_pointee()
-        var exec_shard = op[]._home_shard if worker._is_standalone else worker.shard_ptr.unsafe_bitcast[
-            CoreShard[P]
-        ]()
+        var exec_shard = op[]._home_shard
+        if not worker._is_standalone:
+            if case .some(sp) = worker.shard_ptr:
+                exec_shard = sp.unsafe_bitcast[CoreShard[P]]()
         var ctx = exec_shard[].make_compute_ctx()
         try:
             var out_val: Out

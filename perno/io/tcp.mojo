@@ -2542,16 +2542,14 @@ struct _TcpTimeoutTimerBox(Defaultable, not Movable):
     """
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var on_fire: def(
         MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._cb)
-        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.owner = None
         self.on_fire = Self._noop
 
     @staticmethod
@@ -2568,7 +2566,8 @@ struct _TcpTimeoutTimerBox(Defaultable, not Movable):
         flags: UInt32,
     ):
         var box = hdr_ptr.unsafe_bitcast[Self]()
-        box[].on_fire(box[].owner, worker)
+        if case .some(owner) = box[].owner:
+            box[].on_fire(owner, worker)
 
 
 struct RecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):

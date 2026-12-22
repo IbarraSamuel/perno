@@ -12,6 +12,28 @@ comptime PARK_RUNNING: UInt8 = 0
 comptime PARK_PARKED: UInt8 = 1
 comptime PARK_WAKING: UInt8 = 2
 
+
+enum ParkState(Equatable, TrivialRegisterPassable, Writable):
+    """Exhaustive Dekker park state enum matching `PARK_*` atomic values."""
+
+    case RUNNING
+    case PARKED
+    case WAKING
+
+    @inline(.always)
+    def raw_value(self) -> UInt8:
+        return UInt8(self._get_enum_discriminant())
+
+    @staticmethod
+    @inline(.always)
+    def from_raw(raw: UInt8) -> Self:
+        if raw == PARK_PARKED:
+            return .PARKED
+        if raw == PARK_WAKING:
+            return .WAKING
+        return .RUNNING
+
+
 comptime WakeFn = def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
 comptime ResumeWaitFn = def(
     MutPointer[WaitNode, MutUnsafeUntrackedOrigin], mut WorkerHandle

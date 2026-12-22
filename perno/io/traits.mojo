@@ -7,7 +7,7 @@ Locked Decision 5 (LD-5):
 
 from std.atomic import Atomic
 from std.builtin.rebind import downcast, rebind_var
-from std.collections import Array, List
+from std.collections import Array, List, OptionalReg
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     Allocation,
@@ -578,16 +578,14 @@ struct _IoTimeoutTimerBox(Defaultable, not Movable):
     """Offset-0 `IntrusiveOpHeader` overlay for `_IoRecvTimeoutOp`."""
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var on_fire: def(
         MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._cb)
-        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.owner = None
         self.on_fire = Self._noop
 
     @staticmethod
@@ -604,7 +602,8 @@ struct _IoTimeoutTimerBox(Defaultable, not Movable):
         flags: UInt32,
     ):
         var box = hdr_ptr.unsafe_bitcast[Self]()
-        box[].on_fire(box[].owner, worker)
+        if case .some(owner) = box[].owner:
+            box[].on_fire(owner, worker)
 
 
 struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
@@ -4360,10 +4359,7 @@ struct EagerIo(Io, not Movable):
 
     def __init__(out self):
         self._now_ns = 0
-        self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
-            UInt16(0),
-        )
+        self._wh = WorkerHandle.standalone(UInt16(0))
         self._pin = None
 
     @inline(.always)
@@ -5321,10 +5317,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_park_fn = None
         self._shard_bind_doorbell_fn = None
         self._now_ns = 0
-        self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
-            UInt16(0),
-        )
+        self._wh = WorkerHandle.standalone(UInt16(0))
         self._pending_tasks = IntrusiveOpQueue()
         self._pin = None
 
@@ -5356,10 +5349,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 .unsafe_bitcast[NoneType]()
                 .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
-            if Int(self._wh.now_ns_ptr) == 8:
-                self._wh.now_ns_ptr = Pointer(
-                    to=self._now_ns
-                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            if not Bool(self._wh.now_ns_ptr):
+                self._wh.now_ns_ptr = OptionalReg(
+                    Pointer(to=self._now_ns)
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+                )
             if case .some(bind_fn) = self._shard_bind_doorbell_fn:
                 if case .some(sp) = self._shard_ptr:
                     bind_fn(sp)
@@ -8571,7 +8566,7 @@ struct IdleEntry(Deinitable, not Movable):
     var last_active_ns: UInt64
     var stop_source: Optional[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]
     var on_idle_fn: Optional[IdleEvictFn]
-    var on_idle_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var on_idle_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _tracker: Optional[MutPointer[IdleTracker, MutUnsafeUntrackedOrigin]]
     var _expired: Bool
     var _linked: Bool
@@ -8583,9 +8578,7 @@ struct IdleEntry(Deinitable, not Movable):
         self.last_active_ns = 0
         self.stop_source = None
         self.on_idle_fn = None
-        self.on_idle_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.on_idle_ctx = None
         self._tracker = None
         self._expired = False
         self._linked = False
@@ -8601,9 +8594,7 @@ struct IdleEntry(Deinitable, not Movable):
             ]()
         )
         self.on_idle_fn = None
-        self.on_idle_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.on_idle_ctx = None
         self._tracker = None
         self._expired = False
         self._linked = False
@@ -8619,7 +8610,7 @@ struct IdleEntry(Deinitable, not Movable):
         self.last_active_ns = 0
         self.stop_source = None
         self.on_idle_fn = Optional(on_idle_fn)
-        self.on_idle_ctx = on_idle_ctx
+        self.on_idle_ctx = Optional(on_idle_ctx)
         self._tracker = None
         self._expired = False
         self._linked = False
@@ -8678,7 +8669,9 @@ struct IdleTracker(Deinitable, not Movable):
             MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         ) thin -> None
     ]
-    var _cancel_shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var _cancel_shard_ptr: OptionalReg[
+        MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(out self, idle_timeout: Duration):
         self._timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
@@ -8691,9 +8684,7 @@ struct IdleTracker(Deinitable, not Movable):
         var ns = idle_timeout.as_ns()
         self._idle_timeout_ns = ns if ns > 0 else UInt64(1)
         self._cancel_timer_fn = None
-        self._cancel_shard_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self._cancel_shard_ptr = None
 
     @inline(.always)
     def active_count(self) -> Int:
@@ -8778,10 +8769,11 @@ struct IdleTracker(Deinitable, not Movable):
             return
         self._timer_armed = False
         if case .some(cancel_fn) = self._cancel_timer_fn:
-            var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
-                MutUnsafeUntrackedOrigin
-            ]()
-            cancel_fn(self._cancel_shard_ptr, tn_ptr)
+            if case .some(sp) = self._cancel_shard_ptr:
+                var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                cancel_fn(sp, tn_ptr)
         self._timer_node.header = None
 
     @staticmethod
@@ -8895,7 +8887,8 @@ struct IdleTracker(Deinitable, not Movable):
             if case .some(ss_ptr) = ss_opt:
                 _ = ss_ptr[].request_stop(worker)
             if case .some(cb) = cb_opt:
-                cb(cb_ctx, worker)
+                if case .some(ctx) = cb_ctx:
+                    cb(ctx, worker)
             _clobber_idle_tracker(self)
 
         if case .some(next_head) = self._head:

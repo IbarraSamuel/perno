@@ -1397,10 +1397,7 @@ struct FiberExecutor[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             self._now_ns = self.clock.now_ns()
         self._wheel = PinnedSlot[TimingWheel]()
         self._wheel_init = False
-        self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
-            UInt16(0),
-        )
+        self._wh = WorkerHandle.standalone(UInt16(0))
         self._lifo_slot = None
         self._fifo_queue = IntrusiveOpQueue()
         self._shard_ptr = None

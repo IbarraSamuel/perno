@@ -56,7 +56,8 @@ def _test_cb(
     res: Int32,
     flags: UInt32,
 ):
-    w.shard_ptr.unsafe_bitcast[Int]()[] += 1
+    if case .some(sp) = w.shard_ptr:
+        sp.unsafe_bitcast[Int]()[] += 1
     op[].res = res
     op[].flags = flags
     op[].state = OpStateCode.DONE
@@ -606,7 +607,9 @@ def _bundle_persistent_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var st = w.shard_ptr.unsafe_bitcast[_BundleCallbackState]()
+    guard case .some(sp) = w.shard_ptr else:
+        return
+    var st = sp.unsafe_bitcast[_BundleCallbackState]()
     st[].cqes_seen += 1
     st[].last_flags = flags
     st[].last_res = res

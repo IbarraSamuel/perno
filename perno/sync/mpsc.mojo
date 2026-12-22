@@ -2,6 +2,7 @@
 
 from std.atomic import Atomic
 from std.memory import MutPointer
+from std.os import abort
 from std.sys import align_of, size_of
 
 
@@ -62,9 +63,7 @@ union PopResult(Equatable, ImplicitlyCopyable, Movable):
             case .item(ptr):
                 return ptr
             case _:
-                return MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin](
-                    unsafe_from_address=8
-                )
+                abort("MpscPopResult.node() called on empty/retry_later result")
 
     @inline(.always)
     def take_item(self) -> MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin]:

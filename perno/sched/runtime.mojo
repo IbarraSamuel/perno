@@ -370,12 +370,14 @@ def _signal_watcher_entry(
                 if a[].diag_write_stderr and dump_box[].byte_length() > 0:
                     _rt_write_stderr(dump_box[])
                 if case .some(ucb) = a[].diag_user_cb:
+                    var empty_ctx: UInt8 = 0
                     var ctx_p = a[].diag_user_ctx.or_else(
-                        MutOpaquePointer[MutUnsafeUntrackedOrigin](
-                            unsafe_from_address=8
-                        )
+                        Pointer(to=empty_ctx)
+                        .unsafe_bitcast[NoneType]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     ucb(ctx_p, dump_box[].copy())
+                    _ = empty_ctx
                 _acquire_u8_spinlock(a[].diag_last_lock)
                 a[].diag_last_dump[] = dump_box[].copy()
                 _release_u8_spinlock(a[].diag_last_lock)

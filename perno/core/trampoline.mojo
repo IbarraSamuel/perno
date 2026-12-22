@@ -28,7 +28,8 @@ def _defer_standalone_drain(
     `push_lifo`/`push_fifo` calls append in O(1) without growing the call stack.
     """
     if worker._has_standalone_queue:
-        worker.shard_ptr.unsafe_bitcast[IntrusiveOpQueue]()[].push_back(op)
+        if case .some(sp) = worker.shard_ptr:
+            sp.unsafe_bitcast[IntrusiveOpQueue]()[].push_back(op)
         return
 
     var local_q = IntrusiveOpQueue()

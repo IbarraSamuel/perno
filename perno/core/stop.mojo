@@ -41,7 +41,7 @@ struct StopCallbackNode(Defaultable, not Movable):
     var next: Optional[MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]]
     var prev: Optional[MutPointer[StopCallbackNode, MutUnsafeUntrackedOrigin]]
     var callback: StopCallbackFn
-    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _state: Atomic[UInt8]
 
     @inline(.always)
@@ -49,9 +49,7 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.next = None
         self.prev = None
         self.callback = _noop_stop_callback
-        self.ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.ctx = None
         self._state = Atomic[UInt8](_CB_UNREGISTERED)
 
     @inline(.always)
@@ -63,7 +61,7 @@ struct StopCallbackNode(Defaultable, not Movable):
         self.next = None
         self.prev = None
         self.callback = callback
-        self.ctx = ctx
+        self.ctx = Optional(ctx)
         self._state = Atomic[UInt8](_CB_UNREGISTERED)
 
     @inline(.always)
@@ -78,9 +76,7 @@ struct StopCallbackNode(Defaultable, not Movable):
     def reset(
         mut self,
         callback: StopCallbackFn = _noop_stop_callback,
-        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin] = MutOpaquePointer[
-            MutUnsafeUntrackedOrigin
-        ](unsafe_from_address=8),
+        ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = None,
     ):
         self.next = None
         self.prev = None
@@ -145,13 +141,15 @@ struct StopState(Defaultable, not Movable):
         """Registers `node`; if already stopped, invokes callback inline and returns `False`.
         """
         if self.stop_requested():
-            node[].callback(node[].ctx, worker)
+            if case .some(ctx) = node[].ctx:
+                node[].callback(ctx, worker)
             return False
 
         self._acquire_lock()
         if self._stopped.load[ordering=Ordering.acquire]() != 0:
             self._release_lock()
-            node[].callback(node[].ctx, worker)
+            if case .some(ctx) = node[].ctx:
+                node[].callback(ctx, worker)
             return False
 
         node[].prev = None
@@ -245,12 +243,13 @@ struct StopState(Defaultable, not Movable):
                 self._executing_node = node
                 self._executing_tid = my_tid
                 var cb = node[].callback
-                var ctx = node[].ctx
+                var ctx_opt = node[].ctx
                 var cur_seq = self._exec_seq.load[ordering=Ordering.relaxed]()
                 self._release_lock()
                 # NEVER dereference `node` after `cb(ctx, worker)`: the callback
                 # is permitted to unregister and destroy its own `StopCallbackNode`.
-                cb(ctx, worker)
+                if case .some(ctx) = ctx_opt:
+                    cb(ctx, worker)
                 self._acquire_lock()
                 self._executing_node = None
                 self._executing_tid = 0
@@ -467,7 +466,8 @@ def _stop_marshal_hdr_cb(
     _ = flags
     var st = hdr.unsafe_bitcast[_StopMarshalState]()
     st[]._state.store[ordering=Ordering.release](_MARSHAL_DONE)
-    st[]._on_owner(st[]._owner, worker)
+    if case .some(owner) = st[]._owner:
+        st[]._on_owner(owner, worker)
 
 
 struct _StopMarshalState(Defaultable, not Movable):
@@ -486,7 +486,7 @@ struct _StopMarshalState(Defaultable, not Movable):
     """
 
     var _hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
-    var _owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var _owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _on_owner: StopMarshalFn
     var _owner_tid: UInt
     var _owner_worker: WorkerHandle
@@ -496,14 +496,11 @@ struct _StopMarshalState(Defaultable, not Movable):
 
     @inline(.always)
     def __init__(out self):
-        var dummy_now: UInt64 = 0
         self._hdr = IntrusiveOpHeader(OpKind.TASK, _stop_marshal_hdr_cb)
-        self._owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self._owner = None
         self._on_owner = _noop_stop_marshal_fn
         self._owner_tid = 0
-        self._owner_worker = WorkerHandle.standalone(Pointer(to=dummy_now))
+        self._owner_worker = WorkerHandle.standalone()
         self._state = Atomic[UInt8](_MARSHAL_DONE)
         self._deferred_res = 0
         self._has_deferred = False

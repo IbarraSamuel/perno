@@ -95,7 +95,9 @@ def _wheel_fire_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var hits = worker.shard_ptr.unsafe_bitcast[Int]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var hits = sp.unsafe_bitcast[Int]()
     hits[unsafe_offset=Int(op[].user_tag)] += 1
 
 
@@ -615,7 +617,9 @@ def _slot0_canceller_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var ctx = worker.shard_ptr.unsafe_bitcast[_Slot0CancelCtx]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var ctx = sp.unsafe_bitcast[_Slot0CancelCtx]()
     ctx[].first_fired += 1
     # Cancel sibling in the exact same slot0 bucket during TimingWheel.advance
     worker.cancel_timer(ctx[].sibling_node)
@@ -630,7 +634,9 @@ def _slot0_sibling_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var ctx = worker.shard_ptr.unsafe_bitcast[_Slot0CancelCtx]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var ctx = sp.unsafe_bitcast[_Slot0CancelCtx]()
     ctx[].sibling_fired += 1
 
 
@@ -640,7 +646,9 @@ def _slot0_third_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var ctx = worker.shard_ptr.unsafe_bitcast[_Slot0CancelCtx]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var ctx = sp.unsafe_bitcast[_Slot0CancelCtx]()
     ctx[].third_fired += 1
 
 
@@ -651,7 +659,9 @@ def _slot0_poison_cb(
     flags: UInt32,
 ):
     # Should never execute after sibling cancellation
-    var ctx = worker.shard_ptr.unsafe_bitcast[_Slot0CancelCtx]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var ctx = sp.unsafe_bitcast[_Slot0CancelCtx]()
     ctx[].sibling_fired += 1000
 
 
@@ -794,7 +804,9 @@ def _reinsert_zero_timer_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var ctx = worker.shard_ptr.unsafe_bitcast[_ReinsertZeroCtx]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var ctx = sp.unsafe_bitcast[_ReinsertZeroCtx]()
     ctx[].fires += 1
     if ctx[].fires < ctx[].limit:
         ctx[].wheel_ptr[].insert(

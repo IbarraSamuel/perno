@@ -35,6 +35,7 @@ from perno.core.stop import (
     StopMarshalSlot,
     StopTokenProvider,
 )
+from perno.core.trampoline import run_or_defer
 from perno.core.traits import OperationState, Receiver
 
 
@@ -223,6 +224,22 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
             r^.set_value(worker, deadline)
 
     @staticmethod
+    def _on_immediate(
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
+        res: Int32,
+        flags: UInt32,
+    ):
+        _ = res
+        _ = flags
+        var sp = op.unsafe_bitcast[Self]()
+        if sp[]._done:
+            return
+        sp[]._done = True
+        sp[]._header.state = OpStateCode.DONE
+        Self._complete(sp, worker)
+
+    @staticmethod
     def _on_timer(
         op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
@@ -313,10 +330,13 @@ struct IntervalTickOp[origin: MutOrigin, R: Receiver](
                     )
         var delay = self_ptr[]._iv[].delay_until_next_ns(worker.now_ns())
         if delay == 0:
-            # Tick already due (first tick or catching up): complete inline.
-            self_ptr[]._done = True
-            self_ptr[]._header.state = OpStateCode.DONE
-            Self._complete(self_ptr, worker)
+            # Tick already due (first tick or catching up): complete through
+            # `run_or_defer` (`INLINE_DEPTH_LIMIT` trampoline) so zero-delay
+            # burst loops defer instead of overflowing the stack.
+            self_ptr[]._header.reset(OpKind.TIMEOUT, Self._on_immediate)
+            self_ptr[]._header.state = OpStateCode.SUBMITTED
+            var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
+            run_or_defer(worker, hdr_ptr, Int32(0), UInt32(0))
             return
         self_ptr[]._header.reset(OpKind.TIMEOUT, Self._on_timer)
         self_ptr[]._header.state = OpStateCode.SUBMITTED

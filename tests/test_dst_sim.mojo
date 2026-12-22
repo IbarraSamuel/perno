@@ -140,7 +140,9 @@ def _timer_cb(
     res: Int32,
     flags: UInt32,
 ):
-    var h = worker.shard_ptr.unsafe_bitcast[_SimHarness]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var h = sp.unsafe_bitcast[_SimHarness]()
     h[].timer_fires += 1
     op[].state = OpStateCode.DONE
 

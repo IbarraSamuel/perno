@@ -139,12 +139,11 @@ struct _SyncWaiterNode(Defaultable, not Movable):
 
     @inline(.always)
     def __init__(out self):
-        var dummy_now: UInt64 = 0
         self.wake_hdr = IntrusiveOpHeader()
         self.q_prev = None
         self.q_next = None
         self.owner_tid = 0
-        self.local_worker = WorkerHandle.standalone(Pointer(to=dummy_now))
+        self.local_worker = WorkerHandle.standalone()
         self.waker = None
         self.state = _WAITER_INIT
         self.permits_needed = 0

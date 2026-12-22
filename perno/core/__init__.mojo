@@ -99,6 +99,7 @@ from perno.core.waker import (
     PARK_RUNNING,
     PARK_WAKING,
     DoorbellHandle,
+    ParkState,
     ResumeWaitFn,
     ShardWaker,
     SuspensionHook,

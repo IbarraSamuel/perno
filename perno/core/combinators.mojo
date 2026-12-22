@@ -1700,7 +1700,8 @@ def _with_timeout_timer_cb(
     flags: UInt32,
 ):
     var box_ptr = hdr_ptr.unsafe_bitcast[_TimeoutTimerBox]()
-    box_ptr[].on_fire(box_ptr[].owner, worker)
+    if case .some(owner) = box_ptr[].owner:
+        box_ptr[].on_fire(owner, worker)
 
 
 def _noop_timeout_fire(
@@ -1714,16 +1715,14 @@ struct _TimeoutTimerBox(Defaultable, not Movable):
     """
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var on_fire: def(
         MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, _with_timeout_timer_cb)
-        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self.owner = None
         self.on_fire = _noop_timeout_fire
 
 
@@ -2611,7 +2610,7 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
     var _has_err: Bool
     var _stopped: Bool
     var _remaining: Int
-    var _owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var _owner: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _finish_fn: def(
         MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
@@ -2628,9 +2627,7 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
         self._has_err = False
         self._stopped = False
         self._remaining = Self.N
-        self._owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
-            unsafe_from_address=8
-        )
+        self._owner = None
         self._finish_fn = _noop_flat_finish
 
     @staticmethod
@@ -2679,8 +2676,8 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
         sp[]._remaining -= 1
         if sp[]._remaining == 0:
             var f = sp[]._finish_fn
-            var owner = sp[]._owner
-            f(owner, worker)
+            if case .some(owner) = sp[]._owner:
+                f(owner, worker)
 
     @staticmethod
     def on_error(
@@ -2699,8 +2696,8 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
         sp[]._remaining -= 1
         if sp[]._remaining == 0:
             var f = sp[]._finish_fn
-            var owner = sp[]._owner
-            f(owner, worker)
+            if case .some(owner) = sp[]._owner:
+                f(owner, worker)
 
     @staticmethod
     def on_stopped(
@@ -2716,8 +2713,8 @@ struct _WhenAllFlatShared[sv: _SenderParamList](not Movable):
         sp[]._remaining -= 1
         if sp[]._remaining == 0:
             var f = sp[]._finish_fn
-            var owner = sp[]._owner
-            f(owner, worker)
+            if case .some(owner) = sp[]._owner:
+                f(owner, worker)
 
     def __deinit__(deinit self):
         var linear_leak = False

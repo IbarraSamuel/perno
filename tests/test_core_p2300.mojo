@@ -62,6 +62,7 @@ from perno.core.stop import (
 )
 from perno.core.timer import (
     Interval,
+    IntervalTickOp,
     IntervalTickSender,
     MissedTickBehavior,
 )
@@ -83,6 +84,7 @@ from perno.core.trampoline import (
 )
 from perno.core.waker import (
     DoorbellHandle,
+    ParkState,
     PARK_PARKED,
     PARK_RUNNING,
     PARK_WAKING,
@@ -194,7 +196,9 @@ def _make_worker(mut env: _LocalWorkerEnv) -> WorkerHandle:
 
 
 def _drain_worker(mut worker: WorkerHandle):
-    var env = worker.shard_ptr.unsafe_bitcast[_LocalWorkerEnv]()
+    guard case .some(sp) = worker.shard_ptr else:
+        return
+    var env = sp.unsafe_bitcast[_LocalWorkerEnv]()
     while True:
         if case .some(op) = env[].lifo_slot:
             var op_ptr = op
@@ -1429,7 +1433,7 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
     var now_ns: UInt64 = 123_456
     # Unbound ImmPointer[UInt64, _] accepts Pointer(to=now_ns) directly (no unsafe_origin_cast!)
     var wh = WorkerHandle.standalone(Pointer(to=now_ns))
-    var saved_shard_addr = Int(wh.shard_ptr)
+    assert_false(Bool(wh.shard_ptr))
     assert_equal(wh.now_ns(), UInt64(123_456))
     assert_true(wh.is_standalone())
 
@@ -1461,7 +1465,7 @@ def test_standalone_trampoline_depth_1000_bl22() raises:
     assert_equal(op_ptr[].max_depth, Int(INLINE_DEPTH_LIMIT))
     assert_equal(Int(wh.inline_depth), 0)
     assert_false(wh._has_standalone_queue)
-    assert_equal(Int(wh.shard_ptr), saved_shard_addr)
+    assert_false(Bool(wh.shard_ptr))
     _ = op
     _ = now_ns
 
@@ -3218,6 +3222,200 @@ def test_p0_1_cross_thread_stop_sleep_interval_with_timeout_and_guard() raises:
         _p01_pin(gsrc)
 
     _ = shard^
+
+
+comptime _BurstNextFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
+) thin -> None
+
+
+def _burst_interval_next_trampoline(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
+    ctx.unsafe_bitcast[_BurstIntervalState]()[].start_next(worker)
+
+
+struct _BurstIntervalRecv(Receiver):
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var next_fn: _BurstNextFn
+
+    def __init__(
+        out self,
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        next_fn: _BurstNextFn,
+    ):
+        self.ctx = ctx
+        self.next_fn = next_fn
+
+    def set_value[
+        T: Movable
+    ](deinit self, mut worker: WorkerHandle, var value: T):
+        var dl = (
+            Pointer(to=value).unsafe_bitcast[UInt64]().unsafe_take_pointee()
+        )
+        forget_deinit(value^)
+        var st = self.ctx.unsafe_bitcast[_BurstIntervalState]()
+        var d = Int(worker.inline_depth)
+        if d > st[].max_depth:
+            st[].max_depth = d
+        st[].last_deadline = dl
+        st[].ticks += 1
+        if st[].ticks < st[].target:
+            self.next_fn(self.ctx, worker)
+
+    def set_error[
+        E: Movable & Deinitable
+    ](deinit self, mut worker: WorkerHandle, var err: E):
+        _ = err^
+
+    def set_stopped(deinit self, mut worker: WorkerHandle):
+        pass
+
+
+struct _BurstIntervalState(Deinitable, not Movable):
+    comptime _Op = IntervalTickOp[MutUnsafeUntrackedOrigin, _BurstIntervalRecv]
+
+    var iv: MutPointer[Interval, MutUnsafeUntrackedOrigin]
+    var slot0: PinnedSlot[Self._Op]
+    var slot1: PinnedSlot[Self._Op]
+    var has_slot0: Bool
+    var has_slot1: Bool
+    var ticks: Int
+    var target: Int
+    var max_depth: Int
+    var last_deadline: UInt64
+
+    def __init__(
+        out self,
+        iv: MutPointer[Interval, MutUnsafeUntrackedOrigin],
+        target: Int,
+    ):
+        self.iv = iv
+        self.slot0 = PinnedSlot[Self._Op]()
+        self.slot1 = PinnedSlot[Self._Op]()
+        self.has_slot0 = False
+        self.has_slot1 = False
+        self.ticks = 0
+        self.target = target
+        self.max_depth = 0
+        self.last_deadline = 0
+
+    def __deinit__(deinit self):
+        if self.has_slot0:
+            self.slot0^.unsafe_deinit()
+        else:
+            self.slot0^.unsafe_forget()
+        if self.has_slot1:
+            self.slot1^.unsafe_deinit()
+        else:
+            self.slot1^.unsafe_forget()
+
+    @inline(.never)
+    def start_next(mut self, mut worker: WorkerHandle):
+        var st_opaque = (
+            Pointer(to=self)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        )
+        var iv_ptr = self.iv
+
+        def _mk_op() {imm iv_ptr, imm st_opaque} -> Self._Op:
+            return Self._Op(
+                iv_ptr,
+                _BurstIntervalRecv(st_opaque, _burst_interval_next_trampoline),
+            )
+
+        if (self.ticks & 1) == 0:
+            if self.has_slot0:
+                self.slot0.unsafe_ptr().unsafe_deinit_pointee()
+                self.has_slot0 = False
+            self.slot0.unsafe_write(init_with=_mk_op)
+            self.has_slot0 = True
+            self.slot0.unsafe_ptr()[].start(worker)
+        else:
+            if self.has_slot1:
+                self.slot1.unsafe_ptr().unsafe_deinit_pointee()
+                self.has_slot1 = False
+            self.slot1.unsafe_write(init_with=_mk_op)
+            self.has_slot1 = True
+            self.slot1.unsafe_ptr()[].start(worker)
+
+
+def test_interval_zero_delay_burst_trampoline_guard() raises:
+    """P3-1 regression: `IntervalTickOp.start` defers via `INLINE_DEPTH_LIMIT` trampoline on `delay == 0` bursts.
+    """
+    # Also verify ParkState lives in perno.core.waker and unbound standalone WorkerHandle has None ptrs.
+    assert_equal(size_of[ParkState](), 1)
+    assert_equal(
+        ParkState.from_raw(ParkState.PARKED.raw_value()), ParkState.PARKED
+    )
+    var unbound = WorkerHandle.standalone()
+    assert_false(Bool(unbound.shard_ptr))
+    assert_false(Bool(unbound.now_ns_ptr))
+    assert_equal(unbound.now_ns(), UInt64(0))
+    assert_true(unbound.is_standalone())
+
+    # 1. Shard-backed worker: 256 zero-delay burst ticks must cap inline_depth at INLINE_DEPTH_LIMIT.
+    var env = _LocalWorkerEnv(Duration.ms(0).as_ns())
+    var wh = _make_worker(env)
+    var iv = Interval.starting_at(
+        Duration.ms(1).as_ns(), Duration.ms(1), MissedTickBehavior.BURST
+    )
+    env.now_ns = Duration.ms(500).as_ns()  # 500 ticks overdue => delay == 0
+
+    var iv_ptr = Pointer(to=iv).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var st = _BurstIntervalState(iv_ptr, 256)
+
+    var dl = OwnedDLHandle()
+    var thread_spy = dl.check_symbol(
+        "perno_alloc_spy_thread_count"
+    ) and dl.check_symbol("perno_alloc_spy_thread_reset")
+    var spy_active = thread_spy or (
+        dl.check_symbol("perno_alloc_spy_count")
+        and dl.check_symbol("perno_alloc_spy_reset")
+    )
+    assert_alloc_spy_required(spy_active)
+    if spy_active:
+        var reset_fn = dl.get_function[NoneType](
+            "perno_alloc_spy_thread_reset"
+        ) if thread_spy else dl.get_function[NoneType]("perno_alloc_spy_reset")
+        var count_fn = dl.get_function[UInt64](
+            "perno_alloc_spy_thread_count"
+        ) if thread_spy else dl.get_function[UInt64]("perno_alloc_spy_count")
+        reset_fn()
+        st.start_next(wh)
+        _drain_worker(wh)
+        assert_equal(count_fn(), UInt64(0))
+    else:
+        st.start_next(wh)
+        _drain_worker(wh)
+
+    assert_equal(st.ticks, 256)
+    assert_equal(st.max_depth, Int(INLINE_DEPTH_LIMIT))
+    assert_equal(Int(wh.inline_depth), 0)
+    assert_equal(st.last_deadline, Duration.ms(256).as_ns())
+    _ = st^
+    _ = iv
+    _ = env
+
+    # 2. Standalone worker: 256 zero-delay burst ticks must drain iteratively with 0 allocs.
+    var now_ns: UInt64 = Duration.ms(500).as_ns()
+    var swh = WorkerHandle.standalone(Pointer(to=now_ns))
+    var iv2 = Interval.starting_at(
+        Duration.ms(1).as_ns(), Duration.ms(1), MissedTickBehavior.BURST
+    )
+    var iv2_ptr = Pointer(to=iv2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var st2 = _BurstIntervalState(iv2_ptr, 256)
+    st2.start_next(swh)
+    assert_equal(st2.ticks, 256)
+    assert_equal(st2.max_depth, Int(INLINE_DEPTH_LIMIT))
+    assert_equal(Int(swh.inline_depth), 0)
+    assert_false(swh._has_standalone_queue)
+    assert_false(Bool(swh.shard_ptr))
+    _ = st2^
+    _ = iv2
+    _ = now_ns
 
 
 def main() raises:

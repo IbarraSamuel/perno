@@ -55,6 +55,7 @@ from perno.core.waker import (
     PARK_PARKED,
     PARK_RUNNING,
     PARK_WAKING,
+    ParkState,
     ShardWaker,
     TickPollHook,
     WaitNode,
@@ -118,27 +119,6 @@ comptime SimSpscTransitFn = def(
 comptime ShardSpscRing = RigtorpSpsc[
     MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin], 256
 ]
-
-
-enum ParkState(Equatable, TrivialRegisterPassable, Writable):
-    """Exhaustive Dekker park state enum matching `PARK_*` atomic values."""
-
-    case RUNNING
-    case PARKED
-    case WAKING
-
-    @inline(.always)
-    def raw_value(self) -> UInt8:
-        return UInt8(self._get_enum_discriminant())
-
-    @staticmethod
-    @inline(.always)
-    def from_raw(raw: UInt8) -> Self:
-        if raw == PARK_PARKED:
-            return .PARKED
-        if raw == PARK_WAKING:
-            return .WAKING
-        return .RUNNING
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1060,9 +1040,7 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
         ]()
         self._pin_addr = Atomic[UInt](UInt(0))
         self._wh = WorkerHandle(
-            shard_ptr=Pointer(to=self.now_ns)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            shard_ptr=None,
             now_ns_ptr=Pointer(to=self.now_ns).unsafe_origin_cast[
                 MutUnsafeUntrackedOrigin
             ](),
@@ -1106,9 +1084,11 @@ struct CoreShard[P: Proactor = DefaultProactor](Deinitable, not Movable):
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
-        self._wh.now_ns_ptr = Pointer(to=self.now_ns).unsafe_origin_cast[
-            MutUnsafeUntrackedOrigin
-        ]()
+        self._wh.now_ns_ptr = (
+            Pointer(to=self.now_ns)
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+        )
         self._wh.shard_id = self.shard_id
         self._wh.inline_depth = UInt8(0)
         self._wh.in_block_on = self.in_block_on

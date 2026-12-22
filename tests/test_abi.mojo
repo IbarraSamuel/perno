@@ -52,6 +52,7 @@ from perno.core.header import (
     IntrusiveOpHeader,
     OpKind,
     OpStateCode,
+    WorkerHandle,
     verify_header_abi,
 )
 from perno.core.traits import (
@@ -68,6 +69,7 @@ from perno.sched.heartbeat import (
     DisjointSpan,
     verify_heartbeat_abi,
 )
+from perno.core.waker import ParkState as CoreParkState
 from perno.sched.runtime import MAX_RUNTIME_SHARDS, RuntimePhase
 from perno.sched.worker import ParkState, verify_worker_abi
 from perno.sync.mpsc import VyukovMpscNode
@@ -286,7 +288,9 @@ def test_r3_ux_zero_cost_abi_layouts() raises:
     comptime assert size_of[OpStateCode]() == 1
     comptime assert size_of[IoBufferDomain]() == 1
     comptime assert size_of[IntrusiveOpHeader]() == 32
+    comptime assert size_of[WorkerHandle]() == 64
     comptime assert size_of[ParkState]() == 1
+    comptime assert ParkState == CoreParkState
     comptime assert size_of[RuntimePhase]() == 1
     assert_true(Duration.ms(1) != Duration.ms(2))
     assert_true(not (Duration.ms(1) != Duration.ms(1)))

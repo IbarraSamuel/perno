@@ -1280,6 +1280,17 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def __init__(
         out self,
+        num_threads: Int = FILE_POOL_DEFAULT_THREADS,
+    ):
+        self._shared_alloc = MaybeUninit[Allocation[_BlockingPoolShared]]()
+        self._shared = None
+        self._threads = List[Thread]()
+        self._num_threads = _clamp_file_pool_threads(num_threads)
+        self._started = False
+        self._waker = None
+
+    def __init__(
+        out self,
         waker: ShardWaker,
         num_threads: Int = FILE_POOL_DEFAULT_THREADS,
     ):
@@ -1661,10 +1672,6 @@ struct BlockingFilePool(Deinitable, not Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-def _default_noop_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
-    pass
-
-
 struct ReadinessAdapter(Deinitable, not Movable):
     """Shared readiness-to-completion adapter for `KqueueProactor` and `EpollProactor`.
     """
@@ -1708,20 +1715,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
         self.fd_table = FdTable()
         self.file_mpsc = VyukovMpscQueue()
         self._dummy_park = Atomic[UInt8](0)
-        var init_doorbell = DoorbellHandle(
-            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin](
-                unsafe_from_address=8
-            ),
-            _default_noop_wake,
-            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=8),
-        )
-        var init_waker = ShardWaker(
-            MutPointer[VyukovMpscQueue, MutUnsafeUntrackedOrigin](
-                unsafe_from_address=8
-            ),
-            init_doorbell^,
-        )
-        self.file_pool = BlockingFilePool(init_waker, file_pool_threads)
+        self.file_pool = BlockingFilePool(file_pool_threads)
         self._canceled_ops = IntrusiveOpQueue()
 
         var cnt = buf_count if buf_count > 0 else READINESS_BUF_COUNT
