@@ -238,7 +238,7 @@ def _compt_untraced_branch[
     *fns: ComptStage,
 ](
     idx: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut child_ctx: ComputeCtx,
 ):
     comptime ResTuple = Tuple[*fns.Map[FnToOut]()]
@@ -265,7 +265,7 @@ def _compt_traced_branch[
     *fns: ComptStage,
 ](
     idx: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut child_ctx: ComputeCtx,
 ):
     comptime ResTuple = Tuple[*fns.Map[FnToOut]()]
@@ -340,7 +340,7 @@ def par_exec_with[
             var raw = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(raw)
             exec.fork_join[
@@ -362,7 +362,7 @@ def par_exec_with[
             var raw = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(raw)
             exec.fork_join[
@@ -953,11 +953,11 @@ def compt_rt_run[
 ](mut rt: Runtime[P], arg: S.I, shard_idx: Int = 0) -> S.O:
     """Executes an entire `ComptStage` DAG on `rt` via a SINGLE `rt.compute(...)` entry.
     """
-    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin]()
+    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var ap_raw = (
         arg_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(ap_raw)
 
@@ -976,11 +976,11 @@ def compt_rt_run_traced[
 ](mut rt: Runtime[P], arg: S.I, shard_idx: Int = 0) -> Tuple[S.O, TraceReport]:
     """Executes an entire `ComptStage` DAG on `rt` (SINGLE `rt.compute(...)` entry) with tracing.
     """
-    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin]()
+    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var ap_raw = (
         arg_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(ap_raw)
     var clock = CalibratedClock()

@@ -471,10 +471,10 @@ def test_single_front_door_runtime_entry_and_parallelism() raises:
     var slot = ComputeWorkerSlot()
     var idle = Atomic[Int](1)
     var ctx = ComputeCtx(
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         1,
-        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
     )
     var ctx_res = full_dag.run(ctx, 3)
@@ -514,13 +514,13 @@ def test_single_front_door_runtime_entry_and_parallelism() raises:
         var in_flight = Atomic[Int](0)
         var saw_parallel = Atomic[Int](0)
         var arr_ptr = Pointer(to=arrived).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var if_ptr = Pointer(to=in_flight).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var par_ptr = Pointer(to=saw_parallel).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _rendezvous(
@@ -698,7 +698,7 @@ def test_graph_introspection_stats_mermaid_and_dot() raises:
 def test_zero_cost_tracing_and_lock_free_parallel_merge() raises:
     # Compile-time IS_TRACING policy assertions
     comptime assert not InlineExecutor.IS_TRACING
-    comptime assert not HeartbeatExecutor[MutUntrackedOrigin].IS_TRACING
+    comptime assert not HeartbeatExecutor[MutUnsafeUntrackedOrigin].IS_TRACING
     comptime assert TracingExecutor[InlineExecutor].IS_TRACING
     comptime assert Tracing[InlineExecutor].IS_TRACING
 
@@ -803,10 +803,10 @@ def test_zero_cost_tracing_and_lock_free_parallel_merge() raises:
         var in_flight = Atomic[Int](0)
         var max_inflight = Atomic[Int](0)
         var if_ptr = Pointer(to=in_flight).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var max_ptr = Pointer(to=max_inflight).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _par_probe(
@@ -922,10 +922,10 @@ def test_zero_heap_allocations_via_alloc_spy() raises:
     var slot = ComputeWorkerSlot()
     var idle = Atomic[Int](0)
     var ctx = ComputeCtx(
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         1,
-        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
     )
 
@@ -1090,9 +1090,9 @@ def _try_combine_custom_err(a: Int, b: Int) raises Int -> Int:
 @fieldwise_init
 struct _CancelProbe(Copyable, Deinitable, Movable):
     var val: Int
-    var calls: Optional[MutPointer[Atomic[Int], MutUntrackedOrigin]]
-    var stop_src: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
-    var wh: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
+    var calls: Optional[MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]]
+    var stop_src: Optional[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]
+    var wh: Optional[MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]]
 
 
 def _probe_combine(a: _CancelProbe, b: _CancelProbe) -> _CancelProbe:
@@ -1155,10 +1155,10 @@ def test_wave3_fallible_cancellable_grouped_inferred_and_async_bridge_4_1_4_2_11
     var slot = ComputeWorkerSlot()
     var idle = Atomic[Int](0)
     var ctx = ComputeCtx(
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         1,
-        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
     )
     var par_pair = try_dag.try_run(ctx, 4)
@@ -1292,10 +1292,10 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
     var slot = ComputeWorkerSlot()
     var idle = Atomic[Int](0)
     var ctx = ComputeCtx(
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         1,
-        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt16(0),
     )
 
@@ -1368,7 +1368,9 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
 
     # TryMapReduce map failure propagation (and short-circuiting remaining chunks)
     var map_calls = Atomic[Int](0)
-    var mc_ptr = Pointer(to=map_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+    var mc_ptr = Pointer(to=map_calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _map_fail_at_20(x: Int) raises IoError {imm mc_ptr} -> Int:
         _ = mc_ptr[].fetch_add[ordering=Ordering.relaxed](1)
@@ -1420,10 +1422,14 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
 
     # Mid-execution cancellation in TryReduce
     var mid_stop1 = StopSource()
-    var ms1_ptr = Pointer(to=mid_stop1).unsafe_origin_cast[MutUntrackedOrigin]()
-    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ms1_ptr = Pointer(to=mid_stop1).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var red_calls = Atomic[Int](0)
-    var rc_ptr = Pointer(to=red_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rc_ptr = Pointer(to=red_calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _try_comb_cancel_mid(
         a: Int, b: Int
@@ -1444,9 +1450,13 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
 
     # Mid-execution cancellation in TryMapReduce
     var mid_stop2 = StopSource()
-    var ms2_ptr = Pointer(to=mid_stop2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ms2_ptr = Pointer(to=mid_stop2).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var mr_calls = Atomic[Int](0)
-    var mrc_ptr = Pointer(to=mr_calls).unsafe_origin_cast[MutUntrackedOrigin]()
+    var mrc_ptr = Pointer(to=mr_calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _try_map_cancel_mid(
         x: Int,
@@ -1470,10 +1480,12 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
     # 4. Reduce & MapReduce chunk-level cooperative cancellation (`CancellableExecutor`)
     var r_calls = Atomic[Int](0)
     var r_calls_ptr = Pointer(to=r_calls).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var r_stop = StopSource()
-    var r_stop_ptr = Pointer(to=r_stop).unsafe_origin_cast[MutUntrackedOrigin]()
+    var r_stop_ptr = Pointer(to=r_stop).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     var probe_list = List[_CancelProbe](capacity=256)
     for i in range(256):
@@ -1504,11 +1516,11 @@ def test_try_reduce_try_map_reduce_and_reduce_cancellation_4_1() raises:
     # MapReduce pre-cancelled & mid-execution cancelled
     var mr_inf_calls = Atomic[Int](0)
     var mr_inf_ptr = Pointer(to=mr_inf_calls).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var mr_stop = StopSource()
     var mr_stop_ptr = Pointer(to=mr_stop).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     def _inf_map_cancel(
@@ -1666,23 +1678,23 @@ struct _P15CancelCheckingTryStage(ComposableTryStage, Copyable):
     comptime O = Int
     comptime E = IoError
 
-    var saw_cancellable: MutPointer[Atomic[Int], MutUntrackedOrigin]
-    var saw_stop_possible: MutPointer[Atomic[Int], MutUntrackedOrigin]
-    var ran_after_stop: MutPointer[Atomic[Int], MutUntrackedOrigin]
-    var trigger_stop: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
-    var trigger_wh: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
+    var saw_cancellable: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+    var saw_stop_possible: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+    var ran_after_stop: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin]
+    var trigger_stop: Optional[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]
+    var trigger_wh: Optional[MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]]
     var trigger_at: Int
 
     def __init__(
         out self,
-        saw_cancellable: MutPointer[Atomic[Int], MutUntrackedOrigin],
-        saw_stop_possible: MutPointer[Atomic[Int], MutUntrackedOrigin],
-        ran_after_stop: MutPointer[Atomic[Int], MutUntrackedOrigin],
+        saw_cancellable: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
+        saw_stop_possible: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
+        ran_after_stop: MutPointer[Atomic[Int], MutUnsafeUntrackedOrigin],
         trigger_stop: Optional[
-            MutPointer[StopSource, MutUntrackedOrigin]
+            MutPointer[StopSource, MutUnsafeUntrackedOrigin]
         ] = None,
         trigger_wh: Optional[
-            MutPointer[WorkerHandle, MutUntrackedOrigin]
+            MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]
         ] = None,
         trigger_at: Int = -1,
     ):
@@ -1724,35 +1736,37 @@ def test_p1_5_cancellable_executor_propagates_stop_token_through_fallible_stages
     """
     var shard = CoreShard[SimProactor](shard_id=UInt16(0))
     var wh = shard.worker_handle()
-    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var slot = ComputeWorkerSlot()
     var idle = Atomic[UInt8](0)
     var ctx = ComputeCtx(
-        Pointer(to=idle).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=slot.steal_slot).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot.steal_slot).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ](),
     )
 
     # 1. TryParallel (`s1 & s2`) under CancellableExecutor: both branches receive live StopToken
     #    and mid-flight stop fired in branch 0 propagates into branch 1 / nested stages.
     var par_stop = StopSource()
     var par_stop_ptr = Pointer(to=par_stop).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var saw_c1 = Atomic[Int](0)
     var saw_t1 = Atomic[Int](0)
     var ran1 = Atomic[Int](0)
     var b_left = _P15CancelCheckingTryStage(
-        Pointer(to=saw_c1).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=saw_t1).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=ran1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_c1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=saw_t1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=ran1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Optional(par_stop_ptr),
         Optional(wh_ptr),
         trigger_at=0,
     )
     var b_right = _P15CancelCheckingTryStage(
-        Pointer(to=saw_c1).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=saw_t1).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=ran1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_c1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=saw_t1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=ran1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var par_stage = TryParallel(b_left^, b_right^)
     var par_exec = cancellable(HeartbeatExecutor(ctx), par_stop.token())
@@ -1780,11 +1794,11 @@ def test_p1_5_cancellable_executor_propagates_stop_token_through_fallible_stages
     # 2. TryMapStage.try_run_with under CancellableExecutor: mid-chunk StopToken stops early
     var map_stop = StopSource()
     var map_stop_ptr = Pointer(to=map_stop).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var map_calls = Atomic[Int](0)
     var map_calls_ptr = Pointer(to=map_calls).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     def _map_cancel_after_4(
@@ -1824,15 +1838,15 @@ def test_p1_5_cancellable_executor_propagates_stop_token_through_fallible_stages
     #    must receive CancellableExecutor + live StopToken (not non-cancellable HeartbeatExecutor)
     var mr_stop = StopSource()
     var mr_stop_ptr = Pointer(to=mr_stop).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var saw_c3 = Atomic[Int](0)
     var saw_t3 = Atomic[Int](0)
     var ran3 = Atomic[Int](0)
     var inner_stage = _P15CancelCheckingTryStage(
-        Pointer(to=saw_c3).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=saw_t3).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=ran3).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=saw_c3).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=saw_t3).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=ran3).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Optional(mr_stop_ptr),
         Optional(wh_ptr),
         trigger_at=10,
@@ -1885,6 +1899,178 @@ def test_p1_5_cancellable_executor_propagates_stop_token_through_fallible_stages
     _ = saw_c3
     _ = saw_t3
     _ = ran3
+    _ = shard
+    _ = slot
+    _ = idle
+
+
+def test_p2_7_named_preserves_cancellable_executor() raises:
+    """P2-7 regression: `Named.run_with` & `CancellableExecutor.as_untraced` preserve
+    `CancellableExecutor` (`stop_token`) across both `cancellable(tracing(...))` and
+    `tracing(cancellable(...))` on parallel and inline executors while emitting 1 span.
+    """
+    var shard = CoreShard[SimProactor](shard_id=UInt16(0))
+    var wh = shard.worker_handle()
+    var slot = ComputeWorkerSlot()
+    var idle = Atomic[UInt8](0)
+    var ctx = ComputeCtx(
+        Pointer(to=idle).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=slot.steal_slot).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ](),
+    )
+
+    # 1. Verify `as_untraced()` preserves `IS_CANCELLABLE` and live `StopToken` in both nesting orders.
+    var tok_src = StopSource()
+    var ct_par = cancellable(tracing(HeartbeatExecutor(ctx)), tok_src.token())
+    var ct_u = ct_par.as_untraced()
+    comptime assert type_of(ct_u).IS_CANCELLABLE
+    comptime assert not type_of(ct_u).IS_TRACING
+    comptime assert type_of(ct_u).IS_PARALLEL
+    assert_true(ct_u.get_stop_token().stop_possible())
+    assert_false(ct_u.is_cancelled())
+
+    var tc_par = tracing(cancellable(HeartbeatExecutor(ctx), tok_src.token()))
+    var tc_u = tc_par.as_untraced()
+    comptime assert type_of(tc_u).IS_CANCELLABLE
+    comptime assert not type_of(tc_u).IS_TRACING
+    comptime assert type_of(tc_u).IS_PARALLEL
+    assert_true(tc_u.get_stop_token().stop_possible())
+    assert_false(tc_u.is_cancelled())
+
+    var ct_inl = cancellable(tracing(InlineExecutor()), tok_src.token())
+    var ct_inl_u = ct_inl.as_untraced()
+    comptime assert type_of(ct_inl_u).IS_CANCELLABLE
+    comptime assert not type_of(ct_inl_u).IS_TRACING
+    comptime assert not type_of(ct_inl_u).IS_PARALLEL
+    assert_false(ct_inl_u.is_cancelled())
+
+    _ = tok_src.request_stop(wh)
+    assert_true(ct_u.is_cancelled())
+    assert_true(tc_u.is_cancelled())
+    assert_true(ct_inl_u.is_cancelled())
+
+    # 2. `named["..."](reduce_stage(...))` under pre-cancelled `cancellable(tracing(HeartbeatExecutor))`
+    #    and `tracing(cancellable(HeartbeatExecutor))` and `cancellable(tracing(InlineExecutor))`.
+    var calls = Atomic[Int](0)
+    var calls_ptr = Pointer(to=calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var wh_ptr = Pointer(to=wh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var probe_list = List[_CancelProbe](capacity=64)
+    for i in range(64):
+        probe_list.append(_CancelProbe(i + 1, Optional(calls_ptr), None, None))
+    var raw_red = reduce_stage(
+        _CancelProbe(-999, None, None, None), _probe_combine, min_chunk=8
+    )
+    var named_red = named["cancel_red"](raw_red)
+
+    var pre_stop = StopSource()
+    _ = pre_stop.request_stop(wh)
+
+    # 2a. cancellable(tracing(HeartbeatExecutor))
+    var e1 = cancellable(tracing(HeartbeatExecutor(ctx)), pre_stop.token())
+    var r1 = named_red.run_with(e1, probe_list)
+    assert_equal(r1.val, -999)
+    assert_equal(calls.load[ordering=Ordering.acquire](), 0)
+    assert_equal(e1.inner.span_count(), 1)
+    assert_equal(String(e1.inner.spans[0].stage), "cancel_red")
+
+    # 2b. tracing(cancellable(HeartbeatExecutor))
+    var e2 = tracing(cancellable(HeartbeatExecutor(ctx), pre_stop.token()))
+    var r2 = named_red.run_with(e2, probe_list)
+    assert_equal(r2.val, -999)
+    assert_equal(calls.load[ordering=Ordering.acquire](), 0)
+    assert_equal(e2.span_count(), 1)
+    assert_equal(String(e2.spans[0].stage), "cancel_red")
+
+    # 2c. cancellable(tracing(InlineExecutor))
+    var e3 = cancellable(tracing(InlineExecutor()), pre_stop.token())
+    var r3 = named_red.run_with(e3, probe_list)
+    assert_equal(r3.val, -999)
+    assert_equal(calls.load[ordering=Ordering.acquire](), 0)
+    assert_equal(e3.inner.span_count(), 1)
+    assert_equal(String(e3.inner.spans[0].stage), "cancel_red")
+
+    # 2d. Mid-flight cancellation inside `named["cancel_red_mid"](reduce_stage(...))`
+    #     (`NODE_COUNT == 1`, exercises `Named.run_with` -> `exec.as_untraced()` live stop!)
+    var mid_r_calls = Atomic[Int](0)
+    var mid_r_calls_ptr = Pointer(to=mid_r_calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var mid_r_stop = StopSource()
+    var mid_r_stop_ptr = Pointer(to=mid_r_stop).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var mid_probes = List[_CancelProbe](capacity=256)
+    for i in range(256):
+        mid_probes.append(
+            _CancelProbe(
+                i,
+                Optional(mid_r_calls_ptr),
+                Optional(mid_r_stop_ptr),
+                Optional(wh_ptr),
+            )
+        )
+    var raw_red_mid = reduce_stage(
+        _CancelProbe(-999, None, None, None), _probe_combine, min_chunk=8
+    )
+    var named_red_mid = named["cancel_red_mid"](raw_red_mid)
+    var e_mid = cancellable(tracing(HeartbeatExecutor(ctx)), mid_r_stop.token())
+    _ = named_red_mid.run_with(e_mid, mid_probes)
+    assert_true(mid_r_stop.stop_requested())
+    assert_true(
+        mid_r_calls.load[ordering=Ordering.acquire]() < 255,
+        "mid-flight stop inside Named(reduce_stage) must short-circuit",
+    )
+    assert_equal(e_mid.inner.span_count(), 1)
+    assert_equal(String(e_mid.inner.spans[0].stage), "cancel_red_mid")
+
+    # 2e. Mid-flight cancellation inside `named["cancel_mr"](map_reduce_stage(...))`
+    #     (`NODE_COUNT == 2`, forwards `exec` directly preserving cancellation & tracing)
+    var nums = List[Int](capacity=256)
+    for i in range(256):
+        nums.append(i + 1)
+    var mid_stop = StopSource()
+    var mid_stop_ptr = Pointer(to=mid_stop).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var mid_calls = Atomic[Int](0)
+    var mid_calls_ptr = Pointer(to=mid_calls).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+
+    def _mid_cancel_map(
+        x: Int,
+    ) {imm mid_stop_ptr, imm wh_ptr, imm mid_calls_ptr} -> Int:
+        var n = (
+            mid_calls_ptr[].fetch_add[ordering=Ordering.acquire_release](1) + 1
+        )
+        if n >= 5:
+            _ = mid_stop_ptr[].request_stop(wh_ptr[])
+        return x + 1
+
+    var map_stg = stage[Int, Int](_mid_cancel_map)
+    var raw_mr = map_reduce_stage(map_stg, -777, _add2, min_chunk=8)
+    var named_mr = named["cancel_mr"](raw_mr)
+    var e4 = cancellable(tracing(HeartbeatExecutor(ctx)), mid_stop.token())
+    _ = named_mr.run_with(e4, nums)
+    assert_true(mid_stop.stop_requested())
+    assert_true(
+        mid_calls.load[ordering=Ordering.acquire]() < 256,
+        "mid-flight stop inside Named(map_reduce_stage) must short-circuit",
+    )
+    assert_equal(e4.inner.span_count(), 1)
+    assert_equal(String(e4.inner.spans[0].stage), "MapReduce")
+
+    _ = mid_r_stop
+    _ = mid_r_calls
+
+    _ = tok_src
+    _ = pre_stop
+    _ = mid_stop
+    _ = calls
+    _ = mid_calls
     _ = shard
     _ = slot
     _ = idle

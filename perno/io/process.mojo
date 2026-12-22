@@ -72,7 +72,7 @@ def _set_cloexec(fd: c_int) -> c_int:
 
 
 @inline(.always)
-def _posix_pipe(fds: MutPointer[c_int, MutUntrackedOrigin]) -> c_int:
+def _posix_pipe(fds: MutPointer[c_int, MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pipe", c_int](fds)
     else:
@@ -90,7 +90,7 @@ def _posix_read_nb(fd: c_int, buf: MutOpaquePointer[_], length: Int) -> Int:
 @inline(.always)
 def _posix_waitpid(
     pid: c_int,
-    status: MutPointer[c_int, MutUntrackedOrigin],
+    status: MutPointer[c_int, MutUnsafeUntrackedOrigin],
     options: c_int,
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -107,7 +107,7 @@ def _posix_kill(pid: c_int, sig: c_int) -> c_int:
         return -1
 
 
-def _get_host_environ() -> Optional[ImmOpaquePointer[ImmUntrackedOrigin]]:
+def _get_host_environ() -> Optional[ImmOpaquePointer[ImmUnsafeUntrackedOrigin]]:
     """Returns POSIX `char **environ` safely on Darwin (`_NSGetEnviron`) and Linux (`dlsym`).
     """
     comptime if CompilationTarget.is_macos():
@@ -115,8 +115,8 @@ def _get_host_environ() -> Optional[ImmOpaquePointer[ImmUntrackedOrigin]]:
             "_NSGetEnviron",
             Optional[
                 MutPointer[
-                    Optional[ImmOpaquePointer[ImmUntrackedOrigin]],
-                    MutUntrackedOrigin,
+                    Optional[ImmOpaquePointer[ImmUnsafeUntrackedOrigin]],
+                    MutUnsafeUntrackedOrigin,
                 ]
             ],
         ]()
@@ -129,12 +129,12 @@ def _get_host_environ() -> Optional[ImmOpaquePointer[ImmUntrackedOrigin]]:
             "dlsym",
             Optional[
                 MutPointer[
-                    Optional[ImmOpaquePointer[ImmUntrackedOrigin]],
-                    MutUntrackedOrigin,
+                    Optional[ImmOpaquePointer[ImmUnsafeUntrackedOrigin]],
+                    MutUnsafeUntrackedOrigin,
                 ]
             ],
         ](
-            Optional[MutOpaquePointer[MutUntrackedOrigin]](),
+            Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]](),
             sym_name.unsafe_ptr(),
         )
         _ = sym_name
@@ -330,7 +330,7 @@ struct AsyncPipe(AsyncRead, AsyncWrite, Movable):
             _ignore_sigpipe_once()
             var fds = Array[c_int, 2](fill=c_int(-1))
             var rc = _posix_pipe(
-                fds.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+                fds.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if rc != 0:
                 raise IoError.from_errno(errno_val())
@@ -360,7 +360,7 @@ struct AsyncPipe(AsyncRead, AsyncWrite, Movable):
             return 0
         return io.io_pipe_read(
             self.fd,
-            buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             len(buf),
         )
 
@@ -635,7 +635,9 @@ struct Child(Movable):
             while True:
                 var rc = _posix_waitpid(
                     c_int(self.pid),
-                    Pointer(to=status).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=status).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     _WNOHANG,
                 )
                 if rc == 0:
@@ -674,7 +676,9 @@ struct Child(Movable):
             while True:
                 var rc = _posix_waitpid(
                     c_int(self.pid),
-                    Pointer(to=status).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=status).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     c_int(0),
                 )
                 if rc > 0:
@@ -874,7 +878,7 @@ struct Child(Movable):
             var tmp = List[UInt8]()
             tmp.resize(4096, UInt8(0))
             var tmp_ptr = tmp.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var out_raw = c_int(out_pipe.fd)
             var err_raw = c_int(err_pipe.fd)
@@ -952,7 +956,7 @@ struct Child(Movable):
         return Output(st, out_bytes^, err_bytes^)
 
 
-def _cstr_to_string(ptr: ImmPointer[UInt8, ImmUntrackedOrigin]) -> String:
+def _cstr_to_string(ptr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]) -> String:
     var n = 0
     while ptr[unsafe_offset=n] != UInt8(0):
         n += 1
@@ -1077,7 +1081,7 @@ struct Command(Copyable, Movable):
             var fa_ptr = (
                 fa_buf.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var init_rc = external_call["posix_spawn_file_actions_init", c_int](
                 fa_ptr
@@ -1101,7 +1105,7 @@ struct Command(Copyable, Movable):
                 if (
                     _posix_pipe(
                         fds.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                     != 0
@@ -1146,7 +1150,7 @@ struct Command(Copyable, Movable):
                 if (
                     _posix_pipe(
                         fds.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                     != 0
@@ -1191,7 +1195,7 @@ struct Command(Copyable, Movable):
                 if (
                     _posix_pipe(
                         fds.unsafe_ptr().unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                     != 0
@@ -1264,14 +1268,14 @@ struct Command(Copyable, Movable):
             for i in range(len(self._args)):
                 owned_args.append(String(self._args[i], "\0"))
             var argv_ptrs = List[
-                Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+                Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
             ](capacity=len(owned_args) + 1)
             for i in range(len(owned_args)):
                 argv_ptrs.append(
                     Optional(
                         owned_args[i]
                         .unsafe_ptr()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                     )
                 )
             argv_ptrs.append(None)
@@ -1279,14 +1283,16 @@ struct Command(Copyable, Movable):
             # Build custom envp if env() / env_clear() was configured.
             var owned_env = List[String]()
             var envp_ptrs = List[
-                Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+                Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
             ]()
             var envp = _get_host_environ()
             if self._env_clear or len(self._env_keys) > 0:
                 if not self._env_clear:
                     if case .some(host_env_raw) = envp:
                         var env_arr = host_env_raw.unsafe_bitcast[
-                            Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+                            Optional[
+                                ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+                            ]
                         ]()
                         var idx = 0
                         while True:
@@ -1313,7 +1319,7 @@ struct Command(Copyable, Movable):
                         Optional(
                             owned_env[j]
                             .unsafe_ptr()
-                            .unsafe_origin_cast[ImmUntrackedOrigin]()
+                            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                         )
                     )
                 envp_ptrs.append(None)
@@ -1321,15 +1327,19 @@ struct Command(Copyable, Movable):
                     envp_ptrs.unsafe_ptr()
                     .unsafe_bitcast[NoneType]()
                     .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
 
             var prog_c = String(self.program, "\0")
             var child_pid = c_int(0)
-            var null_attr = Optional[ImmOpaquePointer[ImmUntrackedOrigin]]()
+            var null_attr = Optional[
+                ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
+            ]()
 
             var spawn_rc = external_call["posix_spawnp", c_int](
-                Pointer(to=child_pid).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=child_pid).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 prog_c.unsafe_ptr(),
                 Optional(fa_ptr.unsafe_mut_cast[False]()),
                 null_attr,

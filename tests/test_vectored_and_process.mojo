@@ -138,7 +138,7 @@ def _assert_not_zombie(pid: Int32) raises:
 
 def _verify_zero_leaks[
     P: Proactor
-](proactor_ptr: MutPointer[P, MutUntrackedOrigin]) -> Bool:
+](proactor_ptr: MutPointer[P, MutUnsafeUntrackedOrigin]) -> Bool:
     comptime match P:
         case == SimProactor:
             return proactor_ptr.unsafe_bitcast[
@@ -167,7 +167,7 @@ def test_tcp_stoppable_completion_and_cancel_zero_alloc() raises:
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
     var exec = FiberExecutor(shard)
     var spy_ptr = (
-        Pointer(to=spy).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        Pointer(to=spy).as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
 
     def _entry(
@@ -262,7 +262,7 @@ def test_tcp_stoppable_completion_and_cancel_zero_alloc() raises:
             with io.scope() as grp2:
                 var ss = StopSource()
                 var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
 
                 def _canceler_client(
@@ -313,7 +313,7 @@ def _run_vectored_roundtrip[
     var spy = _GlobalAllocSpy()
     var exec = FiberExecutor(shard)
     var spy_ptr = (
-        Pointer(to=spy).as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+        Pointer(to=spy).as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
 
     def _entry(
@@ -347,26 +347,26 @@ def _run_vectored_roundtrip[
                         cli[].recv_exact(cio, Span(w_ack))
 
                         # Vectored write across 3 non-contiguous slices (37 bytes total)
-                        var s1 = Span[UInt8, ImmUntrackedOrigin](
+                        var s1 = Span[UInt8, ImmUnsafeUntrackedOrigin](
                             unsafe_ptr=p1.unsafe_ptr()
                             .as_imm()
-                            .unsafe_origin_cast[ImmUntrackedOrigin](),
+                            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                             length=7,
                         )
-                        var s2 = Span[UInt8, ImmUntrackedOrigin](
+                        var s2 = Span[UInt8, ImmUnsafeUntrackedOrigin](
                             unsafe_ptr=p2.unsafe_ptr()
                             .as_imm()
-                            .unsafe_origin_cast[ImmUntrackedOrigin](),
+                            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                             length=11,
                         )
-                        var s3 = Span[UInt8, ImmUntrackedOrigin](
+                        var s3 = Span[UInt8, ImmUnsafeUntrackedOrigin](
                             unsafe_ptr=p3.unsafe_ptr()
                             .as_imm()
-                            .unsafe_origin_cast[ImmUntrackedOrigin](),
+                            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                             length=19,
                         )
                         var slices: Array[
-                            Span[UInt8, ImmUntrackedOrigin], 3
+                            Span[UInt8, ImmUnsafeUntrackedOrigin], 3
                         ] = [
                             s1,
                             s2,
@@ -387,7 +387,9 @@ def _run_vectored_roundtrip[
                                 Optional(
                                     q1.unsafe_ptr()
                                     .unsafe_bitcast[NoneType]()
-                                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                                    .unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 ),
                                 c_size_t(16),
                             ),
@@ -395,7 +397,9 @@ def _run_vectored_roundtrip[
                                 Optional(
                                     q2.unsafe_ptr()
                                     .unsafe_bitcast[NoneType]()
-                                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                                    .unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 ),
                                 c_size_t(24),
                             ),
@@ -432,7 +436,9 @@ def _run_vectored_roundtrip[
                                     r1.unsafe_ptr()
                                     .unsafe_offset(got1)
                                     .unsafe_bitcast[NoneType]()
-                                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                                    .unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 ),
                                 c_size_t(5 - got1),
                             )
@@ -444,7 +450,9 @@ def _run_vectored_roundtrip[
                                     r2.unsafe_ptr()
                                     .unsafe_offset(off2)
                                     .unsafe_bitcast[NoneType]()
-                                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                                    .unsafe_origin_cast[
+                                        MutUnsafeUntrackedOrigin
+                                    ]()
                                 ),
                                 c_size_t(12 - off2),
                             )
@@ -455,7 +463,7 @@ def _run_vectored_roundtrip[
                                 r3.unsafe_ptr()
                                 .unsafe_offset(off3)
                                 .unsafe_bitcast[NoneType]()
-                                .unsafe_origin_cast[MutUntrackedOrigin]()
+                                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                             ),
                             c_size_t(20 - off3),
                         )
@@ -489,21 +497,25 @@ def _run_vectored_roundtrip[
                     var got2 = 0
                     var all2 = Array[UInt8, 40](fill=UInt8(0))
                     while got2 < 40:
-                        var s_d1 = Span[mut=True, UInt8, MutUntrackedOrigin](
+                        var s_d1 = Span[
+                            mut=True, UInt8, MutUnsafeUntrackedOrigin
+                        ](
                             unsafe_ptr=d1.unsafe_ptr().unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ](),
                             length=10,
                         )
-                        var s_d2 = Span[mut=True, UInt8, MutUntrackedOrigin](
+                        var s_d2 = Span[
+                            mut=True, UInt8, MutUnsafeUntrackedOrigin
+                        ](
                             unsafe_ptr=d2.unsafe_ptr().unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ](),
                             length=30,
                         )
                         var rem1 = 10 - got2 if got2 < 10 else 0
                         var vbufs: Array[
-                            Span[mut=True, UInt8, MutUntrackedOrigin], 2
+                            Span[mut=True, UInt8, MutUnsafeUntrackedOrigin], 2
                         ] = [
                             s_d1[0:0],
                             s_d2,
@@ -518,7 +530,12 @@ def _run_vectored_roundtrip[
                             var tail_off = got2 - 10 if got2 >= 10 else 0
                             if got2 < 10:
                                 var one: Array[
-                                    Span[mut=True, UInt8, MutUntrackedOrigin], 2
+                                    Span[
+                                        mut=True,
+                                        UInt8,
+                                        MutUnsafeUntrackedOrigin,
+                                    ],
+                                    2,
                                 ] = [
                                     s_d1[got2:],
                                     s_d2,
@@ -526,7 +543,12 @@ def _run_vectored_roundtrip[
                                 n_chunk = srv[].recv_vectored(io, Span(one))
                             else:
                                 var one: Array[
-                                    Span[mut=True, UInt8, MutUntrackedOrigin], 1
+                                    Span[
+                                        mut=True,
+                                        UInt8,
+                                        MutUnsafeUntrackedOrigin,
+                                    ],
+                                    1,
                                 ] = [
                                     s_d2[tail_off:],
                                 ]
@@ -631,7 +653,7 @@ def test_event_driven_child_wait_and_cancel_no_zombies_no_fd_leak() raises:
         with io.scope() as grp:
             var ticked = 0
             var ticked_ptr = Pointer(to=ticked).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             def _ticker(
@@ -658,7 +680,9 @@ def test_event_driven_child_wait_and_cancel_no_zombies_no_fd_leak() raises:
         # 3. Live async `wait_stoppable` cancelled in-flight by sibling fiber (`pidfd` / `EVFILT_PROC` cancelled cleanly)
         with io.scope() as grp2:
             var ss = StopSource()
-            var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+            var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
 
             def _canceler(
                 mut cio: FiberIo[DefaultProactor], arg: Int

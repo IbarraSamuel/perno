@@ -330,7 +330,13 @@ struct GpuOpEntry[dtype: DType = DType.float32](
             case .BIAS:
                 return v + self.p0
             case .LINEAR:
-                return v * self.p0 + self.p1
+                comptime if Self.dtype.is_floating_point():
+                    return v.fma(
+                        SIMD[Self.dtype, width](self.p0),
+                        SIMD[Self.dtype, width](self.p1),
+                    )
+                else:
+                    return v * self.p0 + self.p1
             case .CLAMP:
                 return v.clamp(self.p0, self.p1)
             case .RELU:
@@ -593,8 +599,8 @@ struct GpuOpTable[
     @inline(.always)
     def eval_element_at(
         self,
-        src: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin],
-        dst: MutPointer[Scalar[Self.dtype], MutUntrackedOrigin],
+        src: ImmPointer[Scalar[Self.dtype], ImmUnsafeUntrackedOrigin],
+        dst: MutPointer[Scalar[Self.dtype], MutUnsafeUntrackedOrigin],
         tid: Int,
         n: Int,
     ):
@@ -608,8 +614,8 @@ struct GpuOpTable[
 
     def apply_host_ptrs(
         self,
-        src: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin],
-        dst: MutPointer[Scalar[Self.dtype], MutUntrackedOrigin],
+        src: ImmPointer[Scalar[Self.dtype], ImmUnsafeUntrackedOrigin],
+        dst: MutPointer[Scalar[Self.dtype], MutUnsafeUntrackedOrigin],
         n: Int,
     ):
         """Executes the entire fused op-table in one SIMD pass (0 intermediate buffers).
@@ -618,7 +624,7 @@ struct GpuOpTable[
             return
         comptime simd_w = simd_width_of[Self.dtype]()
         var table_ptr = Pointer(to=self).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
 
         @inline(.always)
@@ -646,8 +652,8 @@ struct GpuOpTable[
         self.apply_host_ptrs(
             src.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin](),
-            dst.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+            dst.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             n,
         )
 
@@ -656,9 +662,11 @@ struct GpuOpTable[
         var n = len(buf)
         if n == 0:
             return
-        var mut_p = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var mut_p = buf.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var imm_p = mut_p.unsafe_mut_cast[False]().unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         self.apply_host_ptrs(imm_p, mut_p, n)
 
@@ -681,7 +689,7 @@ struct GpuOpTable[
         var src_p = (
             src.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         self.apply_host_ptrs(src_p, dst.unsafe_ptr(), n)
 
@@ -693,7 +701,7 @@ struct GpuOpTable[
             return
         var dst_p = buf.unsafe_ptr()
         var src_p = dst_p.unsafe_mut_cast[False]().unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         self.apply_host_ptrs(src_p, dst_p, n)
 
@@ -1044,8 +1052,8 @@ struct GpuDispatchDesc[
     immediately without blocking `DeviceEvent.synchronize()`.
     """
 
-    var src_ptr: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin]
-    var dst_ptr: MutPointer[Scalar[Self.dtype], MutUntrackedOrigin]
+    var src_ptr: ImmPointer[Scalar[Self.dtype], ImmUnsafeUntrackedOrigin]
+    var dst_ptr: MutPointer[Scalar[Self.dtype], MutUnsafeUntrackedOrigin]
     var elem_count: Int
     var table: GpuOpTable[Self.dtype, Self.MAX_OPS]
     var completion_flag: MaxCompletionFlag
@@ -1058,8 +1066,8 @@ struct GpuDispatchDesc[
 
     def __init__(
         out self,
-        src_ptr: ImmPointer[Scalar[Self.dtype], ImmUntrackedOrigin],
-        dst_ptr: MutPointer[Scalar[Self.dtype], MutUntrackedOrigin],
+        src_ptr: ImmPointer[Scalar[Self.dtype], ImmUnsafeUntrackedOrigin],
+        dst_ptr: MutPointer[Scalar[Self.dtype], MutUnsafeUntrackedOrigin],
         elem_count: Int,
         table: GpuOpTable[Self.dtype, Self.MAX_OPS],
         completion_flag: MaxCompletionFlag,
@@ -1100,15 +1108,17 @@ struct GpuDispatchDesc[
             db.ring_if_parked()
 
     @inline(.always)
-    def wake_op(self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]):
+    def wake_op(
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ):
         """Injects `op` onto the owning shard via `ShardWaker` (`Gap 13.1`)."""
         if case .some(ref w) = self.waker:
             w.wake_header(op)
 
 
 comptime GpuDispatchFn[dtype: DType, MAX_OPS: Int] = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    ImmPointer[GpuDispatchDesc[dtype, MAX_OPS], ImmUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    ImmPointer[GpuDispatchDesc[dtype, MAX_OPS], ImmUnsafeUntrackedOrigin],
 ) thin -> Int32
 """Non-blocking MAX GPU dispatch callback returning `0` on enqueue success or negative `IoError.code`.
 
@@ -1125,18 +1135,18 @@ struct MaxGpuDispatchHooks[
     """Guarded external MAX GPU dispatch hook configuration."""
 
     var dispatch_fn: GpuDispatchFn[Self.dtype, Self.MAX_OPS]
-    var device_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var device_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var block_dim: Int
     var flag_load_fn: Optional[MaxFlagLoadFn]
-    var flag_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var flag_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         dispatch_fn: GpuDispatchFn[Self.dtype, Self.MAX_OPS],
-        device_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        device_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         block_dim: Int = DEFAULT_GPU_BLOCK_DIM,
         flag_load_fn: Optional[MaxFlagLoadFn] = None,
-        flag_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+        flag_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = None,
     ):
         self.dispatch_fn = dispatch_fn
         self.device_ctx = device_ctx
@@ -1282,7 +1292,7 @@ struct GpuPendingDispatch[
             var src_p = (
                 self.src_buf.unsafe_ptr()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             self.table.apply_host_ptrs(src_p, self.dst_buf.unsafe_ptr(), n)
         self.flag.signal(self.target_signal)
@@ -1316,16 +1326,18 @@ struct _AsyncGpuJob[dtype: DType, MAX_OPS: Int](Copyable, Movable):
 
 
 @inline(.always)
-def _gpu_pt_mutex_init(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_mutex_init(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_mutex_init", c_int](m, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _gpu_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_mutex_destroy(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_destroy", c_int](m)
     else:
@@ -1333,7 +1345,7 @@ def _gpu_pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _gpu_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_mutex_lock(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_lock", c_int](m)
     else:
@@ -1341,7 +1353,9 @@ def _gpu_pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _gpu_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_mutex_unlock(
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_unlock", c_int](m)
     else:
@@ -1349,16 +1363,18 @@ def _gpu_pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _gpu_pt_cond_init(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_cond_init(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_cond_init", c_int](c, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _gpu_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_cond_destroy(
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_destroy", c_int](c)
     else:
@@ -1367,8 +1383,8 @@ def _gpu_pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 @inline(.always)
 def _gpu_pt_cond_wait(
-    c: MutOpaquePointer[MutUntrackedOrigin],
-    m: MutOpaquePointer[MutUntrackedOrigin],
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_wait", c_int](c, m)
@@ -1377,7 +1393,7 @@ def _gpu_pt_cond_wait(
 
 
 @inline(.always)
-def _gpu_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_cond_signal(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_signal", c_int](c)
     else:
@@ -1385,7 +1401,9 @@ def _gpu_pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _gpu_pt_cond_broadcast(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _gpu_pt_cond_broadcast(
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_broadcast", c_int](c)
     else:
@@ -1440,30 +1458,30 @@ struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](
             var cp = (
                 self._cond.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var mp = (
                 self._mutex.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _ = _gpu_pt_cond_destroy(cp)
             _ = _gpu_pt_mutex_destroy(mp)
 
     @inline(.always)
-    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._mutex.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
-    def _cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _cond_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._cond.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def ensure_sync_init(mut self) -> Bool:
@@ -1596,8 +1614,8 @@ struct _GpuWorkerShared[dtype: DType, MAX_OPS: Int](
 
 def _gpu_worker_entry[
     dtype: DType, MAX_OPS: Int
-](arg: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     """Off-reactor worker executing fused op-tables and signaling `MaxCompletionFlag`.
     """
@@ -1611,7 +1629,7 @@ def _gpu_worker_entry[
                 var src_p = (
                     job.src_buf.unsafe_ptr()
                     .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 job.table.apply_host_ptrs(src_p, job.dst_buf.unsafe_ptr(), n)
             job.flag.signal(job.target_signal)
@@ -1648,7 +1666,7 @@ struct GpuPipelineExecutor[
     var _shared: OwnedPointer[_GpuWorkerShared[Self.dtype, Self.MAX_OPS]]
     var _worker_thread: Thread
     var _worker_started: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1696,7 +1714,7 @@ struct GpuPipelineExecutor[
         var p = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._pin = Optional(p)
         inlined_assembly[
@@ -1751,7 +1769,7 @@ struct GpuPipelineExecutor[
             var sh_ptr = (
                 self._shared.ptr()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if not sh_ptr[].ensure_sync_init():
                 return False
@@ -1800,7 +1818,7 @@ struct GpuPipelineExecutor[
         src: MaxHostBuffer[Self.dtype],
         dst: MaxHostBuffer[Self.dtype],
         mut bridge: GpuCompletionBridge[Q],
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ring_doorbell: Bool = False,
     ) raises -> GpuPendingDispatch[Self.dtype, Self.MAX_OPS]:
         """Registers a deferred non-blocking fused GPU submission on `bridge`.
@@ -1837,7 +1855,7 @@ struct GpuPipelineExecutor[
         src: MaxHostBuffer[Self.dtype],
         dst: MaxHostBuffer[Self.dtype],
         mut bridge: GpuCompletionBridge[Q],
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ring_doorbell: Bool,
         completion_flag: Optional[MaxCompletionFlag] = None,
     ) -> Tuple[Int32, UInt64, MaxCompletionFlag]:
@@ -1862,7 +1880,7 @@ struct GpuPipelineExecutor[
             var src_p = (
                 src.unsafe_ptr()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var desc = GpuDispatchDesc[Self.dtype, Self.MAX_OPS](
                 src_ptr=src_p,
@@ -1880,7 +1898,7 @@ struct GpuPipelineExecutor[
             var desc_ptr = (
                 Pointer(to=desc)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var rc = hooks.dispatch_fn(hooks.device_ctx, desc_ptr)
             _ = desc^
@@ -1936,7 +1954,7 @@ struct GpuPipelineExecutor[
             var src_p = (
                 src.unsafe_ptr()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             stage.op_table.apply_host_ptrs(src_p, dst.unsafe_ptr(), n)
         flag.signal(sig)
@@ -1952,7 +1970,7 @@ struct GpuPipelineExecutor[
         src: MaxHostBuffer[Self.dtype],
         dst: MaxHostBuffer[Self.dtype],
         mut bridge: GpuCompletionBridge[Q],
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         ring_doorbell: Bool = True,
         completion_flag: Optional[MaxCompletionFlag] = None,
     ) raises -> MaxCompletionFlag:
@@ -2077,8 +2095,8 @@ struct GpuPipelineOp[
     MAX_OPS: Int,
     Q: EventQueryProvider,
     R: Receiver,
-    exec_origin: MutOrigin = MutUntrackedOrigin,
-    bridge_origin: MutOrigin = MutUntrackedOrigin,
+    exec_origin: MutOrigin = MutUnsafeUntrackedOrigin,
+    bridge_origin: MutOrigin = MutUnsafeUntrackedOrigin,
 ](not Movable, OperationState):
     """Pinned zero-vtable Layer-0 P2300 operation state for a fused GPU pipeline.
 
@@ -2138,7 +2156,7 @@ struct GpuPipelineOp[
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2167,7 +2185,8 @@ struct GpuPipelineOp[
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         if sp[]._done:
@@ -2183,7 +2202,9 @@ struct GpuPipelineOp[
 
     def start(mut self, mut worker: WorkerHandle):
         # Escape whole `self` so LLVM SROA never splits fields past offset 32.
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self_ptr[]._has_recv:
                 var tok = (
@@ -2245,7 +2266,7 @@ struct GpuPipelineOp[
         if self._registered and not self._done:
             var hdr_ptr = (
                 Pointer(to=self)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 .unsafe_bitcast[IntrusiveOpHeader]()
             )
             _ = self._bridge[].cancel_event(hdr_ptr)
@@ -2258,8 +2279,8 @@ struct GpuPipelineSender[
     dtype: DType = DType.float32,
     MAX_OPS: Int = DEFAULT_GPU_MAX_OPS,
     Q: EventQueryProvider = MaxGpuEventPoller,
-    exec_origin: MutOrigin = MutUntrackedOrigin,
-    bridge_origin: MutOrigin = MutUntrackedOrigin,
+    exec_origin: MutOrigin = MutUnsafeUntrackedOrigin,
+    bridge_origin: MutOrigin = MutUnsafeUntrackedOrigin,
 ](ComposableSender, StopAwareSender):
     """Layer-0 P2300 `Sender` & `StopAwareSender` for non-blocking fused GPU pipelines.
 

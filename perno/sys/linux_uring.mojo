@@ -659,7 +659,7 @@ def io_uring_enter(
     to_submit: UInt32,
     min_complete: UInt32,
     flags: UInt32,
-    arg: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    arg: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
     argsz: Int,
 ) -> c_int:
     """Linux `io_uring_enter` / `io_uring_enter2` syscall wrapper."""
@@ -675,7 +675,7 @@ def io_uring_enter(
 def io_uring_register(
     fd: c_int,
     opcode: UInt32,
-    arg: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    arg: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
     nr_args: UInt32,
 ) -> c_int:
     """Linux `io_uring_register(fd, opcode, arg, nr_args)` syscall wrapper."""

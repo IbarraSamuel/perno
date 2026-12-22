@@ -74,7 +74,7 @@ struct MaxHostBuffer[dtype: DType = DType.uint8](Copyable, Movable, Sized):
     """Host-pinned buffer handle interface-aligned with `max.gpu.host.HostBuffer[dtype]`.
     """
 
-    comptime _HostPtr = MutPointer[Scalar[Self.dtype], MutUntrackedOrigin]
+    comptime _HostPtr = MutPointer[Scalar[Self.dtype], MutUnsafeUntrackedOrigin]
 
     var _inner: ArcPointer[_PinnedSlabBox]
     var _ptr: Self._HostPtr
@@ -87,7 +87,7 @@ struct MaxHostBuffer[dtype: DType = DType.uint8](Copyable, Movable, Sized):
         var raw = (
             box[]
             .alloc_handle.unsafe_ptr()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._inner = box^
         self._ptr = raw.unsafe_bitcast[Scalar[Self.dtype]]()
@@ -169,18 +169,18 @@ struct MaxCompletionFlag(Copyable, Defaultable, Movable):
 
 
 comptime MaxReleaseHookFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> None
 comptime MaxFlagLoadFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> UInt64
 
 
-def _noop_release_hook(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_release_hook(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
-def _arc_slab_release(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _arc_slab_release(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var arc_ptr = ctx.unsafe_bitcast[ArcPointer[_PinnedSlabBox]]()
     _ = arc_ptr.unsafe_take_pointee()
     dealloc(
@@ -199,18 +199,18 @@ struct MaxPinnedIoBuffer(Deinitable, IoBuffer, PinnedMemProvider):
     until `MaxPinnedIoBuffer` is dropped so async network/disk DMA remains valid.
     """
 
-    var _ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var _byte_len: Int
     var _reg_index: Int32
-    var _owner_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _owner_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _release_fn: MaxReleaseHookFn
 
     def __init__(
         out self,
-        ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         byte_len: Int,
         reg_index: Int32 = -1,
-        owner_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
+        owner_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = None,
         release_fn: MaxReleaseHookFn = _noop_release_hook,
     ):
         self._ptr = ptr
@@ -226,7 +226,7 @@ struct MaxPinnedIoBuffer(Deinitable, IoBuffer, PinnedMemProvider):
         """Wraps a `MaxHostBuffer[dtype]`, retaining a refcounted handle."""
         var arc_alloc = alloc(Layout[ArcPointer[_PinnedSlabBox]](length=1))
         var arc_ptr = arc_alloc.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         arc_ptr.unsafe_write(buf._inner.copy())
         _ = arc_alloc^.unsafe_leak()
@@ -250,7 +250,7 @@ struct MaxPinnedIoBuffer(Deinitable, IoBuffer, PinnedMemProvider):
             self._release_fn(ctx)
 
     @inline(.always)
-    def ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -258,7 +258,7 @@ struct MaxPinnedIoBuffer(Deinitable, IoBuffer, PinnedMemProvider):
         return self._byte_len
 
     @inline(.always)
-    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -283,7 +283,7 @@ struct MaxGpuEventPoller(Deinitable, EventQueryProvider):
 
     var _flag: Optional[MaxCompletionFlag]
     var _load_fn: Optional[MaxFlagLoadFn]
-    var _ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _release_fn: MaxReleaseHookFn
     var _owns_ctx: Bool
     var target_value: UInt64
@@ -303,7 +303,7 @@ struct MaxGpuEventPoller(Deinitable, EventQueryProvider):
     def __init__(
         out self,
         load_fn: MaxFlagLoadFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         target_value: UInt64 = 1,
         release_fn: MaxReleaseHookFn = _noop_release_hook,
         owns_ctx: Bool = False,
@@ -398,7 +398,7 @@ struct HostToGpuGate(Copyable, Defaultable, Movable):
 
 comptime DeviceGraphGate = HostToGpuGate
 comptime MaxHalEventReadyFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> Bool
 
 
@@ -422,7 +422,7 @@ struct MaxHalEventPoller(Deinitable, EventQueryProvider):
 
     var _state: Optional[ArcPointer[_HalEventState]]
     var _ready_fn: Optional[MaxHalEventReadyFn]
-    var _ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _release_fn: MaxReleaseHookFn
     var _owns_ctx: Bool
 
@@ -436,7 +436,7 @@ struct MaxHalEventPoller(Deinitable, EventQueryProvider):
     def __init__(
         out self,
         ready_fn: MaxHalEventReadyFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         release_fn: MaxReleaseHookFn = _noop_release_hook,
         owns_ctx: Bool = False,
     ):
@@ -504,13 +504,17 @@ struct MaxCudaHostCallbackBridge[Q: EventQueryProvider = MaxGpuEventPoller](
     with zero polling overhead.
     """
 
-    var bridge: MutPointer[GpuCompletionBridge[Self.Q], MutUntrackedOrigin]
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var bridge: MutPointer[
+        GpuCompletionBridge[Self.Q], MutUnsafeUntrackedOrigin
+    ]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        bridge: MutPointer[GpuCompletionBridge[Self.Q], MutUntrackedOrigin],
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        bridge: MutPointer[
+            GpuCompletionBridge[Self.Q], MutUnsafeUntrackedOrigin
+        ],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         self.bridge = bridge
         self.op = op
@@ -521,7 +525,9 @@ struct MaxCudaHostCallbackBridge[Q: EventQueryProvider = MaxGpuEventPoller](
         self.bridge[].notify_external(self.op)
 
     @staticmethod
-    def callback_trampoline(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    def callback_trampoline(
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    ):
         """Thin C-compatible host callback entrypoint for `enqueue_host_func`.
         """
         var payload = raw_ctx.unsafe_bitcast[Self]()
@@ -545,8 +551,8 @@ struct PinnedBufLease(
     zero-copy buffer without per-op heap allocation (`alloc_spy == 0`).
     """
 
-    var _pool: MutPointer[PinnedBufPool, MutUntrackedOrigin]
-    var _ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _pool: MutPointer[PinnedBufPool, MutUnsafeUntrackedOrigin]
+    var _ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var _slot_idx: Int
     var _byte_len: Int
     var _reg_index: Int32
@@ -554,8 +560,8 @@ struct PinnedBufLease(
     @inline(.always)
     def __init__(
         out self,
-        pool: MutPointer[PinnedBufPool, MutUntrackedOrigin],
-        ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        pool: MutPointer[PinnedBufPool, MutUnsafeUntrackedOrigin],
+        ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         slot_idx: Int,
         byte_len: Int,
         reg_index: Int32 = -1,
@@ -567,7 +573,7 @@ struct PinnedBufLease(
         self._reg_index = reg_index
 
     @inline(.always)
-    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self._ptr
 
     @inline(.always)
@@ -589,7 +595,7 @@ struct PinnedBufLease(
     @inline(.always)
     def unsafe_ptr[
         dtype: DType = DType.uint8
-    ](self) -> MutPointer[Scalar[dtype], MutUntrackedOrigin]:
+    ](self) -> MutPointer[Scalar[dtype], MutUnsafeUntrackedOrigin]:
         return self._ptr.unsafe_bitcast[Scalar[dtype]]()
 
     @inline(.always)
@@ -626,7 +632,7 @@ struct PinnedBufPool(Deinitable, not Movable):
     """
 
     var _slab: Allocation[UInt8, alignment=HOST_DMA_ALIGN]
-    var _base_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var _base_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var _slot_stride: Int
     var _slot_bytes: Int
     var _capacity: Int
@@ -648,7 +654,7 @@ struct PinnedBufPool(Deinitable, not Movable):
             Layout[UInt8, alignment=HOST_DMA_ALIGN](length=total_bytes)
         )
         self._base_ptr = self._slab.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         for i in range(total_bytes):
             self._base_ptr[unsafe_offset=i] = UInt8(0)
@@ -695,7 +701,9 @@ struct PinnedBufPool(Deinitable, not Movable):
         var reg = self._base_reg_index + Int32(
             idx
         ) if self._base_reg_index >= 0 else Int32(-1)
-        var pool_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pool_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         return Optional(
             PinnedBufLease(pool_ptr, ptr, idx, self._slot_bytes, reg)
         )

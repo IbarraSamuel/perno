@@ -194,7 +194,7 @@ def _monomorphized_app[I: Io](mut io: I, file_path: String) raises -> Int:
         Int64(0),
         tx_file.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         64,
     )
     if nw != 64:
@@ -203,7 +203,7 @@ def _monomorphized_app[I: Io](mut io: I, file_path: String) raises -> Int:
     var nr = f.read_at(
         io,
         Int64(0),
-        rx_file.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx_file.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         64,
     )
     if nr != 64:
@@ -225,7 +225,7 @@ def _monomorphized_app[I: Io](mut io: I, file_path: String) raises -> Int:
         io,
         msg.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         16,
         srv_addr,
     )
@@ -235,7 +235,7 @@ def _monomorphized_app[I: Io](mut io: I, file_path: String) raises -> Int:
     var recv_buf = Array[UInt8, 32](fill=UInt8(0))
     var res = srv.recv_from(
         io,
-        recv_buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        recv_buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         32,
     )
     if res[0] != 16:
@@ -270,8 +270,12 @@ def _run_monomorphized_app_for_proactor[
     var shard_f = CoreShard[P](shard_id=UInt16(0))
     var exec = FiberExecutor[P](shard_f)
     var fiber_res = 0
-    var res_ptr = Pointer(to=fiber_res).unsafe_origin_cast[MutUntrackedOrigin]()
-    var path_ptr = Pointer(to=p_fiber).unsafe_origin_cast[MutUntrackedOrigin]()
+    var res_ptr = Pointer(to=fiber_res).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var path_ptr = Pointer(to=p_fiber).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _fiber_runner(
         mut io: FiberIo[P],
@@ -399,7 +403,7 @@ struct _DelayIntOp[R: Receiver](not Movable, OperationState):
     var val: Int
     var recv: MaybeUninit[Self.R]
     var has_recv: Bool
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self, delay_ns: UInt64, val: Int, var recv: Self.R):
         self.header = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
@@ -412,7 +416,7 @@ struct _DelayIntOp[R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_timer(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -428,14 +432,14 @@ struct _DelayIntOp[R: Receiver](not Movable, OperationState):
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var hdr_ptr = Pointer(to=self.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.timer.header = Optional(hdr_ptr)
         var t_ptr = Pointer(to=self.timer).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         worker.schedule_timer(t_ptr, self.delay_ns)
 
@@ -465,7 +469,9 @@ struct _DelayIntSender(Sender):
 
 def _run_proactor_io_group_tests[I: Io](mut pio: I) raises:
     var sum_p = 0
-    var sum_p_ptr = Pointer(to=sum_p).unsafe_origin_cast[MutUntrackedOrigin]()
+    var sum_p_ptr = Pointer(to=sum_p).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var grp_p = IoGroup[I]()
 
     def _p_task_1(mut io: I) raises IoError {imm sum_p_ptr}:
@@ -527,7 +533,7 @@ def _run_io_group_and_io_select_race[P: Proactor]() raises:
     var exec = FiberExecutor[P](shard)
     var fiber_sum = 0
     var fsum_ptr = Pointer(to=fiber_sum).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     def _fiber_group_select(
@@ -621,7 +627,7 @@ def _run_tcp_echo_scenario[I: Io](mut io: I) raises IoError:
             cio,
             tx.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             128,
         )
         if sent != 128:
@@ -672,7 +678,7 @@ def _run_tcp_echo_sequential[I: Io](mut io: I) raises IoError:
         io,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         128,
     )
     if sent != 128:
@@ -745,14 +751,16 @@ def _run_tcp_listener_stream_recv_stream_and_inflight_loopback[
     var srv_stream = TcpStream.from_fd(acc_fd)
 
     var tx_alloc = alloc(Layout[UInt8](length=64))
-    var tx_ptr = tx_alloc.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var tx_ptr = tx_alloc.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     for i in range(64):
         tx_ptr[unsafe_offset=i] = UInt8(0x40 + i)
 
     try:
         var wh = shard_p.worker_handle()
         var cfd_i32 = cli_stream.fd
-        var send_op = InFlightOp[MutUntrackedOrigin, P](
+        var send_op = InFlightOp[MutUnsafeUntrackedOrigin, P](
             tx_ptr, 64, cfd_i32, OpKind.SEND
         )
         shard_p.proactor_ref().submit_send(
@@ -818,14 +826,16 @@ def _run_udp_burst[I: Io](mut io: I) raises IoError:
             io,
             tx.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             32,
             addr_b,
         )
         if n_sent != 32:
             raise IoError.IO
         var rec = b.recv_from(
-            io, rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), 32
+            io,
+            rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            32,
         )
         if rec[0] != 32 or rec[1].port() != addr_a.port():
             raise IoError.INVAL
@@ -837,14 +847,16 @@ def _run_udp_burst[I: Io](mut io: I) raises IoError:
             io,
             rx.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             32,
             addr_a,
         )
         if n_back != 32:
             raise IoError.IO
         var rec_back = a.recv_from(
-            io, rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), 32
+            io,
+            rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            32,
         )
         if rec_back[0] != 32 or rec_back[1].port() != addr_b.port():
             raise IoError.INVAL
@@ -914,7 +926,7 @@ def _run_file_roundtrip[I: Io](mut io: I, path: String) raises IoError:
             Int64(0),
             tx0.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             256,
         )
         if w0 != 256:
@@ -925,7 +937,7 @@ def _run_file_roundtrip[I: Io](mut io: I, path: String) raises IoError:
             Int64(8192),
             tx1.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             128,
         )
         if w1 != 128:
@@ -937,7 +949,7 @@ def _run_file_roundtrip[I: Io](mut io: I, path: String) raises IoError:
         var r0 = f.read_at(
             io,
             Int64(0),
-            rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             256,
         )
         if r0 != 256:
@@ -949,7 +961,7 @@ def _run_file_roundtrip[I: Io](mut io: I, path: String) raises IoError:
         var r1 = f.read_at(
             io,
             Int64(8192),
-            rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             128,
         )
         if r1 != 128:
@@ -973,7 +985,9 @@ def _run_file_async_for_proactor[
 
     var shard_f = CoreShard[P](shard_id=UInt16(0))
     var exec = FiberExecutor[P](shard_f)
-    var pf_ptr = Pointer(to=p_fiber).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pf_ptr = Pointer(to=p_fiber).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _file_fiber(
         mut io: FiberIo[P],
@@ -993,7 +1007,7 @@ def _run_file_async_for_proactor[
             Int64(4096),
             s_tx.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             64,
         )
     )
@@ -1003,7 +1017,7 @@ def _run_file_async_for_proactor[
         f_s.read_at_sender(
             pp[],
             Int64(4096),
-            s_rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            s_rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             64,
         )
     )
@@ -1070,11 +1084,11 @@ def _asap_tracked_proactor_io_loopback_impl[P: Proactor]() raises -> Int:
         pio,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         16,
     )
     var nr = srv.recv(
-        pio, rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), 16
+        pio, rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](), 16
     )
     cli^.close(pio)
     srv^.close(pio)
@@ -1098,11 +1112,11 @@ def test_proactor_io_send_zc_wait_notif_and_origin_tracking() raises:
     var pair = sim.create_socket_pair()
     var pio = ProactorIo(sim)
     var tx_a = alloc(Layout[UInt8](length=4096))
-    var tx_p = tx_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var tx_p = tx_a.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     for i in range(4096):
         tx_p[unsafe_offset=i] = UInt8((i * 11 + 5) & 0xFF)
     var rx_a = alloc(Layout[UInt8](length=64))
-    var rx_p = rx_a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rx_p = rx_a.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     try:
         var sent = pio.io_send(pair[0], tx_p.unsafe_mut_cast[False](), 4096)
@@ -1259,7 +1273,9 @@ def _run_bl30_bl32_bl38_bl39_for_proactor[
     # 2. Same generic functions on FiberIo + BL-32 ClosingStream/ClosingListener FD-close on raise
     var shard_f = CoreShard[P](shard_id=UInt16(0))
     var exec = FiberExecutor(shard_f)
-    var pf_ptr = Pointer(to=p_fiber).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pf_ptr = Pointer(to=p_fiber).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _fiber_ergonomics(
         mut io: FiberIo[P],
@@ -1370,9 +1386,13 @@ def _r2_double(var x: Int) -> Int:
 
 def _r2_try_eager_recv[
     P: Proactor
-](mut p: P, fd: Int32, buf: MutPointer[UInt8, MutUntrackedOrigin],) -> IoError:
+](
+    mut p: P,
+    fd: Int32,
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
+) -> IoError:
     var eager = EagerIo()
-    var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pp = Pointer(to=p).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     try:
         _ = eager.async_op(RecvSender[P](pp, fd, buf, 64))
         return IoError(0)
@@ -1382,9 +1402,13 @@ def _r2_try_eager_recv[
 
 def _r2_try_eager_then_recv[
     P: Proactor
-](mut p: P, fd: Int32, buf: MutPointer[UInt8, MutUntrackedOrigin],) -> IoError:
+](
+    mut p: P,
+    fd: Int32,
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
+) -> IoError:
     var eager = EagerIo()
-    var pp = Pointer(to=p).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pp = Pointer(to=p).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     try:
         _ = eager.async_op(Then(RecvSender[P](pp, fd, buf, 64), _r2_add_one))
         return IoError(0)
@@ -1400,7 +1424,9 @@ def _run_r2_edge_05_with_proactor[P: Proactor](mut p: P) raises:
     var srv = listener.accept(pio)
 
     var rx_buf = Array[UInt8, 64](fill=0)
-    var rx_ptr = rx_buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var rx_ptr = rx_buf.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     # 1. Direct StopAwareSender (RecvSender) -> CONCURRENCY_UNAVAILABLE & no waiter parked
     var err1 = _r2_try_eager_recv(p, srv.fd, rx_ptr)
@@ -1430,7 +1456,7 @@ def _run_r2_edge_05_with_proactor[P: Proactor](mut p: P) raises:
 
     var now_ns: UInt64 = 1_000_000
     var wh = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _ = p.harvest_completions(16, wh)
     assert_true(_proactor_verify_zero_leaks(p))
@@ -1798,13 +1824,15 @@ def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
                     var stop1 = StopSource()
                     var tok1 = stop1.token()
                     var stop1_ptr = Pointer(to=stop1).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     var grp1 = IoGroup.for_io(io)
 
                     def _cancel_after_2ms(
                         mut cio: FiberIo[],
-                        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+                        var sp: MutPointer[
+                            StopSource, MutUnsafeUntrackedOrigin
+                        ],
                     ) raises:
                         cio.sleep(Duration.ms(2))
                         _ = sp[].request_stop(cio.worker())
@@ -1838,7 +1866,7 @@ def test_r3_ux_05_duration_sleep_recv_timeout_and_stop_slot() raises:
                     var stop2 = StopSource()
                     var tok2 = stop2.token()
                     var stop2_ptr = Pointer(to=stop2).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     var grp2 = IoGroup.for_io(io)
                     grp2.spawn(io, stop2_ptr, _cancel_after_2ms)
@@ -2264,7 +2292,7 @@ def test_wave1_recv_stream_deadlines_stop_token_and_cancel_and_drain() raises:
                     var ss = StopSource()
                     var tok = ss.token()
                     var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     with io.scope() as grp:
 
@@ -2328,7 +2356,7 @@ def test_wave1_composable_senders_udp_sim_and_accept_resilient() raises:
             vfd,
             tx.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin](),
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             8,
             Int64(0),
         )
@@ -2340,7 +2368,7 @@ def test_wave1_composable_senders_udp_sim_and_accept_resilient() raises:
         FileReadAtSender[SimProactor](
             proactor_ptr,
             vfd,
-            rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             8,
             Int64(0),
         )
@@ -2702,7 +2730,7 @@ def test_wave2_fs_sendfile_tcp_loopback() raises:
             var received = List[UInt8]()
             received.resize(TOTAL_RX, UInt8(0))
             var rx_ptr = Pointer(to=received).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
@@ -2809,7 +2837,9 @@ def test_wave2_fs_sim_proactor() raises:
 
         var rx = List[UInt8]()
         rx.resize(1024, UInt8(0))
-        var rx_ptr = Pointer(to=rx).unsafe_origin_cast[MutUntrackedOrigin]()
+        var rx_ptr = Pointer(to=rx).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         with TcpListener.bind(io, SockAddr.localhost(0)).closing(io) as l:
             var addr = l[].local_addr()
@@ -3730,7 +3760,7 @@ def test_wave2_tcp_stream_bufreader_bufwriter_and_linear_handles() raises:
 
 
 def _idle_evict_counter_cb(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     var counter = ctx.unsafe_bitcast[Int]()
     counter[] += 1
@@ -3800,10 +3830,10 @@ def test_wave2_deadline_io_and_idle_tracker() raises:
             _idle_evict_counter_cb,
             Pointer(to=cb_hits)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         e_b.stop_source = Optional(
-            Pointer(to=stop_b).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=stop_b).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         tracker.register(e_a, io)
         tracker.register(e_b, io)
@@ -3930,7 +3960,7 @@ def test_wave3_udp_proactor_timeout_stop_connected_and_options() raises:
                     proactor_ptr,
                     tx_l0.unsafe_ptr()
                     .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin](),
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                     4,
                     srv_addr,
                 )
@@ -3940,7 +3970,9 @@ def test_wave3_udp_proactor_timeout_stop_connected_and_options() raises:
             var r_l0 = pio.async_op(
                 srv[].recv_from_timeout_sender(
                     proactor_ptr,
-                    rx_l0.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                    rx_l0.unsafe_ptr().unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     16,
                     Duration.secs(1),
                 )
@@ -4086,13 +4118,13 @@ def test_p0_5b_recv_buffered_timeout_delivers_concurrent_data() raises:
         var ss_race = StopSource()
         var tok_race = ss_race.token()
         var ss_race_ptr = Pointer(to=ss_race).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var grp_race = IoGroup.for_io(io)
 
         def _stop_after_1ms(
             mut cio: FiberIo[SimProactor],
-            var sp: MutPointer[StopSource, MutUntrackedOrigin],
+            var sp: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
         ) raises:
             cio.sleep(Duration.ms(1))
             _ = sp[].request_stop(cio.worker())
@@ -4143,7 +4175,7 @@ def test_p0_5b_recv_buffered_timeout_delivers_concurrent_data() raises:
         var ss_idle = StopSource()
         var tok_idle = ss_idle.token()
         var ss_idle_ptr = Pointer(to=ss_idle).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var grp_idle = IoGroup.for_io(io)
         grp_idle.spawn(io, ss_idle_ptr, _stop_after_1ms)
@@ -4209,7 +4241,7 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
 
     def _stop_after_1ms(
         mut cio: FiberIo[SimProactor],
-        var sp: MutPointer[StopSource, MutUntrackedOrigin],
+        var sp: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
     ) raises:
         cio.sleep(Duration.ms(1))
         _ = sp[].request_stop(cio.worker())
@@ -4221,7 +4253,9 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
         var lfd = sim[].virtual_tcp_bind(UInt16(0))
         var ss1 = StopSource()
         var tok1 = ss1.token()
-        var ss1_p = Pointer(to=ss1).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss1_p = Pointer(to=ss1).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var g1 = IoGroup.for_io(io)
         g1.spawn(io, ss1_p, _stop_after_1ms)
         var got_stop1 = False
@@ -4245,7 +4279,9 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
         var c_addr = SockAddr.loopback(UInt16(9999))
         var ss2 = StopSource()
         var tok2 = ss2.token()
-        var ss2_p = Pointer(to=ss2).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss2_p = Pointer(to=ss2).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var g2 = IoGroup.for_io(io)
         g2.spawn(io, ss2_p, _stop_after_1ms)
         var got_stop2 = False
@@ -4274,7 +4310,9 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
         var rx_buf = Array[UInt8, 16](fill=UInt8(0))
         var ss3 = StopSource()
         var tok3 = ss3.token()
-        var ss3_p = Pointer(to=ss3).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss3_p = Pointer(to=ss3).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var g3 = IoGroup.for_io(io)
         g3.spawn(io, ss3_p, _stop_after_1ms)
         var got_stop3 = False
@@ -4298,7 +4336,9 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
         # 4. RecvBufferedSender canceled in-flight -> IoError.STOPPED
         var ss4 = StopSource()
         var tok4 = ss4.token()
-        var ss4_p = Pointer(to=ss4).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss4_p = Pointer(to=ss4).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var g4 = IoGroup.for_io(io)
         g4.spawn(io, ss4_p, _stop_after_1ms)
         var got_stop4 = False
@@ -4327,7 +4367,9 @@ def test_p1_6a_layer0_tcp_senders_deliver_set_stopped_on_stop_token() raises:
         )
         var ss5 = StopSource()
         var tok5 = ss5.token()
-        var ss5_p = Pointer(to=ss5).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss5_p = Pointer(to=ss5).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var g5 = IoGroup.for_io(io)
         g5.spawn(io, ss5_p, _stop_after_1ms)
         var got_stop5 = False
@@ -4412,6 +4454,140 @@ def test_p1_6d_signal_watcher_out_of_order_drop_preserves_active_watcher() raise
     assert_equal(got2, SIGUSR2)
     _ = wb
     _ = wa
+
+
+def test_p2_21a_owned_split_halves_drop_order_closes_fd() raises:
+    """P2-21a: Dropping `OwnedReadHalf` or `OwnedWriteHalf` last (after closing or
+    dropping the peer half) closes the underlying OS FD cleanly with zero leak and
+    zero double-close, regardless of drop order.
+    """
+    comptime if not (
+        CompilationTarget.is_macos() or CompilationTarget.is_linux()
+    ):
+        return
+
+    var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var exec = FiberExecutor(shard)
+
+    def _run(mut io: FiberIo[DefaultProactor]) raises -> Int:
+        with TcpListener.bind(io, SockAddr.localhost(0)).closing(
+            io
+        ) as listener:
+            var laddr = listener.local_addr()
+
+            # Spawn acceptor serving 6 short-lived connections.
+            with io.scope() as grp:
+
+                def _accept_six(
+                    mut sio: FiberIo[DefaultProactor],
+                    var l_fd: Int32,
+                ) raises:
+                    var l = TcpListener(l_fd, SockAddr())
+                    for _ in range(6):
+                        with l.accept(sio).closing(sio) as s:
+                            var buf = Array[UInt8, 8](fill=UInt8(0))
+                            _ = s.read(sio, Span(buf))
+
+                grp[].spawn(io, listener.fd(), _accept_six)
+
+                def _drop_read(var h: OwnedReadHalf):
+                    pass
+
+                def _drop_write(var h: OwnedWriteHalf):
+                    pass
+
+                # Order 1: wr^.close(io), then drop rd (`OwnedReadHalf` dropped last)
+                var c1 = TcpStream.connect(io, laddr)
+                var fd1 = c1.fd
+                var rd1, wr1 = c1^.into_split(io)
+                wr1^.close(io)
+                assert_true(
+                    fcntl(c_int(fd1), F_GETFL, 0) >= c_int(0),
+                    "FD must stay open while OwnedReadHalf is still live",
+                )
+                _drop_read(rd1^)
+                assert_true(
+                    fcntl(c_int(fd1), F_GETFL, 0) < c_int(0),
+                    "FD must close when OwnedReadHalf is dropped last",
+                )
+
+                # Order 2: rd^.close(io), then drop wr (`OwnedWriteHalf` dropped last)
+                var c2 = TcpStream.connect(io, laddr)
+                var fd2 = c2.fd
+                var rd2, wr2 = c2^.into_split(io)
+                rd2^.close(io)
+                assert_true(
+                    fcntl(c_int(fd2), F_GETFL, 0) >= c_int(0),
+                    "FD must stay open while OwnedWriteHalf is still live",
+                )
+                _drop_write(wr2^)
+                assert_true(
+                    fcntl(c_int(fd2), F_GETFL, 0) < c_int(0),
+                    "FD must close when OwnedWriteHalf is dropped last",
+                )
+
+                # Order 3: drop wr first (no .close), then drop rd last
+                var c3 = TcpStream.connect(io, laddr)
+                var fd3 = c3.fd
+                var rd3, wr3 = c3^.into_split(io)
+                _drop_write(wr3^)
+                assert_true(
+                    fcntl(c_int(fd3), F_GETFL, 0) >= c_int(0),
+                    "FD must stay open after first half drops",
+                )
+                _drop_read(rd3^)
+                assert_true(
+                    fcntl(c_int(fd3), F_GETFL, 0) < c_int(0),
+                    "FD must close after read half drops last",
+                )
+
+                # Order 4: drop rd first (no .close), then drop wr last
+                var c4 = TcpStream.connect(io, laddr)
+                var fd4 = c4.fd
+                var rd4, wr4 = c4^.into_split(io)
+                _drop_read(rd4^)
+                assert_true(
+                    fcntl(c_int(fd4), F_GETFL, 0) >= c_int(0),
+                    "FD must stay open after read half drops first",
+                )
+                _drop_write(wr4^)
+                assert_true(
+                    fcntl(c_int(fd4), F_GETFL, 0) < c_int(0),
+                    "FD must close after write half drops last",
+                )
+
+                # Order 5: legacy 0-arg into_split(), drop wr then drop rd last
+                var c5 = TcpStream.connect(io, laddr)
+                var fd5 = c5.fd
+                var rd5, wr5 = c5^.into_split()
+                _drop_write(wr5^)
+                assert_true(fcntl(c_int(fd5), F_GETFL, 0) >= c_int(0))
+                _drop_read(rd5^)
+                assert_true(fcntl(c_int(fd5), F_GETFL, 0) < c_int(0))
+
+                # Order 6: linear ClosingReadHalf + ClosingWriteHalf (no double-close)
+                var c6 = TcpStream.connect(io, laddr)
+                var fd6 = c6.fd
+                var rd6, wr6 = c6^.into_split(io)
+                with rd6^.closing(io) as rh:
+                    assert_equal(rh.fd(), fd6)
+                    with wr6^.closing(io) as wh:
+                        assert_equal(wh.fd(), fd6)
+                    assert_true(
+                        fcntl(c_int(fd6), F_GETFL, 0) >= c_int(0),
+                        "FD must stay open while ClosingReadHalf is still live",
+                    )
+                assert_true(
+                    fcntl(c_int(fd6), F_GETFL, 0) < c_int(0),
+                    "FD must close once both closing guards exit",
+                )
+
+                grp[].join_all_raising(io)
+        return 1
+
+    assert_equal(exec.run_fiber(_run), 1)
+    _ = exec^
+    _ = shard^
 
 
 def main() raises:

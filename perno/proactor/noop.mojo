@@ -30,68 +30,68 @@ from perno.sys.socket import iovec
 
 @inline(.always)
 def _noop_pt_mutex_init(
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
-    var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+    var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
     return external_call["pthread_mutex_init", c_int](mutex, null_attr)
 
 
 @inline(.always)
 def _noop_pt_mutex_destroy(
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_mutex_destroy", c_int](mutex)
 
 
 @inline(.always)
 def _noop_pt_mutex_lock(
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_mutex_lock", c_int](mutex)
 
 
 @inline(.always)
 def _noop_pt_mutex_unlock(
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_mutex_unlock", c_int](mutex)
 
 
 @inline(.always)
 def _noop_pt_cond_init(
-    cond: MutOpaquePointer[MutUntrackedOrigin],
+    cond: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
-    var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+    var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
     return external_call["pthread_cond_init", c_int](cond, null_attr)
 
 
 @inline(.always)
 def _noop_pt_cond_destroy(
-    cond: MutOpaquePointer[MutUntrackedOrigin],
+    cond: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_cond_destroy", c_int](cond)
 
 
 @inline(.always)
 def _noop_pt_cond_wait(
-    cond: MutOpaquePointer[MutUntrackedOrigin],
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
+    cond: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_cond_wait", c_int](cond, mutex)
 
 
 @inline(.always)
 def _noop_pt_cond_timedwait(
-    cond: MutOpaquePointer[MutUntrackedOrigin],
-    mutex: MutOpaquePointer[MutUntrackedOrigin],
-    abstime: MutPointer[timespec_t, MutUntrackedOrigin],
+    cond: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mutex: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    abstime: MutPointer[timespec_t, MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_cond_timedwait", c_int](cond, mutex, abstime)
 
 
 @inline(.always)
 def _noop_pt_cond_signal(
-    cond: MutOpaquePointer[MutUntrackedOrigin],
+    cond: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     return external_call["pthread_cond_signal", c_int](cond)
 
@@ -113,19 +113,19 @@ struct _NoopCondPark(Defaultable, Deinitable, not Movable):
         return self._initialized
 
     @inline(.always)
-    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _mutex_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._mutex.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
-    def _cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def _cond_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._cond.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def ensure_init(mut self) -> Bool:
@@ -164,7 +164,7 @@ struct _NoopCondPark(Defaultable, Deinitable, not Movable):
         var rc = _noop_pt_cond_timedwait(
             self._cond_ptr(),
             self._mutex_ptr(),
-            Pointer(to=ts).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ts).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         _ = ts
         return Int32(rc)
@@ -179,7 +179,7 @@ struct _NoopCondPark(Defaultable, Deinitable, not Movable):
             _ = _noop_pt_mutex_destroy(self._mutex_ptr())
 
 
-def _noop_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_doorbell_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = ctx.unsafe_bitcast[NoopProactor]()
     p[]._wake_from_doorbell()
 
@@ -250,7 +250,8 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
         return 0
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             _ = self._park.ensure_init()
@@ -259,13 +260,13 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
             _noop_doorbell_wake,
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
 
     @inline(.always)
     def _fail_unsupported(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].state = OpStateCode.SUBMITTED
@@ -273,7 +274,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -282,7 +283,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
     def try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) -> Int32:
         _ = fd
@@ -292,9 +293,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -302,7 +303,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -311,9 +312,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -321,9 +322,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -331,9 +332,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -342,9 +343,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -353,7 +354,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -362,7 +363,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -370,9 +371,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -380,9 +381,9 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -390,7 +391,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -398,7 +399,7 @@ struct NoopProactor(Defaultable, Deinitable, not Movable, Proactor):
 
     def submit_cancel(
         mut self,
-        target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         pass
 

@@ -169,7 +169,7 @@ comptime sigset_t = sigset_macos_t if CompilationTarget.is_macos() else sigset_l
 struct stack_macos_t(Defaultable, Movable):
     """Darwin `stack_t`: `(ss_sp, ss_size, ss_flags)` (24 bytes, align 8)."""
 
-    var ss_sp: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ss_sp: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var ss_size: c_size_t
     var ss_flags: c_int
 
@@ -183,7 +183,7 @@ struct stack_macos_t(Defaultable, Movable):
 struct stack_linux_t(Defaultable, Movable):
     """Linux `stack_t`: `(ss_sp, ss_flags, ss_size)` (24 bytes, align 8)."""
 
-    var ss_sp: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ss_sp: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var ss_flags: c_int
     var ss_size: c_size_t
 
@@ -241,11 +241,11 @@ def errno_val() -> Int32:
     """Returns the thread-local C `errno` value on POSIX platforms."""
     comptime if CompilationTarget.is_macos():
         return external_call[
-            "__error", MutPointer[c_int, MutUntrackedOrigin]
+            "__error", MutPointer[c_int, MutUnsafeUntrackedOrigin]
         ]()[]
     elif CompilationTarget.is_linux():
         return external_call[
-            "__errno_location", MutPointer[c_int, MutUntrackedOrigin]
+            "__errno_location", MutPointer[c_int, MutUnsafeUntrackedOrigin]
         ]()[]
     else:
         return 0
@@ -256,23 +256,23 @@ def set_errno_val(err: Int32):
     """Sets the thread-local C `errno` value on POSIX platforms."""
     comptime if CompilationTarget.is_macos():
         external_call[
-            "__error", MutPointer[c_int, MutUntrackedOrigin]
+            "__error", MutPointer[c_int, MutUnsafeUntrackedOrigin]
         ]()[] = err
     elif CompilationTarget.is_linux():
         external_call[
-            "__errno_location", MutPointer[c_int, MutUntrackedOrigin]
+            "__errno_location", MutPointer[c_int, MutUnsafeUntrackedOrigin]
         ]()[] = err
 
 
 @inline(.always)
 def mmap(
-    addr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+    addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
     length: Int,
     prot: c_int,
     flags: c_int,
     fd: c_int,
     offset: Int64,
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     """POSIX `mmap`; returns `None` on failure (`MAP_FAILED`)."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var raw = external_call["mmap", UInt](
@@ -280,7 +280,7 @@ def mmap(
         )
         if raw == MAP_FAILED_ADDR or raw == 0:
             return None
-        return MutOpaquePointer[MutUntrackedOrigin](
+        return MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(raw)
         )
     else:
@@ -288,7 +288,9 @@ def mmap(
 
 
 @inline(.always)
-def munmap(addr: MutOpaquePointer[MutUntrackedOrigin], length: Int) -> c_int:
+def munmap(
+    addr: MutOpaquePointer[MutUnsafeUntrackedOrigin], length: Int
+) -> c_int:
     """POSIX `munmap`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["munmap", c_int](addr, c_size_t(length))
@@ -298,7 +300,7 @@ def munmap(addr: MutOpaquePointer[MutUntrackedOrigin], length: Int) -> c_int:
 
 @inline(.always)
 def mprotect(
-    addr: MutOpaquePointer[MutUntrackedOrigin], length: Int, prot: c_int
+    addr: MutOpaquePointer[MutUnsafeUntrackedOrigin], length: Int, prot: c_int
 ) -> c_int:
     """POSIX `mprotect`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -309,7 +311,7 @@ def mprotect(
 
 @inline(.always)
 def madvise(
-    addr: MutOpaquePointer[MutUntrackedOrigin], length: Int, advice: c_int
+    addr: MutOpaquePointer[MutUnsafeUntrackedOrigin], length: Int, advice: c_int
 ) -> c_int:
     """POSIX `madvise`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -378,7 +380,7 @@ def sysctlbyname(
     """Darwin `sysctlbyname` read-only query; returns -1 on non-macOS."""
     comptime if CompilationTarget.is_macos():
         var name_str = String(name)
-        var null_ptr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_ptr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["sysctlbyname", c_int](
             name_str.as_c_string_span(),
             oldp,
@@ -392,8 +394,8 @@ def sysctlbyname(
 
 @inline(.always)
 def sigaltstack(
-    ss: Optional[MutPointer[stack_t, MutUntrackedOrigin]],
-    old_ss: Optional[MutPointer[stack_t, MutUntrackedOrigin]],
+    ss: Optional[MutPointer[stack_t, MutUnsafeUntrackedOrigin]],
+    old_ss: Optional[MutPointer[stack_t, MutUnsafeUntrackedOrigin]],
 ) -> c_int:
     """POSIX `sigaltstack`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -405,8 +407,8 @@ def sigaltstack(
 @inline(.always)
 def sigaction(
     signum: c_int,
-    act: Optional[MutPointer[sigaction_t, MutUntrackedOrigin]],
-    oldact: Optional[MutPointer[sigaction_t, MutUntrackedOrigin]],
+    act: Optional[MutPointer[sigaction_t, MutUnsafeUntrackedOrigin]],
+    oldact: Optional[MutPointer[sigaction_t, MutUnsafeUntrackedOrigin]],
 ) -> c_int:
     """POSIX `sigaction`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -677,12 +679,14 @@ def ftruncate(fd: c_int, length: Int64) -> c_int:
 
 
 @inline(.always)
-def opendir(path: String) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+def opendir(
+    path: String,
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     """POSIX `opendir`; returns `None` on failure (`errno` set)."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = path
         return external_call[
-            "opendir", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+            "opendir", Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
         ](p.as_c_string_span())
     else:
         return None
@@ -690,19 +694,19 @@ def opendir(path: String) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
 
 @inline(.always)
 def readdir(
-    dir: MutOpaquePointer[MutUntrackedOrigin],
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    dir: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     """POSIX `readdir`; returns `None` at end of stream or on error."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call[
-            "readdir", Optional[MutOpaquePointer[MutUntrackedOrigin]]
+            "readdir", Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
         ](dir)
     else:
         return None
 
 
 @inline(.always)
-def closedir(dir: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def closedir(dir: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     """POSIX `closedir`."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["closedir", c_int](dir)
@@ -710,7 +714,7 @@ def closedir(dir: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
         return -1
 
 
-def dirent_name(ent: MutOpaquePointer[MutUntrackedOrigin]) -> String:
+def dirent_name(ent: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> String:
     """Copies the NUL-terminated `d_name` of a `readdir` entry into a `String`.
     """
     var name_ptr = ent.unsafe_bitcast[UInt8]().unsafe_offset(DIRENT_NAME_OFFSET)
@@ -723,7 +727,7 @@ def dirent_name(ent: MutOpaquePointer[MutUntrackedOrigin]) -> String:
 
 
 def realpath_buf(
-    path: String, out_buf: MutPointer[UInt8, MutUntrackedOrigin]
+    path: String, out_buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
 ) -> c_int:
     """POSIX `realpath(path, out_buf)` into a caller-provided >= 4096B buffer.
 
@@ -733,7 +737,7 @@ def realpath_buf(
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = path
         var res = external_call[
-            "realpath", Optional[MutPointer[UInt8, MutUntrackedOrigin]]
+            "realpath", Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]]
         ](p.as_c_string_span(), out_buf)
         if case .some(ptr) = res:
             var n = 0
@@ -768,7 +772,7 @@ def sendfile(out_fd: c_int, in_fd: c_int, offset: Int64, count: Int) -> Int:
         return Int(rc)
     elif CompilationTarget.is_macos():
         var length = Int64(count)
-        var no_hdtr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var no_hdtr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         var rc = external_call["sendfile", c_int](
             in_fd, out_fd, offset, Pointer(to=length), no_hdtr, c_int(0)
         )

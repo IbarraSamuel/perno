@@ -194,11 +194,11 @@ struct _TestBuf[T: AnyType](Deinitable):
     def __init__(out self, count: Int):
         self._alloc = alloc(Layout[Self.T](length=count))
 
-    def ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+    def ptr(mut self) -> MutPointer[Self.T, MutUnsafeUntrackedOrigin]:
         return (
             self._alloc.unsafe_ptr()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -405,7 +405,7 @@ def test_io_uring_4tier_probe_ladder_and_profiles() raises:
 
 
 def _std_policy_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut w: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -417,7 +417,7 @@ def _std_policy_cb(
 
 
 def _multishot_policy_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut w: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -430,8 +430,8 @@ def _multishot_policy_cb(
 
 
 def _make_policy_wh(
-    now_ptr: MutPointer[UInt64, MutUntrackedOrigin],
-    hits_ptr: MutPointer[Int, MutUntrackedOrigin],
+    now_ptr: MutPointer[UInt64, MutUnsafeUntrackedOrigin],
+    hits_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
 ) -> WorkerHandle:
     var wh = WorkerHandle.standalone(now_ptr)
     wh.shard_ptr = hits_ptr.unsafe_bitcast[NoneType]()
@@ -561,11 +561,11 @@ def test_io_uring_pbuf_ring_inc_uaf_refcount_guard() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var f1 = (
         IORING_CQE_F_BUFFER
         | IORING_CQE_F_BUF_MORE
@@ -617,7 +617,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
     # 3a. Adaptive threshold: < 3072 -> SEND; >= 3072 -> SEND_ZC
@@ -630,7 +630,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     var buf_ptr = buf.ptr()
 
     # Submit check on op_kind selection
-    var small_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+    var small_op = InFlightOp[MutUnsafeUntrackedOrigin, IoUringProactor](
         buf_ptr, 3071, Int32(5), OpKind.SEND
     )
     proactor.submit_send(small_op.header_ptr(), Int32(5), buf_ptr, 3071, worker)
@@ -643,7 +643,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     assert_true(small_cqe_ok)
     assert_equal(small_res, 3071)
 
-    var large_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+    var large_op = InFlightOp[MutUnsafeUntrackedOrigin, IoUringProactor](
         buf_ptr, 4096, Int32(5), OpKind.SEND
     )
     proactor.submit_send(large_op.header_ptr(), Int32(5), buf_ptr, 4096, worker)
@@ -680,7 +680,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     assert_equal(zc_final, 4096)
 
     # 3c. Single-CQE SEND_ZC (kernel omits CQE_F_MORE) completes directly to DONE
-    var zc_fast = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+    var zc_fast = InFlightOp[MutUnsafeUntrackedOrigin, IoUringProactor](
         buf_ptr, 3072, Int32(5), OpKind.SEND_ZC
     )
     var fast_hdr = zc_fast.header_ptr()
@@ -691,7 +691,7 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     assert_equal(fast_res, 3072)
 
     # 3d. CANCEL_TAG_BIT 2-CQE ignore rule
-    var target_op = InFlightOp[MutUntrackedOrigin, IoUringProactor](
+    var target_op = InFlightOp[MutUnsafeUntrackedOrigin, IoUringProactor](
         buf_ptr, 128, Int32(9), OpKind.RECV
     )
     var target_hdr = target_op.header_ptr()
@@ -753,11 +753,13 @@ def test_io_uring_send_zc_and_cancel_tag_bit() raises:
     # 3e. BL-01 regression: standard (non-ZC-aware) callback fires ONCE on F_NOTIF with primary res & inflight==0
     var cb_hits = 0
     var zc_wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=cb_hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=cb_hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var raw_hdr = IntrusiveOpHeader(OpKind.SEND_ZC, _std_policy_cb)
-    var raw_hp = Pointer(to=raw_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var raw_hp = Pointer(to=raw_hdr).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     proactor.submit_send(raw_hp, Int32(5), buf_ptr, 4096, zc_wh)
     assert_equal(proactor._inflight_ops, 1)
 
@@ -897,7 +899,9 @@ def test_bl25_bl36_bl42_cancel_guards_epoll_arms_and_enum_like() raises:
     var uring = IoUringProactor(ProactorConfig())
     uring.init_synthetic_plan()
     var init_hdr = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
-    var init_ptr = Pointer(to=init_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var init_ptr = Pointer(to=init_hdr).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     uring.submit_cancel(init_ptr)
     assert_equal(init_hdr.state, OpStateCode.INIT)
 
@@ -1031,8 +1035,8 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var bid = UInt16(0)
     var base = proactor.pbuf_pool.buf_ptr(bid)
@@ -1050,8 +1054,8 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
     # (a1) Batch two CQEs before taking either lease -> FIFO extraction
     var h1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
     var h2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var p1 = Pointer(to=h1).unsafe_origin_cast[MutUntrackedOrigin]()
-    var p2 = Pointer(to=h2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p1 = Pointer(to=h1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var p2 = Pointer(to=h2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     _ = proactor.process_cqe(UInt64(Int(p1)), Int32(64), f_more, wh)
     _ = proactor.process_cqe(UInt64(Int(p2)), Int32(64), f_last, wh)
 
@@ -1078,8 +1082,8 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
     # (a2) Batch two CQEs before taking either lease -> LIFO / out-of-order extraction
     var h3 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
     var h4 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var p3 = Pointer(to=h3).unsafe_origin_cast[MutUntrackedOrigin]()
-    var p4 = Pointer(to=h4).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p3 = Pointer(to=h3).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var p4 = Pointer(to=h4).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     _ = proactor.process_cqe(UInt64(Int(p3)), Int32(64), f_more, wh)
     _ = proactor.process_cqe(UInt64(Int(p4)), Int32(64), f_last, wh)
 
@@ -1117,8 +1121,8 @@ def test_r2_edge_08_incremental_batched_slice_offsets_and_oob_clamp() raises:
 
     var hs1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
     var hs2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var ps1 = Pointer(to=hs1).unsafe_origin_cast[MutUntrackedOrigin]()
-    var ps2 = Pointer(to=hs2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ps1 = Pointer(to=hs1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var ps2 = Pointer(to=hs2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     _ = p_small.process_cqe(UInt64(Int(ps1)), Int32(48), f_more, wh)
     _ = p_small.process_cqe(UInt64(Int(ps2)), Int32(32), f_last, wh)
 
@@ -1191,11 +1195,13 @@ def test_r2_edge_16_empty_cqe_buf_more_no_premature_recycle() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var h_empty = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var p_empty = Pointer(to=h_empty).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_empty = Pointer(to=h_empty).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     _ = proactor.process_cqe(UInt64(Int(p_empty)), Int32(0), f_empty_more, wh)
     assert_false(proactor.pbuf_pool.kernel_done[0])
     assert_false(proactor.pbuf_pool.in_kernel_ring[0])
@@ -1217,7 +1223,7 @@ def _r2_make_epoll_ev(events: UInt32, data: UInt64) -> epoll_event:
 
 
 def _r2_epoll_record_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1229,7 +1235,7 @@ def _r2_epoll_record_cb(
 
 struct _R2EpollReuseCtx(not Movable):
     var header: IntrusiveOpHeader
-    var ep: MutPointer[EpollProactor, MutUntrackedOrigin]
+    var ep: MutPointer[EpollProactor, MutUnsafeUntrackedOrigin]
     var fd_b: Int32
     var reused_fd: Int32
     var closed_sa: sockaddr_in
@@ -1238,7 +1244,7 @@ struct _R2EpollReuseCtx(not Movable):
 
     def __init__(
         out self,
-        ep: MutPointer[EpollProactor, MutUntrackedOrigin],
+        ep: MutPointer[EpollProactor, MutUnsafeUntrackedOrigin],
         fd_b: Int32,
         closed_sa: sockaddr_in,
     ):
@@ -1252,7 +1258,7 @@ struct _R2EpollReuseCtx(not Movable):
 
     @staticmethod
     def _on_fd_a_write(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1262,7 +1268,7 @@ struct _R2EpollReuseCtx(not Movable):
         ctx[].header.state = OpStateCode.DONE
 
         var cl_ptr = Pointer(to=ctx[].close_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         ctx[].ep[].submit_close(cl_ptr, ctx[].fd_b, worker)
 
@@ -1271,13 +1277,13 @@ struct _R2EpollReuseCtx(not Movable):
         ctx[].reused_fd = Int32(new_raw)
 
         var conn_ptr = Pointer(to=ctx[].conn_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var sa_ptr = (
             Pointer(to=ctx[].closed_sa)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         ctx[].ep[].submit_connect(
             conn_ptr,
@@ -1344,7 +1350,7 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     var ep = EpollProactor(cfg)
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
     # Part 1 (R2-EDGE-10): same-batch close + FD reuse drops stale EPOLLOUT
@@ -1380,7 +1386,7 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     )
     _ = close(tmp_l)
 
-    var ep_ptr = Pointer(to=ep).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ep_ptr = Pointer(to=ep).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var ctx = _R2EpollReuseCtx(ep_ptr, fd_b, closed_sa)
 
     var buf = _TestBuf[UInt8](32)
@@ -1388,7 +1394,7 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     buf_ptr[unsafe_offset=0] = UInt8(0x44)
     var hdr_a = (
         Pointer(to=ctx)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[IntrusiveOpHeader]()
     )
     hdr_a[].state = OpStateCode.SUBMITTED
@@ -1427,7 +1433,7 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
         )
     else:
         var cptr = Pointer(to=ctx.conn_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         ep.submit_cancel(cptr)
         _ = ep.adapter.drain_canceled_and_file_completions(16, worker)
@@ -1457,14 +1463,14 @@ def test_r2_edge_10_and_01_epoll_same_batch_close_reuse_and_rdhup() raises:
     var rx = _TestBuf[UInt8](64)
     var rx_ptr = rx.ptr()
     var r1 = IntrusiveOpHeader(OpKind.RECV, _r2_epoll_record_cb)
-    var r1_ptr = Pointer(to=r1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var r1_ptr = Pointer(to=r1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     ep.submit_recv(r1_ptr, sfd_c, rx_ptr, 64, worker)
     assert_equal(r1.state, OpStateCode.DONE)
     assert_equal(r1.res, Int32(10))
     assert_equal(rx_ptr[unsafe_offset=0], UInt8(0x50))
 
     var r2 = IntrusiveOpHeader(OpKind.RECV, _r2_epoll_record_cb)
-    var r2_ptr = Pointer(to=r2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var r2_ptr = Pointer(to=r2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     ep.submit_recv(r2_ptr, sfd_c, rx_ptr, 64, worker)
     assert_equal(r2.state, OpStateCode.DONE)
     assert_equal(
@@ -1511,18 +1517,18 @@ def test_io_uring_p0_fixes_synthetic() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var buf = _TestBuf[UInt8](16)
     var bp = buf.ptr()
     var ibp = bp.unsafe_mut_cast[False]().unsafe_origin_cast[
-        ImmUntrackedOrigin
+        ImmUnsafeUntrackedOrigin
     ]()
 
     var h_recv = IntrusiveOpHeader(OpKind.RECV, _std_policy_cb)
     proactor.submit_recv(
-        Pointer(to=h_recv).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=h_recv).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Int32(5),
         bp,
         -1,
@@ -1533,7 +1539,7 @@ def test_io_uring_p0_fixes_synthetic() raises:
 
     var h_send = IntrusiveOpHeader(OpKind.SEND, _std_policy_cb)
     proactor.submit_send(
-        Pointer(to=h_send).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=h_send).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Int32(5),
         ibp,
         -16,
@@ -1544,7 +1550,7 @@ def test_io_uring_p0_fixes_synthetic() raises:
 
     var h_fr = IntrusiveOpHeader(OpKind.READ_AT, _std_policy_cb)
     proactor.submit_file_read(
-        Pointer(to=h_fr).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=h_fr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Int32(5),
         bp,
         -8,
@@ -1556,7 +1562,7 @@ def test_io_uring_p0_fixes_synthetic() raises:
 
     var h_fw = IntrusiveOpHeader(OpKind.WRITE_AT, _std_policy_cb)
     proactor.submit_file_write(
-        Pointer(to=h_fw).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=h_fw).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Int32(5),
         ibp,
         -4,
@@ -1613,8 +1619,8 @@ struct _UringDoorbellThreadArg(Copyable, Movable):
 
 
 def _uring_doorbell_waker_thread(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_UringDoorbellThreadArg]()
     var waited = 0
     while (
@@ -1768,7 +1774,7 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
     proactor.init_for_shard(0)
     var park_state = Atomic[UInt8](PARK_RUNNING)
     var db = proactor.make_doorbell(
-        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=park_state).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var arg = _UringDoorbellThreadArg(db.copy())
     _pin_stack(park_state)
@@ -1779,12 +1785,12 @@ def test_live_linux_io_uring_doorbell_and_runtime() raises:
         _uring_doorbell_waker_thread,
         Pointer(to=arg)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     var now_ns: UInt64 = 0
     var wh = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var n = 0
     try:
@@ -1904,7 +1910,7 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
     var raw_fd_submitted = False
     var now_ns: UInt64 = 0
     var wh = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var cl_hdr = IntrusiveOpHeader(OpKind.CLOSE, _r2_epoll_record_cb)
     try:
@@ -1920,7 +1926,9 @@ def test_live_linux_io_uring_fixed_fd_checked_and_close() raises:
         assert_true(slot >= 0)
         assert_equal(proactor.lookup_fixed_slot(Int32(raw_fd)), slot)
 
-        var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+        var cl_ptr = Pointer(to=cl_hdr).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _pin_stack(cl_hdr)
         _pin_stack(wh)
         _pin_stack(now_ns)
@@ -2018,12 +2026,12 @@ struct _SignalWakeArgs(Defaultable, Movable):
 
 
 def _signal_waker_thread_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var args_ptr = arg.unsafe_bitcast[_SignalWakeArgs]()
     if args_ptr[].delay_sec > 0.0:
         sleep(args_ptr[].delay_sec)
-    var watcher_ptr = MutPointer[SignalWatcher, MutUntrackedOrigin](
+    var watcher_ptr = MutPointer[SignalWatcher, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(args_ptr[].watcher_addr)
     )
     watcher_ptr[].wake()
@@ -2035,7 +2043,7 @@ def _query_sigaction_handler(sig: c_int) -> UInt:
     var old_ptr = (
         Pointer(to=old_act)
         .unsafe_bitcast[sigaction_t]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var rc = sigaction(sig, None, Optional(old_ptr))
     var handler: UInt = 0
@@ -2177,13 +2185,13 @@ def test_signal_watcher_cross_thread_wake() raises:
 
     # Concurrent wake() from another OS thread must unblock wait() with -1.
     var w_addr = UInt(
-        Int(Pointer(to=watcher).unsafe_origin_cast[MutUntrackedOrigin]())
+        Int(Pointer(to=watcher).unsafe_origin_cast[MutUnsafeUntrackedOrigin]())
     )
     var args = _SignalWakeArgs(w_addr, 0.03)
     var args_ptr = (
         Pointer(to=args)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var th = Thread.spawn(_signal_waker_thread_entry, args_ptr)
     var wake_rc = watcher.wait(5000)
@@ -2256,20 +2264,20 @@ def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
     var now_ns: UInt64 = 1_000_000
     var cb_hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=cb_hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=cb_hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     var uring = IoUringProactor(ProactorConfig())
     uring.init_synthetic_plan()
     var msg = msghdr()
-    var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+    var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var buf = Array[UInt8, 16](fill=UInt8(0))
-    var bp = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var bp = buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     # 1. IoUringProactor submit_recv_from & submit_send_to
     var rf_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
-    var rfp = Pointer(to=rf_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rfp = Pointer(to=rf_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_recv_from(rfp, Int32(5), msg_ptr, wh)
     assert_equal(rf_hdr.op_kind, OpKind.RECV_FROM)
     assert_equal(rf_hdr.state, OpStateCode.SUBMITTED)
@@ -2279,7 +2287,7 @@ def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
     assert_equal(rf_hdr.res, Int32(12))
 
     var st_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
-    var stp = Pointer(to=st_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var stp = Pointer(to=st_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_send_to(stp, Int32(5), msg_ptr, wh)
     assert_equal(st_hdr.op_kind, OpKind.SEND_TO)
     assert_equal(st_hdr.state, OpStateCode.SUBMITTED)
@@ -2288,14 +2296,14 @@ def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
 
     # 2. IoUringProactor submit_pipe_read / submit_pipe_write + negative length guard
     var pr_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
-    var prp = Pointer(to=pr_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var prp = Pointer(to=pr_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_pipe_read(prp, Int32(6), bp, 16, wh)
     assert_equal(pr_hdr.op_kind, OpKind.RECV)
     assert_true(uring.process_cqe(UInt64(Int(prp)), Int32(8), UInt32(0), wh))
     assert_equal(pr_hdr.res, Int32(8))
 
     var pw_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
-    var pwp = Pointer(to=pw_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var pwp = Pointer(to=pw_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_pipe_write(pwp, Int32(6), bp.unsafe_mut_cast[False](), -1, wh)
     assert_equal(pw_hdr.res, IoError.INVAL.code)
     assert_equal(uring._inflight_ops, 0)
@@ -2304,7 +2312,7 @@ def test_wave3_uring_and_epoll_udp_pipe_submissions() raises:
     # 3. EpollProactor negative FD rejection on recv_from / send_to / pipe_read / pipe_write
     var ep = EpollProactor(ProactorConfig(allow_epoll_fallback=True))
     var ep_hdr = IntrusiveOpHeader(OpKind.NOP, _std_policy_cb)
-    var epp = Pointer(to=ep_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var epp = Pointer(to=ep_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     ep.submit_recv_from(epp, Int32(-1), msg_ptr, wh)
     assert_equal(ep_hdr.res, IoError.BADF.code)
 
@@ -2373,15 +2381,15 @@ def test_p2_m3_sim_proactor_configurable_pbuf_pool() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var pair = sim.create_socket_pair()
     var fd_a = pair[0]
     var fd_b = pair[1]
 
     var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var leases = List[BufLease](capacity=256)
     var msg = Array[UInt8, 16](fill=UInt8(0))
     var msg_ptr = msg.unsafe_ptr()
@@ -2507,8 +2515,8 @@ def test_p2_m3_uring_pbuf_ring_32768_cap_and_footprint() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var high_bids: List[UInt16] = [UInt16(0), UInt16(10000), UInt16(32767)]
     for i in range(len(high_bids)):
@@ -2516,7 +2524,7 @@ def test_p2_m3_uring_pbuf_ring_32768_cap_and_footprint() raises:
         var bptr = p_32k.pbuf_pool.buf_ptr(bid)
         bptr[unsafe_offset=0] = UInt8(0xA0 + i)
         var hdr = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-        var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+        var hp = Pointer(to=hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var flags = IORING_CQE_F_BUFFER | (
             UInt32(bid) << IORING_CQE_BUFFER_SHIFT
         )
@@ -2636,13 +2644,15 @@ def test_p2_m3_uring_recvsend_bundle_and_sock_nonempty() raises:
     var now_ns: UInt64 = 0
     var hits = 0
     var wh = _make_policy_wh(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=hits).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=hits).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     # 3a. Single-shot buffered recv with IORING_CQE_F_SOCK_NONEMPTY
     var h_single = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _std_policy_cb)
-    var p_single = Pointer(to=h_single).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_single = Pointer(to=h_single).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     uring.submit_recv_buffered(p_single, Int32(5), UInt16(0), wh)
     assert_equal(uring._inflight_ops, 1)
     var f_nonempty = (
@@ -2668,7 +2678,9 @@ def test_p2_m3_uring_recvsend_bundle_and_sock_nonempty() raises:
 
     # 3b. Multishot incremental buffered recv with F_MORE | F_BUF_MORE | F_SOCK_NONEMPTY
     var h_multi = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _multishot_policy_cb)
-    var p_multi = Pointer(to=h_multi).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_multi = Pointer(to=h_multi).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     uring.submit_recv_multishot_persistent(p_multi, Int32(5), UInt16(0), wh)
     assert_equal(uring._inflight_ops, 1)
     var f_multi = (
@@ -2712,7 +2724,7 @@ def test_p2_m3_uring_recvsend_bundle_and_sock_nonempty() raises:
     # 3c. SEND_ZC WAIT_NOTIF -> F_NOTIF semantics remain intact
     var zc_buf = _TestBuf[UInt8](4096)
     var h_zc = IntrusiveOpHeader(OpKind.SEND_ZC, _std_policy_cb)
-    var p_zc = Pointer(to=h_zc).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_zc = Pointer(to=h_zc).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_send(p_zc, Int32(5), zc_buf.ptr(), 4096, wh)
     assert_equal(uring._inflight_ops, 1)
     assert_true(
@@ -2746,7 +2758,7 @@ def test_p0_4_acquire_sqe_zeroes_full_sqe128_stride() raises:
     # 2-slot simulated 128B SQE ring filled with non-zero sentinel bytes (0xA5)
     var ring = Array[io_uring_sqe128, 2](fill=io_uring_sqe128())
     var base_addr = Int(Pointer(to=ring[0]))
-    var raw = MutPointer[UInt8, MutUntrackedOrigin](
+    var raw = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
         unsafe_from_address=base_addr
     )
     for i in range(256):
@@ -2796,11 +2808,13 @@ def test_p1_7_uring_writev_readv_current_offset_and_direct_fixed_accept_guard() 
     direct fixed-file index / OS-FD confusion on `submit_accept_multishot_persistent`.
     """
     var iovs = Array[iovec, 2](fill=iovec())
-    var iov_ptr = iovs.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var iov_ptr = iovs.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var iov_imm = (
         iovs.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
 
     # 1. `uring_prep_writev` with OS FD and with fixed file slot
@@ -2881,7 +2895,7 @@ def test_p1_7_uring_writev_readv_current_offset_and_direct_fixed_accept_guard() 
     var wh = WorkerHandle.standalone(Pointer(to=now_ns))
 
     var h_bad = IntrusiveOpHeader(OpKind.ACCEPT)
-    var p_bad = Pointer(to=h_bad).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_bad = Pointer(to=h_bad).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_accept_multishot_persistent(
         p_bad, Int32(11), wh, direct_fixed=True
     )
@@ -2890,7 +2904,7 @@ def test_p1_7_uring_writev_readv_current_offset_and_direct_fixed_accept_guard() 
     assert_equal(uring._inflight_ops, 0)
 
     var h_dir = IntrusiveOpHeader(OpKind.ACCEPT)
-    var p_dir = Pointer(to=h_dir).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_dir = Pointer(to=h_dir).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     uring.submit_accept_multishot_direct(p_dir, Int32(11), wh)
     assert_equal(h_dir.state, OpStateCode.DONE)
     assert_equal(h_dir.res, IoError.NOT_SUPPORTED.code)

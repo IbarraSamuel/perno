@@ -92,7 +92,7 @@ from perno_gpu import (
 
 
 @inline(.always)
-def _pin_keep_alive(p: MutOpaquePointer[MutUntrackedOrigin]):
+def _pin_keep_alive(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
     ](p)
@@ -196,7 +196,7 @@ def test_op_table_device_passable_and_all_ops() raises:
     var i_src_p = (
         i_src.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     for tid in range(8):
         # Deliberately test tid >= n bounds guard
@@ -412,12 +412,12 @@ struct _PipeDoneLog(Defaultable, not Movable):
 
 struct _PipeTrackedOp(not Movable):
     var header: IntrusiveOpHeader
-    var log: MutPointer[_PipeDoneLog, MutUntrackedOrigin]
+    var log: MutPointer[_PipeDoneLog, MutUnsafeUntrackedOrigin]
     var tag: UInt32
 
     def __init__(
         out self,
-        log: MutPointer[_PipeDoneLog, MutUntrackedOrigin],
+        log: MutPointer[_PipeDoneLog, MutUnsafeUntrackedOrigin],
         tag: UInt32,
     ):
         self.header = IntrusiveOpHeader(OpKind.POLL, _pipe_tracked_cb, tag)
@@ -426,7 +426,7 @@ struct _PipeTrackedOp(not Movable):
 
 
 def _pipe_tracked_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -442,7 +442,9 @@ def _pipe_tracked_cb(
 def test_sim_proactor_deferred_nonblocking_poll_via_bridge() raises:
     var shard = CoreShard[SimProactor](shard_id=UInt16(0))
     var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
     shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
@@ -466,14 +468,14 @@ def test_sim_proactor_deferred_nonblocking_poll_via_bridge() raises:
         src2[i] = Float32(i % 10)
 
     var log = _PipeDoneLog()
-    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var op1 = _PipeTrackedOp(log_ptr, UInt32(11))
     var op2 = _PipeTrackedOp(log_ptr, UInt32(22))
     var op1_ptr = Pointer(to=op1.header).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var op2_ptr = Pointer(to=op2.header).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     var pending1 = exec.submit_deferred(stage1, src1, dst1, bridge, op1_ptr)
@@ -520,12 +522,12 @@ def test_sim_proactor_deferred_nonblocking_poll_via_bridge() raises:
     _pin_keep_alive(
         Pointer(to=op1)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(
         Pointer(to=op2)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(log_ptr.unsafe_bitcast[NoneType]())
     _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
@@ -570,7 +572,7 @@ def test_async_worker_parked_kqueue_shard_and_p2300_sender() raises:
         )
         var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
         var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
@@ -627,7 +629,7 @@ def test_async_worker_parked_kqueue_shard_and_p2300_sender() raises:
         var shard = CoreShard[SimProactor](shard_id=UInt16(0))
         var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
         var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
@@ -662,7 +664,9 @@ def test_async_worker_parked_kqueue_shard_and_p2300_sender() raises:
 def test_p2300_with_timeout_and_stop_token_cancel_gpu_pipeline() raises:
     var shard = CoreShard[SimProactor](shard_id=UInt16(0))
     var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
     var exec = GpuPipelineExecutor[DType.float32](
@@ -725,7 +729,7 @@ def test_p2300_with_timeout_and_stop_token_cancel_gpu_pipeline() raises:
     _pin_keep_alive(
         Pointer(to=stop_src)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _ = stop_src
     _pin_keep_alive(bridge_ptr.unsafe_bitcast[NoneType]())
@@ -767,9 +771,10 @@ struct _MockMaxStreamDevice(Defaultable, not Movable):
 
 
 def _mock_max_stream_dispatch_f32(
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     desc: ImmPointer[
-        GpuDispatchDesc[DType.float32, DEFAULT_GPU_MAX_OPS], ImmUntrackedOrigin
+        GpuDispatchDesc[DType.float32, DEFAULT_GPU_MAX_OPS],
+        ImmUnsafeUntrackedOrigin,
     ],
 ) -> Int32:
     """Simulates a MAX GPU 1D kernel grid launch using `GpuOpTable.eval_element_at`.
@@ -807,7 +812,9 @@ def test_guarded_max_device_hook_dispatch_and_unconfigured_error() raises:
 
     var shard = CoreShard[SimProactor](shard_id=UInt16(0))
     var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
     var stage = (
@@ -834,7 +841,9 @@ def test_guarded_max_device_hook_dispatch_and_unconfigured_error() raises:
 
     # 2. Configured MAX_DEVICE_HOOK dispatches single fused op-table kernel
     var mock_dev = _MockMaxStreamDevice()
-    var dev_ptr = Pointer(to=mock_dev).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dev_ptr = Pointer(to=mock_dev).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     _pin_keep_alive(dev_ptr.unsafe_bitcast[NoneType]())
 
     var hooks = MaxGpuDispatchHooks[DType.float32, DEFAULT_GPU_MAX_OPS](
@@ -895,7 +904,9 @@ def test_nic_dma_to_fused_gpu_pipeline_to_nic_sim_proactor() raises:
     var shard = CoreShard[SimProactor](shard_id=UInt16(0))
     var proactor_ptr = shard.proactor_ptr()
     var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
     var pair = proactor_ptr[].create_socket_pair()
@@ -1285,17 +1296,21 @@ def test_wave3_gpu_pipeline_composable_sender_and_await_fiber() raises:
     assert_almost_equal(Float64(dst[4]), Float64(src[4] * 2.0 + 3.0), atol=1e-5)
 
     # 2. FiberIo `await_gpu_pipeline` helper inside a stackful fiber
-    var exec_ptr = Pointer(to=gpu_exec).unsafe_origin_cast[MutUntrackedOrigin]()
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var exec_ptr = Pointer(to=gpu_exec).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var src_ptr = (
         Pointer(to=src)
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var dst_ptr = (
         Pointer(to=dst)
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
 
     var fiber_exec = FiberExecutor(shard)
@@ -1334,12 +1349,14 @@ def test_wave3_dynamic_batcher_coalesce_budget_and_stop_eviction() raises:
             token_budget=6,
             max_wait_ns=Duration.ms(1).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var stop_src = StopSource()
         var evicted_stop_src = StopSource()
         var results = List[Int](length=4, fill=0)
         var res_ptr = Pointer(to=results).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var canceled_seen = 0
         var max_bsz = 0
@@ -1422,21 +1439,21 @@ def test_wave3_dynamic_batcher_coalesce_budget_and_stop_eviction() raises:
 
 
 struct _P03IdleStopThreadArgs:
-    var entered: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var stop_src: MutPointer[StopSource, MutUntrackedOrigin]
+    var entered: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var stop_src: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        entered: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        stop_src: MutPointer[StopSource, MutUntrackedOrigin],
+        entered: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        stop_src: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
     ):
         self.entered = entered
         self.stop_src = stop_src
 
 
 def _p03_idle_stop_thread_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_P03IdleStopThreadArgs]()
     while a[].entered[].load[ordering=Ordering.acquire]() == 0:
         cpu_relax()
@@ -1459,9 +1476,13 @@ def test_p03_next_batch_idle_stop_token_unblocks_immediately() raises:
             max_batch=4,
             max_wait_ns=Duration.ms(500).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var stop_src = StopSource()
-        var sp = Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=stop_src).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var driver_stopped = False
         var wake_ns: UInt64 = 0
 
@@ -1508,18 +1529,18 @@ def test_p03_next_batch_idle_stop_token_unblocks_immediately() raises:
     var entered = Atomic[UInt8](0)
     var live_stop = StopSource()
     var t_args = _P03IdleStopThreadArgs(
-        Pointer(to=entered).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=live_stop).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=entered).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=live_stop).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var th = Thread.spawn(
         _p03_idle_stop_thread_entry,
         Pointer(to=t_args)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     var entered_ptr = Pointer(to=entered).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var live_stop_tok = live_stop.token()
 
@@ -1573,7 +1594,9 @@ def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
             max_batch=4,
             max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var stop_src = StopSource()
         var batch_len = 0
         var done_ns: UInt64 = 0
@@ -1645,7 +1668,9 @@ def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
             token_budget=6,
             max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var bsz = 0
         var btoks = 0
         var done_ns: UInt64 = 0
@@ -1701,9 +1726,13 @@ def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
             max_batch=4,
             max_wait_ns=Duration.ms(HUGE_WAIT_MS).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var stop_src = StopSource()
-        var sp = Pointer(to=stop_src).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sp = Pointer(to=stop_src).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var driver_stopped = False
         var client_canceled = False
         var stop_ns: UInt64 = 0
@@ -1766,7 +1795,9 @@ def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
             max_batch=4,
             max_wait_ns=Duration.ms(20).as_ns(),
         )
-        var bp = Pointer(to=batcher).unsafe_origin_cast[MutUntrackedOrigin]()
+        var bp = Pointer(to=batcher).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var bsz = 0
         var done_ns: UInt64 = 0
 
@@ -1803,14 +1834,14 @@ def test_p03_coalescing_full_batch_and_stop_wake_before_max_wait() raises:
 
 
 struct _P03CancelRaceArgs:
-    var go: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var sources: MutPointer[StopSource, MutUntrackedOrigin]
+    var go: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var sources: MutPointer[StopSource, MutUnsafeUntrackedOrigin]
     var count: Int
 
     def __init__(
         out self,
-        go: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        sources: MutPointer[StopSource, MutUntrackedOrigin],
+        go: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        sources: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
         count: Int,
     ):
         self.go = go
@@ -1819,8 +1850,8 @@ struct _P03CancelRaceArgs:
 
 
 def _p03_cancel_race_thread_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var a = arg.unsafe_bitcast[_P03CancelRaceArgs]()
     while a[].go[].load[ordering=Ordering.acquire]() == 0:
         cpu_relax()
@@ -1853,7 +1884,7 @@ def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
 
         var src_alloc = alloc(Layout[StopSource](length=N_CLIENTS))
         var src_ptr = src_alloc.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _mk_stop() -> StopSource:
@@ -1864,7 +1895,7 @@ def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
 
         var go_flag = Atomic[UInt8](0)
         var go_ptr = Pointer(to=go_flag).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var race_args = _P03CancelRaceArgs(go_ptr, src_ptr, N_CLIENTS)
         var round_res: Tuple[Int, Int]
@@ -1873,7 +1904,7 @@ def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
                 _p03_cancel_race_thread_entry,
                 Pointer(to=race_args)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
 
             def _round_fiber(
@@ -1885,11 +1916,11 @@ def test_p03_concurrent_cross_thread_stop_during_submit_and_take() raises:
                     waker=Optional(waker.copy()),
                 )
                 var bp = Pointer(to=batcher).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var driver_stop = StopSource()
                 var dsp = Pointer(to=driver_stop).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var ok_cnt = 0
                 var stop_cnt = 0
@@ -1998,7 +2029,9 @@ def test_p1_4_gpu_worker_ring_buffer_bounded_and_condvar_wakeup() raises:
         shard_id=UInt16(0), minimal_spin=True
     )
     var bridge = GpuCompletionBridge[MaxGpuEventPoller](shard.waker())
-    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[MutUntrackedOrigin]()
+    var bridge_ptr = Pointer(to=bridge).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     shard.set_tick_poll_hook(bridge.as_tick_poll_hook())
 
     var exec = GpuPipelineExecutor[DType.float32](
@@ -2018,10 +2051,10 @@ def test_p1_4_gpu_worker_ring_buffer_bounded_and_condvar_wakeup() raises:
     # 1. Sustained overlapping queue traffic: keep WINDOW jobs in flight across TOTAL_JOBS
     #    submissions so the queue is continuously non-empty while wrapping around the ring.
     var log = _PipeDoneLog()
-    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUntrackedOrigin]()
+    var log_ptr = Pointer(to=log).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var ops_alloc = alloc(Layout[_PipeTrackedOp](length=WINDOW))
     var ops_ptr = ops_alloc.unsafe_ptr().unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     for w in range(WINDOW):
         var tag_w = UInt32(w + 1)
@@ -2041,7 +2074,7 @@ def test_p1_4_gpu_worker_ring_buffer_bounded_and_condvar_wakeup() raises:
             for w in range(batch):
                 var op_hdr = Pointer(
                     to=ops_ptr.unsafe_offset(w)[].header
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 op_hdr[].reset(OpKind.POLL, _pipe_tracked_cb, UInt32(w + 1))
                 _ = exec.submit_async(
                     stage, srcs[w], dsts[w], bridge, op_hdr, ring_doorbell=True
@@ -2096,6 +2129,47 @@ def test_p1_4_gpu_worker_ring_buffer_bounded_and_condvar_wakeup() raises:
     _ = dsts^
     _ = bridge^
     _ = shard
+
+
+def test_p2_7_gpu_op_entry_linear_uses_fma() raises:
+    """P2-7: `GpuOpEntry.eval_simd` `LINEAR` branch uses single-rounding hardware `.fma(...)`.
+    """
+    # Float64 FMA witness:
+    # (1 + 2^-27) * (1 + 2^-27) = 1 + 2^-26 + 2^-54.
+    # Non-FMA mul rounds away 2^-54 -> (1 + 2^-26) - (1 + 2^-26) == 0.0.
+    # Hardware FMA preserves exact product before adding -> 2^-54 != 0.0.
+    var f64_a = Float64(1.0) + Float64(1.0) / Float64(1 << 27)
+    var f64_b = -(Float64(1.0) + Float64(1.0) / Float64(1 << 26))
+    var f64_expected = Float64(1.0) / Float64(1 << 54)
+    var v64 = SIMD[DType.float64, 4](f64_a, f64_a, f64_a, f64_a)
+    var e64 = GpuOpEntry[DType.float64].linear(f64_a, f64_b)
+    var out64 = e64.eval_simd(v64)
+    assert_equal(
+        out64,
+        v64.fma(SIMD[DType.float64, 4](f64_a), SIMD[DType.float64, 4](f64_b)),
+    )
+    assert_equal(out64[0], f64_expected)
+    assert_true(out64[0] != Float64(0.0))
+
+    # Float32 FMA witness:
+    # (1 + 2^-12) * (1 + 2^-12) - (1 + 2^-11) == 2^-24 under FMA (vs 0.0 without FMA).
+    var f32_a = Float32(1.0) + Float32(1.0) / Float32(1 << 12)
+    var f32_b = -(Float32(1.0) + Float32(1.0) / Float32(1 << 11))
+    var f32_expected = Float32(1.0) / Float32(1 << 24)
+    var v32 = SIMD[DType.float32, 4](f32_a, f32_a, f32_a, f32_a)
+    var e32 = GpuOpEntry[DType.float32].linear(f32_a, f32_b)
+    var out32 = e32.eval_simd(v32)
+    assert_equal(
+        out32,
+        v32.fma(SIMD[DType.float32, 4](f32_a), SIMD[DType.float32, 4](f32_b)),
+    )
+    assert_equal(out32[0], f32_expected)
+    assert_true(out32[0] != Float32(0.0))
+
+    # Integer LINEAR fallback remains exact.
+    var v_i32 = SIMD[DType.int32, 4](-2, 0, 3, 7)
+    var e_i32 = GpuOpEntry[DType.int32].linear(Int32(4), Int32(-5))
+    assert_equal(e_i32.eval_simd(v_i32), SIMD[DType.int32, 4](-13, -5, 7, 23))
 
 
 def main() raises:

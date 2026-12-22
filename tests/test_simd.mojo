@@ -150,8 +150,8 @@ def _make_standalone_ctx(
     mut hb: Atomic[UInt8], mut steal: Atomic[UInt]
 ) -> ComputeCtx:
     return ComputeCtx(
-        Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=steal).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=steal).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
 

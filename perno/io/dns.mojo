@@ -124,14 +124,14 @@ struct _DnsResolveReq(not Movable):
     var host: String
     var family: c_int
     var port: UInt16
-    var out: MutPointer[List[SockAddr], MutUntrackedOrigin]
+    var out: MutPointer[List[SockAddr], MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var host: String,
         family: c_int,
         port: UInt16,
-        out_list: MutPointer[List[SockAddr], MutUntrackedOrigin],
+        out_list: MutPointer[List[SockAddr], MutUnsafeUntrackedOrigin],
     ):
         self.host = host^
         self.family = family
@@ -139,7 +139,9 @@ struct _DnsResolveReq(not Movable):
         self.out = out_list
 
 
-def _dns_resolve_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+def _dns_resolve_worker(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Int32:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var req = ctx.unsafe_bitcast[_DnsResolveReq]()
         var hints = make_addrinfo_hints(
@@ -148,7 +150,7 @@ def _dns_resolve_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
             protocol=0,
             flags=0,
         )
-        var res_opt: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None
+        var res_opt: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]] = None
         var rc = getaddrinfo(req[].host, Pointer(to=hints), Pointer(to=res_opt))
         if rc != 0:
             var sys_err = errno_val() if rc == EAI_SYSTEM else Int32(0)
@@ -156,7 +158,7 @@ def _dns_resolve_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
 
         if case .some(head) = res_opt:
             var cur_opt: Optional[
-                MutOpaquePointer[MutUntrackedOrigin]
+                MutOpaquePointer[MutUnsafeUntrackedOrigin]
             ] = Optional(head)
             var port_be = htons(req[].port)
             while True:
@@ -295,12 +297,12 @@ def resolve_host[
         host.copy(),
         c_int(family),
         port,
-        Pointer(to=results).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=results).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var ctx = (
         Pointer(to=req)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -337,7 +339,7 @@ struct _DetachedDnsState(not Movable):
     var res_code: Int32
     var refcount: Atomic[Int32]
     var lock: SpinLock
-    var wait_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]]
+    var wait_node: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]]
     var owner_tid: UInt
     var worker_handle: WorkerHandle
     var winner: UInt8
@@ -376,7 +378,7 @@ struct _DetachedDnsState(not Movable):
 
 @inline(.always)
 def _detached_dns_release(
-    st: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+    st: MutPointer[_DetachedDnsState, MutUnsafeUntrackedOrigin]
 ):
     if (
         st[].refcount.fetch_sub[ordering=Ordering.acquire_release](Int32(1))
@@ -392,7 +394,7 @@ def _detached_dns_release(
 
 
 def _on_detached_dns_worker_marshaled(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -415,7 +417,7 @@ def _on_detached_dns_worker_marshaled(
 
 
 def _on_detached_dns_stop_marshaled(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -424,11 +426,11 @@ def _on_detached_dns_stop_marshaled(
     _ = flags
     # `stop_marshal_hdr` is immediately after `marshal_hdr` (offset `size_of[IntrusiveOpHeader]()`).
     var st_addr = Int(UInt(Int(op)) - UInt(size_of[IntrusiveOpHeader]()))
-    var st = MutPointer[_DetachedDnsState, MutUntrackedOrigin](
+    var st = MutPointer[_DetachedDnsState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=st_addr
     )
     st[].lock.lock()
-    var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+    var wn_opt: Optional[MutPointer[WaitNode, MutUnsafeUntrackedOrigin]] = None
     if st[].winner == _DNS_WIN_NONE:
         st[].winner = _DNS_WIN_STOPPED
         wn_opt = st[].wait_node
@@ -441,17 +443,17 @@ def _on_detached_dns_stop_marshaled(
 
 struct _DetachedDnsTimerBox(not Movable):
     var hdr: IntrusiveOpHeader
-    var state: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+    var state: MutPointer[_DetachedDnsState, MutUnsafeUntrackedOrigin]
 
     def __init__(
-        out self, state: MutPointer[_DetachedDnsState, MutUntrackedOrigin]
+        out self, state: MutPointer[_DetachedDnsState, MutUnsafeUntrackedOrigin]
     ):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
         self.state = state
 
     @staticmethod
     def _on_timer(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -461,7 +463,9 @@ struct _DetachedDnsTimerBox(not Movable):
         var box_ptr = op.unsafe_bitcast[Self]()
         var st = box_ptr[].state
         st[].lock.lock()
-        var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+        var wn_opt: Optional[
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+        ] = None
         if st[].winner == _DNS_WIN_NONE:
             st[].winner = _DNS_WIN_TIMEOUT
             wn_opt = st[].wait_node
@@ -472,12 +476,14 @@ struct _DetachedDnsTimerBox(not Movable):
 
 
 def _on_detached_dns_stop(
-    ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
 ):
     var st = ctx.unsafe_bitcast[_DetachedDnsState]()
     if pthread_self() == st[].owner_tid:
         st[].lock.lock()
-        var wn_opt: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None
+        var wn_opt: Optional[
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+        ] = None
         if st[].winner == _DNS_WIN_NONE:
             st[].winner = _DNS_WIN_STOPPED
             wn_opt = st[].wait_node
@@ -500,25 +506,25 @@ def _on_detached_dns_stop(
     st[].lock.unlock()
     if should_marshal:
         var stop_hdr = Pointer(to=st[].stop_marshal_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         _ = wh.wake_remote(stop_hdr)
 
 
 def _detached_dns_thread_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     var st = arg.unsafe_bitcast[_DetachedDnsState]()
     var req = _DnsResolveReq(
         st[].host.copy(),
         st[].family,
         st[].port,
-        Pointer(to=st[].results).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=st[].results).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var req_ctx = (
         Pointer(to=req)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var rc: Int32
     if case .some(work_fn) = st[].custom_work:
@@ -537,7 +543,7 @@ def _detached_dns_thread_entry(
 
     if should_wake:
         var hdr = Pointer(to=st[].marshal_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         _ = wh.wake_remote(hdr)
 
@@ -598,7 +604,8 @@ def _resolve_host_with_impl[
         if want_cancelable:
             var st_alloc = alloc(Layout[_DetachedDnsState](length=1))
             var st_ptr = (
-                st_alloc^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+                st_alloc
+                ^.unsafe_leak().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var my_tid = pthread_self()
             var wh_copy = io.worker()
@@ -624,7 +631,9 @@ def _resolve_host_with_impl[
 
             var wn = WaitNode()
             wn.header.state = OpStateCode.SUBMITTED
-            var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+            var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             st_ptr[].wait_node = Optional(wn_ptr)
 
             var tbox = _DetachedDnsTimerBox(st_ptr)
@@ -632,10 +641,10 @@ def _resolve_host_with_impl[
             var timer_armed = False
             if case .some(dur) = timeout:
                 var thdr = Pointer(to=tbox.hdr).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var tnode_ptr = Pointer(to=tnode).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 tnode_ptr[].header = Optional(thdr)
                 io.worker().schedule_timer(tnode_ptr, dur.as_ns())
@@ -647,14 +656,14 @@ def _resolve_host_with_impl[
                 stop_node.callback = _on_detached_dns_stop
                 stop_node.ctx = st_ptr.unsafe_bitcast[NoneType]()
                 var snode_ptr = Pointer(to=stop_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 if not stop_token.register_callback(snode_ptr, io.worker()):
                     # Already stopped before thread spawn.
                     if timer_armed:
                         io.worker().cancel_timer(
                             Pointer(to=tnode).unsafe_origin_cast[
-                                MutUntrackedOrigin
+                                MutUnsafeUntrackedOrigin
                             ]()
                         )
                     st_ptr[].wait_node = None
@@ -677,13 +686,13 @@ def _resolve_host_with_impl[
                 if stop_armed:
                     stop_token.unregister_callback(
                         Pointer(to=stop_node).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                 if timer_armed:
                     io.worker().cancel_timer(
                         Pointer(to=tnode).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                     )
                 st_ptr[].lock.lock()
@@ -713,12 +722,14 @@ def _resolve_host_with_impl[
             # Disarm timer and stop callback BEFORE touching/destroying stack locals.
             if timer_armed:
                 io.worker().cancel_timer(
-                    Pointer(to=tnode).unsafe_origin_cast[MutUntrackedOrigin]()
+                    Pointer(to=tnode).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
                 )
             if stop_armed:
                 stop_token.unregister_callback(
                     Pointer(to=stop_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
 
@@ -862,7 +873,7 @@ def _dns_read_u32_be(pkt: Span[UInt8, _], off: Int) -> UInt32:
 
 @inline(.always)
 def _dns_write_u16_be(
-    buf: MutPointer[UInt8, MutUntrackedOrigin], off: Int, v: UInt16
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin], off: Int, v: UInt16
 ):
     buf[unsafe_offset=off] = UInt8((v >> 8) & 0xFF)
     buf[unsafe_offset=off + 1] = UInt8(v & 0xFF)
@@ -886,7 +897,7 @@ def encode_dns_query_into(
     tx_id: UInt16,
     name: String,
     qtype: UInt16,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
+    buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
     cap: Int,
 ) raises IoError -> Int:
     """Encodes an RFC 1035 DNS query packet directly into `buf[0..cap]`.
@@ -942,7 +953,7 @@ def encode_dns_query(
     """Encodes an RFC 1035 DNS query packet for `(tx_id, name, qtype)` into `out`.
     """
     var tmp = Array[UInt8, 512](fill=UInt8(0))
-    var ptr = tmp.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr = tmp.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var n = encode_dns_query_into(tx_id, name, qtype, ptr, 512)
     out.clear()
     for i in range(n):
@@ -1344,7 +1355,7 @@ struct AsyncDnsResolver(Copyable, Movable):
     ](
         mut self,
         mut io: I,
-        qbuf_ptr: MutPointer[UInt8, MutUntrackedOrigin],
+        qbuf_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         qlen: Int,
         tx_id: UInt16,
         qtype: UInt16,
@@ -1427,7 +1438,9 @@ struct AsyncDnsResolver(Copyable, Movable):
         if stop_token.stop_requested():
             raise IoError.STOPPED
         var qbuf = Array[UInt8, 512](fill=UInt8(0))
-        var qptr = qbuf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var qptr = qbuf.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var tx_id = self._next_tx_id()
         var qlen = encode_dns_query_into(tx_id, name, qtype, qptr, 512)
 

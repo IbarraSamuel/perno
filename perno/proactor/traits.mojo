@@ -393,7 +393,7 @@ struct ProactorConfig(Copyable, Movable):
 struct CompletionEvent(TrivialRegisterPassable):
     """Normalized completion tuple harvested by a `Proactor`."""
 
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var res: Int32
     var flags: UInt32
 
@@ -418,13 +418,14 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
         ...
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         ...
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -432,9 +433,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -442,7 +443,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -451,9 +452,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -461,9 +462,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -471,9 +472,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -482,9 +483,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -493,7 +494,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -502,7 +503,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -510,9 +511,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits an async `recvmsg` datagram receive (default: `NOT_SUPPORTED`).
@@ -521,9 +522,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits an async `sendmsg` datagram send (default: `NOT_SUPPORTED`).
@@ -532,9 +533,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -544,9 +545,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -556,9 +557,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits a blocking work item onto a bounded offload pool (default: `NOT_SUPPORTED`).
@@ -567,8 +568,8 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -579,10 +580,10 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits an async `statx`/`lstat` path query into `stat_buf` (default: `NOT_SUPPORTED`).
@@ -591,8 +592,8 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -602,8 +603,8 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -613,9 +614,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits an async `renameat(AT_FDCWD, src, AT_FDCWD, dst)` (default: `NOT_SUPPORTED`).
@@ -624,7 +625,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -634,9 +635,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -645,9 +646,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -656,7 +657,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -687,7 +688,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
     def try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) -> Int32:
         """Non-blocking single `recv` probe (`>0` bytes, `0` EOF, or negative `IoError.code`).
@@ -715,7 +716,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -728,9 +729,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits an async `fstat(fd)` populating `stat_buf` (default: `NOT_SUPPORTED`).
@@ -741,9 +742,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -758,9 +759,9 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -773,7 +774,7 @@ trait Proactor(AsyncCancelSink, BufferRecycler):
 
 
 comptime BlockingWorkFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> Int32
 
 

@@ -153,8 +153,8 @@ from perno.sys.socket import (
 comptime DEFAULT_SPAWN_STACK_BYTES: Int = 65536
 
 comptime IoSpawnEntryFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) thin -> None
 
 
@@ -248,7 +248,7 @@ def _posix_tcp_connect[
             Pointer(to=sa)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         try:
             inlined_assembly[
@@ -305,7 +305,7 @@ def _posix_tcp_connect_with[
             Pointer(to=sa)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         try:
             inlined_assembly[
@@ -341,6 +341,8 @@ def _posix_udp_unbound(domain: c_int = AF_INET) raises IoError -> Int32:
         var raw_fd = sys_socket(domain, sock_type, 0)
         if raw_fd < 0:
             raise IoError.from_errno(errno_val())
+        if domain == AF_INET6:
+            _ = set_ipv6_only(raw_fd, True)
         comptime if CompilationTarget.is_macos():
             _ = set_nonblocking(raw_fd)
             _ = set_nosigpipe(raw_fd, True)
@@ -452,7 +454,7 @@ def _posix_peer_addr(
 def take_proactor_lease_or_raise[
     P: Proactor
 ](
-    proactor: MutPointer[P, MutUntrackedOrigin],
+    proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
     bgid: UInt16,
     res: Int32,
     flags: UInt32,
@@ -514,11 +516,11 @@ struct _TraitsCanonicalizeCtx(not Movable):
 
 
 def _traits_canonicalize_cb(
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> Int32:
     var cc = ctx.unsafe_bitcast[_TraitsCanonicalizeCtx]()
     var buf_ptr = (
-        cc[].out_buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        cc[].out_buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var n = realpath_buf(cc[].path, buf_ptr)
     if n < 0:
@@ -529,16 +531,16 @@ def _traits_canonicalize_cb(
 
 def _traits_canonicalize_sync(path: String) raises IoError -> String:
     var buf = Array[UInt8, 4096](fill=UInt8(0))
-    var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var n = realpath_buf(path, ptr)
     if n < 0:
         _ = buf
         raise IoError(Int32(n))
     var out = String(
         StringSpan(
-            unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_from_utf8=Span[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_ptr=ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 length=Int(n),
             )
@@ -551,10 +553,12 @@ def _traits_canonicalize_sync(path: String) raises IoError -> String:
 @fieldwise_init
 struct _TraitsReadDirCtx(Movable):
     var path: String
-    var out_ptr: MutPointer[List[String], MutUntrackedOrigin]
+    var out_ptr: MutPointer[List[String], MutUnsafeUntrackedOrigin]
 
 
-def _traits_read_dir_cb(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+def _traits_read_dir_cb(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Int32:
     var rc = ctx.unsafe_bitcast[_TraitsReadDirCtx]()
     var d_opt = opendir(rc[].path)
     guard case .some(d) = d_opt else:
@@ -574,23 +578,27 @@ struct _IoTimeoutTimerBox(Defaultable, not Movable):
     """Offset-0 `IntrusiveOpHeader` overlay for `_IoRecvTimeoutOp`."""
 
     var hdr: IntrusiveOpHeader
-    var owner: MutOpaquePointer[MutUntrackedOrigin]
+    var owner: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var on_fire: def(
-        MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+        MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
     ) thin -> None
 
     def __init__(out self):
         self.hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._cb)
-        self.owner = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
+        self.owner = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.on_fire = Self._noop
 
     @staticmethod
-    def _noop(o: MutOpaquePointer[MutUntrackedOrigin], mut w: WorkerHandle):
+    def _noop(
+        o: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut w: WorkerHandle
+    ):
         pass
 
     @staticmethod
     def _cb(
-        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -605,9 +613,9 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var io_header: IntrusiveOpHeader
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
     var io_done: Bool
@@ -621,9 +629,9 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -649,7 +657,8 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -657,7 +666,7 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         if not sp[].io_done:
@@ -669,7 +678,7 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_io(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -684,14 +693,15 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         sp[]._try_complete(worker)
 
     @staticmethod
     def _on_timeout(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         sp[].timer_done = True
@@ -720,7 +730,9 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             r^.set_value(worker, Int(self.io_res))
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -745,10 +757,10 @@ struct _IoRecvTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
@@ -779,17 +791,17 @@ struct _IoRecvTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvTimeoutOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ):
@@ -815,14 +827,14 @@ struct _IoRecvTimeoutSender[P: Proactor](Sender, StopAwareSender):
 struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var listen_fd: Int32
     var has_recv: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         var recv: Self.R,
     ):
@@ -837,7 +849,8 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -846,7 +859,9 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -878,7 +893,7 @@ struct _IoAcceptOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -910,12 +925,12 @@ struct _IoAcceptSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoAcceptOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var listen_fd: Int32
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
     ):
         self.proactor = proactor
@@ -932,9 +947,9 @@ struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var stopped: Bool
     var has_recv: Bool
@@ -942,9 +957,9 @@ struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         var recv: Self.R,
     ):
@@ -962,7 +977,8 @@ struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -972,7 +988,9 @@ struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1014,7 +1032,7 @@ struct _IoRecvOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1048,16 +1066,16 @@ struct _IoRecvSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.proactor = proactor
@@ -1078,9 +1096,9 @@ struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var stopped: Bool
     var has_recv: Bool
@@ -1088,9 +1106,9 @@ struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         var recv: Self.R,
     ):
@@ -1108,7 +1126,8 @@ struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -1121,7 +1140,9 @@ struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1163,7 +1184,7 @@ struct _IoSendOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1197,16 +1218,16 @@ struct _IoSendSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoSendOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.proactor = proactor
@@ -1227,9 +1248,9 @@ struct _IoWritevOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var iov: ImmPointer[iovec, ImmUntrackedOrigin]
+    var iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin]
     var iovcnt: Int
     var stopped: Bool
     var has_recv: Bool
@@ -1237,9 +1258,9 @@ struct _IoWritevOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         var recv: Self.R,
     ):
@@ -1257,7 +1278,8 @@ struct _IoWritevOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -1270,7 +1292,9 @@ struct _IoWritevOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1308,7 +1332,7 @@ struct _IoWritevOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1342,16 +1366,16 @@ struct _IoWritevSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoWritevOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var iov: ImmPointer[iovec, ImmUntrackedOrigin]
+    var iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin]
     var iovcnt: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ):
         self.proactor = proactor
@@ -1372,9 +1396,9 @@ struct _IoConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+    var addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
     var addr_len: UInt32
     var stopped: Bool
     var has_recv: Bool
@@ -1382,9 +1406,9 @@ struct _IoConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         var recv: Self.R,
     ):
@@ -1402,7 +1426,8 @@ struct _IoConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -1412,7 +1437,9 @@ struct _IoConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1450,7 +1477,7 @@ struct _IoConnectOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1484,16 +1511,16 @@ struct _IoConnectSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoConnectOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+    var addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
     var addr_len: UInt32
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
     ):
         self.proactor = proactor
@@ -1515,7 +1542,7 @@ struct _IoPollFdOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var events: Int16
     var stopped: Bool
@@ -1524,7 +1551,7 @@ struct _IoPollFdOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         var recv: Self.R,
@@ -1542,7 +1569,8 @@ struct _IoPollFdOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -1552,7 +1580,9 @@ struct _IoPollFdOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1585,7 +1615,7 @@ struct _IoPollFdOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1619,13 +1649,13 @@ struct _IoPollFdSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoPollFdOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var events: Int16
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
     ):
@@ -1644,7 +1674,7 @@ struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var pid: Int32
     var stopped: Bool
     var has_recv: Bool
@@ -1652,7 +1682,7 @@ struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         pid: Int32,
         var recv: Self.R,
     ):
@@ -1668,7 +1698,8 @@ struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
@@ -1678,7 +1709,9 @@ struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1711,7 +1744,7 @@ struct _IoProcExitOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1745,12 +1778,12 @@ struct _IoProcExitSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoProcExitOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var pid: Int32
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         pid: Int32,
     ):
         self.proactor = proactor
@@ -1768,9 +1801,9 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var io_header: IntrusiveOpHeader
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
     var io_done: Bool
@@ -1784,9 +1817,9 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -1812,7 +1845,8 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -1820,7 +1854,7 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         if not sp[].io_done:
@@ -1835,7 +1869,7 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_io(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1862,14 +1896,15 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         sp[]._try_complete(worker)
 
     @staticmethod
     def _on_timeout(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         sp[].timer_done = True
@@ -1901,7 +1936,9 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             r^.set_value(worker, Int(self.io_res))
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -1926,10 +1963,10 @@ struct _IoSendTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
@@ -1960,17 +1997,17 @@ struct _IoSendTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoSendTimeoutOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ):
@@ -1999,7 +2036,7 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
     var has_recv: Bool
@@ -2008,7 +2045,7 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         var recv: Self.R,
@@ -2026,7 +2063,8 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2036,7 +2074,9 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2070,7 +2110,7 @@ struct _IoRecvBufferedOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2116,13 +2156,13 @@ struct _IoRecvBufferedSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvBufferedOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16 = 0,
     ):
@@ -2145,7 +2185,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
     var io_header: IntrusiveOpHeader
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
@@ -2161,7 +2201,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
@@ -2188,7 +2228,8 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2196,7 +2237,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         if not sp[].io_done:
@@ -2208,7 +2249,7 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
 
     @staticmethod
     def _on_io(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2224,14 +2265,15 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         sp[]._try_complete(worker)
 
     @staticmethod
     def _on_timeout(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         sp[].timer_done = True
@@ -2275,7 +2317,9 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
                 r^.set_error(worker, err)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2300,10 +2344,10 @@ struct _IoRecvBufferedTimeoutOp[P: Proactor, R: Receiver](
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
@@ -2334,14 +2378,14 @@ struct _IoRecvBufferedTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvBufferedTimeoutOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var bgid: UInt16
     var timeout_ns: UInt64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         timeout_ns: UInt64,
@@ -2384,18 +2428,18 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
     var has_recv: Bool
     var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.RECV_FROM, Self._on_complete)
@@ -2411,7 +2455,8 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2421,7 +2466,9 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2453,7 +2500,7 @@ struct _IoRecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2487,15 +2534,15 @@ struct _IoRecvFromSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvFromOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ):
         self.proactor = proactor
         self.fd = fd
@@ -2516,9 +2563,9 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
     var io_header: IntrusiveOpHeader
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
     var timeout_ns: UInt64
     var io_done: Bool
     var timer_done: Bool
@@ -2531,9 +2578,9 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
         var recv: Self.R,
     ):
@@ -2557,7 +2604,8 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2565,7 +2613,7 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         if not sp[].io_done:
@@ -2577,7 +2625,7 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
 
     @staticmethod
     def _on_io(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2592,14 +2640,15 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         sp[]._try_complete(worker)
 
     @staticmethod
     def _on_timeout(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         sp[].timer_done = True
@@ -2628,7 +2677,9 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
             r^.set_value(worker, Int(self.io_res))
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2653,10 +2704,10 @@ struct _IoRecvFromTimeoutOp[P: Proactor, R: Receiver](
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
@@ -2685,16 +2736,16 @@ struct _IoRecvFromTimeoutSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoRecvFromTimeoutOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
     var timeout_ns: UInt64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
     ):
         self.proactor = proactor
@@ -2715,18 +2766,18 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
     var has_recv: Bool
     var stopped: Bool
     var _stop_slot: OptionalStopSlot[conforms_to(Self.R, StopTokenProvider)]
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         var recv: Self.R,
     ):
         self.header = IntrusiveOpHeader(OpKind.SEND_TO, Self._on_complete)
@@ -2742,7 +2793,8 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2752,7 +2804,9 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2784,7 +2838,7 @@ struct _IoSendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2818,15 +2872,15 @@ struct _IoSendToSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoSendToOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ):
         self.proactor = proactor
         self.fd = fd
@@ -2843,9 +2897,9 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var has_recv: Bool
     var stopped: Bool
@@ -2853,9 +2907,9 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         var recv: Self.R,
     ):
@@ -2873,7 +2927,8 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -2883,7 +2938,9 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -2917,7 +2974,7 @@ struct _IoPipeReadOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -2951,16 +3008,16 @@ struct _IoPipeReadSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoPipeReadOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.proactor = proactor
@@ -2981,9 +3038,9 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var has_recv: Bool
     var stopped: Bool
@@ -2991,9 +3048,9 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         var recv: Self.R,
     ):
@@ -3011,7 +3068,8 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -3021,7 +3079,9 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -3055,7 +3115,7 @@ struct _IoPipeWriteOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -3089,16 +3149,16 @@ struct _IoPipeWriteSender[P: Proactor](Sender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = _IoPipeWriteOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.proactor = proactor
@@ -3164,22 +3224,22 @@ trait Io(BufferRecycler):
 
     def io_shard_slab_ptr(
         mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]:
         return None
 
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) raises IoError:
         ...
 
     def io_spawn_raw_with_stack(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         usable_stack_bytes: Int,
     ) raises IoError:
         """Spawns a task with a requested usable stack size (defaults to `io_spawn_raw`).
@@ -3187,7 +3247,7 @@ trait Io(BufferRecycler):
         self.io_spawn_raw(entry, arg, done_node)
 
     def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ) raises IoError:
         ...
 
@@ -3208,7 +3268,7 @@ trait Io(BufferRecycler):
     def io_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         ...
@@ -3229,7 +3289,7 @@ trait Io(BufferRecycler):
     def io_writev(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         raise IoError.NOT_SUPPORTED
@@ -3237,7 +3297,7 @@ trait Io(BufferRecycler):
     def io_readv(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         raise IoError.NOT_SUPPORTED
@@ -3254,7 +3314,7 @@ trait Io(BufferRecycler):
     def io_recv_stoppable(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -3278,7 +3338,7 @@ trait Io(BufferRecycler):
     def io_file_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
@@ -3352,7 +3412,7 @@ trait Io(BufferRecycler):
     def io_blocking(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         raise IoError.NOT_SUPPORTED
 
@@ -3453,7 +3513,7 @@ trait Io(BufferRecycler):
     def io_try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         """Non-blocking single `recv` probe (`>0` bytes, `0` EOF, or raises `IoError.AGAIN`).
@@ -3536,7 +3596,9 @@ trait Io(BufferRecycler):
         var ss = StopSource()
         var tok0 = ss.token()
         var tok1 = ss.token()
-        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var grp = IoGroup[Self]()
 
         def _watch_second(
@@ -3568,7 +3630,7 @@ trait Io(BufferRecycler):
     def io_recv_with(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -3610,7 +3672,7 @@ trait Io(BufferRecycler):
     def io_writev_with(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -3656,7 +3718,7 @@ trait Io(BufferRecycler):
     def io_recv_timeout(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
@@ -3716,6 +3778,25 @@ trait Io(BufferRecycler):
         return _posix_udp_unbound()
 
     @inline(.always)
+    def io_udp_unbound_family(mut self, family: Int32) raises IoError -> Int32:
+        if family == Int32(AF_INET):
+            return self.io_udp_unbound()
+        if self.io_is_simulated():
+            if family == Int32(AF_INET6):
+                var any6 = Array[UInt8, 16](fill=UInt8(0))
+                var sa6 = make_sockaddr_in6(any6, UInt16(0))
+                var storage = sockaddr_storage()
+                Pointer(to=storage).unsafe_bitcast[sockaddr_in6]().unsafe_write(
+                    sa6^
+                )
+                var bound = self.io_udp_bind(
+                    storage, UInt32(size_of[sockaddr_in6]()), False
+                )
+                return bound[0]
+            raise IoError.NOT_SUPPORTED
+        return _posix_udp_unbound(c_int(family))
+
+    @inline(.always)
     def io_udp_bind(
         mut self,
         addr_storage: sockaddr_storage,
@@ -3727,7 +3808,7 @@ trait Io(BufferRecycler):
     def io_recv_from(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         """Async `recvmsg` datagram receive (default: nonblocking POSIX fallback).
         """
@@ -3766,7 +3847,7 @@ trait Io(BufferRecycler):
     def io_send_to(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         """Async `sendmsg` datagram send (default: nonblocking POSIX fallback).
         """
@@ -3805,7 +3886,7 @@ trait Io(BufferRecycler):
     def io_recv_from_timeout(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
         """Async `recvmsg` with deadline (default: cooperative deadline fallback).
@@ -3859,7 +3940,7 @@ trait Io(BufferRecycler):
     def io_recv_from_stoppable(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
         """Async `recvmsg` cancellable via `StopToken`."""
@@ -3902,7 +3983,7 @@ trait Io(BufferRecycler):
     def io_pipe_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         """Async non-blocking POSIX pipe `read`."""
@@ -3951,7 +4032,7 @@ trait Io(BufferRecycler):
             raise IoError.NOT_SUPPORTED
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             var sys_fd = c_int(fd)
-            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             var spins = 0
             while True:
                 var n = _traits_pipe_write(
@@ -4061,11 +4142,15 @@ struct _WaitOpState[V: Movable, E: Movable & Deinitable](not Movable):
 
 
 struct _WaitOpReceiver[V: Movable, E: Movable & Deinitable](Receiver):
-    var state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin]
+    var state: MutPointer[
+        _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+    ]
 
     def __init__(
         out self,
-        state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin],
+        state: MutPointer[
+            _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+        ],
     ):
         self.state = state
 
@@ -4111,12 +4196,16 @@ struct _EagerWaitOpReceiver[V: Movable, E: Movable & Deinitable](
     completes cleanly with `set_stopped` (preventing stack UAF on unwind).
     """
 
-    var state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin]
+    var state: MutPointer[
+        _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+    ]
     var stop_token: StopToken
 
     def __init__(
         out self,
-        state: MutPointer[_WaitOpState[Self.V, Self.E], MutUntrackedOrigin],
+        state: MutPointer[
+            _WaitOpState[Self.V, Self.E], MutUnsafeUntrackedOrigin
+        ],
         stop_token: StopToken,
     ):
         self.state = state
@@ -4267,12 +4356,12 @@ struct EagerIo(Io, not Movable):
 
     var _now_ns: UInt64
     var _wh: WorkerHandle
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self._now_ns = 0
         self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8),
+            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
             UInt16(0),
         )
         self._pin = None
@@ -4283,11 +4372,11 @@ struct EagerIo(Io, not Movable):
             self._pin = (
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             self._wh = WorkerHandle.standalone(
                 Pointer(to=self._now_ns).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 UInt16(0),
             )
@@ -4315,7 +4404,7 @@ struct EagerIo(Io, not Movable):
         _ = stop_src.request_stop(self._wh)
         var state = _WaitOpState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(
             _EagerWaitOpReceiver[S.Value, S.Error](state_ptr, stop_src.token())
@@ -4352,19 +4441,19 @@ struct EagerIo(Io, not Movable):
 
     def io_shard_slab_ptr(
         mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]]:
         return None
 
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) raises IoError:
         raise IoError.CONCURRENCY_UNAVAILABLE
 
     def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ) raises IoError:
         if not node[].is_done():
             raise IoError.CONCURRENCY_UNAVAILABLE
@@ -4395,7 +4484,9 @@ struct EagerIo(Io, not Movable):
         addr_len: UInt32,
     ) raises IoError:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var raw_addr = addr_ptr.unsafe_origin_cast[
+                ImmUnsafeUntrackedOrigin
+            ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](raw_addr)
@@ -4429,7 +4520,7 @@ struct EagerIo(Io, not Movable):
     def io_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -4470,7 +4561,7 @@ struct EagerIo(Io, not Movable):
         length: Int,
     ) raises IoError -> Int:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](raw_buf)
@@ -4496,7 +4587,7 @@ struct EagerIo(Io, not Movable):
     def io_writev(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -4520,7 +4611,7 @@ struct EagerIo(Io, not Movable):
     def io_readv(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
@@ -4555,7 +4646,7 @@ struct EagerIo(Io, not Movable):
     def io_recv_stoppable(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -4584,7 +4675,7 @@ struct EagerIo(Io, not Movable):
     def io_file_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
@@ -4619,7 +4710,7 @@ struct EagerIo(Io, not Movable):
         offset: Int64,
     ) raises IoError -> Int:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](raw_buf)
@@ -4686,7 +4777,7 @@ struct EagerIo(Io, not Movable):
     def io_try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         """Non-blocking single `recv` probe (`>0` bytes, `0` EOF, or raises `IoError.AGAIN`).
@@ -4769,7 +4860,9 @@ struct EagerIo(Io, not Movable):
         var ss = StopSource()
         var tok0 = ss.token()
         var tok1 = ss.token()
-        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var grp = IoGroup[Self]()
 
         def _watch_second(
@@ -4801,7 +4894,7 @@ struct EagerIo(Io, not Movable):
     def io_recv_with(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -4843,7 +4936,7 @@ struct EagerIo(Io, not Movable):
     def io_writev_with(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -4889,7 +4982,7 @@ struct EagerIo(Io, not Movable):
     def io_blocking(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         var res = work_fn(ctx)
         if res < 0:
@@ -4943,7 +5036,9 @@ struct EagerIo(Io, not Movable):
     ) raises IoError -> ProactorFileStat:
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             var st = stat_t()
-            var st_ptr = Pointer(to=st).unsafe_origin_cast[MutUntrackedOrigin]()
+            var st_ptr = Pointer(to=st).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             while True:
                 var rc = stat(path, st_ptr) if follow_symlinks else lstat(
                     path, st_ptr
@@ -5030,12 +5125,13 @@ struct EagerIo(Io, not Movable):
         comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
             var out = List[String]()
             var ctx = _TraitsReadDirCtx(
-                path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
+                path,
+                Pointer(to=out).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             var ctx_ptr = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var rc = _traits_read_dir_cb(ctx_ptr)
             _ = ctx
@@ -5052,7 +5148,7 @@ struct EagerIo(Io, not Movable):
 
 
 def _proactor_io_complete_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -5084,19 +5180,21 @@ def _proactor_io_complete_cb(
 struct _ProactorTaskNode(not Movable):
     var header: IntrusiveOpHeader
     var entry: IoSpawnEntryFn
-    var arg: MutOpaquePointer[MutUntrackedOrigin]
-    var io_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var done_node: MutPointer[WaitNode, MutUntrackedOrigin]
-    var slab_ptr: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    var arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var io_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+    var slab_ptr: Optional[
+        MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        io_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        io_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
         slab_ptr: Optional[
-            MutPointer[SlabAllocator[], MutUntrackedOrigin]
+            MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
         ] = None,
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _proactor_task_cb)
@@ -5108,7 +5206,7 @@ struct _ProactorTaskNode(not Movable):
 
 
 def _proactor_task_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -5126,14 +5224,14 @@ def _proactor_task_cb(
 
 def _shard_tick_trampoline[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> Int:
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int:
     return shard_opaque.unsafe_bitcast[CoreShard[P]]()[].run_one_tick()
 
 
 def _shard_park_trampoline[
     P: Proactor
 ](
-    shard_opaque: MutOpaquePointer[MutUntrackedOrigin],
+    shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut wh: WorkerHandle,
 ) -> Int:
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
@@ -5160,7 +5258,7 @@ def _shard_park_trampoline[
 
 def _shard_bind_doorbell_trampoline[
     P: Proactor
-](shard_opaque: MutOpaquePointer[MutUntrackedOrigin]):
+](shard_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var s = shard_opaque.unsafe_bitcast[CoreShard[P]]()
     if not s[].is_doorbell_bound():
         _ = s[].doorbell()
@@ -5179,23 +5277,25 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     comptime Fd = Self.P.Fd
 
     var _proactor: MutPointer[Self.P, Self.origin]
-    var _shard_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _shard_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _shard_slab_ptr: Optional[
-        MutPointer[SlabAllocator[], MutUntrackedOrigin]
+        MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
     ]
     var _shard_tick_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Int
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> Int
     ]
     var _shard_park_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle) thin -> Int
+        def(
+            MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
+        ) thin -> Int
     ]
     var _shard_bind_doorbell_fn: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+        def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
     ]
     var _now_ns: UInt64
     var _wh: WorkerHandle
     var _pending_tasks: IntrusiveOpQueue
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -5222,7 +5322,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_bind_doorbell_fn = None
         self._now_ns = 0
         self._wh = WorkerHandle.standalone(
-            MutPointer[UInt64, MutUntrackedOrigin](unsafe_from_address=8),
+            MutPointer[UInt64, MutUnsafeUntrackedOrigin](unsafe_from_address=8),
             UInt16(0),
         )
         self._pending_tasks = IntrusiveOpQueue()
@@ -5233,10 +5333,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._shard_ptr = (
             Pointer(to=shard)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._shard_slab_ptr = Optional(
-            Pointer(to=shard.slab).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=shard.slab).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         self._shard_tick_fn = _shard_tick_trampoline[Self.P]
         self._shard_park_fn = _shard_park_trampoline[Self.P]
@@ -5252,12 +5354,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             self._pin = (
                 Pointer(to=self)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             if Int(self._wh.now_ns_ptr) == 8:
                 self._wh.now_ns_ptr = Pointer(
                     to=self._now_ns
-                ).unsafe_origin_cast[MutUntrackedOrigin]()
+                ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             if case .some(bind_fn) = self._shard_bind_doorbell_fn:
                 if case .some(sp) = self._shard_ptr:
                     bind_fn(sp)
@@ -5265,8 +5367,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @inline(.always)
     def proactor_ptr(
         mut self,
-    ) -> MutPointer[Self.P, MutUntrackedOrigin] __accesses(none Self.origin):
-        return self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+    ) -> MutPointer[Self.P, MutUnsafeUntrackedOrigin] __accesses(
+        none Self.origin
+    ):
+        return self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     def worker[
         self_origin: MutOrigin
@@ -5276,9 +5380,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     @inline(.always)
     def io_shard_slab_ptr(
         mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]] __accesses(
-        none Self.origin
-    ):
+    ) -> Optional[
+        MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
+    ] __accesses(none Self.origin):
         return self._shard_slab_ptr
 
     @inline(.always)
@@ -5288,7 +5392,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def _pump_step(
         mut self,
         allow_wait: Bool = True,
-        done_node: Optional[MutPointer[WaitNode, MutUntrackedOrigin]] = None,
+        done_node: Optional[
+            MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
+        ] = None,
     ):
         var ran = 0
         while case .some(op) = self._pending_tasks.pop_front():
@@ -5331,7 +5437,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             _ = self._proactor[].flush_sq()
 
     def _pump_until_done(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ):
         var dn = Optional(node)
         while not node[].is_done():
@@ -5341,12 +5447,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         var state = _WaitOpState[S.Value, S.Error]()
         var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var op = sender^.connect(_WaitOpReceiver[S.Value, S.Error](state_ptr))
         op.start(self._wh)
         var node_ptr = Pointer(to=state.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._pump_until_done(node_ptr)
         var res = state.take_or_raise()
@@ -5377,8 +5483,8 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_spawn_raw(
         mut self,
         entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        done_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) raises IoError:
         self._ensure_pinned()
         var box_alloc = _alloc_group_box[_ProactorTaskNode](self)
@@ -5387,7 +5493,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         var io_opaque = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
         def _mk() {
@@ -5397,12 +5503,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
 
         tp.unsafe_write(init_with=_mk)
         var hdr_ptr = Pointer(to=tp[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._pending_tasks.push_back(hdr_ptr)
 
     def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
+        mut self, node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin]
     ) raises IoError:
         self._ensure_pinned()
         self._pump_until_done(node)
@@ -5417,9 +5523,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.ACCEPT, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5445,10 +5553,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.CONNECT, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
-        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5470,7 +5580,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -5478,9 +5588,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.RECV, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5509,9 +5621,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.RECV_BUFFERED, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5528,7 +5642,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         if res == 0:
             raise IoError.EOF
         return take_proactor_lease_or_raise(
-            self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+            self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             bgid,
             res,
             flags,
@@ -5545,10 +5659,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.SEND, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
-        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5569,7 +5685,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_writev(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -5577,9 +5693,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.SEND, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5600,7 +5718,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_readv(
         mut self,
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -5608,9 +5726,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.RECV, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5634,9 +5754,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.POLL, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5665,7 +5787,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_file_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
@@ -5674,9 +5796,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.READ_AT, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5711,10 +5835,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.WRITE_AT, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
-        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5740,9 +5866,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.FSYNC, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5762,9 +5890,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.CLOSE, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -5837,7 +5967,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 Pointer(to=addr_copy)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             self.io_connect(vfd, raw_addr, addr_len)
             _ = addr_copy
@@ -5863,15 +5993,18 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 if domain != AF_UNIX:
                     _ = set_tcp_nodelay(raw_fd, True)
                 comptime if Self.P == KqueueProactor:
-                    _ = self._proactor.unsafe_bitcast[
-                        KqueueProactor
-                    ]()[].adapter.fd_table.ensure_slot(
+                    var kq = self._proactor.unsafe_bitcast[KqueueProactor]()
+                    kq[].adapter.fd_table.reset_fd(Int32(raw_fd))
+                    _ = kq[].adapter.fd_table.ensure_slot(
                         Int32(raw_fd), is_listener=False
                     )
                 else:
-                    _ = self._proactor.unsafe_bitcast[
-                        EpollProactor
-                    ]()[].adapter.fd_table.ensure_slot(
+                    var ep = self._proactor.unsafe_bitcast[EpollProactor]()
+                    ep[].adapter.fd_table.reset_fd(Int32(raw_fd))
+                    if Int(raw_fd) < len(ep[]._fd_interest):
+                        ep[]._fd_interest[Int(raw_fd)] = UInt32(0)
+                        ep[]._kernel_interest[Int(raw_fd)] = UInt32(0)
+                    _ = ep[].adapter.fd_table.ensure_slot(
                         Int32(raw_fd), is_listener=False
                     )
                 var typed_fd = Int32(raw_fd)
@@ -5880,7 +6013,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                     Pointer(to=sa)
                     .unsafe_bitcast[NoneType]()
                     .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 try:
                     inlined_assembly[
@@ -5927,14 +6060,14 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_timeout(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
         self._ensure_pinned()
         return self.async_op(
             _IoRecvTimeoutSender[Self.P](
-                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 fd,
                 buf,
                 length,
@@ -5949,7 +6082,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self.async_op(
             WithStopToken(
                 _IoAcceptSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     listen_fd,
                 ),
                 stop_token,
@@ -5966,9 +6101,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         return self.async_op(
             _IoSendTimeoutSender[Self.P](
-                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 fd,
-                buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 length,
                 timeout_ns,
             )
@@ -5985,9 +6120,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self.async_op(
             WithStopToken(
                 _IoSendSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     fd,
-                    buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+                    buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                     length,
                 ),
                 stop_token,
@@ -5997,7 +6134,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_stoppable(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
@@ -6005,7 +6142,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self.async_op(
             WithStopToken(
                 _IoRecvSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     fd,
                     buf,
                     length,
@@ -6021,7 +6160,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         _ = self.async_op(
             WithStopToken(
                 _IoProcExitSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     pid,
                 ),
                 stop_token,
@@ -6046,7 +6187,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 Pointer(to=addr_copy)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             try:
                 self.io_connect_with(
@@ -6092,7 +6233,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         var rc = self._proactor[].try_recv(fd, buf, length)
@@ -6109,7 +6250,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         if stop_token.stop_requested():
             raise IoError.STOPPED
-        var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+        var p = self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if case .some(dur) = timeout:
             var s = WithTimeout(_IoPollFdSender[Self.P](p, fd, POLLIN), dur)
             if stop_token.stop_possible():
@@ -6132,7 +6273,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         if stop_token.stop_requested():
             raise IoError.STOPPED
-        var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+        var p = self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         if case .some(dur) = timeout:
             var s = WithTimeout(_IoPollFdSender[Self.P](p, fd, POLLOUT), dur)
             if stop_token.stop_possible():
@@ -6151,7 +6292,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     ) raises IoError:
         """Races two proactor `POLLIN` waits via zero-alloc `IoSelect`."""
         self._ensure_pinned()
-        var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+        var p = self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         _ = self.async_op(
             IoSelect(
                 _IoPollFdSender[Self.P](p, fd0, POLLIN),
@@ -6162,7 +6303,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_with(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -6171,7 +6312,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         if stop_token.stop_requested():
             raise IoError.STOPPED
         if case .some(dur) = timeout:
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var s = WithTimeout(_IoRecvSender[Self.P](p, fd, buf, length), dur)
             if stop_token.stop_possible():
                 return self.async_op(WithStopToken(s^, stop_token))
@@ -6192,8 +6335,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         if stop_token.stop_requested():
             raise IoError.STOPPED
         if case .some(dur) = timeout:
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
-            var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             var s = WithTimeout(
                 _IoSendSender[Self.P](p, fd, raw_buf, length), dur
             )
@@ -6207,7 +6352,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_writev_with(
         mut self,
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         timeout: Optional[Duration] = None,
         stop_token: StopToken = StopToken(),
@@ -6216,7 +6361,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         if stop_token.stop_requested():
             raise IoError.STOPPED
         if case .some(dur) = timeout:
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var s = WithTimeout(
                 _IoWritevSender[Self.P](p, fd, iov, iovcnt), dur
             )
@@ -6224,7 +6371,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 return self.async_op(WithStopToken(s^, stop_token))
             return self.async_op(s^)
         if stop_token.stop_possible():
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             return self.async_op(
                 WithStopToken(
                     _IoWritevSender[Self.P](p, fd, iov, iovcnt), stop_token
@@ -6243,9 +6392,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         if stop_token.stop_requested():
             raise IoError.STOPPED
-        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var raw_addr = addr_ptr.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         if case .some(dur) = timeout:
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var s = WithTimeout(
                 _IoConnectSender[Self.P](p, fd, raw_addr, addr_len), dur
             )
@@ -6255,7 +6406,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
                 _ = self.async_op(s^)
             return
         if stop_token.stop_possible():
-            var p = self._proactor.unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = self._proactor.unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             _ = self.async_op(
                 WithStopToken(
                     _IoConnectSender[Self.P](p, fd, raw_addr, addr_len),
@@ -6293,15 +6446,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6325,14 +6480,18 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_fstat(mut self, fd: Int32) raises IoError -> ProactorFileStat:
         self._ensure_pinned()
         var sbuf = ProactorStatBuf()
-        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6362,7 +6521,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             var ctx_ptr = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -6373,10 +6532,10 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             ](ctx_ptr)
             var out = String(
                 StringSpan(
-                    unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+                    unsafe_from_utf8=Span[UInt8, ImmUnsafeUntrackedOrigin](
                         unsafe_ptr=ctx.out_buf.unsafe_ptr()
                         .unsafe_mut_cast[False]()
-                        .unsafe_origin_cast[ImmUntrackedOrigin](),
+                        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                         length=ctx.out_len,
                     )
                 )
@@ -6387,16 +6546,18 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_blocking(
         mut self,
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int32:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6420,15 +6581,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6458,17 +6621,21 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var sbuf = ProactorStatBuf()
-        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+        var sbuf_ptr = Pointer(to=sbuf).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6501,15 +6668,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6536,15 +6705,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6571,15 +6742,17 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             p.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6607,21 +6780,23 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             s.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var dcstr = (
             d.as_bytes()
             .unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var wn = WaitNode()
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6649,9 +6824,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.TASK, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6673,12 +6850,13 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         else:
             var out = List[String]()
             var ctx = _TraitsReadDirCtx(
-                path, Pointer(to=out).unsafe_origin_cast[MutUntrackedOrigin]()
+                path,
+                Pointer(to=out).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             var ctx_ptr = (
                 Pointer(to=ctx)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -6696,7 +6874,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         self._ensure_pinned()
         return self.async_op(
             _IoRecvBufferedTimeoutSender[Self.P](
-                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 fd,
                 bgid,
                 timeout_ns,
@@ -6710,7 +6888,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self.async_op(
             WithStopToken(
                 _IoRecvBufferedSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     fd,
                     bgid,
                 ),
@@ -6729,7 +6909,9 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         return self.async_op(
             WithStopToken(
                 _IoRecvBufferedTimeoutSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     fd,
                     bgid,
                     timeout_ns,
@@ -6773,6 +6955,14 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
             return sim[].virtual_udp_unbound()
         else:
             return _posix_udp_unbound()
+
+    @inline(.always)
+    def io_udp_unbound_family(mut self, family: Int32) raises IoError -> Int32:
+        comptime if Self.P == SimProactor:
+            var sim = self._proactor.unsafe_bitcast[SimProactor]()
+            return sim[].virtual_udp_unbound(family)
+        else:
+            return _posix_udp_unbound(c_int(family))
 
     @inline(.always)
     def io_udp_bind(
@@ -6823,16 +7013,18 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_from(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.RECV_FROM, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6856,16 +7048,18 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_send_to(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     ) raises IoError -> Int:
         self._ensure_pinned()
         var wn = WaitNode()
         wn.header.reset(OpKind.SEND_TO, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6886,13 +7080,13 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_from_timeout(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         timeout_ns: UInt64,
     ) raises IoError -> Int:
         self._ensure_pinned()
         return self.async_op(
             _IoRecvFromTimeoutSender[Self.P](
-                self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                self._proactor.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 fd,
                 msg,
                 timeout_ns,
@@ -6902,14 +7096,16 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_recv_from_stoppable(
         mut self,
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ) raises IoError -> Int:
         self._ensure_pinned()
         return self.async_op(
             WithStopToken(
                 _IoRecvFromSender[Self.P](
-                    self._proactor.unsafe_origin_cast[MutUntrackedOrigin](),
+                    self._proactor.unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     fd,
                     msg,
                 ),
@@ -6920,7 +7116,7 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
     def io_pipe_read(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
         self._ensure_pinned()
@@ -6928,9 +7124,11 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.RECV, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6962,10 +7160,12 @@ struct ProactorIo[origin: MutOrigin, //, P: Proactor = DefaultProactor](
         wn.header.reset(OpKind.SEND, _proactor_io_complete_cb)
         wn.header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wn.header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
-        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[MutUntrackedOrigin]()
-        var raw_buf = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var wn_ptr = Pointer(to=wn).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var raw_buf = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](wn_ptr)
@@ -6995,15 +7195,17 @@ struct _GroupControl(Deinitable, not Movable):
     """Intrusive doubly-linked live-task tracker with O(1) completed-task reaping.
     """
 
-    var head: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
-    var tail: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var head: Optional[MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]]
+    var tail: Optional[MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]]
     var live_count: Int
     var completed_count: Int
     var max_concurrency: Int
     var first_io_err: IoError
     var first_generic_err: MaybeUninit[Error]
     var has_generic_err: Bool
-    var fail_fast_stop: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+    var fail_fast_stop: Optional[
+        MutPointer[StopSource, MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(out self, max_concurrency: Int = 0):
         self.head = None
@@ -7018,7 +7220,7 @@ struct _GroupControl(Deinitable, not Movable):
 
     @inline(.always)
     def push_back(
-        mut self, node: MutPointer[_GroupEntryBase, MutUntrackedOrigin]
+        mut self, node: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]
     ):
         node[].prev = self.tail
         node[].next = None
@@ -7030,7 +7232,9 @@ struct _GroupControl(Deinitable, not Movable):
         self.live_count += 1
 
     @inline(.always)
-    def unlink(mut self, node: MutPointer[_GroupEntryBase, MutUntrackedOrigin]):
+    def unlink(
+        mut self, node: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]
+    ):
         var prev_opt = node[].prev
         var next_opt = node[].next
         if case .some(p) = prev_opt:
@@ -7049,7 +7253,7 @@ struct _GroupControl(Deinitable, not Movable):
     @inline(.always)
     def harvest_error(
         mut self,
-        node: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        node: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         var failed = False
@@ -7080,7 +7284,7 @@ struct _GroupControl(Deinitable, not Movable):
     @inline(.always)
     def unlink_and_reap(
         mut self,
-        node: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        node: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.unlink(node)
@@ -7107,7 +7311,7 @@ def _clobber_ctrl(ref ctrl: _GroupControl):
     var p = (
         Pointer(to=ctrl)
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -7115,7 +7319,7 @@ def _clobber_ctrl(ref ctrl: _GroupControl):
 
 
 def _group_done_resume_cb(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    node_ptr: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
 ):
     var base_ptr = node_ptr.unsafe_bitcast[_GroupEntryBase]()
@@ -7138,19 +7342,21 @@ def _group_done_resume_cb(
 struct _GroupEntryBase(Deinitable, not Movable):
     var wait_node: WaitNode
     var ref_state: Atomic[UInt8]
-    var ctrl: Optional[MutPointer[_GroupControl, MutUntrackedOrigin]]
-    var prev: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
-    var next: Optional[MutPointer[_GroupEntryBase, MutUntrackedOrigin]]
+    var ctrl: Optional[MutPointer[_GroupControl, MutUnsafeUntrackedOrigin]]
+    var prev: Optional[MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]]
+    var next: Optional[MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin]]
     var err_code: Int32
     var has_err: Bool
     var generic_err: MaybeUninit[Error]
     var has_generic_err: Bool
-    var free_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
-    var slab_ptr: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
+    var free_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
+    var slab_ptr: Optional[
+        MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(
         out self,
-        free_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+        free_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
     ):
         self.wait_node = WaitNode()
         self.wait_node.resume_fn = _group_done_resume_cb
@@ -7175,8 +7381,8 @@ struct _GroupEntryBase(Deinitable, not Movable):
 def _alloc_group_box[
     BoxT: AnyType, I: Io
 ](mut io: I) -> Tuple[
-    MutPointer[BoxT, MutUntrackedOrigin],
-    Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    MutPointer[BoxT, MutUnsafeUntrackedOrigin],
+    Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ]:
     comptime cls = size_class_for_bytes(size_of[BoxT]())
     comptime if cls >= 0 and align_of[BoxT]() <= 64:
@@ -7187,7 +7393,7 @@ def _alloc_group_box[
     var ba = alloc(Layout[BoxT](length=1))
     return (
         ba^.unsafe_leak(),
-        Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]](None),
+        Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]](None),
     )
 
 
@@ -7195,8 +7401,8 @@ def _alloc_group_box[
 def _free_group_box_mem[
     BoxT: AnyType
 ](
-    box_ptr: MutPointer[BoxT, MutUntrackedOrigin],
-    slab_opt: Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]],
+    box_ptr: MutPointer[BoxT, MutUnsafeUntrackedOrigin],
+    slab_opt: Optional[MutPointer[SlabAllocator[], MutUnsafeUntrackedOrigin]],
 ):
     comptime cls = size_class_for_bytes(size_of[BoxT]())
     comptime if cls >= 0 and align_of[BoxT]() <= 64:
@@ -7231,7 +7437,7 @@ struct _GroupTaskBox[I: Io, F: def(mut I) raises IoError -> None](
 
 def _free_group_box_r[
     I: Io, F: def(mut I) raises IoError -> None
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBox[I, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7241,8 +7447,8 @@ def _free_group_box_r[
 def _group_task_entry_r[
     I: Io, F: def(mut I) raises IoError -> None
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBox[I, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7276,7 +7482,7 @@ struct _GroupTaskBoxInfallible[I: Io, F: def(mut I) -> None](
 
 def _free_group_box_i[
     I: Io, F: def(mut I) -> None
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxInfallible[I, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7286,8 +7492,8 @@ def _free_group_box_i[
 def _group_task_entry_i[
     I: Io, F: def(mut I) -> None
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBoxInfallible[I, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7317,7 +7523,7 @@ struct _GroupTaskBoxErr[I: Io, F: def(mut I) raises -> None](
 
 def _free_group_box_e[
     I: Io, F: def(mut I) raises -> None
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxErr[I, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7327,8 +7533,8 @@ def _free_group_box_e[
 def _group_task_entry_e[
     I: Io, F: def(mut I) raises -> None
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBoxErr[I, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7372,7 +7578,7 @@ def _free_group_box_arg_r[
     I: Io,
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) raises IoError -> None,
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArg[I, Arg, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7384,8 +7590,8 @@ def _group_task_entry_arg_r[
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) raises IoError -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBoxArg[I, Arg, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7430,7 +7636,7 @@ def _free_group_box_arg_i[
     I: Io,
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) -> None,
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArgInfallible[I, Arg, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7442,8 +7648,8 @@ def _group_task_entry_arg_i[
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBoxArgInfallible[I, Arg, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7484,7 +7690,7 @@ def _free_group_box_arg_e[
     I: Io,
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) raises -> None,
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var box_ptr = raw.unsafe_bitcast[_GroupTaskBoxArgErr[I, Arg, F]]()
     var slab_opt = box_ptr[].base.slab_ptr
     box_ptr.unsafe_deinit_pointee()
@@ -7496,8 +7702,8 @@ def _group_task_entry_arg_e[
     Arg: Movable & Deinitable,
     F: def(mut I, var Arg) raises -> None,
 ](
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    io_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var box_ptr = arg.unsafe_bitcast[_GroupTaskBoxArgErr[I, Arg, F]]()
     var io_ptr = io_opaque.unsafe_bitcast[I]()
@@ -7572,7 +7778,9 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         """Binds `stop_source` so the first failing child task triggers cooperative cancellation.
         """
         self._ctrl.fail_fast_stop = Optional(
-            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=stop_source).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
 
     @inline(.always)
@@ -7613,7 +7821,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
     def _await_and_reap_one(
         mut self,
         mut io: Self.I,
-        base_ptr: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        base_ptr: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin],
     ) -> IoError:
         """Unlinks `base_ptr`, awaits its `WaitNode`, and frees safely without UAF.
         """
@@ -7621,7 +7829,7 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         base_ptr[].ctrl = None
         _clobber_ctrl(self._ctrl)
         var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var await_err = IoError.OK
         try:
@@ -7685,18 +7893,18 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         mut self,
         mut io: Self.I,
         entry: IoSpawnEntryFn,
-        base_ptr: MutPointer[_GroupEntryBase, MutUntrackedOrigin],
+        base_ptr: MutPointer[_GroupEntryBase, MutUnsafeUntrackedOrigin],
         usable_stack_bytes: Int,
     ) raises IoError:
         _clobber_ctrl(self._ctrl)
         var ctrl_ptr = Pointer(to=self._ctrl).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         base_ptr[].ctrl = Optional(ctrl_ptr)
         self._ctrl.push_back(base_ptr)
         _clobber_ctrl(self._ctrl)
         var wn_ptr = Pointer(to=base_ptr[].wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         try:
             if usable_stack_bytes == DEFAULT_SPAWN_STACK_BYTES:
@@ -7738,8 +7946,12 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm fp, imm ap} -> _GroupTaskBoxArg[Self.I, Arg, F]:
             return _GroupTaskBoxArg[Self.I, Arg, F](
@@ -7776,8 +7988,12 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm fp, imm ap} -> _GroupTaskBoxArgErr[Self.I, Arg, F]:
             return _GroupTaskBoxArgErr[Self.I, Arg, F](
@@ -7814,8 +8030,12 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
         var a_holder = MaybeUninit[Arg](arg^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var ap = a_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {
             imm fp, imm ap
@@ -7849,7 +8069,9 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var box_alloc = _alloc_group_box[_GroupTaskBox[Self.I, F]](io)
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm fp} -> _GroupTaskBox[Self.I, F]:
             return _GroupTaskBox[Self.I, F](fp.unsafe_take_pointee())
@@ -7878,7 +8100,9 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var box_alloc = _alloc_group_box[_GroupTaskBoxErr[Self.I, F]](io)
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm fp} -> _GroupTaskBoxErr[Self.I, F]:
             return _GroupTaskBoxErr[Self.I, F](fp.unsafe_take_pointee())
@@ -7907,7 +8131,9 @@ struct IoGroup[I: Io = EagerIo](Deinitable, not Movable):
         var box_alloc = _alloc_group_box[_GroupTaskBoxInfallible[Self.I, F]](io)
         var bp = box_alloc[0]
         var f_holder = MaybeUninit[F](f^)
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm fp} -> _GroupTaskBoxInfallible[Self.I, F]:
             return _GroupTaskBoxInfallible[Self.I, F](fp.unsafe_take_pointee())
@@ -8318,7 +8544,7 @@ struct Deadline(
 
 
 comptime IdleEvictFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], mut WorkerHandle
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], mut WorkerHandle
 ) thin -> None
 
 
@@ -8329,7 +8555,7 @@ def _clobber_idle_tracker(ref tracker: IdleTracker):
     var p = (
         Pointer(to=tracker)
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -8340,13 +8566,13 @@ struct IdleEntry(Deinitable, not Movable):
     """Stack-pinned intrusive LRU node tracked by `IdleTracker` (`13.7`, 0 allocs).
     """
 
-    var prev: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
-    var next: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var prev: Optional[MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]]
+    var next: Optional[MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]]
     var last_active_ns: UInt64
-    var stop_source: Optional[MutPointer[StopSource, MutUntrackedOrigin]]
+    var stop_source: Optional[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]
     var on_idle_fn: Optional[IdleEvictFn]
-    var on_idle_ctx: MutOpaquePointer[MutUntrackedOrigin]
-    var _tracker: Optional[MutPointer[IdleTracker, MutUntrackedOrigin]]
+    var on_idle_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
+    var _tracker: Optional[MutPointer[IdleTracker, MutUnsafeUntrackedOrigin]]
     var _expired: Bool
     var _linked: Bool
 
@@ -8357,7 +8583,7 @@ struct IdleEntry(Deinitable, not Movable):
         self.last_active_ns = 0
         self.stop_source = None
         self.on_idle_fn = None
-        self.on_idle_ctx = MutOpaquePointer[MutUntrackedOrigin](
+        self.on_idle_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self._tracker = None
@@ -8370,10 +8596,12 @@ struct IdleEntry(Deinitable, not Movable):
         self.next = None
         self.last_active_ns = 0
         self.stop_source = Optional(
-            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=stop_source).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         self.on_idle_fn = None
-        self.on_idle_ctx = MutOpaquePointer[MutUntrackedOrigin](
+        self.on_idle_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self._tracker = None
@@ -8384,7 +8612,7 @@ struct IdleEntry(Deinitable, not Movable):
     def __init__(
         out self,
         on_idle_fn: IdleEvictFn,
-        on_idle_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        on_idle_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.prev = None
         self.next = None
@@ -8439,18 +8667,18 @@ struct IdleTracker(Deinitable, not Movable):
     var _timer_hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
     var _timer_node: TimerNode
     var _timer_armed: Bool
-    var _head: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
-    var _tail: Optional[MutPointer[IdleEntry, MutUntrackedOrigin]]
+    var _head: Optional[MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]]
+    var _tail: Optional[MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]]
     var _count: Int
     var _evicted_count: Int
     var _idle_timeout_ns: UInt64
     var _cancel_timer_fn: Optional[
         def(
-            MutOpaquePointer[MutUntrackedOrigin],
-            MutPointer[TimerNode, MutUntrackedOrigin],
+            MutOpaquePointer[MutUnsafeUntrackedOrigin],
+            MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
         ) thin -> None
     ]
-    var _cancel_shard_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var _cancel_shard_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
     def __init__(out self, idle_timeout: Duration):
         self._timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
@@ -8463,7 +8691,7 @@ struct IdleTracker(Deinitable, not Movable):
         var ns = idle_timeout.as_ns()
         self._idle_timeout_ns = ns if ns > 0 else UInt64(1)
         self._cancel_timer_fn = None
-        self._cancel_shard_ptr = MutOpaquePointer[MutUntrackedOrigin](
+        self._cancel_shard_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
 
@@ -8487,7 +8715,9 @@ struct IdleTracker(Deinitable, not Movable):
         return self._timer_armed
 
     @inline(.always)
-    def _unlink_node(mut self, node: MutPointer[IdleEntry, MutUntrackedOrigin]):
+    def _unlink_node(
+        mut self, node: MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]
+    ):
         var prev_opt = node[].prev
         var next_opt = node[].next
         if case .some(p) = prev_opt:
@@ -8506,7 +8736,7 @@ struct IdleTracker(Deinitable, not Movable):
 
     @inline(.always)
     def _push_back_node(
-        mut self, node: MutPointer[IdleEntry, MutUntrackedOrigin]
+        mut self, node: MutPointer[IdleEntry, MutUnsafeUntrackedOrigin]
     ):
         node[].prev = self._tail
         node[].next = None
@@ -8529,11 +8759,11 @@ struct IdleTracker(Deinitable, not Movable):
         self._timer_hdr.state = OpStateCode.SUBMITTED
         self._timer_node.reset()
         var hdr_ptr = Pointer(to=self._timer_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._timer_node.header = Optional(hdr_ptr)
         var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._cancel_timer_fn = Optional(worker.cancel_timer_fn)
         self._cancel_shard_ptr = worker.shard_ptr
@@ -8549,14 +8779,14 @@ struct IdleTracker(Deinitable, not Movable):
         self._timer_armed = False
         if case .some(cancel_fn) = self._cancel_timer_fn:
             var tn_ptr = Pointer(to=self._timer_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             cancel_fn(self._cancel_shard_ptr, tn_ptr)
         self._timer_node.header = None
 
     @staticmethod
     def _on_timer(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -8571,8 +8801,12 @@ struct IdleTracker(Deinitable, not Movable):
         _clobber_idle_tracker(self)
         if entry._linked:
             entry.unlink()
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
-        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var node = Pointer(to=entry).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         node[].last_active_ns = worker.now_ns()
         node[]._expired = False
         node[]._tracker = Optional(self_ptr)
@@ -8591,7 +8825,9 @@ struct IdleTracker(Deinitable, not Movable):
         mut worker: WorkerHandle,
     ):
         entry.stop_source = Optional(
-            Pointer(to=stop_source).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=stop_source).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         self.register(entry, worker)
 
@@ -8606,7 +8842,9 @@ struct IdleTracker(Deinitable, not Movable):
         _clobber_idle_tracker(self)
         if not entry._linked:
             return
-        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        var node = Pointer(to=entry).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         node[].last_active_ns = now_ns
         if case .some(t) = self._tail:
             if Int(t) == Int(node):
@@ -8625,7 +8863,9 @@ struct IdleTracker(Deinitable, not Movable):
         _clobber_idle_tracker(self)
         if not entry._linked:
             return
-        var node = Pointer(to=entry).unsafe_origin_cast[MutUntrackedOrigin]()
+        var node = Pointer(to=entry).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         self._unlink_node(node)
         node[]._tracker = None
         if self._count == 0 and self._timer_armed:

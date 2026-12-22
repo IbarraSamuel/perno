@@ -97,9 +97,10 @@ struct _ip_mreq(Defaultable, TrivialRegisterPassable):
 
 @inline(.always)
 def _build_udp_msghdr(
-    iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
-    name_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    iov_ptr: MutPointer[iovec, MutUnsafeUntrackedOrigin],
+    name_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     name_len: UInt32,
+    msg_flags: c_int = 0,
 ) -> msghdr:
     """Constructs a platform-native `msghdr` referencing one `iovec` and peer address buffer.
     """
@@ -109,6 +110,7 @@ def _build_udp_msghdr(
         m.msg_namelen = c_uint(name_len)
         m.msg_iov = Optional(iov_ptr)
         m.msg_iovlen = c_int(1)
+        m.msg_flags = msg_flags
         return rebind[msghdr](m).copy()
     else:
         var m = msghdr_linux()
@@ -116,6 +118,7 @@ def _build_udp_msghdr(
         m.msg_namelen = c_uint(name_len)
         m.msg_iov = Optional(iov_ptr)
         m.msg_iovlen = c_size_t(1)
+        m.msg_flags = msg_flags
         return rebind[msghdr](m).copy()
 
 
@@ -173,9 +176,9 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var src: sockaddr_storage
     var iov: iovec
@@ -186,9 +189,9 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         var recv: Self.R,
     ):
@@ -209,7 +212,8 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -219,7 +223,9 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -244,18 +250,18 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
             c_size_t(self.length),
         )
         var iov_ptr = Pointer(to=self.iov).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var src_ptr = (
             Pointer(to=self.src)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self.msg = _build_udp_msghdr(
             iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
         )
         var msg_ptr = Pointer(to=self.msg).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_recv_from(hdr_ptr, self.fd, msg_ptr, worker)
@@ -269,7 +275,7 @@ struct RecvFromOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -306,16 +312,16 @@ struct RecvFromSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = RecvFromOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.proactor = proactor
@@ -337,9 +343,9 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var io_header: IntrusiveOpHeader
     var timer_box: _IoTimeoutTimerBox
     var timer_node: TimerNode
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
     var src: sockaddr_storage
@@ -356,9 +362,9 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
         var recv: Self.R,
@@ -387,7 +393,8 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -395,7 +402,7 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         if not sp[].io_done:
@@ -407,7 +414,7 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_io(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -422,14 +429,15 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].timer_done = True
             worker.cancel_timer(
                 Pointer(to=sp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         sp[]._try_complete(worker)
 
     @staticmethod
     def _on_timeout(
-        owner: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        owner: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = owner.unsafe_bitcast[Self]()
         sp[].timer_done = True
@@ -461,7 +469,9 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             )
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -486,10 +496,10 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
         self.timer_box.owner = self_ptr.unsafe_bitcast[NoneType]()
         self.timer_box.on_fire = Self._on_timeout
         var thdr = Pointer(to=self.timer_box.hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tnode = Pointer(to=self.timer_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         tnode[].header = Optional(thdr)
         worker.schedule_timer(tnode, self.timeout_ns)
@@ -499,18 +509,18 @@ struct RecvFromTimeoutOp[P: Proactor, R: Receiver](not Movable, OperationState):
             c_size_t(self.length),
         )
         var iov_ptr = Pointer(to=self.iov).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var src_ptr = (
             Pointer(to=self.src)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self.msg = _build_udp_msghdr(
             iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
         )
         var msg_ptr = Pointer(to=self.msg).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.io_header.state = OpStateCode.SUBMITTED
@@ -539,17 +549,17 @@ struct RecvFromTimeoutSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = RecvFromTimeoutOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var timeout_ns: UInt64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout_ns: UInt64,
     ):
@@ -578,9 +588,9 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     var header: IntrusiveOpHeader
     var recv: MaybeUninit[Self.R]
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var dst: SockAddr
     var iov: iovec
@@ -591,9 +601,9 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         dst: SockAddr,
         var recv: Self.R,
@@ -615,7 +625,8 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var sp = ctx.unsafe_bitcast[Self]()
         sp[].stopped = True
@@ -625,7 +636,9 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
             sp[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -649,21 +662,21 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
             Optional(
                 self.buf.unsafe_mut_cast[True]()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
             c_size_t(self.length),
         )
         var iov_ptr = Pointer(to=self.iov).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var dst_ptr = (
             Pointer(to=self.dst.storage)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self.msg = _build_udp_msghdr(iov_ptr, dst_ptr, self.dst.addr_len)
         var msg_ptr = Pointer(to=self.msg).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var hdr_ptr = self_ptr.unsafe_bitcast[IntrusiveOpHeader]()
         self.proactor[].submit_send_to(hdr_ptr, self.fd, msg_ptr, worker)
@@ -677,7 +690,7 @@ struct SendToOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -713,17 +726,17 @@ struct SendToSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = SendToOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var dst: SockAddr
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         dst: SockAddr,
     ):
@@ -796,11 +809,23 @@ struct UdpSocket(Movable):
             raise IoError.NOT_SUPPORTED
 
     @staticmethod
-    def unbound[I: Io](mut io: I) raises IoError -> UdpSocket:
+    def unbound[
+        I: Io
+    ](mut io: I, family: Int32 = Int32(AF_INET)) raises IoError -> UdpSocket:
         """Creates an unbound non-blocking UDP socket routed through `io` (zero OS FD leak on `SimProactor`).
+
+        Defaults to IPv4 (`AF_INET`); pass `Int32(AF_INET6)` (or call
+        `UdpSocket.unbound_v6(io)`) for IPv6.
         """
-        var fd = io.io_udp_unbound()
-        return UdpSocket(fd)
+        if family == Int32(AF_INET):
+            return UdpSocket(io.io_udp_unbound())
+        return UdpSocket(io.io_udp_unbound_family(family))
+
+    @staticmethod
+    def unbound_v6[I: Io](mut io: I) raises IoError -> UdpSocket:
+        """Creates an unbound non-blocking IPv6 UDP socket routed through `io`.
+        """
+        return UdpSocket.unbound(io, Int32(AF_INET6))
 
     @staticmethod
     def bind(addr: SockAddr, reuse_port: Bool = False) raises IoError -> Self:
@@ -882,22 +907,26 @@ struct UdpSocket(Movable):
     ) raises IoError -> Tuple[Int, SockAddr]:
         """Receives a single datagram and sender address via `io.io_recv_from` (event-driven, zero polling spin).
         """
-        var buf_ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var buf_ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var src = sockaddr_storage()
         var iov = iovec(
             Optional(buf_ptr.unsafe_bitcast[NoneType]()),
             c_size_t(length),
         )
-        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[MutUntrackedOrigin]()
+        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var src_ptr = (
             Pointer(to=src)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var msg = _build_udp_msghdr(
             iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
         )
-        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](buf_ptr)
@@ -936,22 +965,26 @@ struct UdpSocket(Movable):
     ) raises IoError -> Tuple[Int, SockAddr]:
         """Receives a single datagram with a `TimingWheel`-backed deadline (`IoError.TIMED_OUT`).
         """
-        var buf_ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var buf_ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var src = sockaddr_storage()
         var iov = iovec(
             Optional(buf_ptr.unsafe_bitcast[NoneType]()),
             c_size_t(length),
         )
-        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[MutUntrackedOrigin]()
+        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var src_ptr = (
             Pointer(to=src)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var msg = _build_udp_msghdr(
             iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
         )
-        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](buf_ptr)
@@ -993,22 +1026,26 @@ struct UdpSocket(Movable):
     ) raises IoError -> Tuple[Int, SockAddr]:
         """Receives a single datagram cancellable via `stop_token` (`IoError.STOPPED`).
         """
-        var buf_ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var buf_ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         var src = sockaddr_storage()
         var iov = iovec(
             Optional(buf_ptr.unsafe_bitcast[NoneType]()),
             c_size_t(length),
         )
-        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[MutUntrackedOrigin]()
+        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var src_ptr = (
             Pointer(to=src)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var msg = _build_udp_msghdr(
             iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
         )
-        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](buf_ptr)
@@ -1052,24 +1089,28 @@ struct UdpSocket(Movable):
     ) raises IoError -> Int:
         """Sends a single datagram to `addr` via `io.io_send_to` (event-driven, zero polling spin).
         """
-        var buf_ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var buf_ptr = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         var sa = addr.copy()
         var iov = iovec(
             Optional(
                 buf_ptr.unsafe_mut_cast[True]()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
             c_size_t(length),
         )
-        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[MutUntrackedOrigin]()
+        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var dst_ptr = (
             Pointer(to=sa.storage)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var msg = _build_udp_msghdr(iov_ptr, dst_ptr, sa.addr_len)
-        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[MutUntrackedOrigin]()
+        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](buf_ptr)
@@ -1113,6 +1154,65 @@ struct UdpSocket(Movable):
     # Batch UDP (`recvmmsg` / `sendmmsg` on Linux, bounded fallback elsewhere)
     # ===-------------------------------------------------------------------===#
 
+    def _try_recv_from_sim[
+        I: Io
+    ](
+        mut self, mut io: I, buf: Span[mut=True, UInt8, _]
+    ) raises IoError -> Optional[Tuple[Int, SockAddr]]:
+        """Non-blocking simulated UDP drain (`MSG_DONTWAIT`) that does not advance virtual time.
+        """
+        var buf_ptr = buf.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var src = sockaddr_storage()
+        var iov = iovec(
+            Optional(buf_ptr.unsafe_bitcast[NoneType]()),
+            c_size_t(len(buf)),
+        )
+        var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var src_ptr = (
+            Pointer(to=src)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        )
+        var msg = _build_udp_msghdr(
+            iov_ptr,
+            src_ptr,
+            UInt32(size_of[sockaddr_storage]()),
+            msg_flags=MSG_DONTWAIT,
+        )
+        var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](buf_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](msg_ptr)
+        var n: Int
+        try:
+            n = io.io_recv_from(self.fd, msg_ptr)
+        except err:
+            deinit(iov^)
+            deinit(msg^)
+            if err.is_would_block():
+                return None
+            raise err
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](buf_ptr)
+        inlined_assembly[
+            "", NoneType, constraints="r,~{memory}", has_side_effect=True
+        ](src_ptr)
+        var namelen = _extract_msghdr_namelen(msg)
+        var peer = SockAddr(src, namelen)
+        deinit(iov^)
+        deinit(msg^)
+        return Optional((n, peer^))
+
     def recv_batch[
         I: Io, buf_origin: MutOrigin
     ](
@@ -1126,7 +1226,7 @@ struct UdpSocket(Movable):
 
         Uses Linux `recvmmsg(..., MSG_DONTWAIT, NULL)` (with cooperative `io_recv_from`
         park on empty queue), bounded non-blocking `recvmsg` loop on macOS, and
-        deterministic virtual batch drain on `SimProactor`.
+        deterministic zero-clock-advance virtual batch drain on `SimProactor`.
         """
         var n = len(bufs)
         if n == 0:
@@ -1141,17 +1241,13 @@ struct UdpSocket(Movable):
             out_addrs[0] = first[1].copy()
             var received = 1
             while received < cnt:
-                try:
-                    var nxt = self.recv_from_timeout(
-                        io, bufs[received], Duration.ms(1)
-                    )
+                var nxt_opt = self._try_recv_from_sim(io, bufs[received])
+                if case .some(var nxt) = nxt_opt^:
                     out_lens[received] = nxt[0]
                     out_addrs[received] = nxt[1].copy()
                     received += 1
-                except err:
-                    if err == IoError.TIMED_OUT:
-                        break
-                    raise err
+                else:
+                    break
             return received
 
         comptime if CompilationTarget.is_linux():
@@ -1165,16 +1261,16 @@ struct UdpSocket(Movable):
                 var p = (
                     sp.unsafe_ptr()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 iovs[i] = iovec(Optional(p), c_size_t(len(sp)))
                 var iov_p = Pointer(to=iovs[i]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var src_p = (
                     Pointer(to=src_addrs[i])
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 var mh = msghdr_linux()
                 mh.msg_name = Optional(src_p)
@@ -1184,13 +1280,13 @@ struct UdpSocket(Movable):
                 msgs[i] = mmsghdr(mh^, c_uint(0), c_uint(0))
 
             var msgs_ptr = msgs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var iovs_ptr = iovs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var srcs_ptr = src_addrs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             while True:
                 inlined_assembly[
@@ -1302,7 +1398,7 @@ struct UdpSocket(Movable):
             while received < cnt:
                 var sp = bufs[received]
                 var buf_ptr = sp.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var src = sockaddr_storage()
                 var iov = iovec(
@@ -1310,12 +1406,12 @@ struct UdpSocket(Movable):
                     c_size_t(len(sp)),
                 )
                 var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var src_ptr = (
                     Pointer(to=src)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 var msg = _build_udp_msghdr(
                     iov_ptr, src_ptr, UInt32(size_of[sockaddr_storage]())
@@ -1323,7 +1419,7 @@ struct UdpSocket(Movable):
                 var msg_ptr = (
                     Pointer(to=msg)
                     .unsafe_bitcast[msghdr]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 var n_got: Int
                 var got_err = IoError.OK
@@ -1427,11 +1523,11 @@ struct UdpSocket(Movable):
                     sp.unsafe_ptr()
                     .unsafe_mut_cast[True]()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 iovs[i] = iovec(Optional(p), c_size_t(len(sp)))
                 var iov_p = Pointer(to=iovs[i]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var mh = msghdr_linux()
                 if not connected:
@@ -1439,7 +1535,7 @@ struct UdpSocket(Movable):
                     var dst_p = (
                         Pointer(to=dst_addrs[i].storage)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     mh.msg_name = Optional(dst_p)
                     mh.msg_namelen = c_uint(dst_addrs[i].addr_len)
@@ -1448,13 +1544,13 @@ struct UdpSocket(Movable):
                 msgs[i] = mmsghdr(mh^, c_uint(0), c_uint(0))
 
             var msgs_ptr = msgs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var iovs_ptr = iovs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var dsts_ptr = dst_addrs.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var send_flags = MSG_DONTWAIT | MSG_NOSIGNAL
             while True:
@@ -1556,19 +1652,19 @@ struct UdpSocket(Movable):
                     sp.unsafe_ptr()
                     .unsafe_mut_cast[True]()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 var sa = addrs[sent].copy() if not connected else SockAddr()
                 var iov = iovec(Optional(buf_ptr), c_size_t(len(sp)))
                 var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var msg: msghdr
                 if not connected:
                     var dst_ptr = (
                         Pointer(to=sa.storage)
                         .unsafe_bitcast[NoneType]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     msg = _build_udp_msghdr(iov_ptr, dst_ptr, sa.addr_len)
                 else:
@@ -1579,7 +1675,7 @@ struct UdpSocket(Movable):
                 var msg_ptr = (
                     Pointer(to=msg)
                     .unsafe_bitcast[msghdr]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 var n_sent: Int
                 var send_err = IoError.OK
@@ -1662,7 +1758,7 @@ struct UdpSocket(Movable):
             Pointer(to=sa.storage)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1707,7 +1803,7 @@ struct UdpSocket(Movable):
         """Receives a datagram on a connected UDP socket via `io.io_recv`."""
         return io.io_recv(
             self.fd,
-            buf.unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             length,
         )
 
@@ -1730,7 +1826,7 @@ struct UdpSocket(Movable):
         """Receives a datagram on a connected UDP socket with deadline."""
         return io.io_recv_timeout(
             self.fd,
-            buf.unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             length,
             timeout.as_ns(),
         )
@@ -1923,8 +2019,8 @@ struct UdpSocket(Movable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) -> RecvFromSender[P]:
         return RecvFromSender[P](proactor, self.fd, buf, length)
@@ -1934,8 +2030,8 @@ struct UdpSocket(Movable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Duration,
     ) -> RecvFromTimeoutSender[P]:
@@ -1948,8 +2044,8 @@ struct UdpSocket(Movable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         dst: SockAddr,
     ) -> SendToSender[P]:
@@ -2222,8 +2318,8 @@ struct UdpHandle[origin: MutOrigin](TrivialRegisterPassable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) -> RecvFromSender[P]:
         return self._ptr[].recv_from_sender[P](proactor, buf, length)
@@ -2233,8 +2329,8 @@ struct UdpHandle[origin: MutOrigin](TrivialRegisterPassable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         timeout: Duration,
     ) -> RecvFromTimeoutSender[P]:
@@ -2247,8 +2343,8 @@ struct UdpHandle[origin: MutOrigin](TrivialRegisterPassable):
         P: Proactor
     ](
         self,
-        proactor: MutPointer[P, MutUntrackedOrigin],
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        proactor: MutPointer[P, MutUnsafeUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         dst: SockAddr,
     ) -> SendToSender[P]:

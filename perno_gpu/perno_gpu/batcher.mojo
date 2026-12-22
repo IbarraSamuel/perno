@@ -73,11 +73,11 @@ struct _BatchWaiter[
     var wait_node: WaitNode
     var stop_cb: StopCallbackNode
     var state: MutPointer[
-        _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+        _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
     ]
-    var prev: Optional[MutPointer[Self, MutUntrackedOrigin]]
-    var next: Optional[MutPointer[Self, MutUntrackedOrigin]]
-    var evict_next: Optional[MutPointer[Self, MutUntrackedOrigin]]
+    var prev: Optional[MutPointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[MutPointer[Self, MutUnsafeUntrackedOrigin]]
+    var evict_next: Optional[MutPointer[Self, MutUnsafeUntrackedOrigin]]
     var owner_tid: UInt
     var tokens: Int
     var queued: Bool
@@ -92,7 +92,7 @@ struct _BatchWaiter[
     def __init__(
         out self,
         state: MutPointer[
-            _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+            _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
         ],
         var req: Self.Req,
         tokens: Int,
@@ -130,7 +130,7 @@ def _batch_waiter_marshal_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
 ](
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -149,7 +149,10 @@ def _batch_waiter_marshal_cb[
 def _batch_waiter_stop_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
-](raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
     """Synchronized `StopToken` callback for a queued `_BatchWaiter`."""
     var w = raw_ctx.unsafe_bitcast[_BatchWaiter[Req, Resp]]()
     var st = w[].state
@@ -195,7 +198,7 @@ struct _DriverWait[
     var wait_node: WaitNode
     var stop_cb: StopCallbackNode
     var state: MutPointer[
-        _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+        _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
     ]
     var owner_tid: UInt
     var woke: Bool
@@ -204,7 +207,7 @@ struct _DriverWait[
     def __init__(
         out self,
         state: MutPointer[
-            _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+            _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
         ],
     ):
         self.marshal_hdr = IntrusiveOpHeader(
@@ -222,7 +225,7 @@ def _driver_wait_marshal_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
 ](
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -238,7 +241,10 @@ def _driver_wait_marshal_cb[
 def _driver_wait_stop_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
-](raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
     """Synchronized `StopToken` callback waking an idle `next_batch` driver."""
     var dw = raw_ctx.unsafe_bitcast[_DriverWait[Req, Resp]]()
     var st = dw[].state
@@ -283,7 +289,7 @@ struct _FlushTimerHook[
 
     var hdr: IntrusiveOpHeader  # Offset 0 ABI overlay for TimerNode!
     var owner: Optional[
-        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
 
     def __init__(out self):
@@ -306,7 +312,7 @@ struct _FlushWait[
     var wait_node: WaitNode
     var stop_cb: StopCallbackNode
     var state: MutPointer[
-        _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+        _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
     ]
     var owner_tid: UInt
     var woke: Bool
@@ -316,7 +322,7 @@ struct _FlushWait[
     def __init__(
         out self,
         state: MutPointer[
-            _BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin
+            _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
         ],
     ):
         self.marshal_hdr = IntrusiveOpHeader(
@@ -337,7 +343,7 @@ def _flush_wait_marshal_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
 ](
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -354,7 +360,7 @@ def _flush_wait_timer_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
 ](
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -387,7 +393,10 @@ def _flush_wait_timer_cb[
 def _flush_wait_stop_cb[
     Req: Movable & Deinitable,
     Resp: Movable & Deinitable,
-](raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle):
+](
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
     """Synchronized `StopToken` callback canceling the coalescing flush wait."""
     var fw = raw_ctx.unsafe_bitcast[_FlushWait[Req, Resp]]()
     var st = fw[].state
@@ -442,20 +451,22 @@ struct BatchTicket[
 
     var requests: List[Self.Req]
     var _waiters: List[
-        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var _completed: List[Bool]
     var _total_tokens: Int
-    var _worker: Optional[MutPointer[WorkerHandle, MutUntrackedOrigin]]
+    var _worker: Optional[MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
         var requests: List[Self.Req],
         var waiters: List[
-            MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+            MutPointer[
+                _BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+            ]
         ],
         total_tokens: Int,
-        worker: MutPointer[WorkerHandle, MutUntrackedOrigin],
+        worker: MutPointer[WorkerHandle, MutUnsafeUntrackedOrigin],
     ):
         var n = len(waiters)
         self.requests = requests^
@@ -537,22 +548,22 @@ struct _BatcherState[
     var max_wait_ns: UInt64
     var _waker: Optional[ShardWaker]
     var _head: Optional[
-        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var _tail: Optional[
-        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var _deferred_evictions: Optional[
-        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var _pending_count: Int
     var _pending_tokens: Int
     var _closed: Bool
     var _driver_wait: Optional[
-        MutPointer[_DriverWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_DriverWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var _flush_wait: Optional[
-        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]
     var evicted_count: Int
     var total_batches: Int
@@ -593,7 +604,9 @@ struct _BatcherState[
     @inline(.always)
     def _push_waiter_locked(
         mut self,
-        w: MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin],
+        w: MutPointer[
+            _BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+        ],
     ):
         w[].prev = self._tail
         w[].next = None
@@ -609,7 +622,9 @@ struct _BatcherState[
     @inline(.always)
     def _unlink_waiter_locked(
         mut self,
-        w: MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin],
+        w: MutPointer[
+            _BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+        ],
     ):
         if not w[].queued:
             return
@@ -637,7 +652,7 @@ struct _BatcherState[
     def _take_driver_wait_locked(
         mut self,
     ) -> Optional[
-        MutPointer[_DriverWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_DriverWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]:
         var dw_opt = self._driver_wait
         if case .some(dw) = dw_opt:
@@ -651,7 +666,7 @@ struct _BatcherState[
     def _take_flush_wait_locked(
         mut self,
     ) -> Optional[
-        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+        MutPointer[_FlushWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin]
     ]:
         var fw_opt = self._flush_wait
         if case .some(fw) = fw_opt:
@@ -725,11 +740,13 @@ struct DynamicBatcher[
     @inline(.always)
     def _st(
         self,
-    ) -> MutPointer[_BatcherState[Self.Req, Self.Resp], MutUntrackedOrigin]:
+    ) -> MutPointer[
+        _BatcherState[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+    ]:
         return (
             self._state.ptr()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -864,9 +881,11 @@ struct DynamicBatcher[
         st[]._drain_deferred_evictions(io.worker())
 
         var waiter = _BatchWaiter[Self.Req, Self.Resp](st, req^, tokens)
-        var w_ptr = Pointer(to=waiter).unsafe_origin_cast[MutUntrackedOrigin]()
+        var w_ptr = Pointer(to=waiter).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var wn_ptr = Pointer(to=waiter.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         st[]._lock.lock()
@@ -883,7 +902,9 @@ struct DynamicBatcher[
         st[]._push_waiter_locked(w_ptr)
         var dw_opt = st[]._take_driver_wait_locked()
         var fw_opt: Optional[
-            MutPointer[_FlushWait[Self.Req, Self.Resp], MutUntrackedOrigin]
+            MutPointer[
+                _FlushWait[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+            ]
         ] = None
         if st[]._is_full_locked():
             fw_opt = st[]._take_flush_wait_locked()
@@ -896,7 +917,7 @@ struct DynamicBatcher[
 
         var stop_armed = False
         var cb_ptr = Pointer(to=waiter.stop_cb).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         if stop_token.stop_possible():
             waiter.stop_cb.callback = _batch_waiter_stop_cb[Self.Req, Self.Resp]
@@ -947,10 +968,14 @@ struct DynamicBatcher[
 
         var reqs = List[Self.Req](capacity=st[].max_batch)
         var waiters = List[
-            MutPointer[_BatchWaiter[Self.Req, Self.Resp], MutUntrackedOrigin]
+            MutPointer[
+                _BatchWaiter[Self.Req, Self.Resp], MutUnsafeUntrackedOrigin
+            ]
         ](capacity=st[].max_batch)
         var tok_sum = 0
-        var wp = Pointer(to=worker).unsafe_origin_cast[MutUntrackedOrigin]()
+        var wp = Pointer(to=worker).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         st[]._lock.lock()
         while case .some(var w) = st[]._head:
@@ -995,12 +1020,14 @@ struct DynamicBatcher[
         while True:
             st[]._drain_deferred_evictions(io.worker())
             var dw = _DriverWait[Self.Req, Self.Resp](st)
-            var dw_ptr = Pointer(to=dw).unsafe_origin_cast[MutUntrackedOrigin]()
+            var dw_ptr = Pointer(to=dw).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var wn_ptr = Pointer(to=dw.wait_node).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var cb_ptr = Pointer(to=dw.stop_cb).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             st[]._lock.lock()
@@ -1078,16 +1105,16 @@ struct DynamicBatcher[
             if not io.worker().is_standalone():
                 var fw = _FlushWait[Self.Req, Self.Resp](st)
                 var fw_ptr = Pointer(to=fw).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var wn_ptr = Pointer(to=fw.wait_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var cb_ptr = Pointer(to=fw.stop_cb).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var tn_ptr = Pointer(to=fw.timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 fw.timer_hook.owner = Optional(fw_ptr)
 
@@ -1138,7 +1165,7 @@ struct DynamicBatcher[
                         fw_ptr[].timer_node.header = Optional(
                             Pointer(
                                 to=fw_ptr[].timer_hook.hdr
-                            ).unsafe_origin_cast[MutUntrackedOrigin]()
+                            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                         )
                         io.worker().schedule_timer(tn_ptr, wait_ns)
 

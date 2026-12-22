@@ -21,12 +21,12 @@ comptime QOS_CLASS_BACKGROUND: UInt32 = 0x09
 
 
 comptime ThreadStartFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 comptime ThreadStartFnOpt = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
 
 @inline(.always)
@@ -120,11 +120,11 @@ def set_current_thread_affinity(cpu_id: Int) -> Int32:
 def pthread_create(
     thread_out: MutPointer[UInt, _],
     start_routine: ThreadStartFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> Int32:
     """Raw POSIX `pthread_create` with default attributes (`attr = NULL`)."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_create", c_int](
             thread_out, null_attr, start_routine, arg
         )
@@ -136,11 +136,11 @@ def pthread_create(
 def pthread_create_opt(
     thread_out: MutPointer[UInt, _],
     start_routine: ThreadStartFnOpt,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> Int32:
     """Raw POSIX `pthread_create` accepting optional-pointer return."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_create", c_int](
             thread_out, null_attr, start_routine, arg
         )
@@ -153,7 +153,8 @@ def pthread_join(
     thread: UInt,
     retval_out: Optional[
         MutPointer[
-            Optional[MutOpaquePointer[MutUntrackedOrigin]], MutUntrackedOrigin
+            Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+            MutUnsafeUntrackedOrigin,
         ]
     ],
 ) -> Int32:
@@ -190,7 +191,7 @@ struct Thread(Movable):
     @staticmethod
     def spawn(
         start_routine: ThreadStartFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises -> Self:
         """Spawns a new OS thread running `start_routine(arg)`."""
         var t = Self()
@@ -205,7 +206,7 @@ struct Thread(Movable):
     @staticmethod
     def spawn_opt(
         start_routine: ThreadStartFnOpt,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
+        arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises -> Self:
         """Spawns a new OS thread running `start_routine(arg)`."""
         var t = Self()
@@ -225,8 +226,8 @@ struct Thread(Movable):
         self._active = False
         var null_ret = Optional[
             MutPointer[
-                Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                MutUntrackedOrigin,
+                Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                MutUnsafeUntrackedOrigin,
             ]
         ]()
         return pthread_join(self._handle, null_ret)
@@ -235,8 +236,8 @@ struct Thread(Movable):
         if self._active:
             var null_ret = Optional[
                 MutPointer[
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                    MutUntrackedOrigin,
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                    MutUnsafeUntrackedOrigin,
                 ]
             ]()
             _ = pthread_join(self._handle, null_ret)

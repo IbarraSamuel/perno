@@ -132,7 +132,7 @@ trait AsyncWriteVectored(AsyncWrite):
         var total = 0
         var iov_buf = Array[iovec, 16](fill=iovec())
         var iov_ptr = iov_buf.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         while not chain.is_empty():
             var cnt = chain.fill_iovecs(iov_ptr, 16)
@@ -268,11 +268,11 @@ struct BufReader[S: AsyncRead & Movable](
         dealloc(self._buf^)
 
     @inline(.always)
-    def _ptr(self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def _ptr(self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return (
             self._buf.unsafe_ptr()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -319,7 +319,7 @@ struct BufReader[S: AsyncRead & Movable](
             self._filled = 0
             var n = self._inner.read(
                 io,
-                Span[UInt8, MutUntrackedOrigin](
+                Span[UInt8, MutUnsafeUntrackedOrigin](
                     unsafe_ptr=self._ptr(), length=self._cap
                 ),
             )
@@ -358,7 +358,7 @@ struct BufReader[S: AsyncRead & Movable](
             self._filled = live
         var n = self._inner.read(
             io,
-            Span[UInt8, MutUntrackedOrigin](
+            Span[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_ptr=self._ptr().unsafe_offset(self._filled),
                 length=self._cap - self._filled,
             ),
@@ -419,10 +419,10 @@ struct BufReader[S: AsyncRead & Movable](
                 self._ptr()
                 .unsafe_offset(self._pos)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var avail = self._filled - self._pos
-            var chunk = Span[UInt8, ImmUntrackedOrigin](
+            var chunk = Span[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_ptr=start, length=avail
             )
             var pos = memchr(chunk, delim)
@@ -469,10 +469,10 @@ struct BufReader[S: AsyncRead & Movable](
                 self._ptr()
                 .unsafe_offset(self._pos)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var avail = self._filled - self._pos
-            var chunk = Span[UInt8, ImmUntrackedOrigin](
+            var chunk = Span[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_ptr=start, length=avail
             )
             var found = False
@@ -552,11 +552,11 @@ struct BufWriter[S: AsyncWrite & Movable](
         dealloc(self._buf^)
 
     @inline(.always)
-    def _ptr(self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def _ptr(self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return (
             self._buf.unsafe_ptr()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -578,11 +578,11 @@ struct BufWriter[S: AsyncWrite & Movable](
         while self._start < self._len:
             var n = self._inner.write(
                 io,
-                Span[UInt8, ImmUntrackedOrigin](
+                Span[UInt8, ImmUnsafeUntrackedOrigin](
                     unsafe_ptr=self._ptr()
                     .unsafe_offset(self._start)
                     .unsafe_mut_cast[False]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin](),
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                     length=self._len - self._start,
                 ),
             )

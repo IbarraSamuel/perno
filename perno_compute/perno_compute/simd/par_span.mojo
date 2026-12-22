@@ -77,7 +77,7 @@ def _exec_tile_spans[
     K: SimdKernel
 ](
     kernel: K,
-    in_ptr: ImmPointer[Scalar[K.dtype], ImmUntrackedOrigin],
+    in_ptr: ImmPointer[Scalar[K.dtype], ImmUnsafeUntrackedOrigin],
     out_tile: DisjointSpan[Scalar[K.out_dtype]],
 ):
     """Executes `kernel` over one cache tile from `in_ptr` into `out_tile`."""
@@ -122,8 +122,8 @@ def _exec_binary_tile[
     K: BinarySimdKernel
 ](
     kernel: K,
-    a_ptr: ImmPointer[Scalar[K.lhs_dtype], ImmUntrackedOrigin],
-    b_ptr: ImmPointer[Scalar[K.rhs_dtype], ImmUntrackedOrigin],
+    a_ptr: ImmPointer[Scalar[K.lhs_dtype], ImmUnsafeUntrackedOrigin],
+    b_ptr: ImmPointer[Scalar[K.rhs_dtype], ImmUnsafeUntrackedOrigin],
     out_tile: DisjointSpan[Scalar[K.out_dtype]],
 ):
     """Executes binary `kernel` over one cache tile from `a_ptr`, `b_ptr` into `out_tile`.
@@ -153,8 +153,8 @@ def _exec_binary_tile[
 
 @fieldwise_init
 struct _OutOfPlaceSpanTask[K: SimdKernel](Copyable, Deinitable, Movable):
-    var kernel_ptr: ImmPointer[Self.K, ImmUntrackedOrigin]
-    var in_base: ImmPointer[Scalar[Self.K.dtype], ImmUntrackedOrigin]
+    var kernel_ptr: ImmPointer[Self.K, ImmUnsafeUntrackedOrigin]
+    var in_base: ImmPointer[Scalar[Self.K.dtype], ImmUnsafeUntrackedOrigin]
     var out_data: DisjointSpan[Scalar[Self.K.out_dtype]]
     var tile_size: Int
 
@@ -186,7 +186,7 @@ def _out_of_place_disjoint_step[
 
 @fieldwise_init
 struct _InplaceSpanTask[K: SimdKernel](Copyable, Deinitable, Movable):
-    var kernel_ptr: ImmPointer[Self.K, ImmUntrackedOrigin]
+    var kernel_ptr: ImmPointer[Self.K, ImmUnsafeUntrackedOrigin]
     var data: DisjointSpan[Scalar[Self.K.dtype]]
     var tile_size: Int
 
@@ -213,9 +213,9 @@ def _inplace_disjoint_step[
 
 @fieldwise_init
 struct _BinarySpanTask[K: BinarySimdKernel](Copyable, Deinitable, Movable):
-    var kernel_ptr: ImmPointer[Self.K, ImmUntrackedOrigin]
-    var a_base: ImmPointer[Scalar[Self.K.lhs_dtype], ImmUntrackedOrigin]
-    var b_base: ImmPointer[Scalar[Self.K.rhs_dtype], ImmUntrackedOrigin]
+    var kernel_ptr: ImmPointer[Self.K, ImmUnsafeUntrackedOrigin]
+    var a_base: ImmPointer[Scalar[Self.K.lhs_dtype], ImmUnsafeUntrackedOrigin]
+    var b_base: ImmPointer[Scalar[Self.K.rhs_dtype], ImmUnsafeUntrackedOrigin]
     var out_data: DisjointSpan[Scalar[Self.K.out_dtype]]
     var tile_size: Int
 
@@ -308,7 +308,9 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var in_base = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var in_base = inp.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         var off = 0
         while off < n:
             var end = min(off + eff_tile, n)
@@ -344,7 +346,9 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var in_base = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var in_base = inp.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         if n <= eff_tile:
             _exec_tile_spans[Self.K](self.kernel, in_base, outp)
             keep(inp)
@@ -352,7 +356,7 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         _ = _out_of_place_disjoint_step[Self.K](
             ctx,
@@ -386,7 +390,9 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var in_base = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var in_base = inp.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         var num_tiles = ceildiv(n, eff_tile)
         if num_tiles <= 1:
             _exec_tile_spans[Self.K](self.kernel, in_base, outp)
@@ -395,7 +401,7 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
 
         def _run_tiles(
@@ -470,7 +476,7 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         _ = _inplace_disjoint_step[Self.K](
             ctx, _InplaceSpanTask[Self.K](k_ptr, data, eff_tile)
@@ -504,7 +510,7 @@ struct ParSpanStage[K: SimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
 
         def _run_tiles(
@@ -641,8 +647,12 @@ struct ZipSpanStage[K: BinarySimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var a_base = a.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-        var b_base = b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var a_base = a.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
+        var b_base = b.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         var off = 0
         while off < n:
             var end = min(off + eff_tile, n)
@@ -682,8 +692,12 @@ struct ZipSpanStage[K: BinarySimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var a_base = a.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-        var b_base = b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var a_base = a.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
+        var b_base = b.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         if n <= eff_tile:
             _exec_binary_tile[Self.K](self.kernel, a_base, b_base, outp)
             keep(a)
@@ -692,7 +706,7 @@ struct ZipSpanStage[K: BinarySimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         _ = _binary_disjoint_step[Self.K](
             ctx, _BinarySpanTask[Self.K](k_ptr, a_base, b_base, outp, eff_tile)
@@ -728,8 +742,12 @@ struct ZipSpanStage[K: BinarySimdKernel](Copyable, Movable):
         if n == 0:
             return
         var eff_tile = self._effective_tile_size()
-        var a_base = a.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-        var b_base = b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+        var a_base = a.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
+        var b_base = b.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
         var num_tiles = ceildiv(n, eff_tile)
         if num_tiles <= 1:
             _exec_binary_tile[Self.K](self.kernel, a_base, b_base, outp)
@@ -739,7 +757,7 @@ struct ZipSpanStage[K: BinarySimdKernel](Copyable, Movable):
             keep(self)
             return
         var k_ptr = Pointer(to=self.kernel).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
 
         def _run_tiles(
@@ -820,9 +838,9 @@ def axpy[
 
 def _sum_range[
     dt: DType
-](ptr: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int) -> Scalar[
-    dt
-]:
+](
+    ptr: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Scalar[dt]:
     var n = hi - lo
     if n <= 0:
         return Scalar[dt](0)
@@ -852,7 +870,7 @@ def _sum_range[
 
 def simd_sum[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
     """4x-unrolled register-fused SIMD sum reduction (0 allocs)."""
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var res = _sum_range[dt](ptr, 0, len(data))
     keep(data)
     return res
@@ -862,7 +880,7 @@ def simd_sum[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
 struct _SumRangeTask[dt: DType](Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
-    var p: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
+    var p: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
     var tile: Int
 
 
@@ -892,7 +910,7 @@ def simd_sum[
     var n = len(data)
     if n == 0:
         return Scalar[dt](0)
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
         var res = _sum_range[dt](ptr, 0, n)
@@ -905,9 +923,9 @@ def simd_sum[
 
 def _min_range[
     dt: DType
-](ptr: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int) -> Scalar[
-    dt
-]:
+](
+    ptr: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Scalar[dt]:
     comptime w = simd_width_of[dt]()
     var first = ptr[unsafe_offset=lo]
     var acc0 = SIMD[dt, w](first)
@@ -935,7 +953,7 @@ def simd_min[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
     """Register-fused SIMD minimum reduction (0 allocs; requires `len(data) > 0`).
     """
     assert len(data) > 0, "simd_min requires non-empty span"
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var res = _min_range[dt](ptr, 0, len(data))
     keep(data)
     return res
@@ -943,9 +961,9 @@ def simd_min[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
 
 def _max_range[
     dt: DType
-](ptr: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int) -> Scalar[
-    dt
-]:
+](
+    ptr: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Scalar[dt]:
     comptime w = simd_width_of[dt]()
     var first = ptr[unsafe_offset=lo]
     var acc0 = SIMD[dt, w](first)
@@ -973,7 +991,7 @@ def simd_max[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
     """Register-fused SIMD maximum reduction (0 allocs; requires `len(data) > 0`).
     """
     assert len(data) > 0, "simd_max requires non-empty span"
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var res = _max_range[dt](ptr, 0, len(data))
     keep(data)
     return res
@@ -982,8 +1000,8 @@ def simd_max[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
 def _dot_range[
     dt: DType
 ](
-    a: ImmPointer[Scalar[dt], ImmUntrackedOrigin],
-    b: ImmPointer[Scalar[dt], ImmUntrackedOrigin],
+    a: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin],
+    b: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin],
     lo: Int,
     hi: Int,
 ) -> Scalar[dt]:
@@ -1039,8 +1057,8 @@ def simd_dot[
     """4x-unrolled FMA register-fused dot product `sum(a[i] * b[i])` (0 allocs).
     """
     assert len(a) == len(b), "simd_dot requires equal-length spans"
-    var ap = a.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-    var bp = b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ap = a.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+    var bp = b.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var res = _dot_range[dt](ap, bp, 0, len(a))
     keep(a)
     keep(b)
@@ -1051,8 +1069,8 @@ def simd_dot[
 struct _DotRangeTask[dt: DType](Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
-    var ap: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
-    var bp: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
+    var ap: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
+    var bp: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
     var tile: Int
 
 
@@ -1083,8 +1101,8 @@ def simd_dot[
     var n = len(a)
     if n == 0:
         return Scalar[dt](0)
-    var ap = a.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-    var bp = b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ap = a.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+    var bp = b.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
         var res = _dot_range[dt](ap, bp, 0, n)
@@ -1118,8 +1136,8 @@ def _compute_block_size[
 def _prefix_sum_range[
     dt: DType
 ](
-    ip: ImmPointer[Scalar[dt], ImmUntrackedOrigin],
-    op: MutPointer[Scalar[dt], MutUntrackedOrigin],
+    ip: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin],
+    op: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     lo: Int,
     hi: Int,
 ) -> Scalar[dt]:
@@ -1149,9 +1167,9 @@ def _prefix_sum_range[
 
 def _prefix_sum_inplace_range[
     dt: DType
-](p: MutPointer[Scalar[dt], MutUntrackedOrigin], lo: Int, hi: Int) -> Scalar[
-    dt
-]:
+](
+    p: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Scalar[dt]:
     if hi <= lo:
         return Scalar[dt](0)
     comptime w = simd_width_of[dt]()
@@ -1178,7 +1196,7 @@ def _prefix_sum_inplace_range[
 def _add_offset_range[
     dt: DType
 ](
-    p: MutPointer[Scalar[dt], MutUntrackedOrigin],
+    p: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     lo: Int,
     hi: Int,
     offset: Scalar[dt],
@@ -1209,9 +1227,9 @@ struct _PrefixPass1Task[dt: DType](Copyable, Deinitable, Movable):
     var b_hi: Int
     var n: Int
     var block_size: Int
-    var ip: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
-    var op: MutPointer[Scalar[Self.dt], MutUntrackedOrigin]
-    var block_sums: MutPointer[Scalar[Self.dt], MutUntrackedOrigin]
+    var ip: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
+    var op: MutPointer[Scalar[Self.dt], MutUnsafeUntrackedOrigin]
+    var block_sums: MutPointer[Scalar[Self.dt], MutUnsafeUntrackedOrigin]
 
 
 def _prefix_pass1_step[
@@ -1261,8 +1279,8 @@ struct _PrefixPass2Task[dt: DType](Copyable, Deinitable, Movable):
     var b_hi: Int
     var n: Int
     var block_size: Int
-    var op: MutPointer[Scalar[Self.dt], MutUntrackedOrigin]
-    var offsets: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
+    var op: MutPointer[Scalar[Self.dt], MutUnsafeUntrackedOrigin]
+    var offsets: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
 
 
 def _prefix_pass2_step[
@@ -1292,9 +1310,9 @@ def _parallel_prefix_impl[
 ](
     mut ctx: ComputeCtx,
     n: Int,
-    ip: ImmPointer[Scalar[dt], ImmUntrackedOrigin],
-    op: MutPointer[Scalar[dt], MutUntrackedOrigin],
-    block_sums_ptr: MutPointer[Scalar[dt], MutUntrackedOrigin],
+    ip: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin],
+    op: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin],
+    block_sums_ptr: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     block_size: Int,
     num_blocks: Int,
 ):
@@ -1312,7 +1330,7 @@ def _parallel_prefix_impl[
     if num_blocks > 1:
         var imm_offsets = block_sums_ptr.unsafe_mut_cast[
             False
-        ]().unsafe_origin_cast[ImmUntrackedOrigin]()
+        ]().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         _ = _prefix_pass2_step[dt](
             ctx,
             _PrefixPass2Task[dt](1, num_blocks, n, block_size, op, imm_offsets),
@@ -1329,8 +1347,8 @@ def simd_prefix_sum[
     var n = len(inp)
     if n == 0:
         return
-    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-    var op = outp.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+    var op = outp.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     _ = _prefix_sum_range[dt](ip, op, 0, n)
     keep(inp)
     keep(outp)
@@ -1347,7 +1365,7 @@ def simd_prefix_sum[
     var n = len(inp)
     if n == 0:
         return
-    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var op = outp.unsafe_ptr()
     _ = _prefix_sum_range[dt](ip, op, 0, n)
     keep(inp)
@@ -1371,7 +1389,7 @@ def simd_prefix_sum[
     var n = len(inp)
     if n == 0:
         return
-    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var op = outp.unsafe_ptr()
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
@@ -1403,7 +1421,7 @@ def simd_prefix_sum[
         keep(outp)
         return
     var bptr = Pointer(to=stack_sums[0]).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     _parallel_prefix_impl[dt, False](
         ctx, n, ip, op, bptr, block_size, num_blocks
@@ -1448,7 +1466,7 @@ def simd_prefix_sum[
     var n = len(inp)
     if n == 0:
         return
-    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ip = inp.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var op = outp.unsafe_ptr()
     var block_size = _compute_block_size[dt](n, tile_size, _PREFIX_MAX_BLOCKS)
     var num_blocks = ceildiv(n, block_size)
@@ -1459,7 +1477,7 @@ def simd_prefix_sum[
         return
     var stack_sums = Array[Scalar[dt], _PREFIX_MAX_BLOCKS](fill=Scalar[dt](0))
     var bptr = Pointer(to=stack_sums[0]).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     _parallel_prefix_impl[dt, False](
         ctx, n, ip, op, bptr, block_size, num_blocks
@@ -1505,8 +1523,10 @@ def simd_prefix_sum[
     if n <= eff_tile:
         simd_prefix_sum(inp, outp)
         return
-    var in_span = Span[Scalar[dt], ImmUntrackedOrigin](
-        unsafe_ptr=inp.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+    var in_span = Span[Scalar[dt], ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=inp.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ](),
         length=n,
     )
 
@@ -1538,7 +1558,7 @@ def simd_prefix_sum_inplace[dt: DType](data: MutSpan[Scalar[dt], _]):
     var n = len(data)
     if n == 0:
         return
-    var p = data.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var p = data.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     _ = _prefix_sum_inplace_range[dt](p, 0, n)
     keep(data)
 
@@ -1568,7 +1588,7 @@ def simd_prefix_sum_inplace[
         return
     var op = data.unsafe_ptr()
     var ip = op.unsafe_mut_cast[False]().unsafe_origin_cast[
-        ImmUntrackedOrigin
+        ImmUnsafeUntrackedOrigin
     ]()
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
@@ -1596,7 +1616,7 @@ def simd_prefix_sum_inplace[
         keep(data)
         return
     var bptr = Pointer(to=stack_sums[0]).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     _parallel_prefix_impl[dt, True](
         ctx, n, ip, op, bptr, block_size, num_blocks
@@ -1637,7 +1657,7 @@ def simd_prefix_sum_inplace[
         return
     var op = data.unsafe_ptr()
     var ip = op.unsafe_mut_cast[False]().unsafe_origin_cast[
-        ImmUntrackedOrigin
+        ImmUnsafeUntrackedOrigin
     ]()
     var block_size = _compute_block_size[dt](n, tile_size, _PREFIX_MAX_BLOCKS)
     var num_blocks = ceildiv(n, block_size)
@@ -1647,7 +1667,7 @@ def simd_prefix_sum_inplace[
         return
     var stack_sums = Array[Scalar[dt], _PREFIX_MAX_BLOCKS](fill=Scalar[dt](0))
     var bptr = Pointer(to=stack_sums[0]).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     _parallel_prefix_impl[dt, True](
         ctx, n, ip, op, bptr, block_size, num_blocks
@@ -1721,7 +1741,9 @@ def _filter_count_range[
     pred: def[width: SIMDLength](SIMD[dt, width]) thin -> SIMD[
         DType.bool, width
     ],
-](sp: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int) -> Int:
+](
+    sp: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Int:
     comptime w = simd_width_of[dt]()
     var count = 0
     var i = lo
@@ -1750,10 +1772,10 @@ def _filter_compact_range[
         DType.bool, width
     ],
 ](
-    sp: ImmPointer[Scalar[dt], ImmUntrackedOrigin],
+    sp: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin],
     lo: Int,
     hi: Int,
-    dp: MutPointer[Scalar[dt], MutUntrackedOrigin],
+    dp: MutPointer[Scalar[dt], MutUnsafeUntrackedOrigin],
     dst_start: Int,
     dst_cap: Int,
 ) -> Int:
@@ -1807,8 +1829,8 @@ struct _FilterCountTask[dt: DType](Copyable, Deinitable, Movable):
     var b_hi: Int
     var n: Int
     var block_size: Int
-    var sp: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
-    var counts: MutPointer[Int, MutUntrackedOrigin]
+    var sp: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
+    var counts: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
 
 def _filter_count_step[
@@ -1845,10 +1867,10 @@ struct _FilterCompactTask[dt: DType](Copyable, Deinitable, Movable):
     var b_hi: Int
     var n: Int
     var block_size: Int
-    var sp: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
-    var dp: MutPointer[Scalar[Self.dt], MutUntrackedOrigin]
-    var offsets: ImmPointer[Int, ImmUntrackedOrigin]
-    var counts: ImmPointer[Int, ImmUntrackedOrigin]
+    var sp: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
+    var dp: MutPointer[Scalar[Self.dt], MutUnsafeUntrackedOrigin]
+    var offsets: ImmPointer[Int, ImmUnsafeUntrackedOrigin]
+    var counts: ImmPointer[Int, ImmUnsafeUntrackedOrigin]
 
 
 def _filter_compact_step[
@@ -1917,9 +1939,9 @@ def filter_span[
     var sp = (
         src.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
-    var dp = dst.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var dp = dst.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var written = _filter_compact_range[pred](sp, 0, n, dp, 0, len(dst))
     keep(src)
     keep(dst)
@@ -1942,7 +1964,7 @@ def filter_span[
     var sp = (
         src.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var written = _filter_compact_range[pred](
         sp, 0, n, dst.unsafe_ptr(), 0, len(dst)
@@ -1972,7 +1994,7 @@ def filter_span[
     var sp = (
         src.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var block_size = _compute_block_size[dt](n, tile_size, _PREFIX_MAX_BLOCKS)
     var num_blocks = ceildiv(n, block_size)
@@ -1985,7 +2007,9 @@ def filter_span[
         return written
     var counts = Array[Int, _PREFIX_MAX_BLOCKS](fill=0)
     var offsets = Array[Int, _PREFIX_MAX_BLOCKS](fill=0)
-    var cptr = Pointer(to=counts[0]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var cptr = Pointer(to=counts[0]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     _ = _filter_count_step[pred](
         ctx, _FilterCountTask[dt](0, num_blocks, n, block_size, sp, cptr)
     )
@@ -1999,12 +2023,12 @@ def filter_span[
     if total > 0:
         var imm_offsets = (
             Pointer(to=offsets[0])
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var imm_counts = cptr.unsafe_mut_cast[False]().unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         _ = _filter_compact_step[pred](
             ctx,
@@ -2066,10 +2090,10 @@ def filter_span[
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
         return filter_span[pred](src, dst)
-    var in_span = Span[Scalar[dt], ImmUntrackedOrigin](
+    var in_span = Span[Scalar[dt], ImmUnsafeUntrackedOrigin](
         unsafe_ptr=src.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         length=n,
     )
 
@@ -2111,7 +2135,9 @@ def filter_span[
 
 def _sum_sq_range[
     dt: DType
-](ptr: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int) -> Float64:
+](
+    ptr: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
+) -> Float64:
     comptime assert (
         dt.is_floating_point()
     ), "simd_l2_norm requires a floating-point dtype"
@@ -2162,7 +2188,7 @@ def _sum_sq_range[
 struct _SumSqRangeTask[dt: DType](Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
-    var p: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
+    var p: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
     var tile: Int
 
 
@@ -2189,7 +2215,7 @@ def simd_l2_norm[dt: DType](data: ImmSpan[Scalar[dt], _]) -> Scalar[dt]:
     var n = len(data)
     if n == 0:
         return Scalar[dt](0)
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var sum_sq = _sum_sq_range[dt](ptr, 0, n)
     keep(data)
     return sqrt(sum_sq).cast[dt]()
@@ -2208,7 +2234,7 @@ def simd_l2_norm[dt: DType](data: DisjointSpan[Scalar[dt]]) -> Scalar[dt]:
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var sum_sq = _sum_sq_range[dt](ptr, 0, n)
     keep(data)
@@ -2229,7 +2255,7 @@ def simd_l2_norm[
     var n = len(data)
     if n == 0:
         return Scalar[dt](0)
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var eff_tile = _align_tile_elems[dt](tile_size)
     var sum_sq: Float64
     if n <= eff_tile:
@@ -2260,7 +2286,7 @@ def simd_l2_norm[
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var eff_tile = _align_tile_elems[dt](tile_size)
     var sum_sq: Float64
@@ -2292,8 +2318,10 @@ def simd_l2_norm[
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
         return simd_l2_norm(data)
-    var in_span = Span[Scalar[dt], ImmUntrackedOrigin](
-        unsafe_ptr=data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+    var in_span = Span[Scalar[dt], ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=data.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ](),
         length=n,
     )
 
@@ -2395,7 +2423,7 @@ struct WelfordState(Copyable, Defaultable, Movable, TrivialRegisterPassable):
 def _welford_range[
     dt: DType
 ](
-    ptr: ImmPointer[Scalar[dt], ImmUntrackedOrigin], lo: Int, hi: Int
+    ptr: ImmPointer[Scalar[dt], ImmUnsafeUntrackedOrigin], lo: Int, hi: Int
 ) -> WelfordState:
     if hi <= lo:
         return WelfordState()
@@ -2439,7 +2467,7 @@ def _welford_range[
 struct _WelfordRangeTask[dt: DType](Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
-    var p: ImmPointer[Scalar[Self.dt], ImmUntrackedOrigin]
+    var p: ImmPointer[Scalar[Self.dt], ImmUnsafeUntrackedOrigin]
     var tile: Int
 
 
@@ -2460,7 +2488,7 @@ def _welford_range_step[
 def simd_welford_stats[dt: DType](data: ImmSpan[Scalar[dt], _]) -> WelfordState:
     """Single-pass SIMD-lane Welford `(count, mean, m2)` reduction (0 allocs).
     """
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var res = _welford_range[dt](ptr, 0, len(data))
     keep(data)
     return res
@@ -2475,7 +2503,7 @@ def simd_welford_stats[
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var res = _welford_range[dt](ptr, 0, len(data))
     keep(data)
@@ -2494,7 +2522,7 @@ def simd_welford_stats[
     var n = len(data)
     if n == 0:
         return WelfordState()
-    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var ptr = data.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var eff_tile = _align_tile_elems[dt](tile_size)
     var out: WelfordState
     if n <= eff_tile:
@@ -2522,7 +2550,7 @@ def simd_welford_stats[
     var ptr = (
         data.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var eff_tile = _align_tile_elems[dt](tile_size)
     var out: WelfordState
@@ -2552,8 +2580,10 @@ def simd_welford_stats[
     var eff_tile = _align_tile_elems[dt](tile_size)
     if n <= eff_tile:
         return simd_welford_stats(data)
-    var in_span = Span[Scalar[dt], ImmUntrackedOrigin](
-        unsafe_ptr=data.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+    var in_span = Span[Scalar[dt], ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=data.unsafe_ptr().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ](),
         length=n,
     )
 

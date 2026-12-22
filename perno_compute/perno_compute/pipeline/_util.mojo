@@ -16,7 +16,7 @@ def _uninit[T: AnyType](out value: T):
 
 
 @inline(.always)
-def _pin_keep_alive(p: ImmOpaquePointer[MutUntrackedOrigin]):
+def _pin_keep_alive(p: ImmOpaquePointer[MutUnsafeUntrackedOrigin]):
     """Compiler barrier keeping stack-pinned context alive past Heartbeat joins.
     """
     inlined_assembly[

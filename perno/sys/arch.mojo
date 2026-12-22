@@ -187,7 +187,7 @@ def _read_sysfs_int(path: String, default_val: Int) -> Int:
             fd,
             buf.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             c_size_t(31),
         )
         _ = external_call["close", c_int](fd)
@@ -245,7 +245,7 @@ struct CpuTopology(Copyable, Movable):
                 c_size_t(128),
                 mask.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             if rc == 0:
                 for w in range(16):

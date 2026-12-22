@@ -3,7 +3,7 @@
 Provides:
   - Unary `SimdKernel` trait with `width: SIMDLength` width inference (`11.3`),
     register-fused `k1 | k2` composition, hardware FMA fusion (`ScaleSimd | BiasSimd -> LinearSimd`, `10.8`),
-    and fluent dtype-propagating chaining (`k.scale(a).bias(b).clamp(lo, hi).cast[DType.float64]()`, `11.7`).
+    and fluent dtype-propagating chaining (`k.with_scale(a).with_bias(b).clamp(lo, hi).cast[DType.float64]()`, `11.7`).
   - Built-in unary kernels: `ScaleSimd`, `BiasSimd`, `LinearSimd`, `ClampSimd`,
     `CastSimd`, `SimdFn`.
   - Multi-input `BinarySimdKernel` trait (`4.3`) and built-in kernels:
@@ -20,8 +20,8 @@ trait SimdKernel(Copyable, Deinitable):
     Any type conforming to `SimdKernel` automatically supports:
       - Register-fused `|` chaining (`k1 | k2`)
       - Automatic SIMD lane width inference (`kernel.apply(v)` via `SIMDLength`)
-      - Fluent dtype-propagating chaining (`.scale(...)`, `.bias(...)`,
-        `.linear(...)`, `.clamp(...)`, `.cast[...]()`).
+      - Fluent dtype-propagating chaining (`.with_scale(...)`, `.with_bias(...)`,
+        `.with_linear(...)`, `.clamp(...)`, `.cast[...]()`).
     """
 
     comptime dtype: DType

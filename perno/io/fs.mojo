@@ -276,9 +276,9 @@ struct OpenOptions(Copyable, Defaultable, Movable):
 
 struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var offset: Int64
     var recv: MaybeUninit[Self.R]
@@ -288,9 +288,9 @@ struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         var recv: Self.R,
@@ -310,7 +310,8 @@ struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         self_ptr[].stopped = True
@@ -320,7 +321,9 @@ struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -354,7 +357,7 @@ struct FileReadAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -388,17 +391,17 @@ struct FileReadAtSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = FileReadAtOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var length: Int
     var offset: Int64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ):
@@ -423,9 +426,9 @@ struct FileReadAtSender[P: Proactor](ComposableSender, StopAwareSender):
 
 struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var offset: Int64
     var recv: MaybeUninit[Self.R]
@@ -435,9 +438,9 @@ struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         var recv: Self.R,
@@ -457,7 +460,8 @@ struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         self_ptr[].stopped = True
@@ -467,7 +471,9 @@ struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -501,7 +507,7 @@ struct FileWriteAtOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -535,17 +541,17 @@ struct FileWriteAtSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = FileWriteAtOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
     var length: Int
     var offset: Int64
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
     ):
@@ -570,7 +576,7 @@ struct FileWriteAtSender[P: Proactor](ComposableSender, StopAwareSender):
 
 struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var full_sync: Bool
     var recv: MaybeUninit[Self.R]
@@ -580,7 +586,7 @@ struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         var recv: Self.R,
@@ -598,7 +604,8 @@ struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ):
         var self_ptr = ctx.unsafe_bitcast[Self]()
         self_ptr[].stopped = True
@@ -608,7 +615,9 @@ struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
             self_ptr[].proactor[].submit_cancel(hdr_ptr)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self.has_recv:
                 var tok = (
@@ -640,7 +649,7 @@ struct FileSyncOp[P: Proactor, R: Receiver](not Movable, OperationState):
 
     @staticmethod
     def _on_complete(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -674,13 +683,13 @@ struct FileSyncSender[P: Proactor](ComposableSender, StopAwareSender):
     comptime Error = IoError
     comptime OpState[R: Receiver] = FileSyncOp[Self.P, R]
 
-    var proactor: MutPointer[Self.P, MutUntrackedOrigin]
+    var proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin]
     var fd: Int32
     var full_sync: Bool
 
     def __init__(
         out self,
-        proactor: MutPointer[Self.P, MutUntrackedOrigin],
+        proactor: MutPointer[Self.P, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool = True,
     ):
@@ -886,11 +895,13 @@ struct File(Movable):
         buf: MutPointer[UInt8, _],
         length: Int,
     ) -> FileReadAtSender[P]:
-        var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=proactor).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         return FileReadAtSender[P](
             pp,
             self.fd,
-            buf.unsafe_origin_cast[MutUntrackedOrigin](),
+            buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             length,
             offset,
         )
@@ -928,11 +939,13 @@ struct File(Movable):
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) -> FileWriteAtSender[P]:
-        var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=proactor).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         return FileWriteAtSender[P](
             pp,
             self.fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
+            buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length,
             offset,
         )
@@ -994,7 +1007,9 @@ struct File(Movable):
     def fsync_sender[
         P: Proactor
     ](self, mut proactor: P, full_sync: Bool = True) -> FileSyncSender[P]:
-        var pp = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
+        var pp = Pointer(to=proactor).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         return FileSyncSender[P](pp, self.fd, full_sync)
 
     @inline(.always)
@@ -1016,7 +1031,7 @@ struct File(Movable):
         buf: MutPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
-        var ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -1060,7 +1075,9 @@ struct File(Movable):
         """
         var done = 0
         var total = len(buf)
-        var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var base_ptr = buf.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         while done < total:
             var ptr = base_ptr.unsafe_offset(done)
             inlined_assembly[
@@ -1096,7 +1113,7 @@ struct File(Movable):
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
-        var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var ptr = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -1172,7 +1189,7 @@ struct File(Movable):
         var base_ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         while done < total:
             var ptr = base_ptr.unsafe_offset(done)
@@ -1285,7 +1302,7 @@ struct File(Movable):
             var dst_ptr = (
                 out.unsafe_ptr()
                 .unsafe_offset(cur_len)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var n: Int
             try:
@@ -2075,7 +2092,7 @@ def _sendfile_bounce[
     var cap = count if count < BOUNCE_CAP else BOUNCE_CAP
     var buf = List[UInt8]()
     buf.resize(cap, UInt8(0))
-    var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var sent = 0
     while sent < count:
         if stop_token.stop_requested():
@@ -2103,7 +2120,7 @@ def _sendfile_bounce[
             var send_ptr = (
                 ptr.unsafe_offset(off)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True

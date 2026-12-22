@@ -94,7 +94,7 @@ def _ignore_sigpipe_linux_once():
         _ = external_call["signal", UInt](_SIGPIPE_LINUX, UInt(1))
 
 
-def _epoll_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _epoll_doorbell_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     comptime if CompilationTarget.is_linux():
         var efd_ptr = ctx.unsafe_bitcast[c_int]()
         var efd = efd_ptr[]
@@ -218,7 +218,7 @@ def select_linux_proactor(
 
 
 @inline(.always)
-def _epoll_pin_ptr[T: AnyType](p: MutPointer[T, MutUntrackedOrigin]):
+def _epoll_pin_ptr[T: AnyType](p: MutPointer[T, MutUnsafeUntrackedOrigin]):
     """Compiler barrier preventing ASAP `lifetime.end` / DSE across syscalls."""
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -250,7 +250,7 @@ def probe_linux_proactor_kind(
 
         var params = io_uring_params()
         var params_ptr = Pointer(to=params).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         _epoll_pin_ptr(params_ptr)
         var fd = io_uring_setup(UInt32(2), params_ptr)
@@ -319,7 +319,7 @@ struct _EpollProcWaiter(Copyable, Defaultable, Movable):
     var pfd: Int32
     var pid: Int32
     var gen: UInt32
-    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.active = False
@@ -439,7 +439,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.never)
     def _fail_uninit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         var err = (
@@ -466,7 +466,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                 ep,
                 EPOLL_CTL_ADD,
                 efd,
-                Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=ev).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             _ = ev
             if rc < 0:
@@ -530,11 +530,11 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
             self._doorbell_bound = True
             var park_ptr = Pointer(
                 to=self._local_park_state
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             var efd_ctx = (
                 Pointer(to=self._wakeup_efd)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             self.adapter.set_file_doorbell(
                 DoorbellHandle(park_ptr, _epoll_doorbell_wake, efd_ctx)
@@ -544,6 +544,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     def configure_stream_socket(mut self, fd: Int32):
         _ = set_nonblocking(fd)
         _ = set_tcp_nodelay(fd, True)
+        self.adapter.fd_table.reset_fd(fd)
+        if fd >= 0 and Int(fd) < len(self._fd_interest):
+            self._fd_interest[Int(fd)] = UInt32(0)
+            self._kernel_interest[Int(fd)] = UInt32(0)
         _ = self.adapter.fd_table.ensure_slot(fd, is_listener=False)
 
     @inline(.always)
@@ -605,12 +609,25 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                 var gen = self.adapter.fd_table.slot_gen(fd)
                 var packed_data = (UInt64(gen) << 32) | UInt64(UInt32(fd))
                 var ev = _make_epoll_event(kdesired, packed_data)
-                _ = epoll_ctl(
+                var rc = epoll_ctl(
                     self._epfd,
                     op,
                     fd,
-                    Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=ev).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                 )
+                if rc < 0 and op == EPOLL_CTL_MOD and errno_val() == Int32(2):
+                    # FD was closed directly outside `submit_close` and recycled by the kernel.
+                    _ = epoll_ctl(
+                        self._epfd,
+                        EPOLL_CTL_ADD,
+                        fd,
+                        Pointer(to=ev).unsafe_origin_cast[
+                            MutUnsafeUntrackedOrigin
+                        ](),
+                    )
+                    self.epoll_ctl_syscalls += 1
                 self.epoll_ctl_syscalls += 1
                 _ = ev
 
@@ -632,14 +649,15 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         return 0
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         self._using_local_park = False
         self._doorbell_bound = True
         var efd_ctx = (
             Pointer(to=self._wakeup_efd)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var dh = DoorbellHandle(park_state, _epoll_doorbell_wake, efd_ctx)
         self.adapter.set_file_doorbell(dh.copy())
@@ -683,7 +701,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -697,9 +715,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -713,7 +731,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -728,9 +746,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -745,9 +763,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         comptime if CompilationTarget.is_linux():
@@ -760,9 +778,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         comptime if CompilationTarget.is_linux():
@@ -776,9 +794,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -792,9 +810,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -809,9 +827,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -826,9 +844,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -841,7 +859,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -885,7 +903,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                 self._epfd,
                 EPOLL_CTL_ADD,
                 pfd,
-                Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=ev).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             self.epoll_ctl_syscalls += 1
             _ = ev
@@ -902,9 +920,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -912,6 +930,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
             if self._epfd < 0:
                 self._fail_uninit(op, worker)
                 return
+        if fd >= 0 and Int(fd) < len(self._fd_interest):
+            self._fd_interest[Int(fd)] = UInt32(0)
+            self._kernel_interest[Int(fd)] = UInt32(0)
         var mask = self.adapter.submit_connect(
             op, fd, addr_ptr, addr_len, worker
         )
@@ -919,9 +940,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -931,9 +952,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -943,7 +964,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -953,9 +974,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -963,8 +984,8 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -974,10 +995,10 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -987,9 +1008,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -1001,9 +1022,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -1011,7 +1032,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -1025,8 +1046,8 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -1035,8 +1056,8 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -1045,9 +1066,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -1056,9 +1077,9 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -1066,7 +1087,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -1076,7 +1097,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -1090,7 +1111,8 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
         self.adapter.submit_close(op, fd, worker)
 
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         if target_op[].op_kind == OpKind.POLL:
             if (
@@ -1198,7 +1220,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                 if nev < 1:
                     nev = 1
                 var ev_ptr = self._events.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var rc = epoll_wait(self._epfd, ev_ptr, c_int(nev), c_int(0))
                 self.epoll_wait_syscalls += 1
@@ -1240,7 +1262,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                     )
 
             var ev_ptr = self._events.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var rc: c_int = 0
             var used_pwait2 = False
@@ -1254,7 +1276,7 @@ struct EpollProactor(Deinitable, not Movable, Proactor):
                         var ts_ptr = (
                             Pointer(to=ts)
                             .unsafe_mut_cast[False]()
-                            .unsafe_origin_cast[ImmUntrackedOrigin]()
+                            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                         )
                         rc = epoll_pwait2(
                             self._epfd,

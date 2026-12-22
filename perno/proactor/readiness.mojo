@@ -230,8 +230,8 @@ struct PendingIo(Copyable, Defaultable, Movable):
     """Parked readiness-backed I/O operation waiting on `EAGAIN`/`EINPROGRESS`.
     """
 
-    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
-    var buf: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
+    var buf: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var length: Int
     var bgid: UInt16
     var op_kind: UInt8
@@ -246,8 +246,8 @@ struct PendingIo(Copyable, Defaultable, Movable):
     @inline(.always)
     def __init__(
         out self,
-        op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
-        buf: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]],
+        buf: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
         length: Int,
         bgid: UInt16,
         op_kind: UInt8,
@@ -261,8 +261,8 @@ struct PendingIo(Copyable, Defaultable, Movable):
     @inline(.always)
     def __init__(
         out self,
-        op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]],
-        buf: Optional[MutOpaquePointer[MutUntrackedOrigin]],
+        op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]],
+        buf: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
         length: Int,
         bgid: UInt16,
         op_kind: OpKind,
@@ -422,7 +422,7 @@ struct FdSlot(Copyable, Defaultable, Movable):
 
     def cancel_op(
         mut self,
-        target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut canceled_ops: IntrusiveOpQueue,
     ) -> Bool:
         var target_addr = UInt(Int(target_op))
@@ -514,14 +514,14 @@ struct FdTable(not Movable):
     @inline(.always)
     def ensure_slot(
         mut self, fd: Int32, is_listener: Bool = False
-    ) -> MutPointer[FdSlot, MutUntrackedOrigin]:
+    ) -> MutPointer[FdSlot, MutUnsafeUntrackedOrigin]:
         var idx = Int(fd)
         if idx >= len(self._slots):
             self._grow_to(idx + 1)
         var ptr = (
             self._slots.unsafe_ptr()
             .unsafe_offset(idx)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not ptr[].active:
             ptr[].activate(is_listener)
@@ -536,14 +536,14 @@ struct FdTable(not Movable):
     @inline(.always)
     def get_slot(
         mut self, fd: Int32
-    ) -> Optional[MutPointer[FdSlot, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[FdSlot, MutUnsafeUntrackedOrigin]]:
         var idx = Int(fd)
         if UInt(idx) >= UInt(len(self._slots)):
             return None
         var ptr = (
             self._slots.unsafe_ptr()
             .unsafe_offset(idx)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if not ptr[].active:
             return None
@@ -599,7 +599,7 @@ struct FdTable(not Movable):
 
     def cancel_op(
         mut self,
-        target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut canceled_ops: IntrusiveOpQueue,
     ) -> Bool:
         # O(1) direct lookup via IntrusiveOpHeader.user_tag (stores fd at submit time)
@@ -626,16 +626,16 @@ struct FdTable(not Movable):
 
 
 @inline(.always)
-def _pt_mutex_init(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_mutex_init(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_mutex_init", c_int](m, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_mutex_destroy(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_destroy", c_int](m)
     else:
@@ -643,7 +643,7 @@ def _pt_mutex_destroy(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_mutex_lock(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_lock", c_int](m)
     else:
@@ -651,7 +651,7 @@ def _pt_mutex_lock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_mutex_unlock(m: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_mutex_unlock", c_int](m)
     else:
@@ -659,16 +659,16 @@ def _pt_mutex_unlock(m: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _pt_cond_init(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_cond_init(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         return external_call["pthread_cond_init", c_int](c, null_attr)
     else:
         return -1
 
 
 @inline(.always)
-def _pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_cond_destroy(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_destroy", c_int](c)
     else:
@@ -677,8 +677,8 @@ def _pt_cond_destroy(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 @inline(.always)
 def _pt_cond_wait(
-    c: MutOpaquePointer[MutUntrackedOrigin],
-    m: MutOpaquePointer[MutUntrackedOrigin],
+    c: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    m: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_wait", c_int](c, m)
@@ -687,7 +687,7 @@ def _pt_cond_wait(
 
 
 @inline(.always)
-def _pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_cond_signal(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_signal", c_int](c)
     else:
@@ -695,7 +695,7 @@ def _pt_cond_signal(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
 
 
 @inline(.always)
-def _pt_cond_broadcast(c: MutOpaquePointer[MutUntrackedOrigin]) -> c_int:
+def _pt_cond_broadcast(c: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["pthread_cond_broadcast", c_int](c)
     else:
@@ -731,7 +731,7 @@ comptime _POOL_NR_NEWFSTATAT: c_long = (
 
 @inline(.always)
 def _cstr_open(
-    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     flags: c_int,
     mode: c_int,
 ) -> c_int:
@@ -747,9 +747,9 @@ def _cstr_open(
 
 @inline(.always)
 def _cstr_stat(
-    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
     follow_symlinks: Bool,
-    buf: MutPointer[stat_t, MutUntrackedOrigin],
+    buf: MutPointer[stat_t, MutUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos():
         var cpath = CStringSpan(
@@ -775,7 +775,7 @@ def _cstr_stat(
 
 @inline(.always)
 def _cstr_mkdir(
-    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin], mode: c_int
+    path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin], mode: c_int
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["mkdir", c_int](
@@ -788,7 +788,7 @@ def _cstr_mkdir(
 
 @inline(.always)
 def _cstr_unlink(
-    path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin], is_dir: Bool
+    path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin], is_dir: Bool
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var cpath = CStringSpan(
@@ -803,8 +803,8 @@ def _cstr_unlink(
 
 @inline(.always)
 def _cstr_rename(
-    src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-    dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+    src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+    dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["rename", c_int](
@@ -818,19 +818,21 @@ def _cstr_rename(
 @fieldwise_init
 struct _FileJob(Copyable, Defaultable, Movable):
     var kind: UInt8
-    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
     var fd: Int32
-    var mut_buf: Optional[MutPointer[UInt8, MutUntrackedOrigin]]
-    var imm_buf: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
-    var imm_buf2: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var mut_buf: Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]]
+    var imm_buf: Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
+    var imm_buf2: Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
     var length: Int
     var offset: Int64
     var flags: Int32
     var mode: Int32
     var full_sync: Bool
     var work_fn: Optional[BlockingWorkFn]
-    var work_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var stat_buf: Optional[MutPointer[ProactorStatBuf, MutUntrackedOrigin]]
+    var work_ctx: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var stat_buf: Optional[
+        MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(out self):
         self.kind = _FileJobKind.NONE
@@ -851,10 +853,10 @@ struct _FileJob(Copyable, Defaultable, Movable):
     def __init__(
         out self,
         kind: UInt8,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        mut_buf: Optional[MutPointer[UInt8, MutUntrackedOrigin]],
-        imm_buf: Optional[ImmPointer[UInt8, ImmUntrackedOrigin]],
+        mut_buf: Optional[MutPointer[UInt8, MutUnsafeUntrackedOrigin]],
+        imm_buf: Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]],
         length: Int,
         offset: Int64,
         full_sync: Bool,
@@ -921,19 +923,19 @@ struct _BlockingPoolShared(not Movable):
         self._waker = waker.copy()
 
     @inline(.always)
-    def mutex_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def mutex_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._mutex.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
-    def cond_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def cond_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self._cond.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def init_sync(mut self) -> Bool:
@@ -1005,8 +1007,8 @@ struct _BlockingPoolShared(not Movable):
 
 
 def _blocking_file_worker_entry(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     """Worker thread entry: executes `pread`/`pwrite`/`fsync`/`F_FULLFSYNC` and wakes shard.
     """
     _ = set_current_thread_qos(QOS_CLASS_USER_INITIATED)
@@ -1105,7 +1107,7 @@ def _blocking_file_worker_entry(
                 if case .some(sbuf) = job.stat_buf:
                     var st = stat_t()
                     var st_ptr = Pointer(to=st).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     var follow = job.flags != 0
                     while True:
@@ -1268,7 +1270,9 @@ struct BlockingFilePool(Deinitable, not Movable):
     """
 
     var _shared_alloc: MaybeUninit[Allocation[_BlockingPoolShared]]
-    var _shared: Optional[MutPointer[_BlockingPoolShared, MutUntrackedOrigin]]
+    var _shared: Optional[
+        MutPointer[_BlockingPoolShared, MutUnsafeUntrackedOrigin]
+    ]
     var _threads: List[Thread]
     var _num_threads: Int
     var _started: Bool
@@ -1314,7 +1318,7 @@ struct BlockingFilePool(Deinitable, not Movable):
                 return False
             var sh_alloc = alloc(Layout[_BlockingPoolShared](length=1))
             var sh_ptr = sh_alloc.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var w_copy = w.copy()
 
@@ -1352,7 +1356,7 @@ struct BlockingFilePool(Deinitable, not Movable):
     def _submit_job(
         mut self,
         var job: _FileJob,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         if not self._ensure_started():
@@ -1369,9 +1373,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -1395,9 +1399,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -1421,7 +1425,7 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -1445,9 +1449,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -1461,8 +1465,8 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -1479,10 +1483,10 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -1497,8 +1501,8 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -1513,8 +1517,8 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -1529,9 +1533,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -1547,9 +1551,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -1563,7 +1567,7 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -1579,9 +1583,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -1599,9 +1603,9 @@ struct BlockingFilePool(Deinitable, not Movable):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -1657,7 +1661,7 @@ struct BlockingFilePool(Deinitable, not Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-def _default_noop_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _default_noop_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
@@ -1676,10 +1680,10 @@ struct ReadinessAdapter(Deinitable, not Movable):
     var _buf_size: Int
     var _pool_mem: Allocation[UInt8]
     var _free_bids_mem: Allocation[UInt16]
-    var _free_bids_ptr: MutPointer[UInt16, MutUntrackedOrigin]
+    var _free_bids_ptr: MutPointer[UInt16, MutUnsafeUntrackedOrigin]
     var _free_top: Int
     var _active_leases_mem: Allocation[UInt16]
-    var _active_leases_ptr: MutPointer[UInt16, MutUntrackedOrigin]
+    var _active_leases_ptr: MutPointer[UInt16, MutUnsafeUntrackedOrigin]
     var allocated_slabs: Int
     var freed_slabs: Int
 
@@ -1705,14 +1709,14 @@ struct ReadinessAdapter(Deinitable, not Movable):
         self.file_mpsc = VyukovMpscQueue()
         self._dummy_park = Atomic[UInt8](0)
         var init_doorbell = DoorbellHandle(
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin](
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             ),
             _default_noop_wake,
-            MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8),
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=8),
         )
         var init_waker = ShardWaker(
-            MutPointer[VyukovMpscQueue, MutUntrackedOrigin](
+            MutPointer[VyukovMpscQueue, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             ),
             init_doorbell^,
@@ -1730,13 +1734,13 @@ struct ReadinessAdapter(Deinitable, not Movable):
         self._free_bids_mem = alloc(Layout[UInt16](length=cnt))
         self._free_bids_ptr = (
             self._free_bids_mem.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         self._active_leases_mem = alloc(Layout[UInt16](length=cnt))
         self._active_leases_ptr = (
             self._active_leases_mem.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         for i in range(cnt):
@@ -1776,7 +1780,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
     def set_file_doorbell(mut self, doorbell: DoorbellHandle):
         """Binds `BlockingFilePool` wakes to `self.file_mpsc` + `doorbell`."""
         var mpsc_ptr = Pointer(to=self.file_mpsc).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self.file_pool.set_waker(ShardWaker(mpsc_ptr, doorbell.copy()))
 
@@ -1852,13 +1856,15 @@ struct ReadinessAdapter(Deinitable, not Movable):
         self._starved_fds.append(fd)
 
     @inline(.always)
-    def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def buf_ptr(
+        self, bid: UInt16
+    ) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         var b = self._bid_index(bid)
         return (
             self._pool_mem.unsafe_ptr()
             .unsafe_offset(b * self._buf_size)
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -1939,6 +1945,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
             _ = set_nonblocking(client_fd)
             _ = set_nosigpipe(client_fd, True)
             _ = set_tcp_nodelay(client_fd, True)
+        # Clear any stale readiness/armed state if the kernel recycled an FD
+        # whose prior owner closed it directly via `__deinit__` (`sys_close`).
+        self.fd_table.reset_fd(client_fd)
         _ = self.fd_table.ensure_slot(client_fd, is_listener=False)
 
     # ===-------------------------------------------------------------------===#
@@ -1947,7 +1956,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2005,9 +2014,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2078,7 +2087,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -2162,9 +2171,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2209,7 +2218,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 op,
                 buf.unsafe_mut_cast[True]()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 length,
                 0,
                 OpKind.SEND,
@@ -2222,9 +2231,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ) -> UInt8:
         op[].op_kind = OpKind.RECV_FROM
@@ -2276,9 +2285,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ) -> UInt8:
         op[].op_kind = OpKind.SEND_TO
@@ -2325,9 +2334,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2391,9 +2400,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2437,7 +2446,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 op,
                 buf.unsafe_mut_cast[True]()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 length,
                 0,
                 _PIPE_WRITE_OP,
@@ -2450,9 +2459,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2530,9 +2539,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2578,7 +2587,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
                 op,
                 iov.unsafe_mut_cast[True]()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 iovcnt,
                 0,
                 _WRITEV_OP,
@@ -2591,9 +2600,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ) -> UInt8:
@@ -2603,10 +2612,24 @@ struct ReadinessAdapter(Deinitable, not Movable):
         if fd < 0:
             run_or_defer(worker, op, IoError.BADF.code, 0)
             return ReadinessArmMask.NONE.bits
-        var slot: MutPointer[FdSlot, MutUntrackedOrigin]
+        var slot: MutPointer[FdSlot, MutUnsafeUntrackedOrigin]
         if case .some(existing) = self.fd_table.get_slot(fd):
-            # Already configured by caller/configure_stream_socket: skip redundant setup syscalls.
-            slot = existing
+            if (
+                existing[].read_armed
+                or existing[].write_armed
+                or existing[].peer_eof
+                or existing[].connect_pending
+            ):
+                # Stale slot from a recycled FD closed outside `submit_close`
+                # (e.g. `OwnedReadHalf.__deinit__` / `OwnedWriteHalf.__deinit__`).
+                self.fd_table.reset_fd(fd)
+                _ = set_nonblocking(fd)
+                _ = set_nosigpipe(fd, True)
+                _ = set_tcp_nodelay(fd, True)
+                slot = self.fd_table.ensure_slot(fd, is_listener=False)
+            else:
+                # Already configured by caller/configure_stream_socket: skip redundant setup syscalls.
+                slot = existing
         else:
             _ = set_nonblocking(fd)
             _ = set_nosigpipe(fd, True)
@@ -2639,9 +2662,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -2650,9 +2673,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -2661,7 +2684,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -2670,17 +2693,17 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_blocking(op, work_fn, ctx, worker)
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -2689,10 +2712,10 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_statx(
@@ -2701,8 +2724,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -2710,8 +2733,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -2719,9 +2742,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -2731,16 +2754,16 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_renameat(op, src_cstr, dst_cstr, worker)
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -2749,9 +2772,9 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -2762,16 +2785,16 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.file_pool.submit_fstat(op, fd, stat_buf, worker)
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -2811,7 +2834,7 @@ struct ReadinessAdapter(Deinitable, not Movable):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -2844,7 +2867,8 @@ struct ReadinessAdapter(Deinitable, not Movable):
         run_or_defer(worker, op, res_code, 0)
 
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         if (
             target_op[].state == OpStateCode.DONE

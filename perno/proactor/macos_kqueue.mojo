@@ -91,7 +91,7 @@ def _ignore_sigpipe_once():
         _ = external_call["signal", UInt](_SIGPIPE, UInt(1))
 
 
-def _kqueue_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _kqueue_doorbell_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     comptime if CompilationTarget.is_macos():
         var kq_ptr = ctx.unsafe_bitcast[c_int]()
         var kq = kq_ptr[]
@@ -106,8 +106,12 @@ def _kqueue_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
             udata=0,
             ext=Array[UInt64, 2](fill=0),
         )
-        var empty_ev = Optional[MutPointer[kevent64_s, MutUntrackedOrigin]]()
-        var empty_to = Optional[ImmPointer[timespec_c, ImmUntrackedOrigin]]()
+        var empty_ev = Optional[
+            MutPointer[kevent64_s, MutUnsafeUntrackedOrigin]
+        ]()
+        var empty_to = Optional[
+            ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
+        ]()
         var rc = kevent64(
             kq,
             Optional(Pointer(to=trig).as_imm()),
@@ -126,7 +130,7 @@ struct _KqueueProcWaiter(Copyable, Defaultable, Movable):
     var active: Bool
     var pid: Int32
     var gen: UInt32
-    var op: Optional[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var op: Optional[MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.active = False
@@ -209,10 +213,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                     ext=Array[UInt64, 2](fill=0),
                 )
                 var empty_ev = Optional[
-                    MutPointer[kevent64_s, MutUntrackedOrigin]
+                    MutPointer[kevent64_s, MutUnsafeUntrackedOrigin]
                 ]()
                 var empty_to = Optional[
-                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                 ]()
                 _ = kevent64(
                     self._kq,
@@ -264,11 +268,11 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
             self._doorbell_bound = True
             var park_ptr = Pointer(
                 to=self._local_park_state
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             var kq_ctx = (
                 Pointer(to=self._kq)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             self.adapter.set_file_doorbell(
                 DoorbellHandle(park_ptr, _kqueue_doorbell_wake, kq_ctx)
@@ -281,6 +285,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         _ = set_nonblocking(fd)
         _ = set_nosigpipe(fd, True)
         _ = set_tcp_nodelay(fd, True)
+        self.adapter.fd_table.reset_fd(fd)
         _ = self.adapter.fd_table.ensure_slot(fd, is_listener=False)
 
     @inline(.always)
@@ -350,10 +355,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
             if self._kq >= 0:
                 var cl_ptr = self._changelist.unsafe_ptr().as_imm()
                 var empty_ev = Optional[
-                    MutPointer[kevent64_s, MutUntrackedOrigin]
+                    MutPointer[kevent64_s, MutUnsafeUntrackedOrigin]
                 ]()
                 var empty_to = Optional[
-                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                 ]()
                 _ = kevent64(
                     self._kq,
@@ -368,14 +373,15 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         return n
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         self._using_local_park = False
         self._doorbell_bound = True
         var kq_ctx = (
             Pointer(to=self._kq)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         var dh = DoorbellHandle(park_state, _kqueue_doorbell_wake, kq_ctx)
         self.adapter.set_file_doorbell(dh.copy())
@@ -420,7 +426,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.never)
     def _fail_uninit(
         self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         var err = (
@@ -430,7 +436,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -444,9 +450,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ):
@@ -460,7 +466,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -475,9 +481,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ):
@@ -492,9 +498,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         comptime if CompilationTarget.is_macos():
@@ -507,9 +513,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         comptime if CompilationTarget.is_macos():
@@ -523,9 +529,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -539,9 +545,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -556,9 +562,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -573,9 +579,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -588,7 +594,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -625,18 +631,20 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
             )
             var ev = kevent64_s()
             var empty_to = Optional[
-                ImmPointer[timespec_c, ImmUntrackedOrigin]
+                ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
             ]()
             var rc = kevent64(
                 self._kq,
                 Optional(
                     Pointer(to=ch)
                     .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 ),
                 c_int(1),
                 Optional(
-                    Pointer(to=ev).unsafe_origin_cast[MutUntrackedOrigin]()
+                    Pointer(to=ev).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ]()
                 ),
                 c_int(1),
                 KEVENT_FLAG_IMMEDIATE,
@@ -670,9 +678,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -687,9 +695,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -699,9 +707,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -711,7 +719,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -721,9 +729,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -731,8 +739,8 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -742,10 +750,10 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -755,9 +763,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -769,9 +777,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -779,7 +787,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -793,8 +801,8 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -803,8 +811,8 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -813,9 +821,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -824,9 +832,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_doorbell_bound()
@@ -834,7 +842,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -844,7 +852,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -864,7 +872,8 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
         self.adapter.submit_close(op, fd, worker)
 
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         if target_op[].op_kind == OpKind.POLL:
             if (
@@ -894,12 +903,12 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                                     )
                                     var empty_ev = Optional[
                                         MutPointer[
-                                            kevent64_s, MutUntrackedOrigin
+                                            kevent64_s, MutUnsafeUntrackedOrigin
                                         ]
                                     ]()
                                     var empty_to = Optional[
                                         ImmPointer[
-                                            timespec_c, ImmUntrackedOrigin
+                                            timespec_c, ImmUnsafeUntrackedOrigin
                                         ]
                                     ]()
                                     _ = kevent64(
@@ -908,7 +917,7 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                                             Pointer(to=ch)
                                             .as_imm()
                                             .unsafe_origin_cast[
-                                                ImmUntrackedOrigin
+                                                ImmUnsafeUntrackedOrigin
                                             ]()
                                         ),
                                         c_int(1),
@@ -1001,18 +1010,18 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                 var nchanges = self._nchanges
                 self._nchanges = 0
                 var cl_opt = (
-                    Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]](
+                    Optional[ImmPointer[kevent64_s, ImmUnsafeUntrackedOrigin]](
                         self._changelist.unsafe_ptr()
                         .as_imm()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                     ) if nchanges
                     > 0 else Optional[
-                        ImmPointer[kevent64_s, ImmUntrackedOrigin]
+                        ImmPointer[kevent64_s, ImmUnsafeUntrackedOrigin]
                     ]()
                 )
                 var ev_opt = Optional(self._eventlist.unsafe_ptr())
                 var empty_to = Optional[
-                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                 ]()
                 var rc = kevent64(
                     self._kq,
@@ -1065,7 +1074,9 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                     )
 
             var ts = timespec_c(0, 0)
-            var to_opt = Optional[ImmPointer[timespec_c, ImmUntrackedOrigin]]()
+            var to_opt = Optional[
+                ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
+            ]()
             var kev_flags: c_uint = KEVENT_FLAG_NONE
             if case .some(ns) = timeout_ns:
                 if ns == 0:
@@ -1079,22 +1090,24 @@ struct KqueueProactor(Deinitable, not Movable, Proactor):
                             Int64(ns % UInt64(1_000_000_000)),
                         )
                     to_opt = Optional[
-                        ImmPointer[timespec_c, ImmUntrackedOrigin]
+                        ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                     ](
                         Pointer(to=ts)
                         .as_imm()
-                        .unsafe_origin_cast[ImmUntrackedOrigin]()
+                        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                     )
 
             var nchanges = self._nchanges
             self._nchanges = 0
             var cl_opt = (
-                Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]](
+                Optional[ImmPointer[kevent64_s, ImmUnsafeUntrackedOrigin]](
                     self._changelist.unsafe_ptr()
                     .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 ) if nchanges
-                > 0 else Optional[ImmPointer[kevent64_s, ImmUntrackedOrigin]]()
+                > 0 else Optional[
+                    ImmPointer[kevent64_s, ImmUnsafeUntrackedOrigin]
+                ]()
             )
             var ev_opt = Optional(self._eventlist.unsafe_ptr())
 

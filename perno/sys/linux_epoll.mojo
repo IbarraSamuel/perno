@@ -142,7 +142,7 @@ def epoll_ctl(
     epfd: c_int,
     op: c_int,
     fd: c_int,
-    event: Optional[MutPointer[epoll_event, MutUntrackedOrigin]],
+    event: Optional[MutPointer[epoll_event, MutUnsafeUntrackedOrigin]],
 ) -> c_int:
     comptime if CompilationTarget.is_linux():
         return external_call["epoll_ctl", c_int](epfd, op, fd, event)
@@ -170,12 +170,14 @@ def epoll_pwait2(
     epfd: c_int,
     events: MutPointer[epoll_event, _],
     maxevents: c_int,
-    timeout: Optional[ImmPointer[timespec_t, ImmUntrackedOrigin]],
+    timeout: Optional[ImmPointer[timespec_t, ImmUnsafeUntrackedOrigin]],
 ) -> c_int:
     """Linux 5.11+ nanosecond-precision `epoll_pwait2` syscall wrapper (NULL sigmask).
     """
     comptime if CompilationTarget.is_linux():
-        var null_sigmask = Optional[ImmOpaquePointer[ImmUntrackedOrigin]]()
+        var null_sigmask = Optional[
+            ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
+        ]()
         return external_call["syscall", c_int, num_fixed_args=1](
             __NR_epoll_pwait2,
             epfd,

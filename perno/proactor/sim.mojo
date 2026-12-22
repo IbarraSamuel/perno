@@ -81,6 +81,7 @@ from perno.sys.socket import (
     AF_INET,
     AF_INET6,
     AF_UNSPEC,
+    MSG_DONTWAIT,
     O_CREAT,
     O_DIRECTORY,
     O_EXCL,
@@ -282,9 +283,27 @@ def _flight_kind_name(k: UInt8) -> String:
 
 
 @inline(.always)
+def _sim_msghdr_take_dontwait(
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
+) -> Bool:
+    """Checks & clears `MSG_DONTWAIT` on `msg[].msg_flags` for non-blocking simulated UDP poll.
+    """
+    comptime if CompilationTarget.is_macos():
+        var m = msg.unsafe_bitcast[msghdr_macos]()
+        var dontwait = (m[].msg_flags & MSG_DONTWAIT) != 0
+        m[].msg_flags = 0
+        return dontwait
+    else:
+        var m = msg.unsafe_bitcast[msghdr_linux]()
+        var dontwait = (m[].msg_flags & MSG_DONTWAIT) != 0
+        m[].msg_flags = 0
+        return dontwait
+
+
+@inline(.always)
 def _sim_msghdr_iov_buf_len(
-    msg: MutPointer[msghdr, MutUntrackedOrigin]
-) -> Tuple[Optional[MutOpaquePointer[MutUntrackedOrigin]], Int]:
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
+) -> Tuple[Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]], Int]:
     comptime if CompilationTarget.is_macos():
         var m = msg.unsafe_bitcast[msghdr_macos]()
         if Int(m[].msg_iovlen) <= 0:
@@ -303,7 +322,7 @@ def _sim_msghdr_iov_buf_len(
 
 @inline(.always)
 def _sim_sockaddr_ipv4_port(
-    addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin], addr_len: UInt32
+    addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin], addr_len: UInt32
 ) -> Tuple[UInt32, UInt16]:
     if Int(addr_len) >= size_of[sockaddr_in6]():
         var sa_fam = sockaddr_storage_family(
@@ -328,14 +347,14 @@ def _sim_sockaddr_ipv4_port(
 
 @inline(.always)
 def _sim_msghdr_dst_ipv4_port(
-    msg: MutPointer[msghdr, MutUntrackedOrigin]
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
 ) -> Tuple[UInt32, UInt16]:
     comptime if CompilationTarget.is_macos():
         var m = msg.unsafe_bitcast[msghdr_macos]()
         if case .some(np) = m[].msg_name:
             return _sim_sockaddr_ipv4_port(
                 np.unsafe_mut_cast[False]().unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 UInt32(m[].msg_namelen),
             )
@@ -345,7 +364,7 @@ def _sim_msghdr_dst_ipv4_port(
         if case .some(np) = m[].msg_name:
             return _sim_sockaddr_ipv4_port(
                 np.unsafe_mut_cast[False]().unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 UInt32(m[].msg_namelen),
             )
@@ -354,7 +373,7 @@ def _sim_msghdr_dst_ipv4_port(
 
 @inline(.always)
 def _sim_msghdr_write_src_ipv4(
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     src_ip: UInt32,
     src_port: UInt16,
 ):
@@ -375,7 +394,7 @@ def _sim_msghdr_write_src_ipv4(
 
 @inline(.always)
 def _sim_msghdr_write_src(
-    msg: MutPointer[msghdr, MutUntrackedOrigin],
+    msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     is_ipv6: Bool,
     src_ip: UInt32,
     src_port: UInt16,
@@ -651,7 +670,7 @@ def shrink_fault_mask[F: def(UInt32) -> Bool](mask: UInt32, pred: F) -> UInt32:
 
 @fieldwise_init
 struct _SimEvent(Copyable, Movable):
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var deliver_at_ns: UInt64
     var res: Int32
     var flags: UInt32
@@ -663,32 +682,36 @@ struct _SimEvent(Copyable, Movable):
 
 
 struct _SimRecvWaiter(Copyable, Movable):
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
-    var buf: MutPointer[UInt8, MutUntrackedOrigin]
-    var iov: MutPointer[iovec, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    var buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+    var iov: MutPointer[iovec, MutUnsafeUntrackedOrigin]
     var length: Int
     var is_iov: Bool
 
     def __init__(
         out self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ):
         self.op = op
         self.buf = buf
-        self.iov = MutPointer[iovec, MutUntrackedOrigin](unsafe_from_address=8)
+        self.iov = MutPointer[iovec, MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.length = length
         self.is_iov = False
 
     def __init__(
         out self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
     ):
         self.op = op
-        self.buf = MutPointer[UInt8, MutUntrackedOrigin](unsafe_from_address=8)
+        self.buf = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.iov = iov
         self.length = iovcnt
         self.is_iov = True
@@ -696,53 +719,57 @@ struct _SimRecvWaiter(Copyable, Movable):
 
 @fieldwise_init
 struct _SimRecvBufWaiter(Copyable, Movable):
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var bgid: UInt16
 
 
 @fieldwise_init
 struct _SimRecvFromWaiter(Copyable, Movable):
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
-    var msg: MutPointer[msghdr, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    var msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin]
 
 
 struct _SimSendWaiter(Copyable, Movable):
     """Parked sender waiting for bounded `rx_buf_cap` space on peer socket."""
 
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var src_fd: Int32
-    var buf: ImmPointer[UInt8, ImmUntrackedOrigin]
-    var iov: ImmPointer[iovec, ImmUntrackedOrigin]
+    var buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+    var iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin]
     var length: Int
     var is_zc: Bool
     var is_iov: Bool
 
     def __init__(
         out self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         src_fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         is_zc: Bool,
     ):
         self.op = op
         self.src_fd = src_fd
         self.buf = buf
-        self.iov = ImmPointer[iovec, ImmUntrackedOrigin](unsafe_from_address=8)
+        self.iov = ImmPointer[iovec, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.length = length
         self.is_zc = is_zc
         self.is_iov = False
 
     def __init__(
         out self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         src_fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
     ):
         self.op = op
         self.src_fd = src_fd
-        self.buf = ImmPointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=8)
+        self.buf = ImmPointer[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.iov = iov
         self.length = iovcnt
         self.is_zc = False
@@ -765,7 +792,9 @@ struct _SimDatagram(Copyable, Movable):
         self.src_port = src_port
 
 
-def _sim_cstr_to_string(cstr: ImmPointer[UInt8, ImmUntrackedOrigin]) -> String:
+def _sim_cstr_to_string(
+    cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]
+) -> String:
     var n = 0
     while cstr[unsafe_offset=n] != 0:
         n += 1
@@ -943,16 +972,18 @@ struct _SimFdEntry(Copyable, Movable):
     var disk_last_write_off: Int
     var disk_last_write_len: Int
     var accept_queue: List[Int32]
-    var accept_waiters: List[MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]]
+    var accept_waiters: List[
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    ]
     var recv_waiters: List[_SimRecvWaiter]
     var recv_buf_waiters: List[_SimRecvBufWaiter]
     var recv_from_waiters: List[_SimRecvFromWaiter]
     var send_waiters: List[_SimSendWaiter]
     var poll_read_waiters: List[
-        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ]
     var poll_write_waiters: List[
-        MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ]
     var is_dir_fd: Bool
 
@@ -989,17 +1020,17 @@ struct _SimFdEntry(Copyable, Movable):
         self.disk_last_write_len = 0
         self.accept_queue = List[Int32]()
         self.accept_waiters = List[
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
         ]()
         self.recv_waiters = List[_SimRecvWaiter]()
         self.recv_buf_waiters = List[_SimRecvBufWaiter]()
         self.recv_from_waiters = List[_SimRecvFromWaiter]()
         self.send_waiters = List[_SimSendWaiter]()
         self.poll_read_waiters = List[
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
         ]()
         self.poll_write_waiters = List[
-            MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+            MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
         ]()
         self.is_dir_fd = is_dir_fd
 
@@ -1105,7 +1136,7 @@ def _sim_format_ipv6_short(bytes: Array[UInt8, 16]) -> String:
     return out^
 
 
-def _sim_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _sim_doorbell_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var count_ptr = ctx.unsafe_bitcast[Int]()
     count_ptr[] += 1
 
@@ -1315,9 +1346,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
-    def now_ns_ptr(self) -> ImmPointer[UInt64, MutUntrackedOrigin]:
+    def now_ns_ptr(self) -> ImmPointer[UInt64, MutUnsafeUntrackedOrigin]:
         return Pointer(to=self.virtual_now_ns).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
@@ -2021,13 +2052,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         return n
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         return DoorbellHandle(
             park_state,
             _sim_doorbell_wake,
             Pointer(to=self._doorbell_wakes)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
         )
 
@@ -2789,13 +2821,15 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     # ===-------------------------------------------------------------------===#
 
     @inline(.always)
-    def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def buf_ptr(
+        self, bid: UInt16
+    ) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         var b = Int(bid) & self._buf_mask
         return (
             self._pool_mem.unsafe_ptr()
             .unsafe_offset(b * self._buf_size)
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def _alloc_bid(mut self) -> Optional[UInt16]:
@@ -2925,7 +2959,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def _schedule_event(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         delay_ns: UInt64,
         res: Int32,
         flags: UInt32 = 0,
@@ -3026,9 +3060,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                         var vlen = Int(sw.iov[unsafe_offset=v].iov_len)
                         var take = vlen if vlen <= rem_send else rem_send
                         if vbase:
-                            var src_p = ImmPointer[UInt8, ImmUntrackedOrigin](
-                                unsafe_from_address=Int(vbase.value())
-                            )
+                            var src_p = ImmPointer[
+                                UInt8, ImmUnsafeUntrackedOrigin
+                            ](unsafe_from_address=Int(vbase.value()))
                             for i in range(take):
                                 self._fds[dst_idx].rx_buf.append(
                                     src_p[unsafe_offset=i]
@@ -3116,7 +3150,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                             )
                             if vbase:
                                 var dst_p = MutPointer[
-                                    UInt8, MutUntrackedOrigin
+                                    UInt8, MutUnsafeUntrackedOrigin
                                 ](unsafe_from_address=Int(vbase.value()))
                                 for i in range(take):
                                     dst_p[unsafe_offset=i] = self._fds[
@@ -3175,7 +3209,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     def _complete_recv_buffered_from_rx(
         mut self,
         idx: Int,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         bgid: UInt16,
     ):
         var bid_opt = self._alloc_bid()
@@ -3234,7 +3268,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -3272,9 +3306,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ):
@@ -3389,7 +3423,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -3487,7 +3521,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         mut self,
         src_fd: Int32,
         dst_port: UInt16,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
     ):
         var src_idx = Int(src_fd)
@@ -3528,9 +3562,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         mut worker: WorkerHandle,
     ):
@@ -3652,9 +3686,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Virtual UDP `recvmsg` pulling from `dgram_queue` (or parking until arrival).
@@ -3663,11 +3697,12 @@ struct SimProactor(Deinitable, not Movable, Proactor):
         op[].state = OpStateCode.SUBMITTED
         self._sq_pending += 1
         self.flight.record(self.virtual_now_ns, FLIGHT_RECV_FROM, fd, 0)
+        var dontwait = _sim_msghdr_take_dontwait(msg)
 
         if self.faults.has_fault(FAULT_ENOBUFS) and self.rng.chance_pct(
             self.faults.enobufs_pct
         ):
-            var delay = self._sample_delay()
+            var delay = UInt64(0) if dontwait else self._sample_delay()
             self._schedule_event(op, delay, IoError.NO_BUFS.code, 0)
             return
 
@@ -3678,11 +3713,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             or self._fds[idx].closed
             or self._fds[idx].kind != _SIM_FD_UDP
         ):
-            var delay = self._sample_delay()
+            var delay = UInt64(0) if dontwait else self._sample_delay()
             self._schedule_event(op, delay, IoError.BADF.code, 0)
             return
 
         if len(self._fds[idx].dgram_queue) == 0:
+            if dontwait:
+                self._schedule_event(op, UInt64(0), IoError.AGAIN.code, 0)
+                return
             self._fds[idx].recv_from_waiters.append(_SimRecvFromWaiter(op, msg))
             return
 
@@ -3707,14 +3745,14 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             dgram.src_ip,
             dgram.src_port,
         )
-        var delay = self._sample_delay()
+        var delay = UInt64(0) if dontwait else self._sample_delay()
         self._schedule_event(op, delay, Int32(copied), 0)
 
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Virtual UDP `sendmsg` delivering datagram with loss/dup/reorder/partition faults.
@@ -3758,7 +3796,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 dst_port,
                 src_ptr.unsafe_bitcast[UInt8]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 length,
             )
         var delay = self._sample_delay()
@@ -3766,9 +3804,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3776,9 +3814,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3786,9 +3824,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -3871,9 +3909,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                         var vlen = Int(iov[unsafe_offset=v].iov_len)
                         var take = vlen if vlen <= rem_send else rem_send
                         if vbase:
-                            var src_p = ImmPointer[UInt8, ImmUntrackedOrigin](
-                                unsafe_from_address=Int(vbase.value())
-                            )
+                            var src_p = ImmPointer[
+                                UInt8, ImmUnsafeUntrackedOrigin
+                            ](unsafe_from_address=Int(vbase.value()))
                             for i in range(take):
                                 self._fds[peer].rx_buf.append(
                                     src_p[unsafe_offset=i]
@@ -3890,9 +3928,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -3969,7 +4007,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
                 var vlen = Int(iov[unsafe_offset=v].iov_len)
                 var take = vlen if vlen <= (n - rx_off) else (n - rx_off)
                 if vbase:
-                    var dst_p = MutPointer[UInt8, MutUntrackedOrigin](
+                    var dst_p = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(vbase.value())
                     )
                     for i in range(take):
@@ -4001,7 +4039,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
             var vlen = Int(iov[unsafe_offset=v].iov_len)
             var take = vlen if vlen <= (actual - off) else (actual - off)
             if vbase:
-                var dst_p = MutPointer[UInt8, MutUntrackedOrigin](
+                var dst_p = MutPointer[UInt8, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(vbase.value())
                 )
                 for i in range(take):
@@ -4011,7 +4049,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -4023,9 +4061,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -4064,9 +4102,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -4125,9 +4163,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         length: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -4197,7 +4235,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -4251,9 +4289,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -4265,8 +4303,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -4284,10 +4322,10 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -4328,7 +4366,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     def try_recv(
         mut self,
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         length: Int,
     ) -> Int32:
         """Non-blocking deterministic recv probe on a virtual stream/pipe FD."""
@@ -4365,7 +4403,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -4407,9 +4445,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -4582,9 +4620,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -4604,8 +4642,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -4671,8 +4709,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -4682,9 +4720,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -4701,9 +4739,9 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         op[].op_kind = OpKind.TASK
@@ -4761,7 +4799,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -4799,7 +4837,7 @@ struct SimProactor(Deinitable, not Movable, Proactor):
 
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -4825,7 +4863,8 @@ struct SimProactor(Deinitable, not Movable, Proactor):
     # ===-------------------------------------------------------------------===#
 
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         """Injects `ASYNC_CANCEL` (with optional `cancel_race_pct` completion race).
         """
@@ -5154,7 +5193,7 @@ struct SimWorld(Deinitable, not Movable):
     var rng: Xoshiro256StarStar
     var global_now_ns: UInt64
     var faults: SimFaultConfig
-    var _nodes: List[MutPointer[SimProactor, MutUntrackedOrigin]]
+    var _nodes: List[MutPointer[SimProactor, MutUnsafeUntrackedOrigin]]
     var _node_partitions: List[Tuple[Int, Int]]
     var _in_flight: List[_SimCrossNodePacket]
     var _step_order: List[Int]
@@ -5174,7 +5213,7 @@ struct SimWorld(Deinitable, not Movable):
         self.rng = Xoshiro256StarStar(seed)
         self.global_now_ns = 0
         self.faults = faults.copy()
-        self._nodes = List[MutPointer[SimProactor, MutUntrackedOrigin]](
+        self._nodes = List[MutPointer[SimProactor, MutUnsafeUntrackedOrigin]](
             capacity=count
         )
         self._node_partitions = List[Tuple[Int, Int]]()
@@ -5188,7 +5227,9 @@ struct SimWorld(Deinitable, not Movable):
         for i in range(count):
             var node_seed = self.rng.next_u64()
             var a = alloc(Layout[SimProactor](length=1))
-            var p = a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = a.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             var node_faults = faults.copy()
 
             def _mk_sim() {imm node_seed, imm node_faults} -> SimProactor:
@@ -5214,7 +5255,9 @@ struct SimWorld(Deinitable, not Movable):
         return len(self._nodes)
 
     @inline(.always)
-    def node_ptr(self, idx: Int) -> MutPointer[SimProactor, MutUntrackedOrigin]:
+    def node_ptr(
+        self, idx: Int
+    ) -> MutPointer[SimProactor, MutUnsafeUntrackedOrigin]:
         return self._nodes[idx]
 
     def partition_nodes(mut self, a: Int, b: Int, bidirectional: Bool = True):

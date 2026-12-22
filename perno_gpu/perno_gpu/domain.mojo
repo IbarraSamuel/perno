@@ -49,7 +49,7 @@ from perno.sys.arch import cpu_relax
 trait PinnedMemProvider(Movable):
     """Provider of host-pinned DMA memory visible to both CPU I/O and GPU."""
 
-    def ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         ...
 
     def byte_len(self) -> Int:
@@ -111,7 +111,7 @@ struct PinnedIoBuffer[Prov: PinnedMemProvider](IoBuffer):
         return self._provider.unsafe_ptr()[]
 
     @inline(.always)
-    def io_ptr(mut self) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def io_ptr(mut self) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         return self._provider.unsafe_ptr()[].ptr()
 
     @inline(.always)
@@ -132,25 +132,31 @@ struct PinnedIoBuffer[Prov: PinnedMemProvider](IoBuffer):
 # ===-----------------------------------------------------------------------===#
 
 
-comptime GpuPollReadyFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
-comptime GpuPollDropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime GpuPollReadyFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> Bool
+comptime GpuPollDropFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 
 
-def _noop_gpu_ready(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+def _noop_gpu_ready(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     return False
 
 
-def _noop_gpu_drop(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_gpu_drop(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
 def _q_is_ready[
     Q: EventQueryProvider
-](raw: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     return raw.unsafe_bitcast[Q]()[].is_ready()
 
 
-def _q_drop[Q: EventQueryProvider](raw: MutOpaquePointer[MutUntrackedOrigin]):
+def _q_drop[
+    Q: EventQueryProvider
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var q_ptr = raw.unsafe_bitcast[Q]()
     comptime if conforms_to(Q, Deinitable):
         q_ptr.unsafe_bitcast[downcast[Q, Deinitable]]().unsafe_deinit_pointee()
@@ -159,7 +165,7 @@ def _q_drop[Q: EventQueryProvider](raw: MutOpaquePointer[MutUntrackedOrigin]):
 
 def _q_drop_inline[
     Q: EventQueryProvider
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var q_ptr = raw.unsafe_bitcast[Q]()
     comptime if conforms_to(Q, Deinitable):
         q_ptr.unsafe_bitcast[downcast[Q, Deinitable]]().unsafe_deinit_pointee()
@@ -172,7 +178,7 @@ comptime _INLINE_POLL_BYTES: Int = _INLINE_POLL_WORDS * 8
 
 @inline(.always)
 def _try_claim_gpu_completion(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
 ) -> Bool:
     """Atomically claims single completion by transitioning `op[].state` -> `DONE`.
 
@@ -181,7 +187,7 @@ def _try_claim_gpu_completion(
     """
     var state_ptr = (
         Pointer(to=op[].state)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[UInt8]()
     )
     var prev = Atomic[UInt8]._xchg[ordering=.acquire_release](
@@ -192,7 +198,7 @@ def _try_claim_gpu_completion(
 
 @inline(.always)
 def _try_arm_gpu_op_for_poll(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
 ) -> Bool:
     """Atomically transitions `op[].state` from `INIT` -> `SUBMITTED`.
 
@@ -201,7 +207,7 @@ def _try_arm_gpu_op_for_poll(
     """
     var state_ptr = (
         Pointer(to=op[].state)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[UInt8]()
     )
     var expected = OpStateCode.INIT.raw_value()
@@ -215,7 +221,7 @@ def _try_arm_gpu_op_for_poll(
 
 
 def _wait_node_complete_cb(
-    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -232,20 +238,22 @@ struct PendingGpuSlot(Copyable, Movable):
     with 0 heap allocations (`alloc_spy == 0`, Gap 13.1).
     """
 
-    var query_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var query_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var is_ready_fn: GpuPollReadyFn
     var drop_fn: GpuPollDropFn
-    var op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     var active: Bool
     var is_inline: Bool
     var inline_buf: Array[UInt64, _INLINE_POLL_WORDS]
 
     def __init__(out self):
-        var dummy = MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8)
+        var dummy = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+            unsafe_from_address=8
+        )
         self.query_ctx = dummy
         self.is_ready_fn = _noop_gpu_ready
         self.drop_fn = _noop_gpu_drop
-        self.op = MutPointer[IntrusiveOpHeader, MutUntrackedOrigin](
+        self.op = MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
         self.active = False
@@ -254,10 +262,10 @@ struct PendingGpuSlot(Copyable, Movable):
 
     def __init__(
         out self,
-        query_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        query_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         is_ready_fn: GpuPollReadyFn,
         drop_fn: GpuPollDropFn,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         active: Bool,
         is_inline: Bool = False,
     ):
@@ -270,11 +278,11 @@ struct PendingGpuSlot(Copyable, Movable):
         self.inline_buf = Array[UInt64, _INLINE_POLL_WORDS](fill=UInt64(0))
 
     @inline(.always)
-    def inline_ptr(mut self) -> MutOpaquePointer[MutUntrackedOrigin]:
+    def inline_ptr(mut self) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
         return (
             self.inline_buf.unsafe_ptr()
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
 
@@ -291,14 +299,17 @@ struct _DefaultEventQuery(EventQueryProvider):
 
 def _bridge_tick_poll_cb[
     Q: EventQueryProvider
-](ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle,) -> Int:
+](
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    mut worker: WorkerHandle,
+) -> Int:
     var bridge = ctx.unsafe_bitcast[GpuCompletionBridge[Q]]()
     return GpuCompletionBridge[Q].poll_pending_ptr(bridge, worker)
 
 
 def _bridge_has_pending_cb[
     Q: EventQueryProvider
-](ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
+](ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Bool:
     var bridge = ctx.unsafe_bitcast[GpuCompletionBridge[Q]]()
     return bridge[].pending_count() > 0
 
@@ -387,7 +398,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
 
     var waker: ShardWaker
     var _state: OwnedPointer[_GpuBridgeState]
-    var _pin: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _pin: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self, waker: ShardWaker, initial_capacity: Int = 16):
         self.waker = waker.copy()
@@ -403,7 +414,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         self._pin = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -422,7 +433,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
 
     @inline(.always)
     def notify_external(
-        self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ):
         """Injects an intrusive operation from a GPU host callback thread (single-completion guarded).
 
@@ -437,7 +448,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         while True:
             var found = False
             var drop_fn: GpuPollDropFn = _noop_gpu_drop
-            var q_ctx = MutOpaquePointer[MutUntrackedOrigin](
+            var q_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             )
             st[]._acquire_lock()
@@ -468,7 +479,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
 
     @inline(.always)
     def notify_external_node(
-        self, node: MutPointer[VyukovMpscNode, MutUntrackedOrigin]
+        self, node: MutPointer[VyukovMpscNode, MutUnsafeUntrackedOrigin]
     ):
         """Injects a raw `VyukovMpscNode` from an external callback thread."""
         var st = self._state.ptr().unsafe_mut_cast[True]()
@@ -493,7 +504,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         var ctx_ptr = (
             Pointer(to=self)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         return TickPollHook(
             _bridge_tick_poll_cb[Self.Q],
@@ -513,8 +524,8 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
     def register_poll_raw(
         mut self,
         is_ready_fn: GpuPollReadyFn,
-        query_ctx: MutOpaquePointer[MutUntrackedOrigin],
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        query_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         drop_fn: GpuPollDropFn = _noop_gpu_drop,
     ) -> Int:
         """Registers a non-owning or custom-managed non-blocking poll slot (0 allocs if slot free).
@@ -543,7 +554,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         return idx
 
     def cancel_event(
-        mut self, op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self, op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     ) -> Bool:
         """Cancels and removes any active poll slot registered for `op`.
 
@@ -558,7 +569,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         while True:
             var found = False
             var drop_fn: GpuPollDropFn = _noop_gpu_drop
-            var q_ctx = MutOpaquePointer[MutUntrackedOrigin](
+            var q_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             )
             st[]._acquire_lock()
@@ -591,7 +602,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
     def register_event(
         mut self,
         var query: Self.Q,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         """Registers an owned `Self.Q: EventQueryProvider` for Step C polling.
         """
@@ -602,7 +613,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
     ](
         mut self,
         var query: P,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ) -> Int:
         """Registers an owned `P: EventQueryProvider` for Step C polling.
 
@@ -619,11 +630,11 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
                 _q_drop_inline[P](
                     Pointer(to=query)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 forget_deinit(query^)
                 return -1
-            var dummy = MutOpaquePointer[MutUntrackedOrigin](
+            var dummy = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             )
             var slot = PendingGpuSlot(
@@ -642,7 +653,9 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
             return idx
         else:
             var qa = alloc(Layout[P](length=1))
-            var qp = qa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var qp = qa.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             qp.unsafe_write(query^)
             _ = qa^.unsafe_leak()
             return self.register_poll_raw(
@@ -657,7 +670,7 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
     ](
         mut self,
         var query: P,
-        wait_node: MutPointer[WaitNode, MutUntrackedOrigin],
+        wait_node: MutPointer[WaitNode, MutUnsafeUntrackedOrigin],
     ) -> Int:
         """Registers an `EventQueryProvider` that signals `wait_node` when ready.
         """
@@ -666,13 +679,14 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         )
         wait_node[].header.state = OpStateCode.SUBMITTED
         var hdr_ptr = Pointer(to=wait_node[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         return self.register_poll[P](query^, hdr_ptr)
 
     @staticmethod
     def poll_pending_ptr(
-        bridge: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        bridge: MutPointer[Self, MutUnsafeUntrackedOrigin],
+        mut worker: WorkerHandle,
     ) -> Int:
         """Pointer-dispatched non-blocking poll preventing `-O3` `mut self` copy-back.
         """
@@ -684,11 +698,11 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         while True:
             var has_ready = False
             var claimed = False
-            var op_ptr = MutPointer[IntrusiveOpHeader, MutUntrackedOrigin](
-                unsafe_from_address=8
-            )
+            var op_ptr = MutPointer[
+                IntrusiveOpHeader, MutUnsafeUntrackedOrigin
+            ](unsafe_from_address=8)
             var drop_fn: GpuPollDropFn = _noop_gpu_drop
-            var q_ctx = MutOpaquePointer[MutUntrackedOrigin](
+            var q_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             )
 
@@ -739,7 +753,9 @@ struct GpuCompletionBridge[Q: EventQueryProvider = _DefaultEventQuery](
         Called by `CoreShard` Step C and Step I.3 via `TickPollHook`.
         """
         self._ensure_pinned()
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](self_ptr.unsafe_bitcast[NoneType]())

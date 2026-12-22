@@ -347,9 +347,9 @@ struct addrinfo_macos(Copyable, Defaultable, Movable):
     var ai_protocol: c_int
     var ai_addrlen: c_uint
     var _pad0: c_uint
-    var ai_canonname: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var ai_addr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var ai_next: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_canonname: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var ai_addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var ai_next: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.ai_flags = 0
@@ -373,9 +373,9 @@ struct addrinfo_linux(Copyable, Defaultable, Movable):
     var ai_protocol: c_int
     var ai_addrlen: c_uint
     var _pad0: c_uint
-    var ai_addr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var ai_canonname: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-    var ai_next: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var ai_addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var ai_canonname: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
+    var ai_next: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.ai_flags = 0
@@ -396,7 +396,7 @@ comptime addrinfo = addrinfo_macos if CompilationTarget.is_macos() else addrinfo
 struct iovec(Copyable, Defaultable, Movable):
     """POSIX `struct iovec` (16 bytes, align 8)."""
 
-    var iov_base: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var iov_base: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var iov_len: c_size_t
 
     def __init__(out self):
@@ -408,13 +408,13 @@ struct iovec(Copyable, Defaultable, Movable):
 struct msghdr_macos(Copyable, Defaultable, Movable):
     """Darwin `struct msghdr` (48 bytes, align 8)."""
 
-    var msg_name: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var msg_name: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var msg_namelen: c_uint
     var _pad0: c_uint
-    var msg_iov: Optional[MutPointer[iovec, MutUntrackedOrigin]]
+    var msg_iov: Optional[MutPointer[iovec, MutUnsafeUntrackedOrigin]]
     var msg_iovlen: c_int
     var _pad1: c_int
-    var msg_control: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var msg_control: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var msg_controllen: c_uint
     var msg_flags: c_int
 
@@ -434,12 +434,12 @@ struct msghdr_macos(Copyable, Defaultable, Movable):
 struct msghdr_linux(Copyable, Defaultable, Movable):
     """Linux `struct msghdr` (56 bytes, align 8)."""
 
-    var msg_name: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var msg_name: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var msg_namelen: c_uint
     var _pad0: c_uint
-    var msg_iov: Optional[MutPointer[iovec, MutUntrackedOrigin]]
+    var msg_iov: Optional[MutPointer[iovec, MutUnsafeUntrackedOrigin]]
     var msg_iovlen: c_size_t
-    var msg_control: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var msg_control: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var msg_controllen: c_size_t
     var msg_flags: c_int
     var _pad1: c_int
@@ -534,7 +534,7 @@ def cmsg_len(length: Int) -> Int:
 @inline(.always)
 def cmsg_firsthdr(
     msg: MutPointer[msghdr, _]
-) -> Optional[MutPointer[cmsghdr, MutUntrackedOrigin]]:
+) -> Optional[MutPointer[cmsghdr, MutUnsafeUntrackedOrigin]]:
     """Returns pointer to the first `cmsghdr` in `msg`, or `None` if absent (`CMSG_FIRSTHDR`).
     """
     comptime if CompilationTarget.is_macos():
@@ -544,7 +544,7 @@ def cmsg_firsthdr(
         if case .some(ctrl) = m[].msg_control:
             return Optional(
                 ctrl.unsafe_bitcast[cmsghdr]().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         return None
@@ -555,7 +555,7 @@ def cmsg_firsthdr(
         if case .some(ctrl) = m[].msg_control:
             return Optional(
                 ctrl.unsafe_bitcast[cmsghdr]().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
             )
         return None
@@ -564,12 +564,12 @@ def cmsg_firsthdr(
 @inline(.always)
 def cmsg_data(
     cmsg: MutPointer[cmsghdr, _]
-) -> MutPointer[UInt8, MutUntrackedOrigin]:
+) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
     """Returns pointer to payload bytes immediately following `cmsghdr` (`CMSG_DATA`).
     """
     return (
         cmsg.unsafe_bitcast[UInt8]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_offset(cmsg_align(size_of[cmsghdr]()))
     )
 
@@ -700,7 +700,7 @@ def addrinfo_addrlen(ai: addrinfo) -> c_uint:
 @inline(.always)
 def addrinfo_addr(
     ai: addrinfo,
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     comptime if CompilationTarget.is_macos():
         return rebind[addrinfo_macos](ai).ai_addr
     else:
@@ -710,7 +710,7 @@ def addrinfo_addr(
 @inline(.always)
 def addrinfo_next(
     ai: addrinfo,
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     comptime if CompilationTarget.is_macos():
         return rebind[addrinfo_macos](ai).ai_next
     else:
@@ -809,8 +809,8 @@ def listen(fd: c_int, backlog: c_int) -> c_int:
 @inline(.always)
 def accept(
     fd: c_int,
-    addr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
-    addrlen: Optional[MutPointer[c_uint, MutUntrackedOrigin]],
+    addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+    addrlen: Optional[MutPointer[c_uint, MutUnsafeUntrackedOrigin]],
 ) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return external_call["accept", c_int](fd, addr, addrlen)
@@ -821,8 +821,8 @@ def accept(
 @inline(.always)
 def accept4(
     fd: c_int,
-    addr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
-    addrlen: Optional[MutPointer[c_uint, MutUntrackedOrigin]],
+    addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+    addrlen: Optional[MutPointer[c_uint, MutUnsafeUntrackedOrigin]],
     flags: c_int,
 ) -> c_int:
     """Linux `accept4(fd, addr, addrlen, flags)` (falls back to `accept` on macOS).
@@ -895,7 +895,7 @@ def recvmmsg(
     msgvec: MutPointer[mmsghdr, _],
     vlen: c_uint,
     flags: c_int,
-    timeout: Optional[MutPointer[timespec_t, MutUntrackedOrigin]] = None,
+    timeout: Optional[MutPointer[timespec_t, MutUnsafeUntrackedOrigin]] = None,
 ) -> c_int:
     """Linux `recvmmsg(fd, msgvec, vlen, flags, timeout)` (returns `-1` outside Linux).
     """
@@ -946,8 +946,8 @@ def recvfrom(
     buf: MutOpaquePointer[_],
     length: Int,
     flags: c_int,
-    src_addr: Optional[MutOpaquePointer[MutUntrackedOrigin]],
-    addrlen: Optional[MutPointer[c_uint, MutUntrackedOrigin]],
+    src_addr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+    addrlen: Optional[MutPointer[c_uint, MutUnsafeUntrackedOrigin]],
 ) -> Int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         return Int(
@@ -1050,7 +1050,7 @@ def socketpair(
 def getaddrinfo(
     node: String,
     hints: ImmPointer[addrinfo, _],
-    res: MutPointer[Optional[MutOpaquePointer[MutUntrackedOrigin]], _],
+    res: MutPointer[Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]], _],
 ) -> c_int:
     """Blocking `getaddrinfo(node, NULL, hints, res)` (service is always NULL).
 
@@ -1059,7 +1059,7 @@ def getaddrinfo(
     """
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var n = node.copy()
-        var service: Optional[ImmOpaquePointer[ImmUntrackedOrigin]] = None
+        var service: Optional[ImmOpaquePointer[ImmUnsafeUntrackedOrigin]] = None
         var rc = external_call["getaddrinfo", c_int](
             n.as_c_string_span(), service, hints, res
         )
@@ -1080,7 +1080,8 @@ def gai_strerror(code: c_int) -> String:
     """Returns the libc description of a `getaddrinfo` `EAI_*` error code."""
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = external_call[
-            "gai_strerror", Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+            "gai_strerror",
+            Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]],
         ](code)
         if case .some(ptr) = p:
             return String(unsafe_from_utf8_ptr=ptr)

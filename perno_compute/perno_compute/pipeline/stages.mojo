@@ -508,7 +508,7 @@ struct Parallel[
         out_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -544,7 +544,7 @@ struct Parallel[
         bufs_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -616,7 +616,7 @@ struct Parallel[
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -638,7 +638,7 @@ struct Parallel[
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -807,7 +807,9 @@ struct Named[origin: ImmOrigin, //, label: StaticString, Inner: Stage](
             comptime if Self.Inner.NODE_COUNT == 1:
                 var t0 = exec.on_stage_start(Self.label)
                 var res: Self.O
-                comptime if Self.Inner._USES_EXECUTOR and E.IS_PARALLEL:
+                comptime if Self.Inner._USES_EXECUTOR and (
+                    E.IS_PARALLEL or E.IS_CANCELLABLE
+                ):
                     var uexec = exec.as_untraced()
                     res = self.inner[].run_with(uexec, arg)
                 else:
@@ -964,7 +966,7 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
         out_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -999,7 +1001,7 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
         bufs_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -1067,7 +1069,7 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -1089,7 +1091,7 @@ struct OwnedParallel[*elements: _MovableStage](Movable, Stage):
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -1340,17 +1342,19 @@ def rt_run[
     Never submits per-stage tasks to the runtime front door; every `|` and `&`
     stage runs inside one `ComputeCtx` with ~1 ns Heartbeat fork-join splits.
     """
-    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[ImmUntrackedOrigin]()
-    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin]()
+    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[
+        ImmUnsafeUntrackedOrigin
+    ]()
+    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var sp_raw = (
         stage_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var ap_raw = (
         arg_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(sp_raw)
     _pin_keep_alive(ap_raw)
@@ -1373,17 +1377,19 @@ def rt_run_traced[
 ]:
     """Executes an entire `Stage` DAG on `rt` (SINGLE `rt.compute(...)` entry) with tracing.
     """
-    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[ImmUntrackedOrigin]()
-    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin]()
+    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[
+        ImmUnsafeUntrackedOrigin
+    ]()
+    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var sp_raw = (
         stage_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var ap_raw = (
         arg_ptr.unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(sp_raw)
     _pin_keep_alive(ap_raw)

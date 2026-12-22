@@ -54,7 +54,7 @@ def _unlink_best_effort(path: String):
 
 def _verify_proactor_zero_leaks[
     P: Proactor
-](proactor_ptr: MutPointer[P, MutUntrackedOrigin]) -> Bool:
+](proactor_ptr: MutPointer[P, MutUnsafeUntrackedOrigin]) -> Bool:
     comptime match P:
         case == SimProactor:
             return proactor_ptr.unsafe_bitcast[
@@ -86,7 +86,7 @@ def _run_proactor_conformance[
     var exec = FiberExecutor(shard)
 
     var file_path_ptr = Pointer(to=file_path).unsafe_origin_cast[
-        ImmUntrackedOrigin
+        ImmUnsafeUntrackedOrigin
     ]()
 
     def _fiber_pillars(
@@ -158,7 +158,7 @@ def _run_proactor_conformance[
                 var ss = StopSource()
                 var tok = ss.token()
                 var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
 
                 def _silent_client(

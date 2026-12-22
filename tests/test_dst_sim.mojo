@@ -77,22 +77,22 @@ struct _SimHarness(not Movable):
 
 
 def _h_push_lifo(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     pass
 
 
 def _h_push_fifo(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
 ):
     pass
 
 
 def _h_sched_timer(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
     delay_ns: UInt64,
 ):
     var h = shard.unsafe_bitcast[_SimHarness]()
@@ -101,8 +101,8 @@ def _h_sched_timer(
 
 
 def _h_cancel_timer(
-    shard: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[TimerNode, MutUntrackedOrigin],
+    shard: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+    node: MutPointer[TimerNode, MutUnsafeUntrackedOrigin],
 ):
     var h = shard.unsafe_bitcast[_SimHarness]()
     h[].wheel.cancel(node)
@@ -112,9 +112,9 @@ def _make_sim_worker(mut h: _SimHarness) -> WorkerHandle:
     return WorkerHandle(
         shard_ptr=Pointer(to=h)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         now_ns_ptr=Pointer(to=h.now_ns).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ](),
         shard_id=UInt16(0),
         inline_depth=UInt8(0),
@@ -127,15 +127,15 @@ def _make_sim_worker(mut h: _SimHarness) -> WorkerHandle:
 
 
 def _slab_op_cleanup(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var slab = ctx.unsafe_bitcast[StatsSlabAllocator]()
     slab[].free(op.unsafe_bitcast[NoneType]())
 
 
 def _timer_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -180,7 +180,7 @@ def _run_seeded_scenario(
     var quarantine = CancelQuarantine()
     var digest = UInt64(0x517CC1B727220A95) ^ seed
 
-    var slab_ctx = MutOpaquePointer[MutUntrackedOrigin](
+    var slab_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=slab))
     )
 
@@ -195,13 +195,13 @@ def _run_seeded_scenario(
         for i in range(64):
             tx_ptr[unsafe_offset=i] = UInt8((Int(seed) + i) & 0xFF)
 
-        var op = InFlightOp[MutUntrackedOrigin, SimProactor](
+        var op = InFlightOp[MutUnsafeUntrackedOrigin, SimProactor](
             tx_ptr, 3584, fd_a, OpKind.SEND_ZC
         )
         sim.submit_send(
             op.header_ptr(),
             fd_a,
-            ImmPointer[UInt8, MutUntrackedOrigin](
+            ImmPointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(tx_ptr)
             ),
             3584,
@@ -220,13 +220,13 @@ def _run_seeded_scenario(
         guard case .some(tx_raw) = tx_opt else:
             raise Error("slab alloc failed in DST scenario 1")
         var tx_ptr = tx_raw.unsafe_bitcast[UInt8]()
-        var op = InFlightOp[MutUntrackedOrigin, SimProactor](
+        var op = InFlightOp[MutUnsafeUntrackedOrigin, SimProactor](
             tx_ptr, 3584, fd_a, OpKind.SEND_ZC
         )
         sim.submit_send(
             op.header_ptr(),
             fd_a,
-            ImmPointer[UInt8, MutUntrackedOrigin](
+            ImmPointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(tx_ptr)
             ),
             3584,
@@ -317,7 +317,7 @@ def _run_seeded_scenario(
         var node = TimerNode()
         var delay = TICK_NS * UInt64(1 + Int(seed % UInt64(8)))
         harness.wheel.insert(
-            Pointer(to=node).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=node).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             t_op,
             delay,
             harness.now_ns,
@@ -577,9 +577,9 @@ def test_sim_proactor_strict_badf_and_invariants() raises:
     var worker = _make_sim_worker(harness)
 
     var dummy = UInt8(0)
-    var dp = Pointer(to=dummy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dp = Pointer(to=dummy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var hdr = IntrusiveOpHeader()
-    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hp = Pointer(to=hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     # Bogus FD 777 must return IoError.BADF across recv, recv_buffered, send, accept, file_read, file_write, fsync, close
     sim.submit_recv(hp, Int32(777), dp, 1, worker)
@@ -743,7 +743,9 @@ def test_wave3_sim_unix_pipe_signals_and_wall_clock() raises:
     var lfd = sim.virtual_unix_bind(String("/sim/app.sock"))
     var cfd = sim.virtual_unix_connect(String("/sim/app.sock"))
     var acc_hdr = IntrusiveOpHeader()
-    var acc_hp = Pointer(to=acc_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var acc_hp = Pointer(to=acc_hdr).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     sim.submit_accept_multi(acc_hp, lfd, worker)
     while acc_hdr.state != OpStateCode.DONE:
         _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
@@ -754,21 +756,21 @@ def test_wave3_sim_unix_pipe_signals_and_wall_clock() raises:
     var rx = Array[UInt8, 6](fill=UInt8(0))
     var sh = IntrusiveOpHeader()
     var rh = IntrusiveOpHeader()
-    var shp = Pointer(to=sh).unsafe_origin_cast[MutUntrackedOrigin]()
-    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp = Pointer(to=sh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(
         shp,
         cfd,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         6,
         worker,
     )
     sim.submit_recv(
         rhp,
         sfd,
-        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         6,
         worker,
     )
@@ -794,14 +796,14 @@ def test_wave3_sim_unix_pipe_signals_and_wall_clock() raises:
         wfd,
         ptx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         4,
         worker,
     )
     sim.submit_pipe_read(
         rhp,
         rfd,
-        prx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        prx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         4,
         worker,
     )
@@ -873,15 +875,15 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
     var rx = Array[UInt8, 8](fill=UInt8(0))
     var sh = IntrusiveOpHeader()
     var rh = IntrusiveOpHeader()
-    var shp = Pointer(to=sh).unsafe_origin_cast[MutUntrackedOrigin]()
-    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp = Pointer(to=sh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     sim.submit_send(
         shp,
         a,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         8,
         worker,
     )
@@ -894,7 +896,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
     sim.submit_recv(
         rhp,
         b,
-        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         8,
         worker,
     )
@@ -915,7 +917,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
         a,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         8,
         worker,
     )
@@ -926,13 +928,13 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
 
     # Next send must park in send_waiters because b's rx_buf is full (4/4)
     var sh2 = IntrusiveOpHeader()
-    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(
         shp2,
         a,
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         4,
         worker,
     )
@@ -944,7 +946,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
     sim.submit_recv(
         rhp,
         b,
-        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         4,
         worker,
     )
@@ -960,13 +962,13 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
     var w1: Array[UInt8, 4] = [UInt8(1), UInt8(2), UInt8(3), UInt8(4)]
     var w2: Array[UInt8, 4] = [UInt8(9), UInt8(8), UInt8(7), UInt8(6)]
     var fw = IntrusiveOpHeader()
-    var fwp = Pointer(to=fw).unsafe_origin_cast[MutUntrackedOrigin]()
+    var fwp = Pointer(to=fw).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_file_write(
         fwp,
         ffd,
         w1.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         4,
         Int64(0),
         worker,
@@ -992,7 +994,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
         ffd,
         w2.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         4,
         Int64(4),
         worker,
@@ -1014,7 +1016,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
     sim.submit_file_read(
         fwp,
         ffd2,
-        rbuf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rbuf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         8,
         Int64(0),
         worker,
@@ -1037,7 +1039,7 @@ def test_wave3_sim_network_chaos_and_crash_storage() raises:
         fd_d,
         w1.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         4,
         Int64(0),
         worker,
@@ -1094,11 +1096,11 @@ def test_wave3_sim_world_swarm_flight_and_shrinker() raises:
     # Park recv on node 1 and step world until idle
     var rx1 = Array[UInt8, 32](fill=UInt8(0))
     var rh1 = IntrusiveOpHeader()
-    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     world.node_ptr(1)[].submit_recv(
         rhp1,
         n1_udp,
-        rx1.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx1.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         32,
         worker,
     )
@@ -1117,11 +1119,11 @@ def test_wave3_sim_world_swarm_flight_and_shrinker() raises:
     )
     var rx2 = Array[UInt8, 32](fill=UInt8(0))
     var rh2 = IntrusiveOpHeader()
-    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     world.node_ptr(2)[].submit_recv(
         rhp2,
         n2_udp,
-        rx2.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx2.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         32,
         worker,
     )
@@ -1187,21 +1189,21 @@ struct _ShardTaskRec(Defaultable, not Movable):
     var task_id: Int
     var ran_shard: Int
     var ran_time_ns: UInt64
-    var trace_ptr: MutPointer[String, MutUntrackedOrigin]
+    var trace_ptr: MutPointer[String, MutUnsafeUntrackedOrigin]
 
     def __init__(out self):
         self.header = IntrusiveOpHeader()
         self.task_id = 0
         self.ran_shard = -1
         self.ran_time_ns = 0
-        self.trace_ptr = MutPointer[String, MutUntrackedOrigin](
+        self.trace_ptr = MutPointer[String, MutUnsafeUntrackedOrigin](
             unsafe_from_address=8
         )
 
     def __init__(
         out self,
         task_id: Int,
-        trace_ptr: MutPointer[String, MutUntrackedOrigin],
+        trace_ptr: MutPointer[String, MutUnsafeUntrackedOrigin],
     ):
         self.header = IntrusiveOpHeader(OpKind.TASK, _sim_shard_task_cb)
         self.task_id = task_id
@@ -1211,7 +1213,7 @@ struct _ShardTaskRec(Defaultable, not Movable):
 
 
 def _sim_shard_task_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1244,7 +1246,9 @@ def test_sim_shard_world_spsc_mpsc_latency_and_virtual_heartbeat() raises:
     assert_equal(world.shard_count(), 3)
 
     var trace = OwnedPointer[String](init_with=lambda () -> String: String())
-    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     # 1. Virtual SPSC transit latency (20_000 ns): Shard 0 -> peer 0 (Shard 1)
     var spsc_rec = OwnedPointer[_ShardTaskRec](
@@ -1255,7 +1259,7 @@ def test_sim_shard_world_spsc_mpsc_latency_and_virtual_heartbeat() raises:
     var spsc_hdr = (
         Pointer(to=spsc_rec[])
         .unsafe_bitcast[IntrusiveOpHeader]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     assert_true(world.shard_ptr(0)[].send_to_peer_spsc(0, spsc_hdr))
     assert_equal(world.spsc_sent_count(), 1)
@@ -1281,7 +1285,7 @@ def test_sim_shard_world_spsc_mpsc_latency_and_virtual_heartbeat() raises:
     var mpsc_hdr = (
         Pointer(to=mpsc_rec[])
         .unsafe_bitcast[IntrusiveOpHeader]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     assert_true(world.send_mpsc(2, mpsc_hdr))
     assert_equal(world.mpsc_sent_count(), 1)
@@ -1329,7 +1333,7 @@ def test_sim_shard_world_spsc_mpsc_latency_and_virtual_heartbeat() raises:
     world.shard_ptr(0)[].push_send(
         Pointer(to=steal_rec[])
         .unsafe_bitcast[IntrusiveOpHeader]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _ = world.run_until_idle()
     assert_equal(steal_rec[].header.state, OpStateCode.DONE)
@@ -1359,7 +1363,9 @@ def _run_sim_shard_world_trace(seed: UInt64) raises -> Tuple[UInt64, String]:
     )
     var world = SimShardWorld(cfg^)
     var trace = OwnedPointer[String](init_with=lambda () -> String: String())
-    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[MutUntrackedOrigin]()
+    var trace_ptr = Pointer(to=trace[]).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     var recs = List[OwnedPointer[_ShardTaskRec]](capacity=18)
     for i in range(18):
@@ -1375,17 +1381,17 @@ def _run_sim_shard_world_trace(seed: UInt64) raises -> Tuple[UInt64, String]:
         world.shard_ptr(0)[].push_fifo(
             Pointer(to=recs[i][])
             .unsafe_bitcast[IntrusiveOpHeader]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
     world.shard_ptr(0)[].push_lifo(
         Pointer(to=recs[10][])
         .unsafe_bitcast[IntrusiveOpHeader]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     world.shard_ptr(0)[].push_lifo(
         Pointer(to=recs[11][])
         .unsafe_bitcast[IntrusiveOpHeader]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
     # Enqueue 6 delayed cross-shard SPSC / MPSC tasks across shards
@@ -1393,7 +1399,7 @@ def _run_sim_shard_world_trace(seed: UInt64) raises -> Tuple[UInt64, String]:
         var hdr_p = (
             Pointer(to=recs[i][])
             .unsafe_bitcast[IntrusiveOpHeader]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if (i & 1) == 0:
             assert_true(world.send_spsc(i % 3, (i + 1) % 3, hdr_p))
@@ -1617,12 +1623,12 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     var tx_ptr = (
         tx.unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
 
     # First send fills b's 4-byte window
     var sh0 = IntrusiveOpHeader()
-    var shp0 = Pointer(to=sh0).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp0 = Pointer(to=sh0).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(shp0, a, tx_ptr, 4, worker)
     while sh0.state != OpStateCode.DONE:
         _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
@@ -1630,12 +1636,12 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
 
     # Park two backpressured sends from `a` in `b.send_waiters`
     var sh1 = IntrusiveOpHeader()
-    var shp1 = Pointer(to=sh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp1 = Pointer(to=sh1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(shp1, a, tx_ptr, 4, worker)
 
     var sh2 = IntrusiveOpHeader()
     sh2.op_kind = OpKind.SEND_ZC
-    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var shp2 = Pointer(to=sh2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(shp2, a, tx_ptr, 4, worker)
 
     _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
@@ -1654,11 +1660,11 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     # Peer `b` still reads the 4 bytes that arrived before close, then observes EOF
     var rx = Array[UInt8, 8](fill=UInt8(0))
     var rh = IntrusiveOpHeader()
-    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp = Pointer(to=rh).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_recv(
         rhp,
         b,
-        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         8,
         worker,
     )
@@ -1672,7 +1678,7 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     sim.submit_recv(
         rhp,
         b,
-        rx.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        rx.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         8,
         worker,
     )
@@ -1691,14 +1697,14 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     sim.set_rx_buf_cap(rfd, 4)
 
     var ph0 = IntrusiveOpHeader()
-    var php0 = Pointer(to=ph0).unsafe_origin_cast[MutUntrackedOrigin]()
+    var php0 = Pointer(to=ph0).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_pipe_write(php0, wfd, tx_ptr, 4, worker)
     while ph0.state != OpStateCode.DONE:
         _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
     assert_equal(ph0.res, Int32(4))
 
     var ph1 = IntrusiveOpHeader()
-    var php1 = Pointer(to=ph1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var php1 = Pointer(to=ph1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_pipe_write(php1, wfd, tx_ptr, 4, worker)
     _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
     assert_true(ph1.state != OpStateCode.DONE)
@@ -1718,14 +1724,14 @@ def test_p0_5a_close_fd_fails_backpressured_peer_send_waiters() raises:
     sim.set_rx_buf_cap(b2, 4)
 
     var s20 = IntrusiveOpHeader()
-    var s20p = Pointer(to=s20).unsafe_origin_cast[MutUntrackedOrigin]()
+    var s20p = Pointer(to=s20).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(s20p, a2, tx_ptr, 4, worker)
     while s20.state != OpStateCode.DONE:
         _ = sim.poll_and_wait(Optional(UInt64(50_000_000)), worker)
     assert_equal(s20.res, Int32(4))
 
     var s21 = IntrusiveOpHeader()
-    var s21p = Pointer(to=s21).unsafe_origin_cast[MutUntrackedOrigin]()
+    var s21p = Pointer(to=s21).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim.submit_send(s21p, a2, tx_ptr, 4, worker)
     _ = sim.poll_and_wait(Optional(UInt64(1_000_000)), worker)
     assert_true(s21.state != OpStateCode.DONE)
@@ -1819,11 +1825,11 @@ def test_p1_9b_sim_proactor_ipv6_bind_peer_and_pipe_recv_buffered() raises:
     # 3a. Data already written -> submit_recv_buffered returns valid BufLease
     var msg1 = StaticString("pipe-buf-1")
     var wh1 = IntrusiveOpHeader()
-    var whp1 = Pointer(to=wh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var whp1 = Pointer(to=wh1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim[].submit_pipe_write(
         whp1,
         wfd,
-        msg1.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+        msg1.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         msg1.byte_length(),
         worker,
     )
@@ -1832,7 +1838,7 @@ def test_p1_9b_sim_proactor_ipv6_bind_peer_and_pipe_recv_buffered() raises:
     assert_equal(wh1.res, Int32(10))
 
     var rh1 = IntrusiveOpHeader()
-    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp1 = Pointer(to=rh1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim[].submit_recv_buffered(rhp1, rfd, UInt16(0), worker)
     while rh1.state != OpStateCode.DONE:
         _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)
@@ -1845,18 +1851,18 @@ def test_p1_9b_sim_proactor_ipv6_bind_peer_and_pipe_recv_buffered() raises:
 
     # 3b. Parked submit_recv_buffered wakes when submit_pipe_write delivers data
     var rh2 = IntrusiveOpHeader()
-    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp2 = Pointer(to=rh2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim[].submit_recv_buffered(rhp2, rfd, UInt16(0), worker)
     _ = sim[].poll_and_wait(Optional(UInt64(1_000_000)), worker)
     assert_true(rh2.state != OpStateCode.DONE)
 
     var msg2 = StaticString("parked!")
     var wh2 = IntrusiveOpHeader()
-    var whp2 = Pointer(to=wh2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var whp2 = Pointer(to=wh2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim[].submit_pipe_write(
         whp2,
         wfd,
-        msg2.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+        msg2.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         msg2.byte_length(),
         worker,
     )
@@ -1872,7 +1878,7 @@ def test_p1_9b_sim_proactor_ipv6_bind_peer_and_pipe_recv_buffered() raises:
     # 3c. Writer closes -> submit_recv_buffered completes with EOF (res == 0, zero leaks)
     sim[].close_fd(wfd)
     var rh3 = IntrusiveOpHeader()
-    var rhp3 = Pointer(to=rh3).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rhp3 = Pointer(to=rh3).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     sim[].submit_recv_buffered(rhp3, rfd, UInt16(0), worker)
     while rh3.state != OpStateCode.DONE:
         _ = sim[].poll_and_wait(Optional(UInt64(50_000_000)), worker)

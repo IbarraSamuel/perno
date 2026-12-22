@@ -307,9 +307,9 @@ struct TrySequence[S1: TryStage, S2: TryStage](ComposableTryStage):
 struct _TryParallelCtx[S1: TryStage, S2: TryStage, Exec: PipelineExecutor](
     not Movable
 ):
-    var s1: Pointer[Self.S1, ImmUntrackedOrigin]
-    var s2: Pointer[Self.S2, ImmUntrackedOrigin]
-    var arg: Pointer[Self.S1.I, ImmUntrackedOrigin]
+    var s1: Pointer[Self.S1, ImmUnsafeUntrackedOrigin]
+    var s2: Pointer[Self.S2, ImmUnsafeUntrackedOrigin]
+    var arg: Pointer[Self.S1.I, ImmUnsafeUntrackedOrigin]
     var out1: MaybeUninit[Self.S1.O]
     var out2: MaybeUninit[Self.S2.O]
     var has1: Bool
@@ -323,9 +323,9 @@ struct _TryParallelCtx[S1: TryStage, S2: TryStage, Exec: PipelineExecutor](
 
     def __init__(
         out self,
-        s1: Pointer[Self.S1, ImmUntrackedOrigin],
-        s2: Pointer[Self.S2, ImmUntrackedOrigin],
-        arg: Pointer[Self.S1.I, ImmUntrackedOrigin],
+        s1: Pointer[Self.S1, ImmUnsafeUntrackedOrigin],
+        s2: Pointer[Self.S2, ImmUnsafeUntrackedOrigin],
+        arg: Pointer[Self.S1.I, ImmUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ):
         self.s1 = s1
@@ -361,7 +361,7 @@ def _try_parallel_branch[
     S1: TryStage, S2: TryStage, Exec: PipelineExecutor
 ](
     branch_idx: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut ctx: ComputeCtx,
 ) raises:
     var p = raw_ctx.unsafe_bitcast[_TryParallelCtx[S1, S2, Exec]]()
@@ -454,15 +454,19 @@ struct TryParallel[S1: TryStage, S2: TryStage](ComposableTryStage):
             comptime if Exec.IS_CANCELLABLE:
                 tok = exec.get_stop_token()
             var state = _TryParallelCtx[Self.S1, Self.S2, Exec](
-                Pointer(to=self.left).unsafe_origin_cast[ImmUntrackedOrigin](),
-                Pointer(to=self.right).unsafe_origin_cast[ImmUntrackedOrigin](),
-                Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin](),
+                Pointer(to=self.left).unsafe_origin_cast[
+                    ImmUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=self.right).unsafe_origin_cast[
+                    ImmUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 tok,
             )
             var sp = (
                 Pointer(to=state)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(sp)
             try:
@@ -497,10 +501,10 @@ struct _TryMapCtx[
     F: def(T) raises Err -> Out,
     IsCancel: Bool,
 ](not Movable):
-    var func_ptr: Pointer[Self.F, ImmUntrackedOrigin]
-    var in_ptr: Pointer[Self.T, ImmUntrackedOrigin]
-    var out_ptr: MutPointer[Self.Out, MutUntrackedOrigin]
-    var init_flags: MutPointer[UInt8, MutUntrackedOrigin]
+    var func_ptr: Pointer[Self.F, ImmUnsafeUntrackedOrigin]
+    var in_ptr: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
+    var out_ptr: MutPointer[Self.Out, MutUnsafeUntrackedOrigin]
+    var init_flags: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     var failed: Atomic[UInt8]
     var err_lock: Atomic[UInt8]
     var first_err: MaybeUninit[Self.Err]
@@ -509,10 +513,10 @@ struct _TryMapCtx[
 
     def __init__(
         out self,
-        func_ptr: Pointer[Self.F, ImmUntrackedOrigin],
-        in_ptr: Pointer[Self.T, ImmUntrackedOrigin],
-        out_ptr: MutPointer[Self.Out, MutUntrackedOrigin],
-        init_flags: MutPointer[UInt8, MutUntrackedOrigin],
+        func_ptr: Pointer[Self.F, ImmUnsafeUntrackedOrigin],
+        in_ptr: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
+        out_ptr: MutPointer[Self.Out, MutUnsafeUntrackedOrigin],
+        init_flags: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         stop_token: StopToken,
     ):
         self.func_ptr = func_ptr
@@ -550,7 +554,7 @@ def _try_map_chunk_fn[
 ](
     lo: Int,
     hi: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut ctx: ComputeCtx,
 ) raises:
     var p = raw_ctx.unsafe_bitcast[_TryMapCtx[T, Out, Err, F, IsCancel]]()
@@ -636,16 +640,20 @@ struct TryMapStage[
             var state = _TryMapCtx[
                 Self.T, Self.Out, Self.Err, Self.F, Exec.IS_CANCELLABLE
             ](
-                Pointer(to=self.func).unsafe_origin_cast[ImmUntrackedOrigin](),
-                arg.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
-                out.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-                flags.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=self.func).unsafe_origin_cast[
+                    ImmUnsafeUntrackedOrigin
+                ](),
+                arg.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+                out.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                flags.unsafe_ptr().unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 tok,
             )
             var sp = (
                 Pointer(to=state)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(sp)
             try:
@@ -693,12 +701,12 @@ def try_map_stage[
 @inline(.always)
 def _exec_is_cancelled[
     Exec: PipelineExecutor
-](p: ImmOpaquePointer[ImmUntrackedOrigin]) -> Bool:
+](p: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) -> Bool:
     return p.unsafe_bitcast[Exec]()[].is_cancelled()
 
 
 @inline(.always)
-def _never_cancelled(p: ImmOpaquePointer[ImmUntrackedOrigin]) -> Bool:
+def _never_cancelled(p: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) -> Bool:
     _ = p
     return False
 
@@ -708,7 +716,7 @@ struct _TryReduceRange(Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
     var min_chunk: Int
-    var raw_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 struct _TryReduceCtx[
@@ -717,13 +725,13 @@ struct _TryReduceCtx[
     CombineFn: def(T, T) raises Err -> T,
     IsCancel: Bool,
 ](not Movable):
-    var base: Pointer[Self.T, ImmUntrackedOrigin]
-    var id_ptr: Pointer[Self.T, ImmUntrackedOrigin]
-    var comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin]
+    var base: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
+    var id_ptr: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
+    var comb_ptr: Pointer[Self.CombineFn, ImmUnsafeUntrackedOrigin]
     var n: Int
     var min_chunk: Int
-    var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
-    var cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool
+    var cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
+    var cancel_fn: def(ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) thin -> Bool
     var result: MaybeUninit[Self.T]
     var has_result: Bool
     var failed: Atomic[UInt8]
@@ -733,13 +741,13 @@ struct _TryReduceCtx[
 
     def __init__(
         out self,
-        base: Pointer[Self.T, ImmUntrackedOrigin],
-        id_ptr: Pointer[Self.T, ImmUntrackedOrigin],
-        comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin],
+        base: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
+        id_ptr: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
+        comb_ptr: Pointer[Self.CombineFn, ImmUnsafeUntrackedOrigin],
         n: Int,
         min_chunk: Int,
-        cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
-        cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool,
+        cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
+        cancel_fn: def(ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) thin -> Bool,
     ):
         self.base = base
         self.id_ptr = id_ptr
@@ -833,7 +841,7 @@ def _try_reduce_entry[
 ](
     lo: Int,
     hi: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut ctx: ComputeCtx,
 ) raises:
     _ = lo
@@ -917,16 +925,16 @@ struct TryReduce[
                 return acc^
 
             var dummy_cancel = UInt8(0)
-            var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+            var cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
             var cancel_fn: def(
-                ImmOpaquePointer[ImmUntrackedOrigin]
+                ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
             ) thin -> Bool
             comptime if Exec.IS_CANCELLABLE:
                 cancel_ptr = (
                     Pointer(to=exec)
                     .as_imm()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 cancel_fn = _exec_is_cancelled[Exec]
             else:
@@ -934,7 +942,7 @@ struct TryReduce[
                     Pointer(to=dummy_cancel)
                     .as_imm()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 cancel_fn = _never_cancelled
 
@@ -943,12 +951,12 @@ struct TryReduce[
             ](
                 arg.unsafe_ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 Pointer(to=self.identity_val).unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 Pointer(to=self.combine).unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 n,
                 self.min_chunk,
@@ -958,7 +966,7 @@ struct TryReduce[
             var sp = (
                 Pointer(to=state)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(sp)
             try:
@@ -1019,14 +1027,14 @@ struct _TryMapReduceCtx[
 ):
     comptime _ElemIn = downcast[Self.S.I, Copyable & Deinitable]
 
-    var inner_ptr: Pointer[Self.S, ImmUntrackedOrigin]
-    var base: Pointer[Self._ElemIn, ImmUntrackedOrigin]
-    var id_ptr: Pointer[Self.Out, ImmUntrackedOrigin]
-    var comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin]
+    var inner_ptr: Pointer[Self.S, ImmUnsafeUntrackedOrigin]
+    var base: Pointer[Self._ElemIn, ImmUnsafeUntrackedOrigin]
+    var id_ptr: Pointer[Self.Out, ImmUnsafeUntrackedOrigin]
+    var comb_ptr: Pointer[Self.CombineFn, ImmUnsafeUntrackedOrigin]
     var n: Int
     var min_chunk: Int
-    var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
-    var cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool
+    var cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
+    var cancel_fn: def(ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) thin -> Bool
     var stop_token: StopToken
     var result: MaybeUninit[Self.Out]
     var has_result: Bool
@@ -1037,14 +1045,14 @@ struct _TryMapReduceCtx[
 
     def __init__(
         out self,
-        inner_ptr: Pointer[Self.S, ImmUntrackedOrigin],
-        base: Pointer[Self._ElemIn, ImmUntrackedOrigin],
-        id_ptr: Pointer[Self.Out, ImmUntrackedOrigin],
-        comb_ptr: Pointer[Self.CombineFn, ImmUntrackedOrigin],
+        inner_ptr: Pointer[Self.S, ImmUnsafeUntrackedOrigin],
+        base: Pointer[Self._ElemIn, ImmUnsafeUntrackedOrigin],
+        id_ptr: Pointer[Self.Out, ImmUnsafeUntrackedOrigin],
+        comb_ptr: Pointer[Self.CombineFn, ImmUnsafeUntrackedOrigin],
         n: Int,
         min_chunk: Int,
-        cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
-        cancel_fn: def(ImmOpaquePointer[ImmUntrackedOrigin]) thin -> Bool,
+        cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
+        cancel_fn: def(ImmOpaquePointer[ImmUnsafeUntrackedOrigin]) thin -> Bool,
         stop_token: StopToken,
     ):
         self.inner_ptr = inner_ptr
@@ -1086,7 +1094,7 @@ struct _TryMapReduceCtx[
 def _try_map_reduce_eval_inner[
     S: TryStage, Out: Copyable & Deinitable, IsCancel: Bool
 ](
-    inner: Pointer[S, ImmUntrackedOrigin],
+    inner: Pointer[S, ImmUnsafeUntrackedOrigin],
     mut ctx: ComputeCtx,
     stop_token: StopToken,
     arg: S.I,
@@ -1179,7 +1187,7 @@ def _try_map_reduce_entry[
 ](
     lo: Int,
     hi: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut ctx: ComputeCtx,
 ) raises where (
     S.O == Out
@@ -1290,16 +1298,16 @@ struct TryMapReduce[
                 return acc^
 
             var dummy_cancel = UInt8(0)
-            var cancel_ptr: ImmOpaquePointer[ImmUntrackedOrigin]
+            var cancel_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
             var cancel_fn: def(
-                ImmOpaquePointer[ImmUntrackedOrigin]
+                ImmOpaquePointer[ImmUnsafeUntrackedOrigin]
             ) thin -> Bool
             comptime if Exec.IS_CANCELLABLE:
                 cancel_ptr = (
                     Pointer(to=exec)
                     .as_imm()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 cancel_fn = _exec_is_cancelled[Exec]
             else:
@@ -1307,7 +1315,7 @@ struct TryMapReduce[
                     Pointer(to=dummy_cancel)
                     .as_imm()
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
                 cancel_fn = _never_cancelled
 
@@ -1318,15 +1326,17 @@ struct TryMapReduce[
             var state = _TryMapReduceCtx[
                 Self.S, Self.Out, Self.CombineFn, Exec.IS_CANCELLABLE
             ](
-                Pointer(to=self.inner).unsafe_origin_cast[ImmUntrackedOrigin](),
+                Pointer(to=self.inner).unsafe_origin_cast[
+                    ImmUnsafeUntrackedOrigin
+                ](),
                 arg.unsafe_ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
                 Pointer(to=self.identity_val).unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 Pointer(to=self.combine).unsafe_origin_cast[
-                    ImmUntrackedOrigin
+                    ImmUnsafeUntrackedOrigin
                 ](),
                 n,
                 self.min_chunk,
@@ -1337,7 +1347,7 @@ struct TryMapReduce[
             var sp = (
                 Pointer(to=state)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(sp)
             try:
@@ -1435,16 +1445,16 @@ def try_map_cancellable[
     var out = List[Out](unsafe_uninit_length=n)
     var flags = List[UInt8](length=n, fill=UInt8(0))
     var state = _TryMapCtx[T, Out, IoError, F, True](
-        Pointer(to=stage.func).unsafe_origin_cast[ImmUntrackedOrigin](),
-        arg.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
-        out.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-        flags.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=stage.func).unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+        arg.unsafe_ptr().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+        out.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        flags.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         stop_token,
     )
     var sp = (
         Pointer(to=state)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     _pin_keep_alive(sp)
     var exec = HeartbeatExecutor(ctx)
@@ -1480,12 +1490,18 @@ def rt_try_run[
 ) raises S.E -> S.O:
     """Executes a fallible/cancellable `TryStage` on `rt` via a single `rt.compute` entry.
     """
-    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[ImmUntrackedOrigin]()
-    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUntrackedOrigin]()
+    var stage_ptr = Pointer(to=stage).unsafe_origin_cast[
+        ImmUnsafeUntrackedOrigin
+    ]()
+    var arg_ptr = Pointer(to=arg).unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     var out_slot = MaybeUninit[S.O]()
     var err_slot = MaybeUninit[S.E]()
-    var out_p = out_slot.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var err_p = err_slot.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var out_p = out_slot.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var err_p = err_slot.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var tok = stop_token.copy()
 
     def _entry(
@@ -1539,7 +1555,7 @@ def _compute_stage_resume_cb[
     Out: Movable & Deinitable,
     R: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1554,7 +1570,7 @@ def _compute_stage_exec_cb[
     Out: Movable & Deinitable,
     R: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1594,7 +1610,7 @@ struct ComputeStageOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _stop_tok: StopToken
@@ -1611,7 +1627,7 @@ struct ComputeStageOp[
         out self,
         var stage: Self.S,
         var arg: Self.S.I,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         var recv: Self.R,
@@ -1649,7 +1665,9 @@ struct ComputeStageOp[
             r^.set_value(worker, val^)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _pin_keep_alive(self_ptr.unsafe_bitcast[NoneType]())
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self_ptr[]._has_recv:
@@ -1664,7 +1682,7 @@ struct ComputeStageOp[
             self_ptr[]._complete_on_home(worker)
             return
         var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self_ptr[].header.state = OpStateCode.SUBMITTED
         self_ptr[]._home_shard[].push_send(hdr_ptr, wake_sibling=True)
@@ -1703,7 +1721,7 @@ struct ComputeStageSender[
 
     var _stage: Self.S
     var _arg: Self.S.I
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
 
@@ -1720,7 +1738,7 @@ struct ComputeStageSender[
         self._stage = stage^
         self._arg = arg^
         self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._home_waker = shard.waker()
         self._home_shard_id = shard.shard_id
@@ -1730,7 +1748,7 @@ struct ComputeStageSender[
         out self,
         var stage: Self.S,
         var arg: Self.S.I,
-        shard_ptr: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard_ptr: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
     ):
         comptime assert (
             Self.S.O == Self.Out
@@ -1773,7 +1791,7 @@ def _try_compute_stage_resume_cb[
     Out: Movable & Deinitable,
     R: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1788,7 +1806,7 @@ def _try_compute_stage_exec_cb[
     Out: Movable & Deinitable,
     R: Receiver,
 ](
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1846,7 +1864,7 @@ struct TryComputeStageOp[
     """
 
     var header: IntrusiveOpHeader
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
     var _stop_tok: StopToken
@@ -1865,7 +1883,7 @@ struct TryComputeStageOp[
         out self,
         var stage: Self.S,
         var arg: Self.S.I,
-        home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         home_waker: ShardWaker,
         home_shard_id: UInt16,
         var recv: Self.R,
@@ -1909,7 +1927,9 @@ struct TryComputeStageOp[
             r^.set_value(worker, val^)
 
     def start(mut self, mut worker: WorkerHandle):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         _pin_keep_alive(self_ptr.unsafe_bitcast[NoneType]())
         comptime if conforms_to(Self.R, StopTokenProvider):
             if self_ptr[]._has_recv:
@@ -1924,7 +1944,7 @@ struct TryComputeStageOp[
             self_ptr[]._complete_on_home(worker)
             return
         var hdr_ptr = Pointer(to=self_ptr[].header).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self_ptr[].header.state = OpStateCode.SUBMITTED
         self_ptr[]._home_shard[].push_send(hdr_ptr, wake_sibling=True)
@@ -1961,7 +1981,7 @@ struct TryComputeStageSender[
 
     var _stage: Self.S
     var _arg: Self.S.I
-    var _home_shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _home_shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _home_waker: ShardWaker
     var _home_shard_id: UInt16
 
@@ -1978,7 +1998,7 @@ struct TryComputeStageSender[
         self._stage = stage^
         self._arg = arg^
         self._home_shard = Pointer(to=shard).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._home_waker = shard.waker()
         self._home_shard_id = shard.shard_id
@@ -2018,7 +2038,7 @@ struct _PipeComputeRecv[
 ](Receiver, StopTokenProvider) where conforms_to(S.I, Movable & Deinitable):
     var _op: MutPointer[
         PipeComputeOp[Self.P, Self.InS, Self.S, Self.Out, Self.R],
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ]
 
     @inline(.always)
@@ -2026,7 +2046,7 @@ struct _PipeComputeRecv[
         out self,
         op: MutPointer[
             PipeComputeOp[Self.P, Self.InS, Self.S, Self.Out, Self.R],
-            MutUntrackedOrigin,
+            MutUnsafeUntrackedOrigin,
         ],
     ):
         self._op = op
@@ -2088,14 +2108,14 @@ struct PipeComputeOp[
     var _has_comp: Bool
     var _stage: MaybeUninit[Self.S]
     var _has_stage: Bool
-    var _shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
     var _recv: MaybeUninit[Self.R]
     var _has_recv: Bool
 
     def __init__(
         out self,
         var stage: Self.S,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
         var recv: Self.R,
     ):
         self._up_op = PinnedSlot[Self._UpOp]()
@@ -2109,7 +2129,9 @@ struct PipeComputeOp[
         self._has_recv = True
 
     def init_upstream(mut self, var upstream: Self.InS):
-        var self_ptr = Pointer(to=self).unsafe_origin_cast[MutUntrackedOrigin]()
+        var self_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var st_u = MaybeUninit[Self.InS](upstream^)
         var st_r = MaybeUninit[
             _PipeComputeRecv[Self.P, Self.InS, Self.S, Self.Out, Self.R]
@@ -2118,8 +2140,12 @@ struct PipeComputeOp[
                 self_ptr
             )
         )
-        var up = st_u.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var rp = st_r.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var up = st_u.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var rp = st_r.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         def _mk() {imm up, imm rp} -> Self._UpOp:
             return up.unsafe_take_pointee().connect(rp.unsafe_take_pointee())
@@ -2136,7 +2162,9 @@ struct PipeComputeOp[
 
     @staticmethod
     @inline(.always)
-    def _get_stop_token(sp: MutPointer[Self, MutUntrackedOrigin]) -> StopToken:
+    def _get_stop_token(
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin]
+    ) -> StopToken:
         comptime if conforms_to(Self.R, StopTokenProvider):
             if sp[]._has_recv:
                 return (
@@ -2149,7 +2177,7 @@ struct PipeComputeOp[
 
     @staticmethod
     def _on_upstream_value(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         var val: Self.S.I,
         mut worker: WorkerHandle,
     ):
@@ -2163,9 +2191,13 @@ struct PipeComputeOp[
                 stg^, val^, sp[]._shard
             )
         )
-        var s_p = snd.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var s_p = snd.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var r_p = (
-            sp[]._recv.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            sp[]
+            ._recv.unsafe_ptr()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
         def _mk_comp() {imm s_p, imm r_p} -> Self._CompOp:
@@ -2178,7 +2210,7 @@ struct PipeComputeOp[
 
     @staticmethod
     def _on_upstream_error(
-        sp: MutPointer[Self, MutUntrackedOrigin],
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin],
         err: IoError,
         mut worker: WorkerHandle,
     ):
@@ -2189,7 +2221,7 @@ struct PipeComputeOp[
 
     @staticmethod
     def _on_upstream_stopped(
-        sp: MutPointer[Self, MutUntrackedOrigin], mut worker: WorkerHandle
+        sp: MutPointer[Self, MutUnsafeUntrackedOrigin], mut worker: WorkerHandle
     ):
         if sp[]._has_recv:
             sp[]._has_recv = False
@@ -2236,14 +2268,14 @@ struct PipeComputeSender[
 
     var _upstream: Self.InS
     var _stage: Self.S
-    var _shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(
         out self,
         var upstream: Self.InS,
         var stage: Self.S,
-        shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin],
+        shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin],
     ):
         comptime assert Self.InS.Value == Self.S.I, (
             "on_compute pipe mismatch: upstream Sender "
@@ -2286,7 +2318,7 @@ struct ComputeStageAdaptor[
     ]
 
     var _stage: Self.S
-    var _shard: MutPointer[CoreShard[Self.P], MutUntrackedOrigin]
+    var _shard: MutPointer[CoreShard[Self.P], MutUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(out self, var stage: Self.S, mut shard: CoreShard[Self.P]):
@@ -2294,7 +2326,9 @@ struct ComputeStageAdaptor[
             Self.S.O == Self.Out
         ), "ComputeStageAdaptor output mismatch"
         self._stage = stage^
-        self._shard = Pointer(to=shard).unsafe_origin_cast[MutUntrackedOrigin]()
+        self._shard = Pointer(to=shard).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
     @inline(.always)
     def apply[InS: Sender](deinit self, var sender: InS) -> Self.OutSender[InS]:

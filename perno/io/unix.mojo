@@ -87,8 +87,8 @@ comptime _UNIX_FD_CLOEXEC: c_int = 1
 
 @inline(.always)
 def _build_unix_cmsg_msghdr(
-    iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
-    ctrl_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    iov_ptr: MutPointer[iovec, MutUnsafeUntrackedOrigin],
+    ctrl_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ctrl_len: Int,
 ) -> msghdr:
     """Constructs a platform-native `msghdr` with one `iovec` and ancillary `msg_control`.
@@ -126,7 +126,7 @@ def _extract_msghdr_flags(msg: msghdr) -> c_int:
 
 
 def _parse_scm_rights_fds(
-    msg_ptr: MutPointer[msghdr, MutUntrackedOrigin],
+    msg_ptr: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
     out_fds: Span[mut=True, Int32, _],
 ) raises IoError -> Int:
     """Extracts `SCM_RIGHTS` FDs from a received `msghdr`, setting `FD_CLOEXEC` and preventing leaks.
@@ -354,7 +354,7 @@ struct UnixStream(
                 Pointer(to=sa)
                 .unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             try:
                 inlined_assembly[
@@ -450,7 +450,7 @@ struct UnixStream(
         buf: MutPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
-        var ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -485,7 +485,9 @@ struct UnixStream(
     ) raises IoError -> Int:
         """Reads up to `len(buf)` bytes honoring optional `timeout` and `stop_token`.
         """
-        var ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ptr = buf.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -504,7 +506,7 @@ struct UnixStream(
         length: Int,
     ) raises IoError:
         var got = 0
-        var base_ptr = buf.unsafe_origin_cast[MutUntrackedOrigin]()
+        var base_ptr = buf.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         while got < length:
             var ptr = base_ptr.unsafe_offset(got)
             inlined_assembly[
@@ -532,7 +534,7 @@ struct UnixStream(
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
-        var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var ptr = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](ptr)
@@ -580,7 +582,7 @@ struct UnixStream(
         var ptr = (
             data.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -632,7 +634,7 @@ struct UnixStream(
         var iov_imm = (
             local_iov.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -665,10 +667,10 @@ struct UnixStream(
         var total = 0
         var iov_buf = Array[iovec, 16](fill=iovec())
         var iov_ptr = iov_buf.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var iov_imm = iov_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         while not chain.is_empty():
             if stop_token.stop_requested():
@@ -717,7 +719,7 @@ struct UnixStream(
         length: Int,
     ) raises IoError -> Int:
         var offset = 0
-        var ptr = buf.unsafe_origin_cast[ImmUntrackedOrigin]()
+        var ptr = buf.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         while offset < length:
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -767,7 +769,7 @@ struct UnixStream(
             var payload_ptr = (
                 Pointer(to=payload)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov = iovec(Optional(payload_ptr), c_size_t(1))
             var ctrl = Array[UInt64, _SCM_CTRL_U64_WORDS](fill=UInt64(0))
@@ -775,14 +777,14 @@ struct UnixStream(
             var ctrl_ptr = (
                 ctrl.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var msg = _build_unix_cmsg_msghdr(iov_ptr, ctrl_ptr, ctrl_len)
             var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             if case .some(cmsg) = cmsg_firsthdr(msg_ptr):
                 cmsg[] = make_cmsghdr(
@@ -839,7 +841,7 @@ struct UnixStream(
             var payload_ptr = (
                 Pointer(to=payload)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov = iovec(Optional(payload_ptr), c_size_t(1))
             var ctrl = Array[UInt64, _SCM_CTRL_U64_WORDS](fill=UInt64(0))
@@ -847,14 +849,14 @@ struct UnixStream(
             var ctrl_ptr = (
                 ctrl.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var msg = _build_unix_cmsg_msghdr(iov_ptr, ctrl_ptr, ctrl_len)
             var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             if case .some(cmsg) = cmsg_firsthdr(msg_ptr):
                 cmsg[] = make_cmsghdr(
@@ -950,7 +952,7 @@ struct UnixStream(
             var tag_ptr = (
                 Pointer(to=tag_byte)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov = iovec(Optional(tag_ptr), c_size_t(1))
             var ctrl = Array[UInt64, _SCM_CTRL_RECV_U64_WORDS](fill=UInt64(0))
@@ -958,14 +960,14 @@ struct UnixStream(
             var ctrl_ptr = (
                 ctrl.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var msg = _build_unix_cmsg_msghdr(iov_ptr, ctrl_ptr, ctrl_len)
             var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -1027,7 +1029,7 @@ struct UnixStream(
             var tag_ptr = (
                 Pointer(to=tag_byte)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov = iovec(Optional(tag_ptr), c_size_t(1))
             var ctrl = Array[UInt64, _SCM_CTRL_RECV_U64_WORDS](fill=UInt64(0))
@@ -1035,14 +1037,14 @@ struct UnixStream(
             var ctrl_ptr = (
                 ctrl.unsafe_ptr()
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             var iov_ptr = Pointer(to=iov).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var msg = _build_unix_cmsg_msghdr(iov_ptr, ctrl_ptr, ctrl_len)
             var msg_ptr = Pointer(to=msg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             while True:
                 inlined_assembly[

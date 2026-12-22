@@ -239,7 +239,7 @@ struct Zip[origin: ImmOrigin, //, *stages: Stage](ComposableStage) where (
         out_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -275,7 +275,7 @@ struct Zip[origin: ImmOrigin, //, *stages: Stage](ComposableStage) where (
         bufs_orig: MutOrigin,
     ](
         idx: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut child_ctx: ComputeCtx,
     ):
         var cptr = raw_ctx.unsafe_bitcast[
@@ -347,7 +347,7 @@ struct Zip[origin: ImmOrigin, //, *stages: Stage](ComposableStage) where (
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -369,7 +369,7 @@ struct Zip[origin: ImmOrigin, //, *stages: Stage](ComposableStage) where (
                 var raw = (
                     Pointer(to=ctx)
                     .unsafe_bitcast[NoneType]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
                 _pin_keep_alive(raw)
                 exec.fork_join[
@@ -530,8 +530,8 @@ struct _MapCtx[
     OutElem: _CopyMovVal,
 ](TrivialRegisterPassable):
     var stage_ptr: Pointer[Self.Inner, Self.origin]
-    var in_base: Pointer[Self.InElem, ImmUntrackedOrigin]
-    var out_base: Pointer[Self.OutElem, MutUntrackedOrigin]
+    var in_base: Pointer[Self.InElem, ImmUnsafeUntrackedOrigin]
+    var out_base: Pointer[Self.OutElem, MutUnsafeUntrackedOrigin]
 
 
 def _map_range_fn[
@@ -542,7 +542,7 @@ def _map_range_fn[
 ](
     start: Int,
     end: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut child_ctx: ComputeCtx,
 ):
     var c = raw_ctx.unsafe_bitcast[_MapCtx[origin, Inner, InElem, OutElem]]()[]
@@ -608,10 +608,12 @@ struct Map[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
 
         var results = Self.O(unsafe_uninit_length=n)
         var in_base = (
-            arg.unsafe_ptr().as_imm().unsafe_origin_cast[ImmUntrackedOrigin]()
+            arg.unsafe_ptr()
+            .as_imm()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         var out_base = results.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var ctx = _MapCtx[Self.origin, Self.Inner, Self._ElemIn, Self._ElemOut](
             self.inner, in_base, out_base
@@ -619,7 +621,7 @@ struct Map[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
         var raw_ctx = (
             Pointer(to=ctx)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         _pin_keep_alive(raw_ctx)
         exec.parallel_for[
@@ -749,10 +751,10 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
             var base = (
                 arg.unsafe_ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             var id_ptr = Pointer(to=self.identity_val).unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ]()
             var comb = self.combine
             var res: Self.T
@@ -761,7 +763,7 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
                 var exec_ptr = (
                     Pointer(to=exec)
                     .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
 
                 def _map_chunk_cancel(
@@ -794,7 +796,7 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
                 _pin_keep_alive(
                     exec_ptr.unsafe_bitcast[NoneType]()
                     .unsafe_mut_cast[True]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
             else:
 
@@ -818,12 +820,12 @@ struct Reduce[T: _CopyMovVal](ComposableStage, Copyable, Movable):
             _pin_keep_alive(
                 base.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 id_ptr.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return res^
 
@@ -951,11 +953,13 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
             var base = (
                 arg.unsafe_ptr()
                 .as_imm()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
-            var stage_ptr = self.inner.unsafe_origin_cast[ImmUntrackedOrigin]()
+            var stage_ptr = self.inner.unsafe_origin_cast[
+                ImmUnsafeUntrackedOrigin
+            ]()
             var id_ptr = Pointer(to=self.identity_val).unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ]()
             var comb = self.combine
             var res: Self._ElemOut
@@ -964,7 +968,7 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
                 var exec_ptr = (
                     Pointer(to=exec)
                     .as_imm()
-                    .unsafe_origin_cast[ImmUntrackedOrigin]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
                 )
 
                 def _map_chunk_cancel(
@@ -1009,7 +1013,7 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
                 _pin_keep_alive(
                     exec_ptr.unsafe_bitcast[NoneType]()
                     .unsafe_mut_cast[True]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 )
             else:
 
@@ -1046,17 +1050,17 @@ struct MapReduce[origin: ImmOrigin, //, Inner: Stage](ComposableStage) where (
             _pin_keep_alive(
                 base.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 stage_ptr.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_keep_alive(
                 id_ptr.unsafe_bitcast[NoneType]()
                 .unsafe_mut_cast[True]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return res^
 

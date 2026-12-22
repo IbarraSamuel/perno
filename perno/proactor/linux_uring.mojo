@@ -446,7 +446,7 @@ def uring_prep_accept_multishot(
 def uring_prep_writev(
     mut sqe: io_uring_sqe,
     fd: Int32,
-    iov: ImmPointer[iovec, ImmUntrackedOrigin],
+    iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
     iovcnt: Int,
     fixed_slot: Int32 = -1,
     user_data: UInt64 = 0,
@@ -473,7 +473,7 @@ def uring_prep_writev(
 def uring_prep_readv(
     mut sqe: io_uring_sqe,
     fd: Int32,
-    iov: MutPointer[iovec, MutUntrackedOrigin],
+    iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
     iovcnt: Int,
     fixed_slot: Int32 = -1,
     user_data: UInt64 = 0,
@@ -498,7 +498,7 @@ def uring_prep_readv(
 @inline(.always)
 def uring_zero_sqe_slot(
     sqe_addr: Int, sqe_stride: UInt
-) -> MutPointer[io_uring_sqe, MutUntrackedOrigin]:
+) -> MutPointer[io_uring_sqe, MutUnsafeUntrackedOrigin]:
     """Zeroes a full SQE ring slot (64B standard or 128B `IORING_SETUP_SQE128`).
 
     Clears bytes `[0 .. size_of[io_uring_sqe]())` via `io_uring_sqe()` and
@@ -506,7 +506,7 @@ def uring_zero_sqe_slot(
     `sqe_stride > UInt(size_of[io_uring_sqe]())` so reused 128B SQE slots never
     retain stale ring contents in the extended command area (`bytes 64..127`).
     """
-    var sqe_ptr = MutPointer[io_uring_sqe, MutUntrackedOrigin](
+    var sqe_ptr = MutPointer[io_uring_sqe, MutUnsafeUntrackedOrigin](
         unsafe_from_address=sqe_addr
     )
     sqe_ptr[] = io_uring_sqe()
@@ -514,12 +514,12 @@ def uring_zero_sqe_slot(
     if sqe_stride > base_sz:
         var off = base_sz
         while off + UInt(8) <= sqe_stride:
-            MutPointer[UInt64, MutUntrackedOrigin](
+            MutPointer[UInt64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(UInt(sqe_addr) + off)
             )[] = UInt64(0)
             off += UInt(8)
         while off < sqe_stride:
-            MutPointer[UInt8, MutUntrackedOrigin](
+            MutPointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(UInt(sqe_addr) + off)
             )[] = UInt8(0)
             off += UInt(1)
@@ -532,7 +532,7 @@ def _ignore_sigpipe_uring_once():
 
 
 @inline(.always)
-def _uring_pin_ptr[T: AnyType](p: MutPointer[T, MutUntrackedOrigin]):
+def _uring_pin_ptr[T: AnyType](p: MutPointer[T, MutUnsafeUntrackedOrigin]):
     """Compiler barrier preventing Mojo ASAP `lifetime.end` / LLVM DSE across syscalls.
     """
     inlined_assembly[
@@ -722,7 +722,9 @@ struct LinuxKernelVersion(Equatable, TrivialRegisterPassable, Writable):
         """
         comptime if CompilationTarget.is_linux():
             var u = utsname_linux()
-            var u_ptr = Pointer(to=u).unsafe_origin_cast[MutUntrackedOrigin]()
+            var u_ptr = Pointer(to=u).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
             _uring_pin_ptr(u_ptr)
             var rc = external_call["uname", c_int](u_ptr)
             _uring_pin_ptr(u_ptr)
@@ -1176,13 +1178,13 @@ struct _UringActiveLeasesView(TrivialRegisterPassable):
     """Zero-allocation indexed view of `active_leases[bid]` over `_BufSlotMeta`.
     """
 
-    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin]
     var _mask: Int
 
     @inline(.always)
     def __init__(
         out self,
-        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin],
         mask: Int,
     ):
         self._meta = meta
@@ -1197,13 +1199,13 @@ struct _UringConsumedOffsetView(TrivialRegisterPassable):
     """Zero-allocation indexed view of `consumed_offset[bid]` over `_BufSlotMeta`.
     """
 
-    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin]
     var _mask: Int
 
     @inline(.always)
     def __init__(
         out self,
-        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin],
         mask: Int,
     ):
         self._meta = meta
@@ -1221,13 +1223,13 @@ struct _UringKernelDoneView(TrivialRegisterPassable):
     """Zero-allocation indexed view of `kernel_done[bid]` over `_BufSlotMeta`.
     """
 
-    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin]
     var _mask: Int
 
     @inline(.always)
     def __init__(
         out self,
-        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin],
         mask: Int,
     ):
         self._meta = meta
@@ -1245,13 +1247,13 @@ struct _UringInKernelRingView(TrivialRegisterPassable):
     """Zero-allocation indexed view of `in_kernel_ring[bid]` over `_BufSlotMeta`.
     """
 
-    var _meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin]
     var _mask: Int
 
     @inline(.always)
     def __init__(
         out self,
-        meta: MutPointer[_BufSlotMeta, MutUntrackedOrigin],
+        meta: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin],
         mask: Int,
     ):
         self._meta = meta
@@ -1291,8 +1293,8 @@ struct UringBufRingState(Deinitable, not Movable):
     # Hot fields packed together in the leading cache line
     var _ring_mask: Int
     var buf_size: Int
-    var _buf_base_ptr: MutPointer[UInt8, MutUntrackedOrigin]
-    var _meta_ptr: MutPointer[_BufSlotMeta, MutUntrackedOrigin]
+    var _buf_base_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
+    var _meta_ptr: MutPointer[_BufSlotMeta, MutUnsafeUntrackedOrigin]
     var _acquired_count: Int
     var _recycled_count: Int
     var registered_on_kernel: Bool
@@ -1303,11 +1305,11 @@ struct UringBufRingState(Deinitable, not Movable):
     var _ring_head: UInt16
     var ring_entries: Int
 
-    var _ring_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _ring_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _ring_mmap_len: Int
     var _buf_mem: Allocation[UInt8]
     var _meta_mem: Allocation[_BufSlotMeta]
-    var _ring_bids_ptr: MutPointer[UInt16, MutUntrackedOrigin]
+    var _ring_bids_ptr: MutPointer[UInt16, MutUnsafeUntrackedOrigin]
     var _ring_bids_mem: Allocation[UInt16]
 
     # Zero-alloc compatibility views (cold; untouched by hot paths)
@@ -1340,16 +1342,16 @@ struct UringBufRingState(Deinitable, not Movable):
         self.buf_size = buf_size if buf_size > 0 else 4096
         self._buf_mem = alloc(Layout[UInt8](length=entries * self.buf_size))
         self._buf_base_ptr = self._buf_mem.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._meta_mem = alloc(Layout[_BufSlotMeta](length=entries))
         self._meta_ptr = self._meta_mem.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._ring_bids_mem = alloc(Layout[UInt16](length=entries))
         self._ring_bids_ptr = (
             self._ring_bids_mem.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         for i in range(entries):
@@ -1395,14 +1397,16 @@ struct UringBufRingState(Deinitable, not Movable):
         dealloc(self._buf_mem^)
 
     @inline(.always)
-    def buf_ptr(self, bid: UInt16) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    def buf_ptr(
+        self, bid: UInt16
+    ) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         var b = Int(bid) & self._ring_mask
         return self._buf_base_ptr.unsafe_offset(b * self.buf_size)
 
     @inline(.always)
     def buf_ptr_at(
         self, bid: UInt16, offset: Int
-    ) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    ) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         var b = Int(bid) & self._ring_mask
         return self._buf_base_ptr.unsafe_offset(b * self.buf_size + offset)
 
@@ -1439,7 +1443,7 @@ struct UringBufRingState(Deinitable, not Movable):
             reg.bgid = self.bgid
             reg.flags = IOU_PBUF_RING_INC if incremental else UInt16(0)
             var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(reg_ptr)
 
@@ -1485,7 +1489,7 @@ struct UringBufRingState(Deinitable, not Movable):
             var br = ring_raw.unsafe_bitcast[io_uring_buf_ring]()
             var tail_ptr = (
                 Pointer(to=br[].tail)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 .unsafe_bitcast[Atomic[UInt16]]()
             )
             self._ring_head = UInt16(0)
@@ -1501,7 +1505,7 @@ struct UringBufRingState(Deinitable, not Movable):
                 var reg = io_uring_buf_reg()
                 reg.bgid = self.bgid
                 var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(reg_ptr)
                 _ = io_uring_register(
@@ -1559,7 +1563,7 @@ struct UringBufRingState(Deinitable, not Movable):
         first_bid: UInt16,
         total_bytes: Int,
         flags: UInt32,
-        out_slices: MutPointer[UringBundleSlice, MutUntrackedOrigin],
+        out_slices: MutPointer[UringBundleSlice, MutUnsafeUntrackedOrigin],
         max_slices: Int,
     ) -> Tuple[Int, Int]:
         """Walks ring-order `io_uring_buf` entries consumed by a multi-buffer
@@ -1659,7 +1663,7 @@ struct UringBufRingState(Deinitable, not Movable):
     @inline(.always)
     def resolve_cqe_slice(
         mut self, bid: UInt16, res: Int, flags: UInt32
-    ) -> Tuple[MutPointer[UInt8, MutUntrackedOrigin], Int]:
+    ) -> Tuple[MutPointer[UInt8, MutUnsafeUntrackedOrigin], Int]:
         """Resolves `(ptr, clamped_len)` for a buffered CQE, preventing OOB bleed past `buf_size`.
         """
         var b = Int(bid) & self._ring_mask
@@ -1695,7 +1699,7 @@ struct UringBufRingState(Deinitable, not Movable):
     @inline(.always)
     def take_slice_ptr(
         mut self, bid: UInt16, length: Int
-    ) -> MutPointer[UInt8, MutUntrackedOrigin]:
+    ) -> MutPointer[UInt8, MutUnsafeUntrackedOrigin]:
         """Returns the pointer for the current incremental buffer slice of `bid`.
         """
         var b = Int(bid) & self._ring_mask
@@ -1787,7 +1791,7 @@ struct UringBufRingState(Deinitable, not Movable):
                 var br = ring_raw.unsafe_bitcast[io_uring_buf_ring]()
                 var tail_ptr = (
                     Pointer(to=br[].tail)
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                    .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     .unsafe_bitcast[Atomic[UInt16]]()
                 )
                 tail_ptr[].store[ordering=Ordering.release](self._local_tail)
@@ -1820,7 +1824,7 @@ struct UringBufRingState(Deinitable, not Movable):
 
 @inline(.always)
 def apply_send_zc_cqe(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     res: Int32,
     flags: UInt32,
 ):
@@ -1892,7 +1896,7 @@ def cqe_sock_nonempty_needs_immediate_rearm(
 # ===-----------------------------------------------------------------------===#
 
 
-def _uring_noop_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _uring_noop_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
@@ -1904,13 +1908,13 @@ struct _UringDoorbellCtx(Defaultable, TrivialRegisterPassable):
         self.wakeup_efd = -1
 
 
-def _uring_doorbell_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _uring_doorbell_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     comptime if CompilationTarget.is_linux():
         var dctx = ctx.unsafe_bitcast[_UringDoorbellCtx]()
         if dctx[].wakeup_efd >= 0:
             var one: UInt64 = 1
             var one_ptr = Pointer(to=one).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(one_ptr)
             _ = external_call["write", c_ssize_t](
@@ -1927,7 +1931,7 @@ def _drain_uring_eventfd(efd: c_int):
         if efd >= 0:
             var buf: UInt64 = 0
             var buf_ptr = Pointer(to=buf).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(buf_ptr)
             _ = external_call["read", c_ssize_t](
@@ -1974,11 +1978,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     var _doorbell_armed: Bool
 
     # Mapped ring pointers & offsets
-    var _sq_ring_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _sq_ring_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _sq_ring_size: Int
-    var _cq_ring_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _cq_ring_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _cq_ring_size: Int
-    var _sqes_ptr: Optional[MutOpaquePointer[MutUntrackedOrigin]]
+    var _sqes_ptr: Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]
     var _sqes_size: Int
     var _single_mmap: Bool
 
@@ -2110,14 +2114,14 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         self._fallback_local_park = Atomic[UInt8](PARK_RUNNING)
         self._fallback_doorbell_bound = False
         var dummy_db = DoorbellHandle(
-            MutPointer[Atomic[UInt8], MutUntrackedOrigin](
+            MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             ),
             _uring_noop_wake,
-            MutOpaquePointer[MutUntrackedOrigin](unsafe_from_address=8),
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=8),
         )
         var dummy_waker = ShardWaker(
-            MutPointer[VyukovMpscQueue, MutUntrackedOrigin](
+            MutPointer[VyukovMpscQueue, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=8
             ),
             dummy_db^,
@@ -2152,7 +2156,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     var napi = io_uring_napi()
                     napi.opcode = IORING_NAPI_REGISTER_OP_REMOVE
                     var napi_ptr = Pointer(to=napi).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     _uring_pin_ptr(napi_ptr)
                     _ = io_uring_register(
@@ -2169,7 +2173,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                         UInt32(self.registered_ring_idx), UInt32(0), UInt64(0)
                     )
                     var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                     _uring_pin_ptr(upd_ptr)
                     _ = io_uring_register(
@@ -2267,7 +2271,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     UInt32(self.registered_ring_idx), UInt32(0), UInt64(0)
                 )
                 var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(upd_ptr)
                 _ = io_uring_register(
@@ -2316,7 +2320,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     params.sq_thread_idle = 1000
 
                 var params_ptr = Pointer(to=params).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(params_ptr)
                 fd = io_uring_setup(self.config.sq_entries, params_ptr)
@@ -2343,7 +2347,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             # Dynamic IORING_REGISTER_PROBE
             var probe = io_uring_probe_64()
             var probe_ptr = Pointer(to=probe).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(probe_ptr)
             var probe_rc = io_uring_register(
@@ -2371,7 +2375,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     ~UInt32(0), UInt32(0), UInt64(self.ring_fd)
                 )
                 var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(upd_ptr)
                 var reg_rc = io_uring_register(
@@ -2402,7 +2406,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 napi.prefer_busy_poll = 1
                 napi.opcode = IORING_NAPI_REGISTER_OP_ADD
                 var napi_ptr = Pointer(to=napi).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(napi_ptr)
                 if (
@@ -2536,19 +2540,19 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def _read_u32(
-        self, base: MutOpaquePointer[MutUntrackedOrigin], byte_off: UInt32
+        self, base: MutOpaquePointer[MutUnsafeUntrackedOrigin], byte_off: UInt32
     ) -> UInt32:
         var addr = Int(UInt(Int(base)) + UInt(byte_off))
-        return MutPointer[UInt32, MutUntrackedOrigin](
+        return MutPointer[UInt32, MutUnsafeUntrackedOrigin](
             unsafe_from_address=addr
         )[]
 
     @inline(.always)
     def _atomic_u32(
-        self, base: MutOpaquePointer[MutUntrackedOrigin], byte_off: UInt32
-    ) -> MutPointer[Atomic[UInt32], MutUntrackedOrigin]:
+        self, base: MutOpaquePointer[MutUnsafeUntrackedOrigin], byte_off: UInt32
+    ) -> MutPointer[Atomic[UInt32], MutUnsafeUntrackedOrigin]:
         var addr = Int(UInt(Int(base)) + UInt(byte_off))
-        return MutPointer[Atomic[UInt32], MutUntrackedOrigin](
+        return MutPointer[Atomic[UInt32], MutUnsafeUntrackedOrigin](
             unsafe_from_address=addr
         )
 
@@ -2589,7 +2593,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 UInt64(0),
             )
             var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(reg_ptr)
             var rc = io_uring_register(
@@ -2627,7 +2631,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     if self.ring_fd >= 0:
                         var fd_val = raw_fd
                         var fd_ptr = Pointer(to=fd_val).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                         var upd = io_uring_rsrc_update2(
                             UInt32(idx),
@@ -2638,7 +2642,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                             UInt32(0),
                         )
                         var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                         _uring_pin_ptr(fd_ptr)
                         _uring_pin_ptr(upd_ptr)
@@ -2679,7 +2683,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     if self._fixed_files_registered and self.ring_fd >= 0:
                         var empty_fd: Int32 = -1
                         var empty_ptr = Pointer(to=empty_fd).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                         var upd = io_uring_rsrc_update2(
                             UInt32(idx),
@@ -2690,7 +2694,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                             UInt32(0),
                         )
                         var upd_ptr = Pointer(to=upd).unsafe_origin_cast[
-                            MutUntrackedOrigin
+                            MutUnsafeUntrackedOrigin
                         ]()
                         _uring_pin_ptr(empty_ptr)
                         _uring_pin_ptr(upd_ptr)
@@ -2750,7 +2754,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
         comptime if CompilationTarget.is_linux():
             if case .some(sq_ref) = self._sq_ring_ptr:
-                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                var sq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(sq_ref)
                 )
                 self._atomic_u32(sq_ptr, self._sq_tail_off)[].store[
@@ -2797,7 +2801,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         return n
 
     def make_doorbell(
-        mut self, park_state: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+        mut self,
+        park_state: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ) -> DoorbellHandle:
         comptime if CompilationTarget.is_linux():
             if self.wakeup_efd < 0:
@@ -2808,11 +2813,11 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             park_state,
             _uring_doorbell_wake,
             Pointer(to=self._doorbell_ctx)
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             .unsafe_bitcast[NoneType](),
         )
         var mpsc_ptr = Pointer(to=self._fallback_mpsc).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         self._fallback_pool.set_waker(ShardWaker(mpsc_ptr, dh.copy()))
         self._fallback_doorbell_bound = True
@@ -2828,15 +2833,15 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                         self._doorbell_ctx.wakeup_efd = self.wakeup_efd
             var park_ptr = Pointer(
                 to=self._fallback_local_park
-            ).unsafe_origin_cast[MutUntrackedOrigin]()
+            ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             var dctx_ptr = (
                 Pointer(to=self._doorbell_ctx)
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                 .unsafe_bitcast[NoneType]()
             )
             var dh = DoorbellHandle(park_ptr, _uring_doorbell_wake, dctx_ptr)
             var mpsc_ptr = Pointer(to=self._fallback_mpsc).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             self._fallback_pool.set_waker(ShardWaker(mpsc_ptr, dh^))
 
@@ -2879,7 +2884,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     @inline(.never)
     def _acquire_sqe_flush_slow(
-        mut self, sq_ptr: MutOpaquePointer[MutUntrackedOrigin]
+        mut self, sq_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ) -> Bool:
         """Cold SQ-full path: refreshes cached `sq_head`, flushes if still full.
         """
@@ -2921,7 +2926,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.never)
     def _fail_submit_sq_full(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Fails a submission cleanly without leaking `_inflight_ops` or hanging.
@@ -2938,17 +2943,17 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def _acquire_sqe(
         mut self,
-    ) -> Optional[MutPointer[io_uring_sqe, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[io_uring_sqe, MutUnsafeUntrackedOrigin]]:
         self.ensure_shard_initialized()
         comptime if CompilationTarget.is_linux():
             guard case .some(sq_ref) = self._sq_ring_ptr else:
                 return None
             guard case .some(sqes_ref) = self._sqes_ptr else:
                 return None
-            var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+            var sq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(sq_ref)
             )
-            var sqes_ptr = MutOpaquePointer[MutUntrackedOrigin](
+            var sqes_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(sqes_ref)
             )
 
@@ -2970,7 +2975,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     + UInt(self._sq_array_off)
                     + UInt(idx) * UInt(4)
                 )
-                MutPointer[UInt32, MutUntrackedOrigin](
+                MutPointer[UInt32, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=arr_addr
                 )[] = idx
 
@@ -3007,7 +3012,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_accept_multi(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -3044,7 +3049,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_accept_multishot_persistent(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
         direct_fixed: Bool = False,
@@ -3084,7 +3089,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_accept_multishot_direct(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         listen_fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -3125,9 +3130,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3163,7 +3168,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_buffered(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -3203,7 +3208,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_recv_multishot_persistent(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -3246,7 +3251,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_recv_bundle_persistent(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         bgid: UInt16,
         mut worker: WorkerHandle,
@@ -3315,9 +3320,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3370,9 +3375,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_connect(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        addr_ptr: ImmOpaquePointer[ImmUntrackedOrigin],
+        addr_ptr: ImmOpaquePointer[ImmUnsafeUntrackedOrigin],
         addr_len: UInt32,
         mut worker: WorkerHandle,
     ):
@@ -3404,9 +3409,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_file_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -3439,9 +3444,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_file_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         offset: Int64,
         mut worker: WorkerHandle,
@@ -3474,7 +3479,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_fsync(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         full_sync: Bool,
         mut worker: WorkerHandle,
@@ -3501,7 +3506,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_close(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         mut worker: WorkerHandle,
     ):
@@ -3531,9 +3536,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_recv_from(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits `IORING_OP_RECVMSG` for event-driven datagram receive."""
@@ -3566,9 +3571,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_send_to(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        msg: MutPointer[msghdr, MutUntrackedOrigin],
+        msg: MutPointer[msghdr, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         """Submits `IORING_OP_SENDMSG` (`MSG_NOSIGNAL`) for event-driven datagram send.
@@ -3602,9 +3607,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_read(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
+        buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3637,9 +3642,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.always)
     def submit_pipe_write(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        buf: ImmPointer[UInt8, ImmUntrackedOrigin],
+        buf: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         len: Int,
         mut worker: WorkerHandle,
     ):
@@ -3671,9 +3676,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_blocking(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         work_fn: BlockingWorkFn,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self._ensure_fallback_waker()
@@ -3681,8 +3686,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -3706,10 +3711,10 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_statx(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         follow_symlinks: Bool,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.ensure_shard_initialized()
@@ -3737,9 +3742,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_openat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         flags: Int32,
         mode: Int32,
         mut worker: WorkerHandle,
@@ -3768,9 +3773,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_fstat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        stat_buf: MutPointer[ProactorStatBuf, MutUntrackedOrigin],
+        stat_buf: MutPointer[ProactorStatBuf, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.ensure_shard_initialized()
@@ -3799,7 +3804,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_poll_fd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         events: Int16,
         mut worker: WorkerHandle,
@@ -3827,8 +3832,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_mkdirat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mode: Int32,
         mut worker: WorkerHandle,
     ):
@@ -3851,8 +3856,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -3862,9 +3867,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_unlinkat_dirfd(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         dirfd: Int32,
-        path_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        path_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         is_dir: Bool,
         mut worker: WorkerHandle,
     ):
@@ -3891,9 +3896,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_renameat(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        src_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
-        dst_cstr: ImmPointer[UInt8, ImmUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        src_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
+        dst_cstr: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
     ):
         self.ensure_shard_initialized()
@@ -3918,7 +3923,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_ftruncate(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
         size: Int64,
         mut worker: WorkerHandle,
@@ -3944,9 +3949,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_writev(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
+        iov: ImmPointer[iovec, ImmUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -3981,9 +3986,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_readv(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
+        iov: MutPointer[iovec, MutUnsafeUntrackedOrigin],
         iovcnt: Int,
         mut worker: WorkerHandle,
     ):
@@ -4015,7 +4020,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     def submit_proc_exit(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         pid: Int32,
         mut worker: WorkerHandle,
     ):
@@ -4054,7 +4059,8 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
     @inline(.always)
     def submit_cancel(
-        mut self, target_op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+        mut self,
+        target_op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
         """Submits `IORING_OP_ASYNC_CANCEL` tagged with `CANCEL_TAG_BIT` (2-CQE rule).
         """
@@ -4128,7 +4134,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         )
 
     def for_each_bundle_slice[
-        F: def(Span[UInt8, MutUntrackedOrigin], UInt32) raises -> None
+        F: def(Span[UInt8, MutUnsafeUntrackedOrigin], UInt32) raises -> None
     ](
         mut self, bgid: UInt16, res: Int32, flags: UInt32, handler: F
     ) raises -> Int:
@@ -4150,7 +4156,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         var base_flags = flags & _URING_SLICE_CLEAR_MASK
         var slices = Array[UringBundleSlice, 64](fill=UringBundleSlice())
         var slices_ptr = slices.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         while rem > 0:
@@ -4166,7 +4172,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 while i < count:
                     var s = slices_ptr.unsafe_offset(i)[]
                     var ptr = self.pbuf_pool.buf_ptr_at(s.bid, Int(s.offset))
-                    var span = Span[UInt8, MutUntrackedOrigin](
+                    var span = Span[UInt8, MutUnsafeUntrackedOrigin](
                         unsafe_ptr=ptr, length=Int(s.length)
                     )
                     handler(span, base_flags)
@@ -4220,7 +4226,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 UInt32(0),
             )
             var reg_ptr = Pointer(to=reg).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _uring_pin_ptr(reg_ptr)
             var rc = io_uring_register(
@@ -4255,7 +4261,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
     @inline(.never)
     def _process_send_zc_cqe_slow(
         mut self,
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         prev_state: OpStateCode,
         res: Int32,
         flags: UInt32,
@@ -4296,7 +4302,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         ):
             return self._process_control_cqe_slow(user_data, res, flags)
 
-        var op = MutPointer[IntrusiveOpHeader, MutUntrackedOrigin](
+        var op = MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(user_data)
         )
 
@@ -4381,7 +4387,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
         comptime if CompilationTarget.is_linux():
             guard case .some(cq_ref) = self._cq_ring_ptr else:
                 return 0
-            var cq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+            var cq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(cq_ref)
             )
 
@@ -4414,7 +4420,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     var idx = head & cq_mask
                     var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
                     batch_ptr[unsafe_offset=n] = MutPointer[
-                        io_uring_cqe, MutUntrackedOrigin
+                        io_uring_cqe, MutUnsafeUntrackedOrigin
                     ](unsafe_from_address=cqe_addr)[]
                     head += 1
                     n += 1
@@ -4433,7 +4439,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 if n < chunk_cap:
                     break
             _uring_pin_ptr(
-                Pointer(to=batch).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=batch).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             return total
         else:
@@ -4457,7 +4463,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             # If CQ is empty, enter the kernel only when deferred task_work / CQ
             # overflow needs draining or pending SQEs exist on a busy non-parking tick.
             if case .some(sq_ref) = self._sq_ring_ptr:
-                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                var sq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(sq_ref)
                 )
                 var sq_flags = self._atomic_u32(
@@ -4550,7 +4556,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
             var to_submit = self._sq_unsubmitted
             var sq_flags: UInt32 = 0
             if case .some(sq_ref) = self._sq_ring_ptr:
-                var sq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+                var sq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(sq_ref)
                 )
                 if to_submit > 0:
@@ -4589,7 +4595,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     Int64(tmo_ns % 1_000_000_000),
                 )
                 var ts_ptr = Pointer(to=ts).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var arg = io_uring_getevents_arg(
                     UInt64(0),
@@ -4598,7 +4604,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     UInt64(Int(ts_ptr)),
                 )
                 var arg_ptr = Pointer(to=arg).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 enter_flags |= IORING_ENTER_EXT_ARG
                 _uring_pin_ptr(ts_ptr)
@@ -4652,7 +4658,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
 
             guard case .some(cq_ref) = self._cq_ring_ptr else:
                 return 0
-            var cq_ptr = MutOpaquePointer[MutUntrackedOrigin](
+            var cq_ptr = MutOpaquePointer[MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(cq_ref)
             )
             var cqe_stride = self._cqe_stride
@@ -4672,9 +4678,9 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                 while head != tail:
                     var idx = head & cq_mask
                     var cqe_addr = Int(cqes_base + UInt(idx) * cqe_stride)
-                    var cqe = MutPointer[io_uring_cqe, MutUntrackedOrigin](
-                        unsafe_from_address=cqe_addr
-                    )[]
+                    var cqe = MutPointer[
+                        io_uring_cqe, MutUnsafeUntrackedOrigin
+                    ](unsafe_from_address=cqe_addr)[]
                     head += 1
                     got += 1
                     var ud = cqe.user_data
@@ -4708,7 +4714,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     enter_flags |= IORING_ENTER_REGISTERED_RING
                 var ts = timespec_t(Int64(0), Int64(1_000_000))
                 var ts_ptr = Pointer(to=ts).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var arg = io_uring_getevents_arg(
                     UInt64(0),
@@ -4717,7 +4723,7 @@ struct IoUringProactor(Deinitable, not Movable, Proactor):
                     UInt64(Int(ts_ptr)),
                 )
                 var arg_ptr = Pointer(to=arg).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _uring_pin_ptr(ts_ptr)
                 _uring_pin_ptr(arg_ptr)

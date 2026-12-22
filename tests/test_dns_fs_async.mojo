@@ -236,14 +236,14 @@ def _build_mock_dns_response(
 
 struct _BurstDnsCtx(Copyable, Movable):
     var idx: Int
-    var count_ptr: MutPointer[Int, MutUntrackedOrigin]
-    var fail_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var count_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var fail_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         idx: Int,
-        count_ptr: MutPointer[Int, MutUntrackedOrigin],
-        fail_ptr: MutPointer[Int, MutUntrackedOrigin],
+        count_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        fail_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.idx = idx
         self.count_ptr = count_ptr
@@ -288,9 +288,11 @@ def test_default_runtime_blocking_offload_and_dns_burst() raises:
     # 2. 120 concurrent resolve_host lookups inside FiberIo[DefaultProactor]
     var ok_count = 0
     var fail_count = 0
-    var ok_ptr = Pointer(to=ok_count).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ok_ptr = Pointer(to=ok_count).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var fail_ptr = Pointer(to=fail_count).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     def _run_burst(
@@ -533,14 +535,18 @@ def _run_mock_dns_roundtrip[
     mut io: FiberIo[P],
     mut udp_srv: UdpSocket,
     mut tcp_srv: TcpListener,
-    state_ptr: MutPointer[_MockDnsState, MutUntrackedOrigin],
+    state_ptr: MutPointer[_MockDnsState, MutUnsafeUntrackedOrigin],
     mut resolver: AsyncDnsResolver,
     host: String,
     port: UInt16,
     qtype_family: Int32,
 ) raises -> List[SockAddr]:
-    var udp_ptr = Pointer(to=udp_srv).unsafe_origin_cast[MutUntrackedOrigin]()
-    var tcp_ptr = Pointer(to=tcp_srv).unsafe_origin_cast[MutUntrackedOrigin]()
+    var udp_ptr = Pointer(to=udp_srv).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var tcp_ptr = Pointer(to=tcp_srv).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _srv_task(
         mut sio: FiberIo[P], var dummy: Int
@@ -610,7 +616,7 @@ def test_async_dns_udp_tcp_fallback_and_zero_alloc_ttl_cache() raises:
     """Gap 2.4 Part 2: Live loopback mock UDP/TCP DNS server on DefaultProactor + alloc_spy == 0 cache hits + LRU eviction.
     """
     var spy = _ThreadAllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
     var exec = FiberExecutor(shard)
 
@@ -625,7 +631,7 @@ def test_async_dns_udp_tcp_fallback_and_zero_alloc_ttl_cache() raises:
             with tcp_srv^.closing(io) as ts:
                 var state = _MockDnsState()
                 var st_ptr = Pointer(to=state).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var resolver = AsyncDnsResolver(
                     nameserver=SockAddr.loopback(ns_port),
@@ -737,7 +743,7 @@ def test_async_dns_sim_proactor_dst_ttl_expiry() raises:
                 var state = _MockDnsState()
                 state.ttl_secs = UInt32(5)
                 var st_ptr = Pointer(to=state).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var resolver = AsyncDnsResolver(
                     nameserver=SockAddr.loopback(5353),
@@ -967,23 +973,23 @@ def test_io_uring_path_sqe_prep_and_abi() raises:
     assert_true(ur.plan.use_ftruncate)
     var now_ns: UInt64 = 0
     var wh = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var dummy_path = "synth\0"
     var cstr = (
         dummy_path.as_bytes()
         .unsafe_ptr()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var sbuf = ProactorStatBuf()
     var op = IntrusiveOpHeader()
-    var op_ptr = Pointer(to=op).unsafe_origin_cast[MutUntrackedOrigin]()
+    var op_ptr = Pointer(to=op).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     ur.submit_statx(
         op_ptr,
         cstr,
         True,
-        Pointer(to=sbuf).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=sbuf).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         wh,
     )
     assert_equal(op.state, OpStateCode.SUBMITTED)
@@ -998,7 +1004,7 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
     """Gap 2.4: IPv6-only AF_UNSPEC zero-alloc TTL cache hit, IPv6 nameserver UDP query, and negative TTL expiry.
     """
     var spy = _ThreadAllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
     var exec = FiberExecutor(shard)
 
@@ -1009,7 +1015,7 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
         with udp_srv^.closing(io) as us:
             var queries = 0
             var q_ptr = Pointer(to=queries).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var srv_fd = us.fd()
 
@@ -1104,7 +1110,7 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
         with udp6_srv^.closing(io) as us6:
             var ns6_queries = 0
             var q6_ptr = Pointer(to=ns6_queries).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var srv6_fd = us6.fd()
 
@@ -1167,7 +1173,7 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
         with udp_srv^.closing(io) as us:
             var queries = 0
             var q_ptr = Pointer(to=queries).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var srv_fd = us.fd()
 
@@ -1254,13 +1260,17 @@ def test_async_dns_v6only_af_unspec_and_ipv6_ns_zero_alloc_cache() raises:
     _ = sim_shard^
 
 
-def _slow_dns_test_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+def _slow_dns_test_worker(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Int32:
     _ = ctx
     std_sleep(0.35)
     return IoError.NOENT.code
 
 
-def _fast_dns_test_worker(ctx: MutOpaquePointer[MutUntrackedOrigin]) -> Int32:
+def _fast_dns_test_worker(
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Int32:
     _ = ctx
     return IoError.NOENT.code
 
@@ -1363,12 +1373,14 @@ def test_p1_6b_resolve_host_with_cancelable_and_async_dns_timeout_preserved() ra
         # 2b. Slow 350ms blocking DNS worker with 15ms StopToken cancel must wake in < 180ms
         var ss = StopSource()
         var tok = ss.token()
-        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var ss_ptr = Pointer(to=ss).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var grp = IoGroup.for_io(io)
 
         def _stop_after_15ms(
             mut cio: FiberIo[DefaultProactor],
-            var sp: MutPointer[StopSource, MutUntrackedOrigin],
+            var sp: MutPointer[StopSource, MutUnsafeUntrackedOrigin],
         ) raises:
             cio.sleep(Duration.ms(15))
             _ = sp[].request_stop(cio.worker())

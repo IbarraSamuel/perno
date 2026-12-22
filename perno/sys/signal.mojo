@@ -111,7 +111,7 @@ comptime _SIG_TABLE_MAX_SIGS: Int = 64
 
 
 @inline(.always)
-def _pin_ptr[T: AnyType](p: MutPointer[T, MutUntrackedOrigin]):
+def _pin_ptr[T: AnyType](p: MutPointer[T, MutUnsafeUntrackedOrigin]):
     """Compiler barrier preventing Mojo ASAP `lifetime.end` / LLVM DSE across syscalls.
     """
     inlined_assembly[
@@ -181,21 +181,21 @@ struct _SigWatcherRegistry(not Movable):
     @inline(.always)
     def _wfd_atomic(
         mut self, idx: Int
-    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
         return (
             Pointer(to=self.pipe_wfds[idx])
             .unsafe_bitcast[Atomic[UInt64]]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
     def _mask_atomic(
         mut self, idx: Int
-    ) -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+    ) -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
         return (
             Pointer(to=self.pipe_masks[idx])
             .unsafe_bitcast[Atomic[UInt64]]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def lock(mut self):
@@ -233,13 +233,17 @@ struct _SigWatcherRegistry(not Movable):
 
 
 @inline(.never)
-def _sig_registry_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+def _sig_registry_ptr_slot() -> (
+    MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]
+):
     """Process-wide zero-initialized BSS slot holding `_SigWatcherRegistry*`."""
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
         kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_perno_sig_watcher_registry"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()
@@ -248,16 +252,16 @@ def _sig_registry_ptr_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
 
 
 def _get_or_init_sig_registry() -> (
-    MutPointer[_SigWatcherRegistry, MutUntrackedOrigin]
+    MutPointer[_SigWatcherRegistry, MutUnsafeUntrackedOrigin]
 ):
     var slot = _sig_registry_ptr_slot()
     var existing = slot[].load[ordering=.acquire]()
     if existing != 0:
-        return MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+        return MutPointer[_SigWatcherRegistry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(existing)
         )
     var mem = alloc(Layout[_SigWatcherRegistry](length=1))
-    var ptr = mem^.unsafe_leak().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ptr = mem^.unsafe_leak().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     def _mk_reg() -> _SigWatcherRegistry:
         return _SigWatcherRegistry()
@@ -276,7 +280,7 @@ def _get_or_init_sig_registry() -> (
             layout=Layout[_SigWatcherRegistry](length=1),
         )
     )
-    return MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+    return MutPointer[_SigWatcherRegistry, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(expected)
     )
 
@@ -291,13 +295,13 @@ def _linux_signal_handler(sig: c_int):
         var reg_addr = _sig_registry_ptr_slot()[].load[ordering=.acquire]()
         if reg_addr != 0 and sig > 0 and Int(sig) <= _SIG_TABLE_MAX_SIGS:
             var saved_err = errno_val()
-            var reg = MutPointer[_SigWatcherRegistry, MutUntrackedOrigin](
+            var reg = MutPointer[_SigWatcherRegistry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(reg_addr)
             )
             var bit = UInt64(1) << UInt64(sig - 1)
             var sig_byte = UInt8(sig)
             var b_ptr = Pointer(to=sig_byte).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _pin_ptr(b_ptr)
             for i in range(_SIG_WATCHER_MAX_SLOTS):
@@ -474,9 +478,11 @@ def block_signals_current_thread(set: SignalSet) -> Bool:
         var set_ptr = (
             Pointer(to=os_set)
             .unsafe_bitcast[sigset_t]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
-        var empty_old = Optional[MutPointer[sigset_t, MutUntrackedOrigin]]()
+        var empty_old = Optional[
+            MutPointer[sigset_t, MutUnsafeUntrackedOrigin]
+        ]()
         _pin_ptr(set_ptr)
         var rc = pthread_sigmask(
             SIG_BLOCK, Optional(set_ptr.as_imm()), empty_old
@@ -496,9 +502,11 @@ def unblock_signals_current_thread(set: SignalSet) -> Bool:
         var set_ptr = (
             Pointer(to=os_set)
             .unsafe_bitcast[sigset_t]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
-        var empty_old = Optional[MutPointer[sigset_t, MutUntrackedOrigin]]()
+        var empty_old = Optional[
+            MutPointer[sigset_t, MutUnsafeUntrackedOrigin]
+        ]()
         _pin_ptr(set_ptr)
         var rc = pthread_sigmask(
             SIG_UNBLOCK, Optional(set_ptr.as_imm()), empty_old
@@ -602,13 +610,13 @@ struct SignalWatcher(not Movable):
                 ext=Array[UInt64, 2](fill=0),
             )
             var wake_ptr = Pointer(to=wake_ev).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var empty_ev = Optional[
-                MutPointer[kevent64_s, MutUntrackedOrigin]
+                MutPointer[kevent64_s, MutUnsafeUntrackedOrigin]
             ]()
             var empty_to = Optional[
-                ImmPointer[timespec_c, ImmUntrackedOrigin]
+                ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
             ]()
             _pin_ptr(wake_ptr)
             var rc = kevent64(
@@ -647,13 +655,13 @@ struct SignalWatcher(not Movable):
                     var act_ptr = (
                         Pointer(to=sa_m)
                         .unsafe_bitcast[sigaction_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     var old_act = sigaction_t()
                     var old_ptr = (
                         Pointer(to=old_act)
                         .unsafe_bitcast[sigaction_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     _pin_ptr(act_ptr)
                     _pin_ptr(old_ptr)
@@ -690,7 +698,7 @@ struct SignalWatcher(not Movable):
                     ext=Array[UInt64, 2](fill=0),
                 )
                 var sig_ptr = Pointer(to=sig_ev).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _pin_ptr(sig_ptr)
                 var krc = kevent64(
@@ -715,7 +723,7 @@ struct SignalWatcher(not Movable):
             var mask_ptr = (
                 Pointer(to=os_mask)
                 .unsafe_bitcast[sigset_t]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             _pin_ptr(mask_ptr)
             var sfd = signalfd(
@@ -736,7 +744,7 @@ struct SignalWatcher(not Movable):
 
             var pipe_fds = Array[c_int, 2](fill=c_int(-1))
             var pfds_ptr = pipe_fds.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             _pin_ptr(pfds_ptr)
             var pipe_rc = external_call["pipe2", c_int](
@@ -782,13 +790,13 @@ struct SignalWatcher(not Movable):
                     var act_ptr = (
                         Pointer(to=sa_l)
                         .unsafe_bitcast[sigaction_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     var old_act = sigaction_t()
                     var old_ptr = (
                         Pointer(to=old_act)
                         .unsafe_bitcast[sigaction_t]()
-                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                     )
                     _pin_ptr(act_ptr)
                     _pin_ptr(old_ptr)
@@ -825,7 +833,7 @@ struct SignalWatcher(not Movable):
             if self._sfd >= 0:
                 var info = signalfd_siginfo_t()
                 var info_ptr = Pointer(to=info).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 for _ in range(64):
                     _pin_ptr(info_ptr)
@@ -860,7 +868,7 @@ struct SignalWatcher(not Movable):
                         var act_ptr = (
                             Pointer(to=old_act)
                             .unsafe_bitcast[sigaction_t]()
-                            .unsafe_origin_cast[MutUntrackedOrigin]()
+                            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
                         )
                         _pin_ptr(act_ptr)
                         _ = sigaction(sig, Optional(act_ptr), None)
@@ -903,7 +911,7 @@ struct SignalWatcher(not Movable):
             if self._sfd >= 0:
                 var info = signalfd_siginfo_t()
                 var info_ptr = Pointer(to=info).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _pin_ptr(info_ptr)
                 var n = external_call["read", c_ssize_t](
@@ -921,7 +929,7 @@ struct SignalWatcher(not Movable):
             if self._sig_pipe_rfd >= 0:
                 var sig_byte: UInt8 = 0
                 var b_ptr = Pointer(to=sig_byte).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _pin_ptr(b_ptr)
                 var n = external_call["read", c_ssize_t](
@@ -939,7 +947,7 @@ struct SignalWatcher(not Movable):
             if self._wake_efd >= 0:
                 var val: UInt64 = 0
                 var v_ptr = Pointer(to=val).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _pin_ptr(v_ptr)
                 var n = external_call["read", c_ssize_t](
@@ -985,21 +993,21 @@ struct SignalWatcher(not Movable):
                 ) * UInt64(1_000_000)
 
             var empty_ch = Optional[
-                ImmPointer[kevent64_s, ImmUntrackedOrigin]
+                ImmPointer[kevent64_s, ImmUnsafeUntrackedOrigin]
             ]()
 
             while True:
                 var ev = kevent64_s()
                 var ev_ptr = Pointer(to=ev).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var ts = timespec_c(0, 0)
                 var ts_ptr = Pointer(to=ts).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var flags: c_uint = KEVENT_FLAG_NONE
                 var to_opt = Optional[
-                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                 ]()
                 var final_poll = False
 
@@ -1098,7 +1106,7 @@ struct SignalWatcher(not Movable):
                 pfds[1] = _PollFd(self._sig_pipe_rfd, _POLLIN, Int16(0))
                 pfds[2] = _PollFd(self._wake_efd, _POLLIN, Int16(0))
                 var pfds_ptr = pfds.unsafe_ptr().unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 _pin_ptr(pfds_ptr)
                 var rc = external_call["poll", c_int](
@@ -1139,13 +1147,13 @@ struct SignalWatcher(not Movable):
                     ext=Array[UInt64, 2](fill=0),
                 )
                 var trig_ptr = Pointer(to=trig).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var empty_ev = Optional[
-                    MutPointer[kevent64_s, MutUntrackedOrigin]
+                    MutPointer[kevent64_s, MutUnsafeUntrackedOrigin]
                 ]()
                 var empty_to = Optional[
-                    ImmPointer[timespec_c, ImmUntrackedOrigin]
+                    ImmPointer[timespec_c, ImmUnsafeUntrackedOrigin]
                 ]()
                 _pin_ptr(trig_ptr)
                 _ = kevent64(
@@ -1162,7 +1170,9 @@ struct SignalWatcher(not Movable):
         elif CompilationTarget.is_linux():
             if self._wake_efd >= 0:
                 var one: UInt64 = 1
-                var p = Pointer(to=one).unsafe_origin_cast[MutUntrackedOrigin]()
+                var p = Pointer(to=one).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
                 _pin_ptr(p)
                 _ = external_call["write", c_ssize_t](
                     self._wake_efd,

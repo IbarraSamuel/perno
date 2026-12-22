@@ -77,7 +77,7 @@ struct _ThreadAllocSpy(Deinitable, not Movable):
 def test_legacy_udp_ipv6_bind_and_unbound() raises:
     """Gap 2.2 & 11.8: Legacy no-io UdpSocket.bind dispatches dynamically on addr.family() (AF_INET6) and UdpSocket.unbound accepts family.
     """
-    assert_equal(size_of[UdpHandle[MutUntrackedOrigin]](), 8)
+    assert_equal(size_of[UdpHandle[MutUnsafeUntrackedOrigin]](), 8)
 
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
     var pio = ProactorIo(shard)
@@ -155,7 +155,7 @@ def _verify_batch_roundtrip[
 ](
     mut io: I,
     bind_addr: SockAddr,
-    spy_ptr: MutPointer[_ThreadAllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[_ThreadAllocSpy, MutUnsafeUntrackedOrigin],
     check_zero_alloc: Bool,
 ) raises:
     with UdpSocket.bind(io, bind_addr).closing(io) as srv:
@@ -188,26 +188,26 @@ def _verify_batch_roundtrip[
             var tx4: Array[UInt8, 8] = [0x50, 0x51, 0x52, 0, 0, 0, 0, 0]
             var tx5: Array[UInt8, 8] = [0x60, 0x61, 0x62, 0x63, 0, 0, 0, 0]
 
-            var tx_spans = Array[Span[UInt8, MutUntrackedOrigin], 6](
-                fill=Span[UInt8, MutUntrackedOrigin]()
+            var tx_spans = Array[Span[UInt8, MutUnsafeUntrackedOrigin], 6](
+                fill=Span[UInt8, MutUnsafeUntrackedOrigin]()
             )
             tx_spans[0] = Span(tx0)[0:4].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tx_spans[1] = Span(tx1)[0:5].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tx_spans[2] = Span(tx2)[0:6].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tx_spans[3] = Span(tx3)[0:7].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tx_spans[4] = Span(tx4)[0:3].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             tx_spans[5] = Span(tx5)[0:4].unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
 
             var dsts = Array[SockAddr, 6](fill=srv_addr.copy())
@@ -219,15 +219,27 @@ def _verify_batch_roundtrip[
             var rx4 = Array[UInt8, 16](fill=UInt8(0))
             var rx5 = Array[UInt8, 16](fill=UInt8(0))
 
-            var rx_spans = Array[Span[mut=True, UInt8, MutUntrackedOrigin], 6](
-                fill=Span[mut=True, UInt8, MutUntrackedOrigin]()
-            )
-            rx_spans[0] = Span(rx0).unsafe_origin_cast[MutUntrackedOrigin]()
-            rx_spans[1] = Span(rx1).unsafe_origin_cast[MutUntrackedOrigin]()
-            rx_spans[2] = Span(rx2).unsafe_origin_cast[MutUntrackedOrigin]()
-            rx_spans[3] = Span(rx3).unsafe_origin_cast[MutUntrackedOrigin]()
-            rx_spans[4] = Span(rx4).unsafe_origin_cast[MutUntrackedOrigin]()
-            rx_spans[5] = Span(rx5).unsafe_origin_cast[MutUntrackedOrigin]()
+            var rx_spans = Array[
+                Span[mut=True, UInt8, MutUnsafeUntrackedOrigin], 6
+            ](fill=Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]())
+            rx_spans[0] = Span(rx0).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[1] = Span(rx1).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[2] = Span(rx2).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[3] = Span(rx3).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[4] = Span(rx4).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[5] = Span(rx5).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
 
             var out_lens = Array[Int, 6](fill=0)
             var out_addrs = Array[SockAddr, 6](fill=SockAddr())
@@ -326,7 +338,7 @@ def test_udp_batch_send_recv_zero_alloc_ipv4_and_ipv6() raises:
     """Gap 2.2: Batch UDP send_batch/recv_batch on IPv4 & IPv6 [::1] with PERNO_REQUIRE_ALLOC_SPY=1 (alloc_spy == 0).
     """
     var spy = _ThreadAllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     # 1. ProactorIo[DefaultProactor]: IPv4 + IPv6 batch with alloc_spy == 0
     var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
@@ -356,7 +368,7 @@ def test_udp_batch_sim_proactor_dst() raises:
     """Gap 2.2: Deterministic batch UDP send_batch/recv_batch on SimProactor DST.
     """
     var spy = _ThreadAllocSpy()
-    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+    var spy_ptr = Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     var cfg = ProactorConfig(
         seed=UInt64(0x2201),
@@ -383,6 +395,267 @@ def test_udp_batch_sim_proactor_dst() raises:
     _ = exec^
     _ = s2^
     _ = spy
+
+
+def test_p2_21a_udp_unbound_ipv6_via_io() raises:
+    """P2-21a: `UdpSocket.unbound(io, AF_INET6)` & `UdpSocket.unbound_v6(io)` work across
+    live POSIX (`ProactorIo`/`FiberIo`) and `SimProactor` DST while keeping `unbound(io)` IPv4 default.
+    """
+    # 1. Live ProactorIo[DefaultProactor]: unbound(io, AF_INET6), unbound_v6(io), default unbound(io) IPv4
+    var shard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var pio = ProactorIo(shard)
+    with UdpSocket.bind(pio, SockAddr.ipv6_loopback(0)).closing(pio) as srv6:
+        var srv6_addr = srv6.local_addr(pio)
+        assert_true(srv6_addr.is_ipv6())
+        with UdpSocket.unbound(pio, Int32(AF_INET6)).closing(pio) as cli6:
+            assert_equal(
+                cli6.send_to(pio, StaticString("v6-pio"), srv6_addr), 6
+            )
+            var rx = Array[UInt8, 16](fill=UInt8(0))
+            var got = srv6.recv_from(pio, Span(rx))
+            assert_equal(got[0], 6)
+            assert_true(got[1].is_ipv6())
+            assert_equal(rx[0], UInt8(ord("v")))
+            assert_equal(rx[5], UInt8(ord("o")))
+        with UdpSocket.unbound_v6(pio).closing(pio) as cli6b:
+            assert_equal(
+                cli6b.send_to(pio, StaticString("v6-hlp"), srv6_addr), 6
+            )
+            var rx2 = Array[UInt8, 16](fill=UInt8(0))
+            var got2 = srv6.recv_from(pio, Span(rx2))
+            assert_equal(got2[0], 6)
+            assert_true(got2[1].is_ipv6())
+    # Default IPv4 backward compatibility
+    with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as srv4:
+        var srv4_addr = srv4.local_addr(pio)
+        with UdpSocket.unbound(pio).closing(pio) as cli4:
+            assert_equal(cli4.send_to(pio, StaticString("v4-ok"), srv4_addr), 5)
+            var rx4 = Array[UInt8, 16](fill=UInt8(0))
+            var got4 = srv4.recv_from(pio, Span(rx4))
+            assert_equal(got4[0], 5)
+            assert_true(not got4[1].is_ipv6())
+    _ = pio
+    _ = shard^
+
+    # 2. Live FiberIo[DefaultProactor]
+    var fshard = CoreShard[DefaultProactor](shard_id=UInt16(0))
+    var fexec = FiberExecutor(fshard)
+
+    def _run_v6_fiber(mut io: FiberIo[DefaultProactor]) raises -> Int:
+        with UdpSocket.bind(io, SockAddr.ipv6_loopback(0)).closing(io) as srv:
+            var srv_addr = srv.local_addr(io)
+            with UdpSocket.unbound_v6(io).closing(io) as cli:
+                assert_equal(
+                    cli.send_to(io, StaticString("fib-v6"), srv_addr), 6
+                )
+                var rx = Array[UInt8, 16](fill=UInt8(0))
+                var got = srv.recv_from(io, Span(rx))
+                assert_equal(got[0], 6)
+                assert_true(got[1].is_ipv6())
+        return 1
+
+    assert_equal(fexec.run_fiber(_run_v6_fiber), 1)
+    _ = fexec^
+    _ = fshard^
+
+    # 3. SimProactor DST (`ProactorIo[SimProactor]` + `FiberIo[SimProactor]`, strict_fds=True)
+    var s1 = CoreShard[SimProactor](shard_id=UInt16(0))
+    var spio = ProactorIo(s1)
+    with UdpSocket.bind(spio, SockAddr.ipv6_loopback(0)).closing(spio) as srv:
+        var srv_addr = srv.local_addr(spio)
+        assert_true(srv_addr.is_ipv6())
+        with UdpSocket.unbound(spio, Int32(AF_INET6)).closing(spio) as cli:
+            assert_equal(cli.send_to(spio, StaticString("sim-v6"), srv_addr), 6)
+            var rx = Array[UInt8, 16](fill=UInt8(0))
+            var got = srv.recv_from(spio, Span(rx))
+            assert_equal(got[0], 6)
+            assert_true(got[1].is_ipv6())
+    s1.proactor_ref().assert_invariants(strict_fds=True)
+    _ = spio
+    _ = s1^
+
+    var s2 = CoreShard[SimProactor](shard_id=UInt16(0))
+    var sexec = FiberExecutor(s2)
+
+    def _run_sim_v6(mut io: FiberIo[SimProactor]) raises -> Int:
+        with UdpSocket.bind(io, SockAddr.ipv6_loopback(0)).closing(io) as srv:
+            var srv_addr = srv.local_addr(io)
+            with UdpSocket.unbound_v6(io).closing(io) as cli:
+                assert_equal(
+                    cli.send_to(io, StaticString("sf-v6"), srv_addr), 5
+                )
+                var rx = Array[UInt8, 16](fill=UInt8(0))
+                var got = srv.recv_from(io, Span(rx))
+                assert_equal(got[0], 5)
+                assert_true(got[1].is_ipv6())
+        return 1
+
+    assert_equal(sexec.run_fiber(_run_sim_v6), 1)
+    s2.proactor_ref().assert_invariants(strict_fds=True)
+    _ = sexec^
+    _ = s2^
+
+
+def test_p2_21a_udp_recv_batch_sim_no_1ms_clock_advance() raises:
+    """P2-21a: `UdpSocket.recv_batch` on `SimProactor` drains queued datagrams without
+    spuriously advancing virtual clock by 1 ms on partial batches, and waits event-driven when empty.
+    """
+    var cfg = ProactorConfig(
+        seed=UInt64(0x21A0),
+        sim_faults=SimFaultConfig(min_delay_ns=500, max_delay_ns=2_000),
+    )
+
+    # 1. Partial batch on ProactorIo[SimProactor] (2 datagrams into 6 slots, then 1 into 6 slots)
+    var s1 = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var pio = ProactorIo(s1)
+    with UdpSocket.bind(pio, SockAddr.localhost(0)).closing(pio) as srv:
+        with UdpSocket.unbound(pio).closing(pio) as cli:
+            var srv_addr = srv.local_addr(pio)
+            assert_equal(cli.send_to(pio, StaticString("pkt1"), srv_addr), 4)
+            assert_equal(cli.send_to(pio, StaticString("pkt22"), srv_addr), 5)
+
+            var rx0 = Array[UInt8, 16](fill=UInt8(0))
+            var rx1 = Array[UInt8, 16](fill=UInt8(0))
+            var rx2 = Array[UInt8, 16](fill=UInt8(0))
+            var rx3 = Array[UInt8, 16](fill=UInt8(0))
+            var rx4 = Array[UInt8, 16](fill=UInt8(0))
+            var rx5 = Array[UInt8, 16](fill=UInt8(0))
+            var rx_spans = Array[
+                Span[mut=True, UInt8, MutUnsafeUntrackedOrigin], 6
+            ](fill=Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]())
+            rx_spans[0] = Span(rx0).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[1] = Span(rx1).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[2] = Span(rx2).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[3] = Span(rx3).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[4] = Span(rx4).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            rx_spans[5] = Span(rx5).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            var out_lens = Array[Int, 6](fill=0)
+            var out_addrs = Array[SockAddr, 6](fill=SockAddr())
+
+            var t0 = s1.proactor_ref().virtual_now_ns
+            var got = srv.recv_batch(
+                pio, Span(rx_spans), Span(out_lens), Span(out_addrs)
+            )
+            var t1 = s1.proactor_ref().virtual_now_ns
+            assert_equal(got, 2)
+            assert_equal(out_lens[0], 4)
+            assert_equal(out_lens[1], 5)
+            # Must NOT advance virtual clock by 1 ms (only <= max_delay_ns for first recv_from).
+            assert_true(
+                t1 - t0 <= UInt64(2_000),
+                (
+                    "recv_batch partial drain must not advance virtual clock by"
+                    " 1 ms"
+                ),
+            )
+
+            # Single datagram into 6 slots
+            assert_equal(cli.send_to(pio, StaticString("one"), srv_addr), 3)
+            var t2 = s1.proactor_ref().virtual_now_ns
+            var got1 = srv.recv_batch(
+                pio, Span(rx_spans), Span(out_lens), Span(out_addrs)
+            )
+            var t3 = s1.proactor_ref().virtual_now_ns
+            assert_equal(got1, 1)
+            assert_equal(out_lens[0], 3)
+            assert_true(t3 - t2 <= UInt64(2_000))
+
+            _ = rx0
+            _ = rx1
+            _ = rx2
+            _ = rx3
+            _ = rx4
+            _ = rx5
+    s1.proactor_ref().assert_invariants(strict_fds=True)
+    _ = pio
+    _ = s1^
+
+    # 2. Event-driven wait on empty queue in FiberIo[SimProactor] (no 1ms overshoot)
+    var s2 = CoreShard[SimProactor](shard_id=UInt16(0), config=cfg)
+    var exec = FiberExecutor(s2)
+
+    def _run_event_driven(mut io: FiberIo[SimProactor]) raises -> Int:
+        with UdpSocket.bind(io, SockAddr.localhost(0)).closing(io) as srv:
+            var srv_addr = srv.local_addr(io)
+            with io.scope() as grp:
+
+                def _sender(
+                    mut sio: FiberIo[SimProactor], var dst: SockAddr
+                ) raises:
+                    # Yield once so receiver parks in `recv_from_waiters` (event-driven wait),
+                    # without invoking a 1 ms TimingWheel sleep tick.
+                    sio.yield_now()
+                    with UdpSocket.unbound(sio).closing(sio) as cli:
+                        _ = cli.send_to(sio, StaticString("a1"), dst)
+                        _ = cli.send_to(sio, StaticString("b22"), dst)
+
+                grp[].spawn(io, srv_addr^, _sender)
+
+                var rx0 = Array[UInt8, 16](fill=UInt8(0))
+                var rx1 = Array[UInt8, 16](fill=UInt8(0))
+                var rx2 = Array[UInt8, 16](fill=UInt8(0))
+                var rx3 = Array[UInt8, 16](fill=UInt8(0))
+                var rx_spans = Array[
+                    Span[mut=True, UInt8, MutUnsafeUntrackedOrigin], 4
+                ](fill=Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]())
+                rx_spans[0] = Span(rx0).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                rx_spans[1] = Span(rx1).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                rx_spans[2] = Span(rx2).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                rx_spans[3] = Span(rx3).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
+                var out_lens = Array[Int, 4](fill=0)
+                var out_addrs = Array[SockAddr, 4](fill=SockAddr())
+
+                var total = 0
+                while total < 2:
+                    total += srv.recv_batch(
+                        io,
+                        Span(rx_spans)[total:4],
+                        Span(out_lens)[total:4],
+                        Span(out_addrs)[total:4],
+                    )
+                assert_equal(total, 2)
+                assert_equal(out_lens[0], 2)
+                assert_equal(out_lens[1], 3)
+                grp[].join_all_raising(io)
+                _ = rx0
+                _ = rx1
+                _ = rx2
+                _ = rx3
+        return 1
+
+    var t_start = s2.proactor_ref().virtual_now_ns
+    assert_equal(exec.run_fiber(_run_event_driven), 1)
+    var t_end = s2.proactor_ref().virtual_now_ns
+    assert_true(
+        t_end - t_start < UInt64(250_000),
+        (
+            "event-driven FiberIo recv_batch must not incur 1 ms virtual-clock"
+            " advance"
+        ),
+    )
+    s2.proactor_ref().assert_invariants(strict_fds=True)
+    _ = exec^
+    _ = s2^
 
 
 def main() raises:

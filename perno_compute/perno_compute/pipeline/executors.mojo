@@ -41,12 +41,12 @@ from perno_compute.pipeline.tracing import (
 struct _ForkRange(Copyable, Deinitable, Movable):
     var lo: Int
     var hi: Int
-    var raw_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 def _hb_fork_range_step[
     branch_fn: def(
-        Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
     ) thin -> None
 ](mut ctx: ComputeCtx, r: _ForkRange) -> Int:
     if r.hi - r.lo <= 1:
@@ -65,9 +65,9 @@ def _hb_fork_range_step[
 def _hb_fork_join[
     N: Int,
     branch_fn: def(
-        Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
     ) thin -> None,
-](mut ctx: ComputeCtx, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+](mut ctx: ComputeCtx, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     """Executes `N` branches via Perno Heartbeat `join_pure` / `join_recurse`.
     """
     comptime if N <= 0:
@@ -92,13 +92,13 @@ def _hb_fork_join[
 @inline(.always)
 def _hb_pfor[
     range_fn: def(
-        Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+        Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
     ) thin -> None
 ](
     mut ctx: ComputeCtx,
     total: Int,
     min_chunk: Int,
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     if total <= 0:
         return
@@ -152,22 +152,22 @@ trait PipelineExecutor:
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         """Execute `N` parallel branches `0 .. N-1` and join before returning.
         """
         ...
 
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         """Execute `[0, total)` across workers in chunks of at least `min_chunk`.
         """
@@ -223,22 +223,22 @@ trait PipelineExecutor:
 
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         """Executes 2 raising parallel branches `0` and `1` with safe unwind drain.
         """
         ...
 
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         """Executes raising chunks over `[0, total)` with safe unwind drain."""
         ...
@@ -267,13 +267,13 @@ struct InlineExecutor(
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         var hb = Atomic[UInt8](0)
         var ss = Atomic[UInt](0)
-        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
-        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
         _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
         var ctx = ComputeCtx(hb_p, ss_p)
@@ -284,20 +284,20 @@ struct InlineExecutor(
 
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         if total <= 0:
             return
         var hb = Atomic[UInt8](0)
         var ss = Atomic[UInt](0)
-        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
-        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
         _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
         var ctx = ComputeCtx(hb_p, ss_p)
@@ -353,13 +353,13 @@ struct InlineExecutor(
 
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         var hb = Atomic[UInt8](0)
         var ss = Atomic[UInt](0)
-        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
-        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
         _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
         var ctx = ComputeCtx(hb_p, ss_p)
@@ -370,20 +370,20 @@ struct InlineExecutor(
 
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         if total <= 0:
             return
         var hb = Atomic[UInt8](0)
         var ss = Atomic[UInt](0)
-        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUntrackedOrigin]()
-        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUntrackedOrigin]()
+        var hb_p = Pointer(to=hb).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        var ss_p = Pointer(to=ss).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         _pin_keep_alive(hb_p.unsafe_bitcast[NoneType]())
         _pin_keep_alive(ss_p.unsafe_bitcast[NoneType]())
         var ctx = ComputeCtx(hb_p, ss_p)
@@ -424,21 +424,21 @@ struct HeartbeatExecutor[origin: MutOrigin](
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         _hb_fork_join[N, branch_fn](self.ctx[], raw_ctx)
 
     @inline(.always)
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         _hb_pfor[range_fn](self.ctx[], total, min_chunk, raw_ctx)
 
@@ -490,9 +490,9 @@ struct HeartbeatExecutor[origin: MutOrigin](
 
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         def _left(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
             branch_fn(0, raw_ctx, c)
             return 0
@@ -505,13 +505,13 @@ struct HeartbeatExecutor[origin: MutOrigin](
 
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         if total <= 0:
             return
@@ -568,21 +568,21 @@ struct BranchTracingExecutor[ctx_origin: MutOrigin, buf_origin: MutOrigin](
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         _hb_fork_join[N, branch_fn](self.ctx[], raw_ctx)
 
     @inline(.always)
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         _hb_pfor[range_fn](self.ctx[], total, min_chunk, raw_ctx)
 
@@ -637,9 +637,9 @@ struct BranchTracingExecutor[ctx_origin: MutOrigin, buf_origin: MutOrigin](
 
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         def _left(mut c: ComputeCtx) raises {imm raw_ctx} -> Int:
             branch_fn(0, raw_ctx, c)
             return 0
@@ -652,13 +652,13 @@ struct BranchTracingExecutor[ctx_origin: MutOrigin, buf_origin: MutOrigin](
 
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         if total <= 0:
             return
@@ -732,21 +732,21 @@ struct TracingExecutor[
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         self.inner.fork_join[N, branch_fn](raw_ctx)
 
     @inline(.always)
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.inner.parallel_for[range_fn](total, min_chunk, raw_ctx)
 
@@ -801,20 +801,20 @@ struct TracingExecutor[
 
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         self.inner.fork_join_raises[branch_fn](raw_ctx)
 
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         self.inner.parallel_for_raises[range_fn](total, min_chunk, raw_ctx)
 
@@ -911,7 +911,7 @@ struct CancellableExecutor[Inner: PipelineExecutor & Movable & Deinitable](
     comptime IS_PARALLEL: Bool = Self.Inner.IS_PARALLEL
     comptime IS_TRACING: Bool = Self.Inner.IS_TRACING
     comptime IS_CANCELLABLE: Bool = True
-    comptime UntracedExec = Self.Inner.UntracedExec
+    comptime UntracedExec = CancellableExecutor[Self.Inner.UntracedExec]
 
     var inner: Self.Inner
     var stop_token: StopToken
@@ -931,27 +931,29 @@ struct CancellableExecutor[Inner: PipelineExecutor & Movable & Deinitable](
 
     @inline(.always)
     def as_untraced(mut self) -> Self.UntracedExec:
-        return self.inner.as_untraced()
+        return CancellableExecutor[Self.Inner.UntracedExec](
+            self.inner.as_untraced(), self.stop_token
+        )
 
     @inline(.always)
     def fork_join[
         N: Int,
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
         self.inner.fork_join[N, branch_fn](raw_ctx)
 
     @inline(.always)
     def parallel_for[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ):
         self.inner.parallel_for[range_fn](total, min_chunk, raw_ctx)
 
@@ -1004,21 +1006,21 @@ struct CancellableExecutor[Inner: PipelineExecutor & Movable & Deinitable](
     @inline(.always)
     def fork_join_raises[
         branch_fn: def(
-            Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
-    ](mut self, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]) raises:
+    ](mut self, raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]) raises:
         self.inner.fork_join_raises[branch_fn](raw_ctx)
 
     @inline(.always)
     def parallel_for_raises[
         range_fn: def(
-            Int, Int, MutOpaquePointer[MutUntrackedOrigin], mut ComputeCtx
+            Int, Int, MutOpaquePointer[MutUnsafeUntrackedOrigin], mut ComputeCtx
         ) thin raises -> None,
     ](
         mut self,
         total: Int,
         min_chunk: Int,
-        raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     ) raises:
         self.inner.parallel_for_raises[range_fn](total, min_chunk, raw_ctx)
 

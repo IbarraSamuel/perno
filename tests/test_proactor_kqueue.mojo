@@ -100,11 +100,11 @@ struct _TestBuf[T: AnyType](Deinitable):
     def __init__(out self, count: Int):
         self._alloc = alloc(Layout[Self.T](length=count))
 
-    def ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
+    def ptr(mut self) -> MutPointer[Self.T, MutUnsafeUntrackedOrigin]:
         return (
             self._alloc.unsafe_ptr()
             .unsafe_mut_cast[True]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     def keep_alive(self):
@@ -174,10 +174,10 @@ def _connect_loopback_pair(
     var dummy_buf = _TestBuf[UInt8](16)
     var dummy_ptr = dummy_buf.ptr()
 
-    var accept_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var accept_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         dummy_ptr, 0, listen_fd, OpKind.ACCEPT
     )
-    var connect_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var connect_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         dummy_ptr, 0, client_fd, OpKind.CONNECT
     )
 
@@ -186,7 +186,7 @@ def _connect_loopback_pair(
         Pointer(to=peer_sa)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -237,8 +237,8 @@ def _connect_loopback_pair(
 
 
 def _slab_cleanup_cb(
-    hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
 ):
     var slab_ptr = ctx.unsafe_bitcast[SlabAllocator[]]()
     slab_ptr[].free(hdr.unsafe_bitcast[NoneType]())
@@ -246,14 +246,14 @@ def _slab_cleanup_cb(
 
 struct _DoorbellThreadArgs(Movable):
     var waker: ShardWaker
-    var op_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
-    var sent_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
+    var op_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
+    var sent_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         waker: ShardWaker,
-        op_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        sent_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
+        op_ptr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
+        sent_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
     ):
         self.waker = waker.copy()
         self.op_ptr = op_ptr
@@ -261,8 +261,8 @@ struct _DoorbellThreadArgs(Movable):
 
 
 def _doorbell_sender_thread(
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     sleep(0.015)
     var args = arg.unsafe_bitcast[_DoorbellThreadArgs]()
     args[].waker.wake_header(args[].op_ptr)
@@ -281,7 +281,7 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -302,7 +302,7 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
     var arms_before = proactor.kqueue_write_arm_count
 
     # Single ready write + recv round-trip
-    var send_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var send_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 128, client_fd, OpKind.SEND
     )
     proactor.submit_send(send_op.header_ptr(), client_fd, tx_ptr, 128, worker)
@@ -319,7 +319,7 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
         "kqueue_write_arm_count must remain 0 on ready socket writes",
     )
 
-    var recv_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var recv_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 128, accepted_fd, OpKind.RECV
     )
     proactor.submit_recv(recv_op.header_ptr(), accepted_fd, rx_ptr, 128, worker)
@@ -334,13 +334,13 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
             tx_ptr[unsafe_offset=i] = UInt8((round * 11 + i) & 0xFF)
             rx_ptr[unsafe_offset=i] = 0
 
-        var c_send = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var c_send = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 64, client_fd, OpKind.SEND
         )
         proactor.submit_send(c_send.header_ptr(), client_fd, tx_ptr, 64, worker)
         assert_equal(c_send^.await_complete(proactor, worker), 64)
 
-        var s_recv = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var s_recv = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 64, accepted_fd, OpKind.RECV
         )
         proactor.submit_recv(
@@ -348,7 +348,7 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
         )
         assert_equal(s_recv^.await_complete(proactor, worker), 64)
 
-        var s_send = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var s_send = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 64, accepted_fd, OpKind.SEND
         )
         proactor.submit_send(
@@ -356,7 +356,7 @@ def test_kqueue_tcp_loopback_and_zero_write_arm() raises:
         )
         assert_equal(s_send^.await_complete(proactor, worker), 64)
 
-        var c_recv = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var c_recv = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 64, client_fd, OpKind.RECV
         )
         proactor.submit_recv(c_recv.header_ptr(), client_fd, rx_ptr, 64, worker)
@@ -387,7 +387,7 @@ def test_kqueue_buffered_recv_and_buf_lease_recycling() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var cfg = ProactorConfig()
     cfg.pbuf_ring_entries = 16
@@ -409,7 +409,7 @@ def test_kqueue_buffered_recv_and_buf_lease_recycling() raises:
         for i in range(128):
             tx_ptr[unsafe_offset=i] = UInt8((iter_idx + i * 3) & 0xFF)
 
-        var send_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var send_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 128, client_fd, OpKind.SEND
         )
         proactor.submit_send(
@@ -459,7 +459,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
     var slab = SlabAllocator(UInt16(0))
@@ -473,7 +473,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
     # 1. InFlightOp cancel_and_drain on a quiet socket (never sent bytes)
     var rx_buf = _TestBuf[UInt8](128)
     var rx_ptr = rx_buf.ptr()
-    var pending_recv = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var pending_recv = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 128, accepted_fd, OpKind.RECV
     )
     proactor.submit_recv(
@@ -487,7 +487,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
     # 2. OwnedInFlightOp (slab-allocated) cancel_to_quarantine
     var owned_hdr_opt = slab.alloc[IntrusiveOpHeader]()
     assert_true(Bool(owned_hdr_opt))
-    var owned_hdr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin]
+    var owned_hdr: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin]
     if case .some(p) = owned_hdr_opt:
         owned_hdr = p
     else:
@@ -495,7 +495,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
 
     var owned_buf_opt = slab.alloc_bytes(256)
     assert_true(Bool(owned_buf_opt))
-    var owned_buf: MutPointer[UInt8, MutUntrackedOrigin]
+    var owned_buf: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     if case .some(bp) = owned_buf_opt:
         owned_buf = bp.unsafe_bitcast[UInt8]()
     else:
@@ -507,7 +507,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
     proactor.submit_recv(
         owned.header_ptr(), accepted_fd, owned_buf, 256, worker
     )
-    var slab_ctx = MutOpaquePointer[MutUntrackedOrigin](
+    var slab_ctx = MutOpaquePointer[MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=slab))
     )
     owned^.cancel_to_quarantine(
@@ -528,7 +528,7 @@ def test_kqueue_cancel_and_drain_and_quarantine() raises:
     var tx_buf = _TestBuf[UInt8](16)
     var tx_ptr = tx_buf.ptr()
     tx_ptr[unsafe_offset=0] = UInt8(0xAB)
-    var tx_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var tx_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 1, client_fd, OpKind.SEND
     )
     proactor.submit_send(tx_op.header_ptr(), client_fd, tx_ptr, 1, worker)
@@ -554,17 +554,17 @@ def test_kqueue_evfilt_user_doorbell_cross_thread() raises:
     var clock = CalibratedClock()
     var now_ns = clock.now_ns()
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
     var park_state = Atomic[UInt8](PARK_RUNNING)
     var mpsc = VyukovMpscQueue()
     var doorbell = proactor.make_doorbell(
-        Pointer(to=park_state).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=park_state).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var waker = ShardWaker(
-        Pointer(to=mpsc).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=mpsc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         doorbell.copy(),
     )
 
@@ -576,15 +576,15 @@ def test_kqueue_evfilt_user_doorbell_cross_thread() raises:
     var sent_flag = Atomic[UInt8](UInt8(0))
     var targs = _DoorbellThreadArgs(
         waker,
-        Pointer(to=wake_hdr).unsafe_origin_cast[MutUntrackedOrigin](),
-        Pointer(to=sent_flag).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=wake_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        Pointer(to=sent_flag).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     var thread = Thread.spawn(
         _doorbell_sender_thread,
         Pointer(to=targs)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
 
     # Dekker protocol: store(PARKED) + seq fence + re-check queue before kevent64 wait
@@ -628,7 +628,7 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -651,7 +651,7 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
             rx_ptr[unsafe_offset=i] = 0
 
         # Async write at offset 0
-        var w0 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var w0 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 4096, fd, OpKind.WRITE_AT
         )
         proactor.submit_file_write(
@@ -660,7 +660,7 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
         assert_equal(w0^.await_complete(proactor, worker), 4096)
 
         # Async write 512 bytes at offset 8192
-        var w1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var w1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 512, fd, OpKind.WRITE_AT
         )
         proactor.submit_file_write(
@@ -669,20 +669,20 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
         assert_equal(w1^.await_complete(proactor, worker), 512)
 
         # Async fsync (normal + F_FULLFSYNC)
-        var fs0 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var fs0 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 0, fd, OpKind.FSYNC
         )
         proactor.submit_fsync(fs0.header_ptr(), fd, False, worker)
         assert_equal(fs0^.await_complete(proactor, worker), 0)
 
-        var fs1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var fs1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 0, fd, OpKind.FSYNC
         )
         proactor.submit_fsync(fs1.header_ptr(), fd, True, worker)
         assert_equal(fs1^.await_complete(proactor, worker), 0)
 
         # Async read back offset 0
-        var r0 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var r0 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 4096, fd, OpKind.READ_AT
         )
         proactor.submit_file_read(
@@ -695,7 +695,7 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
         # Async read back offset 8192
         for i in range(512):
             rx_ptr[unsafe_offset=i] = 0
-        var r1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var r1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 512, fd, OpKind.READ_AT
         )
         proactor.submit_file_read(
@@ -705,7 +705,7 @@ def test_kqueue_blocking_file_pool_read_write_fsync() raises:
         for i in range(512):
             assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
 
-        var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var cl = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 0, fd, OpKind.CLOSE
         )
         proactor.submit_close(cl.header_ptr(), fd, worker)
@@ -727,7 +727,7 @@ def test_kqueue_udp_and_socket_options() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -775,14 +775,14 @@ def test_kqueue_udp_and_socket_options() raises:
         tx_ptr[unsafe_offset=i] = UInt8(i)
 
     _ = shutdown(c_int(accepted_fd), SHUT_RDWR)
-    var close_acc = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_acc = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, accepted_fd, OpKind.CLOSE
     )
     proactor.submit_close(close_acc.header_ptr(), accepted_fd, worker)
     assert_equal(close_acc^.await_complete(proactor, worker), 0)
 
     for _ in range(4):
-        var s_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var s_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             tx_ptr, 64, client_fd, OpKind.SEND
         )
         proactor.submit_send(s_op.header_ptr(), client_fd, tx_ptr, 64, worker)
@@ -795,13 +795,13 @@ def test_kqueue_udp_and_socket_options() raises:
             )
             break
 
-    var close_cli = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_cli = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, client_fd, OpKind.CLOSE
     )
     proactor.submit_close(close_cli.header_ptr(), client_fd, worker)
     assert_equal(close_cli^.await_complete(proactor, worker), 0)
 
-    var close_lis = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_lis = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, listen_fd, OpKind.CLOSE
     )
     proactor.submit_close(close_lis.header_ptr(), listen_fd, worker)
@@ -853,7 +853,7 @@ def test_kqueue_udp_and_socket_options() raises:
     for i in range(64):
         rx_ptr[unsafe_offset=i] = 0
 
-    var udp_recv_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var udp_recv_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, Int32(udp_srv), OpKind.RECV
     )
     proactor.submit_recv(
@@ -880,14 +880,14 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     var proactor = KqueueProactor(ProactorConfig())
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var buf = _TestBuf[UInt8](32)
     var buf_ptr = buf.ptr()
     var sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), UInt16(1))
 
     # submit_accept_multi(-1)
-    var acc_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var acc_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 0, Int32(-1), OpKind.ACCEPT
     )
     proactor.submit_accept_multi(acc_op.header_ptr(), Int32(-1), worker)
@@ -899,7 +899,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     assert_true(acc_badf)
 
     # submit_recv(-1)
-    var recv_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var recv_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 32, Int32(-1), OpKind.RECV
     )
     proactor.submit_recv(recv_op.header_ptr(), Int32(-1), buf_ptr, 32, worker)
@@ -911,7 +911,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     assert_true(recv_badf)
 
     # submit_recv_buffered(-1)
-    var rbuf_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var rbuf_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 0, Int32(-1), OpKind.RECV_BUFFERED
     )
     proactor.submit_recv_buffered(
@@ -925,7 +925,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     assert_true(rbuf_badf)
 
     # submit_send(-1)
-    var send_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var send_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 32, Int32(-1), OpKind.SEND
     )
     proactor.submit_send(
@@ -943,7 +943,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     assert_true(send_badf)
 
     # submit_connect(-1)
-    var conn_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var conn_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 0, Int32(-1), OpKind.CONNECT
     )
     proactor.submit_connect(
@@ -952,7 +952,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
         Pointer(to=sa)
         .unsafe_bitcast[NoneType]()
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_in]()),
         worker,
     )
@@ -964,7 +964,7 @@ def test_readiness_negative_fd_returns_ebadf() raises:
     assert_true(conn_badf)
 
     # submit_close(-1)
-    var close_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         buf_ptr, 0, Int32(-1), OpKind.CLOSE
     )
     proactor.submit_close(close_op.header_ptr(), Int32(-1), worker)
@@ -1103,7 +1103,7 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -1156,7 +1156,7 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
     for i in range(16):
         tx_ptr[unsafe_offset=i] = UInt8(0x33)
 
-    var conn_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var conn_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, Int32(cli_fd), OpKind.CONNECT
     )
     proactor.submit_connect(
@@ -1165,23 +1165,23 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
         Pointer(to=target_sa)
         .unsafe_bitcast[NoneType]()
         .as_imm()
-        .unsafe_origin_cast[ImmUntrackedOrigin](),
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_in]()),
         worker,
     )
 
     # Queue BOTH a send (write_waiter) and a recv (read_waiter) behind the pending connect!
-    var queued_send = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var queued_send = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 16, Int32(cli_fd), OpKind.SEND
     )
     proactor.submit_send(
         queued_send.header_ptr(),
         Int32(cli_fd),
-        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         16,
         worker,
     )
-    var queued_recv = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var queued_recv = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 16, Int32(cli_fd), OpKind.RECV
     )
     proactor.submit_recv(
@@ -1214,7 +1214,7 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
         "queued recv behind failed connect must fail instead of hanging",
     )
 
-    var close_cli = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_cli = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, Int32(cli_fd), OpKind.CLOSE
     )
     proactor.submit_close(close_cli.header_ptr(), Int32(cli_fd), worker)
@@ -1229,7 +1229,7 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
     assert_equal(proactor._nchanges, 0)
 
     # Submit recv on idle sfd -> EAGAIN queues EV_ADD EVFILT_READ in _changelist
-    var pending_rx = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var pending_rx = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 16, sfd, OpKind.RECV
     )
     proactor.submit_recv(pending_rx.header_ptr(), sfd, rx_ptr, 16, worker)
@@ -1242,7 +1242,7 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
         proactor._queue_arm_mask(sfd, UInt8(1))
     assert_equal(proactor._nchanges, 1)
 
-    var close_s = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_s = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, sfd, OpKind.CLOSE
     )
     proactor.submit_close(close_s.header_ptr(), sfd, worker)
@@ -1255,13 +1255,13 @@ def test_kqueue_failed_connect_drains_waiters_and_close_purges_changelist() rais
     )
     assert_equal(close_s_rc, 0)
 
-    var close_c = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_c = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, cfd, OpKind.CLOSE
     )
     proactor.submit_close(close_c.header_ptr(), cfd, worker)
     assert_equal(close_c^.await_complete(proactor, worker), 0)
 
-    var close_l = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var close_l = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, lfd, OpKind.CLOSE
     )
     proactor.submit_close(close_l.header_ptr(), lfd, worker)
@@ -1282,7 +1282,7 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
     var pair = _connect_loopback_pair(proactor, worker)
@@ -1298,19 +1298,19 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
         tx_ptr[unsafe_offset=i] = UInt8((i * 5 + 11) & 0xFF)
 
     # 1. Exact-size 64B write -> 64B read (ev.data == 64 -> read_avail_hint drops to 0)
-    var s1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var s1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 64, cfd, OpKind.SEND
     )
     proactor.submit_send(
         s1.header_ptr(),
         cfd,
-        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         64,
         worker,
     )
     assert_equal(s1^.await_complete(proactor, worker), 64)
 
-    var r1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd, OpKind.RECV
     )
     proactor.submit_recv(r1.header_ptr(), sfd, rx_ptr, 64, worker)
@@ -1319,19 +1319,19 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
         assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
 
     # 2. Pipelined 128B write -> two sequential 64B reads (ev.data == 128 keeps read_ready=True!)
-    var s2 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var s2 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 128, cfd, OpKind.SEND
     )
     proactor.submit_send(
         s2.header_ptr(),
         cfd,
-        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         128,
         worker,
     )
     assert_equal(s2^.await_complete(proactor, worker), 128)
 
-    var r2a = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r2a = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd, OpKind.RECV
     )
     proactor.submit_recv(r2a.header_ptr(), sfd, rx_ptr, 64, worker)
@@ -1339,7 +1339,7 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
     for i in range(64):
         assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
 
-    var r2b = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r2b = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr.unsafe_offset(64), 64, sfd, OpKind.RECV
     )
     proactor.submit_recv(
@@ -1350,43 +1350,43 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
         assert_equal(rx_ptr[unsafe_offset=i], tx_ptr[unsafe_offset=i])
 
     # 3. 64B write followed by peer shutdown/close -> 64B read then 0-byte EOF without hang!
-    var s3 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var s3 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 64, cfd, OpKind.SEND
     )
     proactor.submit_send(
         s3.header_ptr(),
         cfd,
-        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         64,
         worker,
     )
     assert_equal(s3^.await_complete(proactor, worker), 64)
     _ = shutdown(c_int(cfd), SHUT_RDWR)
-    var cl_c = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_c = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, cfd, OpKind.CLOSE
     )
     proactor.submit_close(cl_c.header_ptr(), cfd, worker)
     assert_equal(cl_c^.await_complete(proactor, worker), 0)
 
-    var r3 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r3 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd, OpKind.RECV
     )
     proactor.submit_recv(r3.header_ptr(), sfd, rx_ptr, 64, worker)
     assert_equal(r3^.await_complete(proactor, worker), 64)
 
-    var r_eof = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_eof = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd, OpKind.RECV
     )
     proactor.submit_recv(r_eof.header_ptr(), sfd, rx_ptr, 64, worker)
     assert_equal(r_eof^.await_complete(proactor, worker), 0)
 
-    var cl_s = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_s = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, sfd, OpKind.CLOSE
     )
     proactor.submit_close(cl_s.header_ptr(), sfd, worker)
     assert_equal(cl_s^.await_complete(proactor, worker), 0)
 
-    var cl_l = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_l = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 0, lfd, OpKind.CLOSE
     )
     proactor.submit_close(cl_l.header_ptr(), lfd, worker)
@@ -1399,7 +1399,7 @@ def test_kqueue_ev_data_exact_pipelined_recv_and_eof() raises:
 
 
 def _r2_record_cb(
-    op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+    op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     mut worker: WorkerHandle,
     res: Int32,
     flags: UInt32,
@@ -1418,7 +1418,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -1438,14 +1438,16 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     assert_equal(
         send(c_int(cfd1), tx_ptr.unsafe_bitcast[NoneType](), 1, c_int(0)), 1
     )
-    var r_init1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_init1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 1, sfd1, OpKind.RECV
     )
     proactor.submit_recv(r_init1.header_ptr(), sfd1, rx_ptr, 1, worker)
     assert_equal(r_init1^.await_complete(proactor, worker), 1)
     # Trigger EAGAIN so sfd1 arms EVFILT_READ and clears read_ready
     var r_arm1 = IntrusiveOpHeader(OpKind.RECV, _r2_record_cb)
-    var r_arm1_ptr = Pointer(to=r_arm1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var r_arm1_ptr = Pointer(to=r_arm1).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     proactor.submit_recv(r_arm1_ptr, sfd1, rx_ptr, 64, worker)
     proactor.submit_cancel(r_arm1_ptr)
     _ = proactor.harvest_completions(16, worker)
@@ -1462,7 +1464,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     sleep(0.01)
     _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
 
-    var r_data1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_data1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd1, OpKind.RECV
     )
     proactor.submit_recv(r_data1.header_ptr(), sfd1, rx_ptr, 64, worker)
@@ -1470,7 +1472,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     assert_equal(rx_ptr[unsafe_offset=0], UInt8(0x41))
     assert_equal(rx_ptr[unsafe_offset=9], UInt8(0x4A))
 
-    var r_eof1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_eof1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx_ptr, 64, sfd1, OpKind.RECV
     )
     proactor.submit_recv(r_eof1.header_ptr(), sfd1, rx_ptr, 64, worker)
@@ -1483,7 +1485,9 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     var sfd2 = pair2[2]
 
     var r_arm2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
-    var r_arm2_ptr = Pointer(to=r_arm2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var r_arm2_ptr = Pointer(to=r_arm2).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     proactor.submit_recv_buffered(r_arm2_ptr, sfd2, UInt16(0), worker)
     proactor.submit_cancel(r_arm2_ptr)
     _ = proactor.harvest_completions(16, worker)
@@ -1500,7 +1504,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     _ = proactor.poll_and_wait(UInt64(50_000_000), worker)
 
     var rb1 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
-    var rb1_ptr = Pointer(to=rb1).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rb1_ptr = Pointer(to=rb1).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     proactor.submit_recv_buffered(rb1_ptr, sfd2, UInt16(0), worker)
     var polls = 0
     while rb1.state != OpStateCode.DONE and polls < 10:
@@ -1518,7 +1522,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
     assert_equal(lease_b9, UInt8(0x6A))
 
     var rb2 = IntrusiveOpHeader(OpKind.RECV_BUFFERED, _r2_record_cb)
-    var rb2_ptr = Pointer(to=rb2).unsafe_origin_cast[MutUntrackedOrigin]()
+    var rb2_ptr = Pointer(to=rb2).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     proactor.submit_recv_buffered(rb2_ptr, sfd2, UInt16(0), worker)
     polls = 0
     while rb2.state != OpStateCode.DONE and polls < 10:
@@ -1529,7 +1533,7 @@ def test_r2_edge_01_ev_eof_unread_bytes_unbuffered_and_buffered() raises:
 
     var close_fds: Array[Int32, 4] = [sfd1, lfd1, sfd2, lfd2]
     for i in range(4):
-        var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var cl = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             rx_ptr, 0, close_fds[i], OpKind.CLOSE
         )
         proactor.submit_close(cl.header_ptr(), close_fds[i], worker)
@@ -1553,7 +1557,7 @@ def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -1571,7 +1575,9 @@ def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
     var conn_hdr = IntrusiveOpHeader(OpKind.CONNECT, _r2_record_cb)
     conn_hdr.state = OpStateCode.SUBMITTED
     conn_hdr.user_tag = UInt32(fd)
-    var conn_ptr = Pointer(to=conn_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var conn_ptr = Pointer(to=conn_hdr).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var slot = proactor.adapter.fd_table.ensure_slot(fd)
     slot[].active = True
     slot[].connect_pending = True
@@ -1581,11 +1587,13 @@ def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
     )
 
     var send_hdr = IntrusiveOpHeader(OpKind.SEND, _r2_record_cb)
-    var send_ptr = Pointer(to=send_hdr).unsafe_origin_cast[MutUntrackedOrigin]()
+    var send_ptr = Pointer(to=send_hdr).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     proactor.submit_send(
         send_ptr,
         fd,
-        tx_ptr.as_imm().unsafe_origin_cast[ImmUntrackedOrigin](),
+        tx_ptr.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         32,
         worker,
     )
@@ -1609,7 +1617,7 @@ def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
     )
     assert_false(proactor.adapter.fd_table.ensure_slot(fd)[].connect_pending)
 
-    var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx_ptr, 0, fd, OpKind.CLOSE
     )
     proactor.submit_close(cl.header_ptr(), fd, worker)
@@ -1623,7 +1631,7 @@ def test_r2_edge_09_cancel_connect_drains_queued_write_waiters() raises:
 
 struct _R2BatchReuseCtx(not Movable):
     var header: IntrusiveOpHeader
-    var proactor: MutPointer[KqueueProactor, MutUntrackedOrigin]
+    var proactor: MutPointer[KqueueProactor, MutUnsafeUntrackedOrigin]
     var fd_b: Int32
     var reused_fd: Int32
     var closed_sa: sockaddr_in
@@ -1632,7 +1640,7 @@ struct _R2BatchReuseCtx(not Movable):
 
     def __init__(
         out self,
-        proactor: MutPointer[KqueueProactor, MutUntrackedOrigin],
+        proactor: MutPointer[KqueueProactor, MutUnsafeUntrackedOrigin],
         fd_b: Int32,
         closed_sa: sockaddr_in,
     ):
@@ -1646,7 +1654,7 @@ struct _R2BatchReuseCtx(not Movable):
 
     @staticmethod
     def _on_fd_a_write(
-        op: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
+        op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
         mut worker: WorkerHandle,
         res: Int32,
         flags: UInt32,
@@ -1657,7 +1665,7 @@ struct _R2BatchReuseCtx(not Movable):
 
         # Close fd_b and immediately allocate a new non-blocking socket (reusing fd_b)
         var cl_ptr = Pointer(to=ctx[].close_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         ctx[].proactor[].submit_close(cl_ptr, ctx[].fd_b, worker)
 
@@ -1666,13 +1674,13 @@ struct _R2BatchReuseCtx(not Movable):
         ctx[].reused_fd = Int32(new_raw)
 
         var conn_ptr = Pointer(to=ctx[].conn_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var sa_ptr = (
             Pointer(to=ctx[].closed_sa)
             .unsafe_bitcast[NoneType]()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
         ctx[].proactor[].submit_connect(
             conn_ptr,
@@ -1691,7 +1699,7 @@ def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
 
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var proactor = KqueueProactor(ProactorConfig())
 
@@ -1711,7 +1719,9 @@ def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
     _ = close(c_int(tmp_listener[0]))
     var closed_sa = make_sockaddr_in_ipv4(UInt32(0x7F000001), closed_port)
 
-    var p_ptr = Pointer(to=proactor).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p_ptr = Pointer(to=proactor).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var ctx = _R2BatchReuseCtx(p_ptr, cfd_b, closed_sa)
 
     # Park ctx.header on cfd_a as a write waiter (triggers callback during event 0)
@@ -1720,7 +1730,7 @@ def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
     buf_ptr[unsafe_offset=0] = UInt8(0x77)
     var hdr_a = (
         Pointer(to=ctx)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[IntrusiveOpHeader]()
     )
     hdr_a[].state = OpStateCode.SUBMITTED
@@ -1765,7 +1775,7 @@ def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
         )
     else:
         var conn_ptr = Pointer(to=ctx.conn_hdr).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         proactor.submit_cancel(conn_ptr)
         _ = proactor.harvest_completions(16, worker)
@@ -1780,7 +1790,7 @@ def test_r2_edge_10_same_batch_close_fd_reuse_drops_stale_event() raises:
         lfd_b,
     ]
     for i in range(6):
-        var cl = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+        var cl = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
             buf_ptr, 0, close_list[i], OpKind.CLOSE
         )
         proactor.submit_close(cl.header_ptr(), close_list[i], worker)
@@ -1811,7 +1821,9 @@ def test_wave1_readiness_o1_cancel_pool_emfile_and_ring() raises:
 
     # 3. O(1) cancel_op via IntrusiveOpHeader.user_tag & O(1) reset_fd across 64 FDs
     var ops_mem = alloc(Layout[IntrusiveOpHeader](length=64))
-    var ops_base = ops_mem.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    var ops_base = ops_mem.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _mk_recv_hdr() -> IntrusiveOpHeader:
         return IntrusiveOpHeader(OpKind.RECV)
@@ -1859,20 +1871,20 @@ def test_wave1_readiness_o1_cancel_pool_emfile_and_ring() raises:
     var dummy_mpsc = VyukovMpscQueue()
     var dummy_park = Atomic[UInt8](PARK_RUNNING)
     var noop_db = DoorbellHandle(
-        Pointer(to=dummy_park).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=dummy_park).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         _kqueue_noop_wake,
         Pointer(to=dummy_park)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var waker = ShardWaker(
-        Pointer(to=dummy_mpsc).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=dummy_mpsc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         noop_db^,
     )
     var shared = _BlockingPoolShared(waker)
     var dummy_hdr = IntrusiveOpHeader()
     var dummy_hdr_ptr = Pointer(to=dummy_hdr).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var total_cap = FILE_POOL_QUEUE_CAP + FILE_POOL_MAX_OVERFLOW_CAP
     for i in range(total_cap):
@@ -1924,7 +1936,7 @@ def test_wave1_readiness_o1_cancel_pool_emfile_and_ring() raises:
     kq._nchanges = 0
 
 
-def _kqueue_noop_wake(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _kqueue_noop_wake(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     pass
 
 
@@ -1937,7 +1949,8 @@ def test_wave2_readiness_low_water_backpressure() raises:
         return
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin](), UInt16(0)
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+        UInt16(0),
     )
     var cfg = ProactorConfig(pbuf_ring_entries=UInt32(2), pbuf_size=UInt32(256))
     var kq = KqueueProactor.create_checked(cfg)
@@ -2065,17 +2078,17 @@ def test_wave2_readiness_low_water_backpressure() raises:
     assert_true(resumed_events >= 1)
     assert_equal(starved_after, 0)
 
-    var cl1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         dptr, 0, cfd, OpKind.CLOSE
     )
     kq.submit_close(cl1.header_ptr(), cfd, worker)
     assert_equal(cl1^.await_complete(kq, worker), 0)
-    var cl2 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl2 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         dptr, 0, sfd, OpKind.CLOSE
     )
     kq.submit_close(cl2.header_ptr(), sfd, worker)
     assert_equal(cl2^.await_complete(kq, worker), 0)
-    var cl3 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl3 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         dptr, 0, lfd, OpKind.CLOSE
     )
     kq.submit_close(cl3.header_ptr(), lfd, worker)
@@ -2106,8 +2119,8 @@ from std.ffi import c_size_t
 
 
 def _kq_make_msghdr(
-    iov_ptr: MutPointer[iovec, MutUntrackedOrigin],
-    name_ptr: MutOpaquePointer[MutUntrackedOrigin],
+    iov_ptr: MutPointer[iovec, MutUnsafeUntrackedOrigin],
+    name_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     name_len: UInt32,
 ) -> msghdr:
     comptime if CompilationTarget.is_macos():
@@ -2136,7 +2149,7 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
     var kq = KqueueProactor(ProactorConfig())
     var now_ns: UInt64 = 1_000_000
     var worker = WorkerHandle.standalone(
-        Pointer(to=now_ns).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=now_ns).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
     # 1. UDP burst send_to -> recv_from (2 datagrams on one ET edge!) + parked cancel
@@ -2181,41 +2194,41 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
         Optional(tx1.ptr().unsafe_bitcast[NoneType]()), c_size_t(4)
     )
     var s_msg1 = _kq_make_msghdr(
-        Pointer(to=s_iov1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=s_iov1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Pointer(to=dst_sa)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_in]()),
     )
     var s_iov2 = iovec(
         Optional(tx2.ptr().unsafe_bitcast[NoneType]()), c_size_t(4)
     )
     var s_msg2 = _kq_make_msghdr(
-        Pointer(to=s_iov2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=s_iov2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Pointer(to=dst_sa)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_in]()),
     )
 
-    var s_op1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var s_op1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx1.ptr(), 4, Int32(cli_fd), OpKind.SEND_TO
     )
     kq.submit_send_to(
         s_op1.header_ptr(),
         Int32(cli_fd),
-        Pointer(to=s_msg1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=s_msg1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker,
     )
     assert_equal(s_op1^.await_complete(kq, worker), 4)
 
-    var s_op2 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var s_op2 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx2.ptr(), 4, Int32(cli_fd), OpKind.SEND_TO
     )
     kq.submit_send_to(
         s_op2.header_ptr(),
         Int32(cli_fd),
-        Pointer(to=s_msg2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=s_msg2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker,
     )
     assert_equal(s_op2^.await_complete(kq, worker), 4)
@@ -2225,19 +2238,19 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
         Optional(rx1.ptr().unsafe_bitcast[NoneType]()), c_size_t(16)
     )
     var r_msg1 = _kq_make_msghdr(
-        Pointer(to=r_iov1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=r_iov1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Pointer(to=src1)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_storage]()),
     )
-    var r_op1 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_op1 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 16, Int32(srv_fd), OpKind.RECV_FROM
     )
     kq.submit_recv_from(
         r_op1.header_ptr(),
         Int32(srv_fd),
-        Pointer(to=r_msg1).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=r_msg1).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker,
     )
     assert_equal(r_op1^.await_complete(kq, worker), 4)
@@ -2248,43 +2261,43 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
         Optional(rx2.ptr().unsafe_bitcast[NoneType]()), c_size_t(16)
     )
     var r_msg2 = _kq_make_msghdr(
-        Pointer(to=r_iov2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=r_iov2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         Pointer(to=src2)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         UInt32(size_of[sockaddr_storage]()),
     )
-    var r_op2 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_op2 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx2.ptr(), 16, Int32(srv_fd), OpKind.RECV_FROM
     )
     kq.submit_recv_from(
         r_op2.header_ptr(),
         Int32(srv_fd),
-        Pointer(to=r_msg2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=r_msg2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker,
     )
     assert_equal(r_op2^.await_complete(kq, worker), 4)
     assert_equal(rx2.ptr()[unsafe_offset=0], UInt8(ord("B")))
 
     # Parked recv_from canceled cleanly in O(1)
-    var r_op3 = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var r_op3 = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx2.ptr(), 16, Int32(srv_fd), OpKind.RECV_FROM
     )
     kq.submit_recv_from(
         r_op3.header_ptr(),
         Int32(srv_fd),
-        Pointer(to=r_msg2).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=r_msg2).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         worker,
     )
     var cancel_res = r_op3^.cancel_and_drain(kq, worker)
     assert_false(Bool(cancel_res), "parked recv_from cancel should return None")
 
-    var cl_s = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_s = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 0, Int32(srv_fd), OpKind.CLOSE
     )
     kq.submit_close(cl_s.header_ptr(), Int32(srv_fd), worker)
     assert_equal(cl_s^.await_complete(kq, worker), 0)
-    var cl_c = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_c = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 0, Int32(cli_fd), OpKind.CLOSE
     )
     kq.submit_close(cl_c.header_ptr(), Int32(cli_fd), worker)
@@ -2294,21 +2307,21 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
     var pfds = Array[c_int, 2](fill=c_int(-1))
     assert_equal(
         external_call["pipe", c_int](
-            pfds.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            pfds.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         ),
         c_int(0),
     )
     assert_equal(set_nonblocking(pfds[0]), c_int(0))
     assert_equal(set_nonblocking(pfds[1]), c_int(0))
 
-    var pr_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var pr_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 16, Int32(pfds[0]), OpKind.RECV
     )
     kq.submit_pipe_read(
         pr_op.header_ptr(), Int32(pfds[0]), rx1.ptr(), 16, worker
     )
     # Reader parks on EAGAIN; now write 4 bytes via submit_pipe_write -> reader wakes!
-    var pw_op = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var pw_op = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         tx1.ptr(), 4, Int32(pfds[1]), OpKind.SEND
     )
     kq.submit_pipe_write(
@@ -2330,13 +2343,13 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
     assert_equal(rx1.ptr()[unsafe_offset=0], UInt8(ord("A")))
 
     # Close write end -> pipe read returns 0 (EOF)
-    var cl_w = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_w = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 0, Int32(pfds[1]), OpKind.CLOSE
     )
     kq.submit_close(cl_w.header_ptr(), Int32(pfds[1]), worker)
     assert_equal(cl_w^.await_complete(kq, worker), 0)
 
-    var pr_eof = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var pr_eof = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 16, Int32(pfds[0]), OpKind.RECV
     )
     kq.submit_pipe_read(
@@ -2344,7 +2357,7 @@ def test_wave3_kqueue_recv_from_send_to_and_pipe_readiness() raises:
     )
     assert_equal(pr_eof^.await_complete(kq, worker), 0)
 
-    var cl_r = InFlightOp[MutUntrackedOrigin, KqueueProactor](
+    var cl_r = InFlightOp[MutUnsafeUntrackedOrigin, KqueueProactor](
         rx1.ptr(), 0, Int32(pfds[0]), OpKind.CLOSE
     )
     kq.submit_close(cl_r.header_ptr(), Int32(pfds[0]), worker)
