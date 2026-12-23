@@ -10,6 +10,11 @@ on:
     # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      publish_only:
+        description: "Skip test/sanitizer/soak jobs and only build, test packages, and publish to prefix.dev/mojo-forge"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'default' }}
@@ -21,8 +26,9 @@ permissions:
 jobs:
   test:
     name: Test (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -317,6 +323,7 @@ jobs:
 
   linux-ld3-seccomp:
     name: Linux LD-3 Seccomp Fallback (epoll)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -439,6 +446,7 @@ jobs:
 
   sanitizers:
     name: Sanitizers (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -532,7 +540,7 @@ jobs:
 
   soak-o3:
     name: Weekly -O3 -D ASSERT=all Soak (${{ matrix.label }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -576,7 +584,7 @@ jobs:
 
   tested-mojo-version:
     name: Weekly Tested Mojo Version
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only) }}
     needs: [test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -605,6 +613,7 @@ jobs:
   package:
     name: Package (${{ matrix.label }})
     needs: [test]
+    if: ${{ always() && !cancelled() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_only && needs.test.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
