@@ -6,6 +6,24 @@ Perno follows semantic versioning across lockstep `0.x` ecosystem releases (`per
 
 ## [Unreleased]
 
+## [v1.3.2] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
+
+### Fixed
+
+- **Worker Thread Join ASAP Destruction Safety (`05f0a36`)**:
+  - Pinned `self._shared` past `self._worker_thread.join()` in
+    `GpuPipelineExecutor.__deinit__` and `shutdown()`
+    (`perno_gpu/perno_gpu/pipeline.mojo`) so Mojo's ASAP field destruction cannot
+    free `_GpuWorkerShared` and its pthread mutex/condvar while
+    `_gpu_worker_entry` is waking from `pthread_cond_wait`.
+  - Pinned `self._sync`, `self._stop_flag`, and `self._parked` past
+    `self._thread.join()` in `HeartbeatMonitor.__deinit__`
+    (`perno/sched/heartbeat.mojo`).
+  - Explicitly called `exec.shutdown()` before dropping `bridge` and `shard` in
+    `test_fused_gpu_pipeline_bridge_integration` (`tests/test_gpu_bridge.mojo`).
+
 ## [v1.3.1] - 2026-12-22
 
 Patch release for Mojo `1.3.0` (`package.version = "0.2.0"`).
