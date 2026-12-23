@@ -579,7 +579,7 @@ def test_wave3_perno_run_and_sim_run() raises:
 def test_wave3_three_tier_api_and_compat_exports() raises:
     """Verifies Gap 13.8 `perno.spi`, `perno.experimental`, and `perno._compat` exports.
     """
-    assert_equal(String(PERNO_VERSION), "0.2.0")
+    assert_equal(String(PERNO_VERSION), "1.3.2")
     assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
     assert_true(TESTED_MOJO_SNAPSHOT.byte_length() > 0)
     assert_equal(SpiIoBufferDomain.GPU_PINNED.raw_value(), UInt8(3))

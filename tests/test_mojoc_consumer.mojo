@@ -764,7 +764,7 @@ def test_mojoc_optin_resilience_sim_dst_and_layer0() raises:
 def test_mojoc_wave3_run_sim_run_and_three_tier_exports() raises:
     """Verifies Gap 11.8/13.8 `perno.run`, `perno.sim_run`, `perno.spi`, `perno.experimental`, and `perno._compat` via `.mojoc`.
     """
-    assert_equal(String(PERNO_VERSION), "0.2.0")
+    assert_equal(String(PERNO_VERSION), "1.3.2")
     assert_true(TESTED_MOJO_MIN_VERSION.byte_length() > 0)
     assert_equal(SpiIoBufferDomain.GPU_PINNED.raw_value(), UInt8(3))
     assert_equal(ExpUringTier.TIER3_5_15, ExpUringTier.TIER3_5_15)

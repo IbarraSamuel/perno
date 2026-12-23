@@ -1,5 +1,5 @@
 context:
-  version: "0.2.0"
+  version: "1.3.2"
 
 package:
   name: perno-gpu
@@ -33,10 +33,12 @@ tests:
       - if: unix
         then:
           - test -f "$PREFIX/lib/mojo/perno_gpu.mojoc"
-          - mojo run --Werror -I "$PREFIX/lib/mojo" tests/test_gpu_pipeline.mojo
+          - mojo run --Werror -I "$PREFIX/lib/mojo" tests/test_mojoc_gpu_consumer.mojo
+          - mojo build --Werror -O3 -I "$PREFIX/lib/mojo" tests/test_mojoc_gpu_consumer.mojo -o test_mojoc_gpu_consumer
+          - ./test_mojoc_gpu_consumer
     files:
       source:
-        - tests/test_gpu_pipeline.mojo
+        - tests/test_mojoc_gpu_consumer.mojo
 
 about:
   homepage: https://github.com/IbarraSamuel/perno

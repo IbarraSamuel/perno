@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main, "feat/**", "fix/**", "ci/**"]
+    tags:
+      - "v*"
   pull_request:
   schedule:
     # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
@@ -10,8 +12,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'default' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -700,19 +705,72 @@ jobs:
           run-install: false
           cache: false
 
-      - name: Build & test conda package with rattler-build
+      - name: Build & test conda packages with rattler-build
         run: |
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}" \
             pixi exec rattler-build build \
               --recipe conda.recipe/recipe.yaml \
+              --recipe perno_compute/conda.recipe/recipe.yaml \
+              --recipe perno_gpu/conda.recipe/recipe.yaml \
               -c https://conda.modular.com/max \
               -c conda-forge \
-              --output-dir dist-conda
+              --output-dir "$RUNNER_TEMP/dist-conda"
 
-      - name: Upload conda artifact
+      - name: Upload conda artifacts
         uses: actions/upload-artifact@v7
         with:
           name: perno-conda-${{ matrix.os }}
-          path: dist-conda/**/*.conda
+          path: ${{ runner.temp }}/dist-conda/**/*.conda
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    name: Publish to prefix.dev (mojo-forge)
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write # trusted publishing, no API key needed
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches recipe versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          for recipe in conda.recipe/recipe.yaml perno_compute/conda.recipe/recipe.yaml perno_gpu/conda.recipe/recipe.yaml; do
+            recipe_version="$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "$recipe")"
+            if [ "$tag_version" != "$recipe_version" ]; then
+              echo "Tag version ($tag_version) does not match $recipe ($recipe_version)" >&2
+              exit 1
+            fi
+          done
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          run-install: false
+          cache: false
+
+      - name: Download built conda packages
+        uses: actions/download-artifact@v7
+        with:
+          pattern: perno-conda-*
+          path: dist-conda
+
+      - name: Publish packages to prefix.dev/mojo-forge
+        run: |
+          mapfile -t packages < <(find dist-conda -type f -name '*.conda' | sort)
+          if [ "${#packages[@]}" -ne 9 ]; then
+            echo "Expected 9 .conda artifacts (3 packages x 3 platforms), found ${#packages[@]}:" >&2
+            printf '  %s\n' "${packages[@]}" >&2
+            exit 1
+          fi
+          printf 'Publishing %d packages:\n' "${#packages[@]}"
+          printf '  %s\n' "${packages[@]}"
+          pixi exec rattler-build publish \
+            "${packages[@]}" \
+            --to https://prefix.dev/mojo-forge \
+            --generate-attestation

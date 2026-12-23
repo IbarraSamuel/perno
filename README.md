@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/IbarraSamuel/perno/actions/workflows/ci.yml/badge.svg)](https://github.com/IbarraSamuel/perno/actions/workflows/ci.yml)
 [![Mojo 1.3.0](https://img.shields.io/badge/Mojo-1.3.0-orange)](https://www.modular.com/mojo)
-[![Version](https://img.shields.io/badge/Version-0.2.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.3.2-informational)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
