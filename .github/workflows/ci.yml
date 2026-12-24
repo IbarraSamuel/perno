@@ -779,7 +779,8 @@ jobs:
           fi
           printf 'Publishing %d packages:\n' "${#packages[@]}"
           printf '  %s\n' "${packages[@]}"
-          pixi exec rattler-build publish \
-            "${packages[@]}" \
-            --to https://prefix.dev/mojo-forge \
-            --generate-attestation
+          pixi exec rattler-build upload prefix \
+            --channel mojo-forge \
+            --skip-existing \
+            --generate-attestation \
+            "${packages[@]}"
