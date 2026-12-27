@@ -1,5 +1,5 @@
 context:
-  version: "1.3.2"
+  version: "1.3.3"
 
 package:
   name: perno-gpu
@@ -47,6 +47,16 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Standalone non-blocking GPU DMA, fused pipeline, and dynamic batcher bridge for Perno.
+  description: |
+    **Perno-GPU** *(experimental)* bridges Perno's non-blocking async runtime with Modular MAX GPU workloads—letting high-throughput network and AI services offload compute to GPUs without ever stalling their event loops.
+
+    ### Key Strengths
+    - **Zero-stall reactor integration:** Coordinates GPU completion events directly with Perno's event loop via non-blocking completion hooks so I/O worker threads stay responsive under load.
+    - **Pinned host memory & buffer pools:** Provides aligned host buffers (`MaxHostBuffer`) for DMA transfers alongside leak-checked pooled leases.
+    - **Fused GPU pipelines & dynamic batching:** Compose elementwise GPU pipelines (`gpu_scale | gpu_bias`) and automatically batch concurrent fiber requests for AI inference and streaming gateways.
+    - **Modular by design:** Core `perno` has zero MAX or Python dependencies; opt into live device dispatch with `-D PERNO_GPU_ENABLE_MAX_DEVICE=1` when Modular MAX and compatible GPU drivers are available.
+
+    Requires `perno` and targets Mojo 1.3 on macOS Apple Silicon and Linux (`x86_64` and `arm64`).
 
 extra:
   maintainers:
