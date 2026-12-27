@@ -204,7 +204,7 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` (supporting up to `MAX_RUNTI
 
 ---
 
-## 4. Feature Gating, Apache-2.0 Licensing, `pixi-build-mojo` & `.mojoc` Packaging
+## 4. Feature Gating, Apache-2.0 Licensing, Mojo Forge & `.mojoc` Packaging
 
 ### Three-Way Feature Gating Discipline
 
@@ -219,23 +219,20 @@ Under **Locked Decision 4 (LD-4)**, `RuntimeConfig` (supporting up to `MAX_RUNTI
 - **Core `perno`** (and Perno's own optional integration sources under `perno_gpu/`): licensed under the **Apache License, Version 2.0** (see root [`LICENSE`](../LICENSE) and [`docs/compatibility.md`](compatibility.md)).
 - **Modular MAX SDK boundary**: When optional `perno_gpu/` is combined with Modular's MAX SDK (`max` package / GPU runtime), Modular's MAX components remain subject to the **MAX License**. Core `perno/` retains strictly zero `max` and zero `std.python` imports (`LD-6`).
 
-### Primary Downstream Consumption (`pixi-build-mojo` via GitHub Repo Pin)
+### Primary Downstream Consumption (Mojo Forge — `prefix.dev/mojo-forge`)
 
-The recommended way for downstream projects to depend on Perno is directly from GitHub via **`pixi-build-mojo`** (configured in root [`pixi.toml`](../pixi.toml) with `[workspace] preview = ["pixi-build"]`, `backend = { name = "pixi-build-mojo", version = ">=0.2.10,<1" }` from `conda-forge`, and `extra-args = ["--Werror"]`). No extra custom channels are needed:
+The recommended way for downstream projects to depend on Perno is via prebuilt `.conda` packages published on [Mojo Forge](https://prefix.dev/mojo-forge) (`osx-arm64`, `linux-64`, and `linux-aarch64`):
 
 ```toml
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
-# Or for a local checkout:
-# perno = { path = "/path/to/perno" }
+perno = ">=1.3.2,<1.4"
 ```
 
 ```bash
@@ -244,6 +241,8 @@ pixi install
 pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-app
 ```
+
+For local development against a checkout, enable `preview = ["pixi-build"]` and use `perno = { path = "/path/to/perno" }`.
 
 ### Precompiled `.mojoc` Packages, Local Conda Recipe & Isolated Consumer Verification
 
@@ -396,7 +395,7 @@ def main() raises:
 
 **Related Guides:**
 - [README.md](../README.md) — Overview, installation, quickstart, and ecosystem links
-- [Compatibility & Packaging](compatibility.md) — Three-tier API stability contract, `.mojoc` exact-pin policy, `pixi-build-mojo` GitHub / `uv` / `rattler-build` guides
+- [Compatibility & Packaging](compatibility.md) — Three-tier API stability contract, `.mojoc` exact-pin policy, Mojo Forge (`prefix.dev/mojo-forge`) / `uv` / `rattler-build` guides
 - [Benchmarks](benchmarks.md) — Full M1 `-O3` micro/macro tables, methodology, and footprint numbers
 - [Layer-0 P2300 Senders, Operator Algebra & Linear Safety](layer0-p2300-and-linear-safety.md) — `Sender`/`Receiver`, `IntrusiveOpHeader`, `|`/`&`/`group`, linear `BufLease`/`InFlightOp`, and `StopToken`
 - [Compute Pipelines, Introspection & Register-Fused SIMD](compute-pipelines-and-simd.md) — Heartbeat fork-join, standalone `perno_compute.pipeline`, `comptime_run`, `Tracing`, and `perno_compute.simd`

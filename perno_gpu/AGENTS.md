@@ -8,6 +8,17 @@ Concise guide for AI coding agents working with `perno_gpu/`. See [`../AGENTS.md
 - **Strict `LD-6` isolation:** Core `perno/` MUST contain **zero** `max` and **zero** `std.python` imports (enforced by `pixi run bench-footprint`). Never move MAX or GPU dependencies into core `perno/`.
 - **Licensing:** Integration code under `perno_gpu/` is Apache-2.0; optional use with Modular's MAX SDK remains subject to the MAX License.
 
+```toml
+[workspace]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = "==1.3.0"
+perno = ">=1.3.2,<1.4"
+perno-gpu = ">=1.3.2,<1.4"
+```
+
 ## Public Imports (`perno_gpu`)
 
 - **Host-DMA & pinned pools (`perno_gpu.max_bridge`):** `MaxHostBuffer`, `MaxPinnedIoBuffer`, `PinnedBufPool`, `PinnedBufLease`, `HostToGpuGate`, `DeviceGraphGate`, `MaxHalEventPoller`, `MaxGpuEventPoller`, `MaxCudaHostCallbackBridge`, `MaxCompletionFlag`.

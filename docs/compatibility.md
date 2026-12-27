@@ -4,8 +4,8 @@
 
 This document specifies Perno's Mojo toolchain compatibility rules, `.mojoc` binary
 packaging policy, three-tier API stability contract (`Gap 13.8`), and recommended
-downstream consumption workflows (GitHub repository dependency via
-`pixi-build-mojo`, plus precompiled `.mojoc`, `uv`, and local `rattler-build`).
+downstream consumption workflows (prebuilt `.conda` packages on Mojo Forge at
+`https://prefix.dev/mojo-forge`, plus manual `.mojoc`, `uv`, and local `rattler-build`).
 
 Perno is a **fast, safe, and robust pure-Mojo async runtime** built as a foundation
 for TLS, HTTP, web frameworks, RPC services, and network/data systems on top.
@@ -31,8 +31,9 @@ Perno targets **Unix platforms natively** across macOS Apple Silicon and Linux (
 - **`.mojoc` binary compatibility**: Mojo's precompiled `.mojoc` archive format preserves
   non-elaborated Mojo IR and **requires an exact `mojo-compiler` version match** between
   package build and consumer execution.
-  - Downstream Pixi projects consuming Perno via `pixi-build-mojo` automatically build
-    `perno.mojoc` against the exact `mojo-compiler` resolved in their environment.
+  - Prebuilt `.conda` packages published on `https://prefix.dev/mojo-forge` enforce exact
+    `mojo-compiler` version pins; contributors building against a local checkout via
+    `pixi-build-mojo` automatically build `perno.mojoc` against their local `mojo-compiler`.
   - The local Conda recipe ([`conda.recipe/recipe.yaml`](../conda.recipe/recipe.yaml)) enforces
     `- ${{ pin_compatible('mojo-compiler', exact=true) }}` in `requirements.run`.
   - When consuming Perno across different Mojo compiler builds without matching Conda
@@ -80,33 +81,30 @@ compatibility module:
 
 ## 4. Downstream Consumption Workflows
 
-### A. Pixi GitHub Repository Dependency via `pixi-build-mojo` *(Primary / Recommended)*
+### A. Pixi via Mojo Forge (`prefix.dev/mojo-forge`) *(Primary / Recommended)*
 
-Perno's root [`pixi.toml`](../pixi.toml) configures `[workspace] preview = ["pixi-build"]` and the
-`pixi-build-mojo` backend (`>=0.2.10,<1`, available directly from `conda-forge` on `osx-arm64`,
-`linux-64`, and `linux-aarch64` with no extra third-party channels required). Downstream Pixi
-projects can depend on Perno directly from GitHub or a local checkout:
+Prebuilt `.conda` packages for `perno`, `perno-compute`, and experimental `perno-gpu` are
+published on [Mojo Forge](https://prefix.dev/mojo-forge) for `osx-arm64`, `linux-64`, and
+`linux-aarch64`. Add the channel to your `pixi.toml`:
 
 ```toml
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
+perno = ">=1.3.2,<1.4"
 # Optional compute DAG & fused numeric SIMD sibling package:
-# perno-compute = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0", subdirectory = "perno_compute" }
-# Or for a local checkout:
-# perno = { path = "/path/to/perno" }
+# perno-compute = ">=1.3.2,<1.4"
+# Optional experimental MAX GPU bridge:
+# perno-gpu = ">=1.3.2,<1.4"
 ```
 
-Install, run, and build with **zero `-I` source flags** — `pixi-build-mojo` builds
-`lib/mojo/perno.mojoc` via `mojo precompile --Werror` and pins the consumer's exact
-`mojo-compiler` automatically:
+Install, run, and build with **zero `-I` source flags** — `pixi install` fetches prebuilt
+`lib/mojo/perno.mojoc` with exact `mojo-compiler ==1.3.0` pinning automatically:
 
 ```bash
 pixi install
@@ -114,7 +112,8 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-app
 ```
 
-Verify the end-to-end external consumer workflow locally from the Perno repository via
+Contributors developing against a local checkout can enable `preview = ["pixi-build"]` and
+depend on `perno = { path = "/path/to/perno" }`, verified locally via
 `pixi run test-pixi-build`.
 
 ### B. Manual Precompiled `.mojoc` or `uv` PyPI Wheel Workflow
