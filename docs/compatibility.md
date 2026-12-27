@@ -91,7 +91,7 @@ published on [Mojo Forge](https://prefix.dev/mojo-forge) for `osx-arm64`, `linux
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
@@ -145,11 +145,11 @@ For building local `.conda` archives of core `perno` (and optionally `perno-comp
 
 ```bash
 pixi exec rattler-build build \
-  -c https://conda.modular.com/max -c conda-forge \
+  -c https://prefix.dev/max -c https://prefix.dev/conda-forge \
   --recipe conda.recipe/recipe.yaml
 
 # Optional standalone `perno-compute` sibling package:
 pixi exec rattler-build build \
-  -c https://conda.modular.com/max -c conda-forge \
+  -c https://prefix.dev/max -c https://prefix.dev/conda-forge \
   --recipe perno_compute/conda.recipe/recipe.yaml
 ```

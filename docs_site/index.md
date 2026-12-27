@@ -49,7 +49,7 @@ Add the single package you need to your `pixi.toml` from [Mojo Forge](https://pr
 [workspace]
 name = "my-perno-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
