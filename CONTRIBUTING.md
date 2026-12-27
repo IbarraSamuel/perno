@@ -6,7 +6,7 @@ Thank you for your interest in contributing to **Perno**. This guide covers the 
 
 ## 1. Prerequisites
 
-- **[Pixi](https://pixi.sh/)** (manages the pinned `mojo == 1.3.0` toolchain from `https://conda.modular.com/max/` and `conda-forge`)
+- **[Pixi](https://pixi.sh/)** (manages the pinned `mojo == 1.3.0` toolchain from `https://prefix.dev/max` and `https://prefix.dev/conda-forge`)
 - **`clang`** (used to compile `tests/support/alloc_spy.c` and the `.s` fiber ASM oracle)
 - Supported host platforms: **macOS Apple Silicon (`osx-arm64`, macOS 15+)**, **Linux `x86_64` (`linux-64`, kernel 5.15+)**, or **Linux `ARM64` (`linux-aarch64`, kernel 5.15+)**
 
@@ -128,8 +128,8 @@ pixi run build-gpu-package      # -> package/perno_gpu.mojoc
 pixi run test-mojoc
 
 # Build local .conda packages via rattler-build (exact mojo-compiler pinning)
-pixi exec rattler-build build -c https://conda.modular.com/max -c conda-forge --recipe conda.recipe/recipe.yaml
-pixi exec rattler-build build -c https://conda.modular.com/max -c conda-forge --recipe perno_compute/conda.recipe/recipe.yaml
+pixi exec rattler-build build -c https://prefix.dev/max -c https://prefix.dev/conda-forge --recipe conda.recipe/recipe.yaml
+pixi exec rattler-build build -c https://prefix.dev/max -c https://prefix.dev/conda-forge --recipe perno_compute/conda.recipe/recipe.yaml
 ```
 
 ---

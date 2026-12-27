@@ -25,13 +25,12 @@ Optional siblings inside this repo (see their own `AGENTS.md`):
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+perno = ">=1.3.2,<1.4"
 ```
 
 - **Exact compiler pin:** `.mojoc` precompiled archives require `mojo ==1.3.0`. Never relax to a range.

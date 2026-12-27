@@ -11,6 +11,25 @@
 - **Fused GPU pipelines & dynamic batching (`perno_gpu.pipeline`, `perno_gpu.batcher`)** — Composable elementwise pipelines and cross-fiber request batching for inference-style workloads.
 - **Opt-in live device dispatch** — Enable real GPU dispatch with `-D PERNO_GPU_ENABLE_MAX_DEVICE=1` when Modular MAX and supported drivers are installed.
 
+## Installation
+
+Install the experimental `perno-gpu` package from [Mojo Forge](https://prefix.dev/mojo-forge):
+
+```toml
+[workspace]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = "==1.3.0"
+perno = ">=1.3.2,<1.4"
+perno-gpu = ">=1.3.2,<1.4"
+```
+
+```bash
+pixi install
+```
+
 ## Try It Locally
 
 From the repository root:

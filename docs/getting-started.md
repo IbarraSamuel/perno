@@ -8,19 +8,18 @@
 
 ## 1. Installation & API Tiers
 
-Add Perno to your `pixi.toml` using `pixi-build-mojo`:
+Add Perno to your `pixi.toml` using [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
+perno = ">=1.3.2,<1.4"
 ```
 
 Perno organizes its exports across three stability tiers (see [docs/compatibility.md](compatibility.md)):

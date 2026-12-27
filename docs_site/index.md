@@ -43,23 +43,22 @@ flowchart BT
 
 ## Quick Install
 
-Add the single package you need to your `pixi.toml` — Pixi resolves the rest of the Perno stack automatically. Precompiled Mojo archives require an exact `mojo = "==1.3.0"` pin (see [Compatibility & Packaging](perno/compatibility.md)):
+Add the single package you need to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge) — Pixi resolves the rest of the Perno stack automatically. Precompiled Mojo archives require an exact `mojo = "==1.3.0"` pin (see [Compatibility & Packaging](perno/compatibility.md)):
 
 ```toml
 [workspace]
 name = "my-perno-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-# Pick the layer you need:
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
-# perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.3" }
-# perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.3" }
-# perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3" }
+# Pick the layer you need from https://prefix.dev/mojo-forge:
+perno = ">=1.3.2,<1.4"
+# perno-tls = ">=1.3.3,<1.4"
+# perno-http = ">=1.3.3,<1.4"
+# perno-web = ">=1.3.3,<1.4"
 ```
 
 ```bash

@@ -20,19 +20,18 @@ Perno is the foundation for building network services, RPC servers, protocol eng
 
 ## Installation
 
-Add Perno to your `pixi.toml`:
+Add Perno to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+perno = ">=1.3.2,<1.4"
 ```
 
 ```bash
@@ -41,7 +40,7 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-app
 ```
 
-Supports macOS Apple Silicon and Linux (`x86_64` and `arm64`). Because precompiled Mojo archives require an exact compiler match, keep `mojo = "==1.3.0"` — see [Compatibility & Packaging](docs/compatibility.md) for details and alternative install workflows.
+Supports macOS Apple Silicon and Linux (`x86_64` and `arm64`). Because precompiled Mojo archives require an exact compiler match, keep `mojo = "==1.3.0"` — see [Compatibility & Packaging](docs/compatibility.md) for details and alternative workflows.
 
 Need compute pipelines or GPU integration? Perno also ships two optional sibling packages in this repo: [`perno-compute`](perno_compute/README.md) (DAG pipelines and fused numeric SIMD) and [`perno-gpu`](perno_gpu/README.md) (experimental Modular MAX bridge).
 

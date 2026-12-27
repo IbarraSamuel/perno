@@ -6,20 +6,19 @@
 
 ## Installation
 
-Add `perno` and `perno-compute` to your `pixi.toml`:
+Add `perno` and `perno-compute` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
 name = "my-compute-app"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
-perno-compute = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2", subdirectory = "perno_compute" }
+perno = ">=1.3.2,<1.4"
+perno-compute = ">=1.3.2,<1.4"
 ```
 
 ```bash

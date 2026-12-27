@@ -7,10 +7,14 @@ Concise guide for AI coding agents using or editing `perno_compute/`. See [`../A
 `perno-compute` is the optional sibling package for single-entry Heartbeat compute DAG pipelines, compile-time DAG evaluation, static Mermaid/DOT introspection and zero-cost tracing, and register-fused numeric SIMD kernels. Portable byte scanners (`validate_utf8`, `memchr`, `find_crlf_crlf`, etc.) remain in core `perno.bytes`.
 
 ```toml
+[workspace]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
-perno-compute = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2", subdirectory = "perno_compute" }
+perno = ">=1.3.2,<1.4"
+perno-compute = ">=1.3.2,<1.4"
 ```
 
 ## Public Imports
