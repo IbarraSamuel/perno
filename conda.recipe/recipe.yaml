@@ -1,5 +1,5 @@
 context:
-  version: "1.3.2"
+  version: "1.3.3"
 
 package:
   name: perno
@@ -45,6 +45,17 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Fast, zero-allocation, thread-per-core async I/O, stackful fibers, DST & parallel compute runtime in pure Mojo.
+  description: |
+    **Perno** is a fast, modern async I/O and parallel compute runtime built from the ground up in pure Mojo. It lets you write clean, readable, sequential-looking services that scale effortlessly across every CPU core—delivering predictable low latency without hidden garbage-collection pauses or unexpected heap allocations.
+
+    ### Key Strengths
+    - **Native OS async I/O:** Runs directly on `io_uring` on Linux (with an opt-in `epoll` fallback) and `kqueue` on macOS Apple Silicon for TCP, UDP, Unix sockets, DNS, files, and subprocesses.
+    - **Readable code at systems speed:** Write straightforward logic with lightweight stackful fibers and scoped `with` blocks, or compose low-level async pipelines when you want maximum control.
+    - **Safety enforced before deployment:** Compile-time ownership and resource guards catch leaked file descriptors, dangling buffers, and unsafe cross-thread sharing before your app ever runs.
+    - **Flake-free deterministic testing:** Run the exact same networking code under a built-in virtual-clock simulator (`SimProactor`) with repeatable fault injection.
+    - **I/O and compute under one roof:** Spread CPU-heavy work across the same thread-per-core workers with built-in parallel loops, reductions, and fork-join tasks.
+
+    Perno is the core foundation of the Perno ecosystem—pair it with `perno-tls`, `perno-http`, `perno-web`, `perno-compute`, or `perno-gpu` as your application grows.
 
 extra:
   maintainers:

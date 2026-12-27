@@ -1,13 +1,13 @@
 [workspace]
 name = "perno"
-version = "1.3.2"
+version = "1.3.3"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [package]
 name = "perno"
-version = "1.3.2"
+version = "1.3.3"
 description = "Fast, zero-allocation, thread-per-core async I/O, stackful fibers, DST & parallel compute runtime in pure Mojo."
 license = "Apache-2.0"
 license-file = "LICENSE"

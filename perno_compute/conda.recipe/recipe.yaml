@@ -1,5 +1,5 @@
 context:
-  version: "1.3.2"
+  version: "1.3.3"
 
 package:
   name: perno-compute
@@ -47,6 +47,16 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Standalone compute pipelines, DAG introspection, zero-cost tracing, and register-fused SIMD kernels for Perno.
+  description: |
+    **Perno-Compute** adds composable parallel data pipelines, automatic execution tracing, and register-fused SIMD numeric kernels on top of the Perno runtime. It makes multi-core number crunching feel like connecting simple building blocks, while compiling down to tight, allocation-free machine code.
+
+    ### Key Strengths
+    - **Expressive pipeline syntax:** Chain sequential stages with `|` and run independent branches concurrently with `&` across Perno's thread-per-core runtime.
+    - **Compile-time evaluation & visual inspection:** Evaluate pipeline graphs at compile time, export Mermaid diagrams (`to_mermaid`) to visualize data flow, and inspect runs with zero-cost tracing (`rt_run_traced`).
+    - **Register-fused SIMD kernels:** Fuse multi-step numeric transforms (such as scale, bias, clamp, and cast) into a single cache-friendly SIMD pass over contiguous slices (`par_span`).
+    - **Pay-only-for-what-you-use design:** Ships as an opt-in companion package so core `perno` stays lean for networking and web services.
+
+    Requires `perno` and targets Mojo 1.3 on macOS Apple Silicon and Linux (`x86_64` and `arm64`).
 
 extra:
   maintainers:
