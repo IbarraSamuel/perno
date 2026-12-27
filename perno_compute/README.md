@@ -1,14 +1,12 @@
 # `perno-compute`
 
-Standalone Option-A sibling package providing **single-entry Heartbeat compute DAG pipelines**, **compile-time DAG evaluation**, **static Mermaid/DOT introspection & zero-cost tracing**, and **register-fused numeric SIMD kernels** on top of [`perno`](../README.md).
+**Parallel compute DAGs, compile-time evaluation, tracing, and fused SIMD kernels for [Perno](../README.md).**
 
-> **Zero-Leakage Packaging**: Keeping `perno-compute` as an opt-in sibling package keeps core `perno.mojoc` lean for network, TLS, HTTP, and web consumers while sharing Perno's lock-free Chase-Lev Heartbeat `Runtime` and `ComputePool`. Portable SIMD byte scanners (`validate_utf8`, `memchr`, `memrchr`, `find_crlf`, `find_crlf_crlf`, `find_subslice`, `ascii_to_lower`) remain in core `perno.bytes`.
-
----
+`perno-compute` is an optional sibling package that builds on Perno's multi-core runtime. Keeping it separate keeps the core `perno` package slim for networking, TLS, HTTP, and web apps — while core byte scanners stay right inside `perno.bytes`.
 
 ## Installation
 
-Add both `perno` and `perno-compute` to your `pixi.toml` using `pixi-build-mojo` (exact `mojo == 1.3.0` required for `.mojoc` IR compatibility — see [`docs/compatibility.md`](../docs/compatibility.md)):
+Add `perno` and `perno-compute` to your `pixi.toml`:
 
 ```toml
 [workspace]
@@ -20,8 +18,8 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
-perno-compute = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0", subdirectory = "perno_compute" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+perno-compute = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2", subdirectory = "perno_compute" }
 ```
 
 ```bash
@@ -29,11 +27,11 @@ pixi install
 pixi run mojo run --Werror main.mojo
 ```
 
----
+Requires exact `mojo == 1.3.0` on macOS Apple Silicon or Linux (`x86_64` / `arm64`); see [Compatibility & Packaging](../docs/compatibility.md).
 
 ## Quickstart
 
-Compile-time + Heartbeat parallel DAG (`|` sequential, flat `&` parallel) alongside a 4-stage register-fused SIMD pipeline (single vector pass, `0` intermediate buffers, `alloc_spy == 0`):
+Build a parallel compute pipeline (`|` runs steps in sequence, `&` runs branches in parallel), evaluate the same shape at compile time, print a Mermaid diagram, and fuse four numeric transforms into a single SIMD pass:
 
 ```mojo
 from std.collections import MutSpan
@@ -90,30 +88,25 @@ def main() raises:
     print(to_mermaid(dag))
 ```
 
----
+## What's Inside
 
-## Modules
+- **`perno_compute.pipeline`** — Composable sequential/parallel compute DAGs, map/reduce stages, fallible pipelines, and compile-time evaluation.
+- **`perno_compute.introspect`** — Static graph stats, Mermaid/DOT diagram export, and opt-in execution tracing with zero overhead when disabled.
+- **`perno_compute.simd`** — Register-fused numeric SIMD pipelines, reductions, filters, and parallel prefix sums without intermediate buffers.
 
-| Module | Capabilities | Highlights |
-| :--- | :--- | :--- |
-| **`perno_compute.pipeline`** | Single-entry Heartbeat DAGs (`\|`, flat `&`, `group` / `.grouped()`), `fn_stage`, `stage`, `spread`, `branch`, `map_stage`, `reduce_stage`, fallible `TryStage`/`TryReduce`/`TryMapReduce`, `on_compute`, `comptime_run` | Crosses `rt[].compute(...)` once per DAG; zero tracing/cancel overhead when off |
-| **`perno_compute.introspect`** | `GraphStats`, `to_mermaid`, `to_dot`, lock-free `Tracing` (`rt_run_traced`, `format_trace`) | 100% DCE when `IS_TRACING=False` (live fiber/runtime metrics live in core `perno.introspect`) |
-| **`perno_compute.simd`** | Register-fused unary/binary `SimdKernel` (hardware FMA `LinearSimd`), `ParSpanStage`/`ZipSpanStage`, `simd_sum`/`simd_dot`/`simd_l2_norm`/`simd_variance_welford`, `filter_span`, parallel `simd_prefix_sum` | Compiles multi-stage chains to one fused SIMD loop with `alloc_spy == 0` |
-
----
-
-## Build, Test & Documentation
+## Verification
 
 From the repository root:
 
 ```bash
-pixi run build-compute-package     # -> package/perno_compute.mojoc
-pixi run test-pipeline             # Compute DAG suite (alloc_spy == 0)
-pixi run test-simd                 # Register-fused SIMD suite (alloc_spy == 0)
-pixi run test-mojoc-compute        # Isolated .mojoc consumer verification
+pixi run test-pipeline
+pixi run test-simd
+pixi run test-mojoc-compute
 ```
 
-- **Parent runtime**: [`../README.md`](../README.md)
-- **Full guide & ASM proofs**: [`../docs/compute-pipelines-and-simd.md`](../docs/compute-pipelines-and-simd.md)
-- **Runnable showcase**: [`../examples/ergonomic_pipelines.mojo`](../examples/ergonomic_pipelines.mojo)
-- **Compatibility & packaging**: [`../docs/compatibility.md`](../docs/compatibility.md)
+## Learn More
+
+- [Compute Pipelines & SIMD Guide](../docs/compute-pipelines-and-simd.md) — Full API details, diagrams, and assembly checks.
+- [Runnable Showcase](../examples/ergonomic_pipelines.mojo) — Complete example covering DAGs, tracing, and fused SIMD.
+- [Agent Guide (`AGENTS.md`)](AGENTS.md) — Quick reference for AI coding agents working with `perno-compute`.
+- [Parent Runtime (`perno`)](../README.md) · [Compatibility & Packaging](../docs/compatibility.md) · [License](../LICENSE)
